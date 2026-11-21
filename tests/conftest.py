@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
-pytest_plugins = ("tests.level_plugin",)
+from tests.helpers.hardware import CARD_COUNTS, SKUS
+
+pytest_plugins = ("tests.level_plugin", "tests.hardware_plugin")
 
 # The independent NPU suite has its own runtime, fixtures and pytest entry.
 collect_ignore = ["ascend"]
@@ -51,11 +53,22 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
 
 
 def _uses_dormant_npu_route(item: pytest.Item) -> bool:
+    if not item.path.is_relative_to(Path(__file__).parent):
+        return False
     name = item.name.split("[", 1)[0]
     params = getattr(getattr(item, "callspec", None), "params", {})
     file = item.path.name
     if "npu_test" in item.keywords and "gpu_test" not in item.keywords:
-        return item.path.relative_to(Path(__file__).parent).as_posix() not in _NATIVE_NPU_FILES
+        rel = item.path.relative_to(Path(__file__).parent).as_posix()
+        if rel in _NATIVE_NPU_FILES:
+            return False
+        # New native cases can declare their hardware per parameter in a
+        # shared module. Keep legacy NPU-only routes without a declaration out.
+        marks = {mark.name for mark in item.iter_markers()}
+        if not marks.intersection(SKUS["npu"]) and not any(
+            f"cards_{n}" in marks for n in CARD_COUNTS
+        ):
+            return True
     if file == "test_runtime_versions.py":
         return name in {
             "test_environment_checks_ascend_runtime_on_npu",
@@ -84,10 +97,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--run-slow", action="store_true", default=False, help="run slow tests")
 
 
-# Marker registration lives in pyproject.toml so IDE test runners and
-# `pytest --markers` see the same list. Only `slow`/`slow_test` skip themselves,
-# matching the upstream convention that hardware markers are descriptive and
-# selected with `-m` by the runner.
+# The hardware plugin checks explicit model and card requirements at setup.
 _SLOW_MARKERS = ("slow", "slow_test")
 # Every test declares where it runs; see docs/contributing/ci/test_levels.md#platform-markers.
 _TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
@@ -101,7 +111,7 @@ def _require_tier_markers(items: list[pytest.Item]) -> None:
         {
             item.nodeid.split("::")[0]
             for item in items
-            if not any(marker in item.keywords for marker in _TIER_MARKERS)
+            if not any(item.get_closest_marker(marker) for marker in _TIER_MARKERS)
         }
     )
     if missing:
