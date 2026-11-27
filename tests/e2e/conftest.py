@@ -10,6 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.artifact_fixtures import (  # noqa: F401
+    onerec_dataset,
+    onerec_iid_constraints,
+    onerec_model,
+    onerec_pid_constraints,
+)
+
 # Any declared tier wins, including an explicit cpu_test for host-side cases.
 _TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
 _DIRECTORY = Path(__file__).resolve().parent
