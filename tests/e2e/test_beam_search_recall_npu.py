@@ -18,5 +18,5 @@ pytestmark = [
 ]
 
 
-def test_beam_search_recall_npu(tmp_path: Path) -> None:
-    run_recall(tmp_path, device="npu")
+def test_beam_search_recall_npu(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    run_recall(tmp_path, device="npu", request=request)
