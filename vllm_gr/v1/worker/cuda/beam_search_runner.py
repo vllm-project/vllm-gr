@@ -563,6 +563,8 @@ class BeamSearchRunner:
                 stride,
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
+                reorder_ptr=w["reorder"] if (not prefill and not is_last) else None,
+                CLEAR_IDENTITY_REORDER=not prefill and not is_last,
             )
         ops._append_completed_kernel[(rows,)](
             token_ids,
