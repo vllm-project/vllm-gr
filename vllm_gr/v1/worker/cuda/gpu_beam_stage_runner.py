@@ -1037,7 +1037,7 @@ class GPUBeamStageRunner:
                 elif m.kind is GRStageKind.PREFILL:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
-                    self.beam.advance(candidate_batch)
+                    self.beam.advance(candidate_batch, is_last=m.is_last_stage)
             state_rows = slice(0, len(self.bindings))
             control = self.device_control[slot, 0]
             control[:1].copy_(

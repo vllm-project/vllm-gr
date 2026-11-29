@@ -919,3 +919,58 @@ def test_prefill_all_eos_and_layout_validation():
     assert runner.state.num_generated_tokens.cpu().item() == 1
     assert runner.state.num_decode_steps.cpu().item() == 0
     assert len(_completed(runner.state)) == 4
+
+
+def test_last_stage_skips_kv_reorder_kernel_launches(monkeypatch):
+    from vllm_gr.v1.worker.cuda import beam_search_runner as runner_mod
+
+    runner = _runtime(steps=3)
+    runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0.0, -0.1, -0.2, -0.3]]))
+    for layer, pool in enumerate(runner.session.pools):
+        pool.unshared_key.fill_(layer + 1)
+        pool.unshared_value.fill_(-(layer + 1))
+
+    launches = []
+
+    class _CountingKernel:
+        def __init__(self, name, kernel):
+            self._name = name
+            self._kernel = kernel
+
+        def __getitem__(self, grid):
+            launched = self._kernel[grid]
+
+            def _call(*args, **kwargs):
+                launches.append(self._name)
+                return launched(*args, **kwargs)
+
+            return _call
+
+    monkeypatch.setattr(
+        runner_mod,
+        "_select_kv_gather_kernel",
+        _CountingKernel("gather", runner_mod._select_kv_gather_kernel),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_select_kv_scatter_kernel",
+        _CountingKernel("scatter", runner_mod._select_kv_scatter_kernel),
+    )
+
+    decode = _gpu([[10, 11, 12, 13]] * 4, [[0.0, -0.1, -0.2, -0.3]] * 4)
+    runner.advance(*decode, is_last=False)
+    assert launches == ["gather", "scatter"]
+
+    before_kv = [
+        (pool.unshared_key.clone(), pool.unshared_value.clone()) for pool in runner.session.pools
+    ]
+    launches.clear()
+    runner.advance(*decode, is_last=True)
+    assert launches == []
+    assert runner.state.is_finished.cpu().item()
+    assert runner.state.num_generated_tokens.cpu().item() == 3
+    assert runner.state.num_decode_steps.cpu().item() == 2
+    assert len(_completed(runner.state)) == 16
+    for pool, (key, value) in zip(runner.session.pools, before_kv):
+        torch.testing.assert_close(pool.unshared_key, key, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value, value, rtol=0, atol=0)

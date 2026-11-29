@@ -990,3 +990,29 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
         for index in (0, 2, 3):
             got, want = result[index], expected[index]
             assert torch.equal(got, want)
+
+
+def test_fixed_width_sample_forwards_is_last_stage_to_beam_advance(monkeypatch):
+    n = 3
+    owner = runtime(n=n)
+    beam_type = type(owner.beam)
+    orig_advance = beam_type.advance
+    observed = []
+
+    def _recording_advance(self, candidates, is_last=False):
+        observed.append(is_last)
+        return orig_advance(self, candidates, is_last=is_last)
+
+    monkeypatch.setattr(beam_type, "advance", _recording_advance)
+    results = []
+    for stage in range(n):
+        execution = owner.admit(dispatch(metadata(stage, n=n)))
+        if stage:
+            prepare_binding(owner, execution.entries[0])
+        owner.logits = torch.zeros((1 if stage == 0 else 4, 6), dtype=torch.float16, device="cuda")
+        output = owner.sample().get_output()
+        results.append(getattr(output, GR_WORKER_RESULT_ATTR)["session-0"])
+
+    assert observed == [False, True]
+    assert results[-1].finished
+    assert owner.beam.state.num_generated_tokens.tolist()[0] == n
