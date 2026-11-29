@@ -483,6 +483,17 @@ class GRConfig:
     )
     """Resolved startup settings shared by the driver and workers."""
 
+    enable_fused_beam_decode: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_enable_fused_beam_decode",
+                canonical_path=("gr", "enable_fused_beam_decode"),
+            )
+        },
+    )
+    """Opt in to single-kernel paged-prefix and per-beam suffix CUDA attention."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 

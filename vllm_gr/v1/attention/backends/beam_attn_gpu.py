@@ -476,6 +476,120 @@ def _is_pure_beam_decode(attn_metadata: BeamAttentionMetadata, beam_width: int) 
     )
 
 
+@functools.lru_cache(maxsize=16)
+def _fused_beam_device_versions(device_index: int | None) -> tuple[int, ...]:
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import available_prefix_versions
+
+    capability = torch.cuda.get_device_capability(device_index)
+    versions = {(8, 0): (2,), (9, 0): (2, 3), (12, 0): (2,)}.get(capability, ())
+    return tuple(v for v in versions if v in available_prefix_versions(device_index))
+
+
+def _try_fused_beam_decode(
+    output: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    metadata: BeamAttentionMetadata,
+    session: Any,
+    pool: Any,
+    *,
+    scale: float,
+    fa_version: int,
+    sliding_window: list[int] | tuple[int, int] | None,
+    softcap: float,
+    alibi_slopes: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+) -> bool:
+    """Dispatch the opt-in single launch using capture-stable shape information."""
+    # A nonzero length bucket selects a calibrated, potentially different FA
+    # prefix plan. Preserve that plan and its graph instead of replacing it.
+    if (
+        not _is_pure_beam_decode(metadata, session.beam_width)
+        or not query.is_cuda
+        or query.dtype not in (torch.float16, torch.bfloat16)
+        or fa_version not in (2, 3)
+        or envs.VLLM_BATCH_INVARIANT
+        or getattr(metadata, "prefix_length_bucket", 0)
+        or sliding_window not in (None, (-1, -1), [-1, -1])
+        or softcap
+        or alibi_slopes is not None
+        or sinks is not None
+    ):
+        return False
+
+    rows, heads, dim = query.shape
+    table = metadata.prefix_block_table
+    lengths = metadata.prefix_seqlens_kv_device
+    cu_query = metadata.prefix_cu_seqlens_q_device
+    step = getattr(session.context, "decode_step_buf", None)
+    mask = getattr(metadata, "beam_active_mask", None)
+    widths = getattr(metadata, "prefix_seqlens_q_cpu", None)
+    if table is None or lengths is None or cu_query is None or step is None or not widths:
+        return False
+    batch, width = len(widths), widths[0]
+    if width < 1 or rows != width * batch or any(w != width for w in widths):
+        return False
+
+    suffix_k, suffix_v = pool.unshared_key, pool.unshared_value
+    if (
+        dim not in (64, 128)
+        or key_cache.ndim != 4
+        or key_cache.shape != value_cache.shape
+        or key_cache.shape[1] == 0
+        or key_cache.shape[2] == 0
+        or heads % key_cache.shape[2]
+        or key_cache.shape[3] != dim
+        or suffix_k.ndim != 5
+        or suffix_k.shape != suffix_v.shape
+        or not 0 <= session.slot < suffix_k.shape[0]
+        or suffix_k.shape[1] < rows
+        or suffix_k.shape[2] != key_cache.shape[2]
+        or suffix_k.shape[3] == 0
+        or suffix_k.shape[4] != dim
+        or output.shape != query.shape
+        or table.ndim != 2
+        or table.shape[0] != batch
+        or lengths.shape != (batch,)
+        or cu_query.shape != (batch + 1,)
+        or step.shape != (1,)
+    ):
+        return False
+    if any(
+        t.device != query.device or t.dtype != query.dtype
+        for t in (output, key_cache, value_cache, suffix_k, suffix_v)
+    ) or any(
+        t.device != query.device or t.dtype != torch.int32 for t in (table, lengths, cu_query, step)
+    ):
+        return False
+    if mask is not None and (
+        mask.device != query.device or mask.dtype != torch.bool or mask.shape != (rows,)
+    ):
+        return False
+    if fa_version not in _fused_beam_device_versions(query.device.index):
+        return False
+
+    from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+
+    fused_beam_decode_attention_(
+        output=output,
+        query=query,
+        prefix_key=key_cache,
+        prefix_value=value_cache,
+        prefix_block_table=table,
+        prefix_lengths=lengths,
+        cu_query=cu_query,
+        suffix_key=suffix_k,
+        suffix_value=suffix_v,
+        slot=session.slot,
+        decode_step=step,
+        active_mask=mask,
+        beam_width=width,
+        scale=scale,
+    )
+    return True
+
+
 def prefix_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -684,6 +798,25 @@ def cascade_attention(
             beam_query = query[: attn_metadata.num_prefix_indices]
         else:
             beam_query = query[attn_metadata.prefix_indices]
+
+        if getattr(
+            beam_session.context, "enable_fused_beam_decode", False
+        ) and _try_fused_beam_decode(
+            output[: attn_metadata.num_prefix_indices],
+            beam_query,
+            key_cache,
+            value_cache,
+            attn_metadata,
+            beam_session,
+            pool,
+            scale=scale,
+            fa_version=vllm_flash_attn_version,
+            sliding_window=sliding_window_size,
+            softcap=logits_soft_cap,
+            alibi_slopes=alibi_slopes,
+            sinks=s_aux,
+        ):
+            return
 
         prefix_out, prefix_lse = prefix_attention(
             beam_query,

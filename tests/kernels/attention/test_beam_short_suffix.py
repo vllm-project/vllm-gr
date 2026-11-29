@@ -74,14 +74,16 @@ def reference(
     step: int,
     active: torch.Tensor,
     slot: int = 1,
+    scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Materialize full prefix+suffix attention in FP32, without FlashAttention."""
     width, heads, dim = query.shape
     group = heads // key.shape[2]
+    scale = dim**-0.5 if scale is None else scale
 
     q = query.float()
     pkey, pval = pk.float().repeat_interleave(group, 1), pv.float().repeat_interleave(group, 1)
-    ps = torch.einsum("bhd,thd->bht", q, pkey) * dim**-0.5
+    ps = torch.einsum("bhd,thd->bht", q, pkey) * scale
     if pk.shape[0]:
         lse = torch.logsumexp(ps, -1)
         prefix = torch.einsum("bht,thd->bhd", ps.softmax(-1), pval)
@@ -96,7 +98,7 @@ def reference(
     k = torch.where(live[:, None, None, None], k, 0)
     v = torch.where(live[:, None, None, None], v, 0)
 
-    ss = torch.einsum("bhd,bhtd->bht", q, k) * dim**-0.5
+    ss = torch.einsum("bhd,bhtd->bht", q, k) * scale
     scores = torch.cat((ps, ss), -1)
     weights = scores.softmax(-1)
     dense = torch.einsum("bht,thd->bhd", weights[..., : pk.shape[0]], pval)
@@ -121,6 +123,147 @@ def launch(
     merge_short_suffix_attention(
         output, q, prefix, lse, k, v, slot, step, q.shape[-1] ** -0.5, active
     )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "batch,width,heads,kv_heads,dim,page,max_prefix,graph_replay",
+    [
+        pytest.param(1, 128, 16, 8, 128, 32, 1025, False, id="onerec"),
+        pytest.param(2, 7, 8, 2, 64, 16, 33, True, id="graph"),
+        # A token tile straddles physical pages on the second 32-token tile.
+        pytest.param(2, 1, 4, 4, 64, 48, 97, False, id="mha"),
+        # A single GQA group spans two or more query tiles.
+        pytest.param(1, 3, 32, 1, 64, 16, 33, False, id="mqa"),
+    ],
+)
+@torch.inference_mode()
+def test_fused_beam_decode_against_dense(
+    batch: int,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    page: int,
+    max_prefix: int,
+    graph_replay: bool,
+    dtype: torch.dtype,
+) -> None:
+    _check_fused_beam_decode(
+        batch, width, heads, kv_heads, dim, page, max_prefix, graph_replay, dtype
+    )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 4], ids=["b1", "b4"])
+@torch.inference_mode()
+def test_fused_beam_decode_onerec_page16(batch: int) -> None:
+    # On SM120, B1 and B4 select different tiles spanning several physical pages.
+    _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, False, torch.bfloat16)
+
+
+def _check_fused_beam_decode(
+    batch: int,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    page: int,
+    max_prefix: int,
+    graph_replay: bool,
+    dtype: torch.dtype,
+) -> None:
+    """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
+    from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+
+    capacity = 3
+    rows = batch * width
+    slot = 1 if batch == 1 else 0
+    scale = 0.17  # Distinct from the default for both head dimensions.
+    query, keys, values, _, _, active = make_case(rows, heads, kv_heads, dim, capacity, dtype)
+    # Native HND storage interleaves K/V. Both views have a non-packed head stride.
+    pages = (max_prefix + page - 1) // page
+    cache = torch.randn(batch * pages, kv_heads, page, 2 * dim, device="cuda", dtype=dtype)
+    pk, pv = cache.transpose(1, 2).split(dim, dim=-1)
+    outputs = torch.full((rows + 2, heads, dim), 91.0, device="cuda", dtype=dtype)
+    # Strided views with nonzero storage offsets expose assumptions about packed metadata.
+    cu_q = torch.zeros(batch + 1, 2, device="cuda", dtype=torch.int32)[:, 1]
+    cu_q.copy_(torch.arange(batch + 1, device="cuda", dtype=torch.int32) * width)
+    lengths = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)[:, 1]
+    table = torch.zeros(batch, pages * 2, device="cuda", dtype=torch.int32)[:, 1::2]
+    table.copy_(torch.randperm(batch * pages, device="cuda").reshape(batch, pages))
+    step_buf = torch.zeros(2, device="cuda", dtype=torch.int32)[1:]
+    mask = active if graph_replay else None
+
+    def run() -> None:
+        fused_beam_decode_attention_(
+            output=outputs[:rows],
+            query=query,
+            prefix_key=pk,
+            prefix_value=pv,
+            prefix_block_table=table,
+            prefix_lengths=lengths,
+            cu_query=cu_q,
+            suffix_key=keys,
+            suffix_value=values,
+            slot=slot,
+            decode_step=step_buf,
+            active_mask=mask,
+            beam_width=width,
+            scale=scale,
+        )
+
+    graph = None
+    if graph_replay:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+
+    cases = [
+        (0, [0, page + 1, page - 1, page]),
+        (2, [page - 1, page * 2, 0, page + 1]),
+        (1, [max_prefix, page, max_prefix // 2, max_prefix - 1]),
+    ]
+    if mask is not None:
+        cases.append((-1, [page * 2 - 1, 0]))
+    for step, host_lengths in cases:
+        lengths.copy_(torch.tensor(host_lengths[:batch], device="cuda", dtype=torch.int32))
+        # Change physical pages, masks, inputs and histories after capture.
+        table.copy_((table + 1) % cache.shape[0])
+        step_buf.fill_(step)
+        active.logical_not_()
+        query.neg_()
+        values.copy_(values.roll(1, 1))
+        if graph is None:
+            run()
+        else:
+            graph.replay()
+
+        for request, length in enumerate(host_lengths[:batch]):
+            sl = slice(request * width, (request + 1) * width)
+            page_ids = table[request].long()
+            _, _, expected = reference(
+                query[sl],
+                keys[:, sl],
+                values[:, sl],
+                pk[page_ids].flatten(0, 1)[:length],
+                pv[page_ids].flatten(0, 1)[:length],
+                step,
+                active[sl] if mask is not None else torch.ones_like(active[sl]),
+                slot=slot,
+                scale=scale,
+            )
+            tolerance = 0.002 if dtype == torch.float16 else 0.016
+            torch.testing.assert_close(
+                outputs[sl].float(), expected, atol=tolerance, rtol=tolerance
+            )
+        assert (outputs[rows:] == 91.0).all()
 
 
 @torch.inference_mode()
