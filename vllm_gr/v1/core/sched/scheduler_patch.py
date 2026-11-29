@@ -455,6 +455,9 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     kv_params = dict(target_output.kv_transfer_params or {})
     kv_params["gr_batch_result"] = terminal_result
     target_output.kv_transfer_params = kv_params
+    from vllm_gr.v1.metrics.telemetry import terminal_metrics
+
+    _attach_gr_metrics(scheduler, result, session, terminal_metrics(session, terminal_result))
     finished_requests = set(target_outputs.finished_requests or ())
     finished_requests.add(request_id)
     target_outputs.finished_requests = finished_requests
@@ -474,6 +477,26 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     _close_gr_session(scheduler, session)
 
 
+def _attach_gr_metrics(scheduler, result, session, value) -> None:
+    """Reuse native output IPC; measurement-only frames contain no generated token."""
+    if not value:
+        return
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+
+    from vllm_gr.v1.metrics.telemetry import TELEMETRY_KEY, metric_model_name
+
+    _, target = _find_gr_output(result, session.session_id)
+    if target is None:
+        index = session.request.items[0].request.client_index
+        outputs = result.setdefault(index, EngineCoreOutputs(outputs=[]))
+        target = EngineCoreOutput(request_id=session.session_id, new_token_ids=[])
+        outputs.outputs.append(target)
+    params = dict(target.kv_transfer_params or {})
+    params[TELEMETRY_KEY] = [*params.get(TELEMETRY_KEY, ()), value]
+    params["gr_metrics_model_name"] = metric_model_name(scheduler)
+    target.kv_transfer_params = params
+
+
 def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     """Consume V1 stage/retirement receipts and publish the terminal batch result."""
     if getattr(scheduler_cls.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False):
@@ -483,7 +506,7 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
 
     @wraps(_original_update)
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
-        from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+        from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GR_WORKER_RESULT_ATTR
         from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 
         retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
@@ -543,6 +566,16 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
             for output in outputs.outputs:
                 if output.request_id in dispatched_sessions:
                     output.new_token_ids = []
+
+        from vllm_gr.v1.metrics.telemetry import stage_finished
+
+        receipts = getattr(model_runner_output, GR_WORKER_RESULT_ATTR, {}) or {}
+        for (sid, session), completion in zip(
+            dispatched_sessions.items(), completions, strict=True
+        ):
+            receipt = receipts.get(sid) if isinstance(receipts, dict) else None
+            value = stage_finished(session, gr_stages[sid], receipt, error=bool(completion.error))
+            _attach_gr_metrics(self, result, session, value)
 
         # A terminal result may arrive before a look-ahead successor. Buffer it
         # in GRSessionState and publish only after every physical dispatch has

@@ -152,7 +152,24 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 else:
                     self.owner.copy_done[self.slot].synchronize()
                     controls = self.owner.host_control[self.slot].tolist()
+                from vllm_gr.v1.metrics.timer import WallTimer
+
+                metrics = getattr(self.owner, "metrics", None)
+                sampled = (
+                    metrics is not None and metrics.enabled and metrics.slots[self.slot]["sampled"]
+                )
+                timer = WallTimer().start() if sampled else None
                 self._output = self._convert(controls, final_ready=self.terminal_payload)
+                materialize_seconds = timer.stop() if timer is not None else None
+                measurement = metrics.consume(self.slot) if metrics is not None else None
+                if measurement is not None:
+                    if materialize_seconds is not None:
+                        measurement.setdefault("timings", {})["output_materialize"] = (
+                            materialize_seconds
+                        )
+                    results = getattr(self._output, GR_WORKER_RESULT_ATTR)
+                    for sid, receipt in results.items():
+                        results[sid] = replace(receipt, metrics=measurement)
             except (ValueError, TypeError, IndexError) as error:
                 self._output = self._conversion_failure(error)
             finally:
@@ -604,6 +621,11 @@ class GPUBeamStageRunner:
         self.counts = w.topk_valid_counts[:batch_size].reshape(rows)
         self.trie_ids_by_width: dict[int, torch.Tensor] = {}
         self.configure_trie_ids(trie_ids)
+        from vllm_gr.v1.metrics.gpu import GPUStageMetrics
+
+        self.metrics = GPUStageMetrics(self, CONTROL_CAPACITY)
+        for runner in beam.runners:
+            runner._gr_metrics = self.metrics
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
 
@@ -893,6 +915,8 @@ class GPUBeamStageRunner:
     ) -> Any:
         previous_kind = self.previous.kind if self.previous is not None else None
         execution = self.admit(scheduler_output)
+        slot = cast(tuple[BeamDispatchExecution, int], self.pending)[1]
+        self.metrics.begin(slot, execution.entries[0].metadata, self)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
         )
@@ -932,6 +956,7 @@ class GPUBeamStageRunner:
         if grammar_output is not None or self.pending is None:
             raise RuntimeError("GR sample requires a pending dispatch and no grammar output")
         execution, slot = self.pending
+        self.metrics.stop("forward")
         terminal_payload = False
         for entry in execution.entries:
             m = entry.metadata
@@ -971,6 +996,7 @@ class GPUBeamStageRunner:
                             f"{expected} on {device}, got "
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
+                self.metrics.start("constraint_select")
                 if self.backend is not None:
                     self.backend.select_out_unchecked(
                         self.logits,
@@ -1031,13 +1057,19 @@ class GPUBeamStageRunner:
                             self.counts[:rows],
                             unit_temperature=self._unit_temperature,
                         )
+                self.metrics.stop("constraint_select")
+                self.metrics.note_candidate_width(slot, candidate_width)
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
-                    self.dynamic.advance(layout, candidates, m.is_last_stage)
+                    self.dynamic.state.metrics = self.metrics
+                    with self.metrics.measure("beam_select"):
+                        self.dynamic.advance(layout, candidates, m.is_last_stage)
                 elif m.kind is GRStageKind.PREFILL:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
+                if not m.is_last_stage:
+                    self.metrics.snapshot(self, layout)
             state_rows = slice(0, len(self.bindings))
             control = self.device_control[slot, 0]
             control[:1].copy_(
@@ -1053,6 +1085,7 @@ class GPUBeamStageRunner:
             # The fixed-length terminal stage returns one packed payload whose
             # header replaces the separate per-stage control D2H.
             if m.is_last_stage:
+                self.metrics.start("final_pack")
                 terminal_payload = self.final_output.enqueue(self, control)
         stream = torch.cuda.current_stream(self.beam.state.device)
         self.produced_ready[slot].record(stream)
@@ -1061,6 +1094,7 @@ class GPUBeamStageRunner:
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(self.produced_ready[slot])
                 self.host_control[slot].copy_(self.device_control[slot], non_blocking=True)
+                self.metrics.enqueue_copy(slot)
                 self.copy_done[slot].record(self.copy_stream)
         self.hooks.finish_native_output()
         self.pending = None

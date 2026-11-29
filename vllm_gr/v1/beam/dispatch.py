@@ -205,6 +205,7 @@ class GRWorkerResult:
     terminal_result: BeamBatchResult | None = None
     resources_released: bool = False
     owner_generation: int = 0
+    metrics: dict[str, Any] | None = None
 
 
 # Every GRStageMetadata field is either proven once per session and then compared
