@@ -98,9 +98,7 @@ printf '%s\\n' "$device" "$board_id"
                 )
                 actual_device, board = result.stdout.splitlines()
                 self.assertEqual(actual_device, device)
-                enabled = branch == "main" or (
-                    event == "workflow_dispatch" and branch == "decode_graph"
-                )
+                enabled = branch == "main"
                 expected_board = hardware_board
                 if enabled:
                     expected_board = f"decode_graph_{device}"
