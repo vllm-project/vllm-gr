@@ -86,15 +86,15 @@ cd "$gr_checkout"
 
 === "Standard"
 
-```bash
-VLLM_GR_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
-```
+    ```bash
+    VLLM_GR_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
+    ```
 
 === "Development"
 
-``` bash
-VLLM_GR_TARGET_DEVICE=npu python -m pip install -e ".[dev]" --no-build-isolation
-```
+    ```bash
+    VLLM_GR_TARGET_DEVICE=npu python -m pip install -e ".[dev]" --no-build-isolation
+    ```
 
 The vendor runtime comes from the container. Verify the installed packages
 in its Python environment.
