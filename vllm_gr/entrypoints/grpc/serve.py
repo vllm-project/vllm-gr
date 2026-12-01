@@ -71,11 +71,13 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
                 try:
                     return await stop(grace)
                 finally:
-                    if admin is not None:
-                        await admin.stop()
-                    # Request cancellation may leave retrying cleanup tasks.
-                    # Finish them before upstream calls AsyncLLM.shutdown().
-                    await drain_async_cleanup()
+                    try:
+                        if admin is not None:
+                            await admin.stop()
+                    finally:
+                        # Request cancellation may leave retrying cleanup tasks.
+                        # Finish them before upstream calls AsyncLLM.shutdown().
+                        await drain_async_cleanup()
 
             replace(server, "stop", stop_and_drain)
             rpc.add_VllmEngineServicer_to_server(servicer, server)
