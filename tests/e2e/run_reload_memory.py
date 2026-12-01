@@ -172,7 +172,7 @@ def large_table(path: Path, odd: bool) -> str:
 def main() -> None:
     from transformers import AutoTokenizer
 
-    from examples.online_serving.grpc.prepare_model import prepare_model
+    from examples.online_serving.grpc.prepare_model import read_gr_settings, prepare_model
     from tests.e2e.run_checkpoint_reload import prepare, request, server
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
@@ -211,7 +211,8 @@ def main() -> None:
         "allocated_growth": after[-1]["allocated"] - after[0]["allocated"],
     }
 
-    model, config = prepare_model(root / "tries", context_length=128)
+    model, config_path = prepare_model(root / "tries", context_length=128)
+    config = read_gr_settings(config_path)
     paths = [root / "tries" / v / "table.safetensors" for v in ("a", "b")]
     for p in paths:
         p.parent.mkdir(exist_ok=True)
