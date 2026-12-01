@@ -77,6 +77,40 @@ def test_repeated_gate_rejects_changed_sample_identity(
         summarize(tmp_path, 10)
 
 
+def test_quantized_runs_record_policy_and_gate_against_unquantized_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    candidate, result, _, _ = summarize(tmp_path, 3)
+    assert "quantization" not in candidate["engine_policy"]
+    candidate["source_ci"] = {"calibration_repeats": 3}
+    candidate["calibration_sid_recall32"] = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(json.dumps(candidate), encoding="utf-8")
+
+    quantization = {"quantization": "fp8_per_channel", "quantization_config": {"ignore": ["a"]}}
+    for path in sorted(tmp_path.glob("runs/run-*/*/model_*_bw128_bs4_1000.json")):
+        metrics = json.loads(path.read_text(encoding="utf-8"))
+        metrics["engine_config"].update(quantization)
+        path.write_text(json.dumps(metrics), encoding="utf-8")
+    quantized, _, _, failures = summarize(tmp_path, 3, baseline_path)
+    assert not failures
+    assert quantized["engine_policy"].items() >= quantization.items()
+
+    baseline_path.write_text(json.dumps(quantized), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid B=4 1000-sample Recall baseline"):
+        summarize(tmp_path, 3, baseline_path)
+
+    path = tmp_path / "runs" / "run-02" / "ad" / "model_ad_bw128_bs4_1000.json"
+    metrics = json.loads(path.read_text(encoding="utf-8"))
+    metrics["engine_config"].pop("quantization")
+    path.write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match="run 2/ad: graph, engine, or runtime profile differs"):
+        summarize(tmp_path, 3)
+
+
 @pytest.mark.parametrize("calibration_repeats", [3, 10])  # type: ignore[misc]
 def test_declared_calibration_count_keeps_screening_and_confirmation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibration_repeats: int

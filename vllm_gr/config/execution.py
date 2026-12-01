@@ -2,9 +2,39 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Beam startup requirements shared by frontends and workers."""
 
+from collections.abc import Mapping
 from typing import Any
 
 from vllm_gr.config.models import GRConfig
+
+# Native vLLM online W8A8 FP8 methods; the LM head and KV cache stay unquantized.
+CUDA_FP8_QUANTIZATIONS = frozenset({"fp8", "fp8_per_channel"})
+
+
+def validate_beam_quantization_options(quantization: str | None, options: Any) -> None:
+    if options is None:
+        return
+    if quantization == "fp8":
+        raise ValueError(
+            "CUDA Beam quantization='fp8' requires quantization_config to be omitted. "
+            "Use fp8_per_channel to configure ignore."
+        )
+    if isinstance(options, Mapping):
+        unsupported = options.keys() - {"ignore"}
+    else:
+        from vllm.config.quantization import resolve_quantization_config
+
+        # EngineArgs expands the shorthand before GR sees the model config.
+        defaults = resolve_quantization_config(quantization, None)
+        unsupported = {
+            key
+            for key in ("linear", "moe", "targets")
+            if getattr(options, key) != getattr(defaults, key, None)
+        }
+    if unsupported:
+        raise ValueError(
+            f"CUDA Beam quantization_config only supports ignore, got {sorted(unsupported)}"
+        )
 
 
 def require_beam_config(config: object) -> None:
@@ -50,5 +80,19 @@ def validate_gr_execution_runtime(config: Any) -> None:
     dtype = getattr(model, "dtype", None)
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")
-    if getattr(model, "quantization", None) is not None:
-        raise ValueError("Asynchronous scheduling does not support quantization")
+    quantization = getattr(model, "quantization", None)
+    if quantization is not None:
+        device = getattr(getattr(config, "device_config", None), "device", None)
+        device_type = str(device).split(":", 1)[0] if device is not None else None
+        if device_type != "cuda" or quantization not in CUDA_FP8_QUANTIZATIONS:
+            raise ValueError(
+                "Asynchronous scheduling supports only fp8 or fp8_per_channel quantization "
+                f"on CUDA, got {quantization!r} on {device_type}"
+            )
+        if getattr(getattr(config, "quant_config", None), "is_checkpoint_fp8_serialized", False):
+            raise ValueError(
+                "CUDA Beam requires an FP16 or BF16 checkpoint for online FP8 quantization"
+            )
+        validate_beam_quantization_options(
+            quantization, getattr(model, "quantization_config", None)
+        )

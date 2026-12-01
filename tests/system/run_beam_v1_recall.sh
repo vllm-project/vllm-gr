@@ -63,6 +63,13 @@ if [[ -n "$baseline" && "$repeat_count" -eq 2 ]]; then
   echo "A configured Recall gate requires one screening run or at least three runs" >&2
   exit 1
 fi
+quantization_args=()
+if [[ -n "${V1_RECALL_QUANTIZATION:-}" ]]; then
+  quantization_args+=(--quantization "$V1_RECALL_QUANTIZATION")
+fi
+if [[ -n "${V1_RECALL_QUANTIZATION_CONFIG:-}" ]]; then
+  quantization_args+=(--quantization-config "$V1_RECALL_QUANTIZATION_CONFIG")
+fi
 run_group() {
   local run_dir="$1"
   local group="$2"
@@ -76,6 +83,7 @@ run_group() {
     python -m benchmarks.beam_search.measure_onerec_recall \
       --model "$model_path" \
       "${model_revision_args[@]}" \
+      "${quantization_args[@]}" \
       --dataset-path "$dataset" \
       --catalog-path "$group_triples" \
       --constraint-artifact "$artifact_dir/$group.safetensors" \
