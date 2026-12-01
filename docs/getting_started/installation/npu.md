@@ -21,8 +21,8 @@ Select a tag for your Ascend generation and host operating system.
 | --- | --- | --- |
 | `quay.io/ascend/vllm-ascend:v0.30.0rc2` | A2 (910B) | Ubuntu |
 | `quay.io/ascend/vllm-ascend:v0.30.0rc2-openeuler` | A2 (910B) | openEuler |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5` | A5 (950DT) | Ubuntu |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5-openeuler` | A5 (950DT) | openEuler |
+| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5` | A5 (950DT/950PR) | Ubuntu |
+| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5-openeuler` | A5 (950DT/950PR) | openEuler |
 
 The validated stack includes Python 3.12, CANN 9.2.0, PyTorch / torch-npu
 2.10.0, vLLM 0.30.0, vLLM-Ascend 0.30.0rc2 and Triton-Ascend 3.6.0.
@@ -86,15 +86,15 @@ cd "$gr_checkout"
 
 === "Standard"
 
-    ```bash
-    VLLM_GR_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
-    ```
+```bash
+VLLM_GR_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
+```
 
 === "Development"
 
-    ```bash
-    VLLM_GR_TARGET_DEVICE=npu python -m pip install -e ".[dev]" --no-build-isolation
-    ```
+``` bash
+VLLM_GR_TARGET_DEVICE=npu python -m pip install -e ".[dev]" --no-build-isolation
+```
 
 The vendor runtime comes from the container. Verify the installed packages
 in its Python environment.
