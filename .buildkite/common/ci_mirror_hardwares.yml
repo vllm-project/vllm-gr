@@ -32,16 +32,26 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-${BUILDKITE_COMMIT?}"
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 resources:
                   limits:
                     nvidia.com/gpu: 1
