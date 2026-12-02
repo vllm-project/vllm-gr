@@ -34,6 +34,18 @@ single-rank Beam requests. Ordinary generation is unsupported.
 | SID stage projection for catalog-free generation | Not applicable | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
 | Caller-owned XAttention output binding | Not applicable | Not applicable | The native path copies into the caller's output tensor | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 
+## Moore Threads MUSA
+
+The [OneRec on MUSA quickstart](musa_quickstart.md) uses vLLM-MUSA 0.32.0,
+ModelRunner V1, and one S5000 with CUSTOM attention and asynchronous scheduling.
+
+| Feature | Validated configuration |
+| --- | --- |
+| Full-vocabulary Beam | OneRec-1.7B, width 2, eager HTTP |
+| Catalog-constrained Beam | OneRec-1.7B, width 2, three SID components, offline and eager HTTP. Two concurrent clients used a single-request execution bucket. |
+| GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
+| ModelRunner V2 and multi-GPU | Validation pending |
+
 ## How to read this matrix
 
 - "Supported" describes a documented execution path. The linked guides record
