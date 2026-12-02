@@ -53,10 +53,9 @@ def test_select_unshared_kv_torch_full_cache_and_untouched_blocks(
         for request, block in enumerate(blocks.tolist()):
             expected_key[block] = original_keys[layer][block, parents[request]]
             expected_value[block] = original_values[layer][block, parents[request]]
+        # Full-cache equality includes the tail even when decode_step=1.
         assert torch.equal(keys[layer], expected_key)
         assert torch.equal(values[layer], expected_value)
-        # decode_step=1 still copies the complete cache tail.
-        assert torch.equal(keys[layer][:, :, :, 1:], expected_key[:, :, :, 1:])
 
 
 def _final_inputs(
