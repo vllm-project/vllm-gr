@@ -225,17 +225,16 @@ class BeamSearchRunner:
 
     def _reorder_kv(self) -> None:
         if self._musa_reorder_kv is not None:
-            if self._scratch["reorder"].item():
-                decode_step = int(self._state["num_decode_steps"].item())
-                for pool in self.session.context.pools:
-                    self._musa_reorder_kv(
-                        pool.unshared_key,
-                        pool.unshared_value,
-                        self.session.slot,
-                        self._state["parent_ids"],
-                        decode_step,
-                        self._state["active_mask"],
-                    )
+            for pool in self.session.context.pools:
+                self._musa_reorder_kv(
+                    pool.unshared_key,
+                    pool.unshared_value,
+                    self.session.slot,
+                    self._state["parent_ids"],
+                    self._state["num_decode_steps"],
+                    self._state["active_mask"],
+                    self._scratch["reorder"],
+                )
         elif self._kv_vec4_kwargs is not None:
             _select_kv_gather_vec4_kernel[self._kv_grid](
                 *self._kv_args, self._state["parent_ids"], **self._kv_vec4_kwargs
