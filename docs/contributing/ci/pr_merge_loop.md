@@ -34,6 +34,28 @@ After pushing a fix, check the results for the new head commit. A rerun
 tests the original run's commit. If a check needs a retry and GitHub does
 not give you that option, ask a maintainer in the PR.
 
+## Production builds
+
+To trigger production builds, start a non-PR build on `main` or a
+`release/*` branch in the existing Buildkite pipeline and set
+`RELEASE_BUILD=1` in the build environment. The pipeline uploads
+`.buildkite/release/release-pipeline.yml` alongside the usual CI steps.
+Use a full checkout with Git tags for version resolution. The wheel jobs
+require `uv` and Python 3.12 and upload the verified CUDA and Ascend wheels,
+source archives, and SHA-256 checksums as Buildkite artifacts.
+
+The image jobs require authenticated Docker Buildx on `cpu_queue_release`
+(CUDA amd64) and `arm64_cpu_queue_release` (Ascend A2 arm64). Configure
+`VLLM_GR_RELEASE_IMAGE_REPOSITORY` with a writable production image repository
+such as `registry.example.org/team/vllm-gr`. Each job verifies the package
+checksums and installs the matching wheel using the corresponding target in
+`docker/Dockerfile.release`. Images are pushed as
+`<commit>-cuda-amd64` and `<commit>-npu-arm64`, with the image build metadata
+retained in Buildkite. Use the existing
+[CUDA](../../getting_started/installation/gpu.md) or
+[Ascend](../../getting_started/installation/npu.md) runtime prerequisites when
+running these images.
+
 ## Before merging
 
 1. Review the latest diff and resolve outstanding review comments. If the PR

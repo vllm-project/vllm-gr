@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "Build and verify CUDA wheel"
+    key: build-wheel-cuda
+    if: &release_build >-
+      build.env("RELEASE_BUILD") == "1" &&
+      build.pull_request.id == null &&
+      (build.branch == "main" || build.branch =~ /^release\//)
+    agents:
+      queue: cpu_queue_release
+    env:
+      VLLM_GR_TARGET_DEVICE: cuda
+    command: bash .buildkite/release/scripts/build-wheel.sh
+    artifact_paths: "artifacts/cuda/*"
+
+  - label: "Build and verify Ascend wheel"
+    key: build-wheel-npu
+    if: *release_build
+    agents:
+      queue: cpu_queue_release
+    env:
+      VLLM_GR_TARGET_DEVICE: npu
+    command: bash .buildkite/release/scripts/build-wheel.sh
+    artifact_paths: "artifacts/npu/*"
+
+  - label: "Build CUDA production image (amd64)"
+    key: release-image-cuda
+    if: *release_build
+    depends_on: build-wheel-cuda
+    agents:
+      queue: cpu_queue_release
+    command: bash .buildkite/release/scripts/build-image.sh cuda
+    artifact_paths: "artifacts/images/cuda-amd64.json"
+
+  - label: "Build Ascend A2 production image (arm64)"
+    key: release-image-npu
+    if: *release_build
+    depends_on: build-wheel-npu
+    agents:
+      queue: arm64_cpu_queue_release
+    command: bash .buildkite/release/scripts/build-image.sh npu
+    artifact_paths: "artifacts/images/npu-arm64.json"

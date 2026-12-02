@@ -9,3 +9,13 @@ steps:
     command: >-
       python3 .buildkite/common/scripts/upload_pipeline.py
       --upload .buildkite/ci-steps.yml
+
+  - label: "Upload production build pipeline"
+    key: upload-production-pipeline
+    if: >-
+      build.env("RELEASE_BUILD") == "1" &&
+      build.pull_request.id == null &&
+      (build.branch == "main" || build.branch =~ /^release\//)
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: buildkite-agent pipeline upload .buildkite/release/release-pipeline.yml
