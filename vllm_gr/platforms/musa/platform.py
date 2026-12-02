@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from vllm_musa.platform import MUSAPlatform as NativeMUSAPlatform
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import runtime_constraint_table
 
 from ..compat import check_vllm_runtime
 from ..interface import GRPlatform
@@ -25,20 +24,17 @@ if TYPE_CHECKING:
 
 class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     backend_id = "musa"
+    canonical_constraint_backend = "cuda"
     native_platform_type = NativeMUSAPlatform
     default_worker_decision = True
     supports_beam_decode_graph = False
     supports_beam_prefill_graph = False
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
-        return replace(
-            super().get_beam_limits(config), constraint_backend=None, runner_generation="v2"
-        )
+        return replace(super().get_beam_limits(config), runner_generation="v2")
 
     def check_and_update_gr_config(self, vllm_config: VllmConfig) -> None:
         config = GRConfig.from_vllm_config(vllm_config)
-        if runtime_constraint_table(config) is not None:
-            raise ValueError("MUSA does not support a GR constraint table in this release")
         deployment = replace(
             config.deployment,
             prefill_graph_enabled=(
