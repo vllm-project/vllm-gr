@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from vllm_gr.ops.cuda.gr_stage_ops import bind_device_inputs_cuda
 from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
     build_async_batch_layout,
 )
@@ -31,11 +32,14 @@ class PreparedGRInputs:
 
 
 class GRInputBuffers:
-    """Two pinned upload slots and one fixed-address compute view.
+    """Two pinned upload slots, async H2D staging, and one fixed-address compute view.
 
-    A slot belongs to a physical dispatch until its output is consumed. Its
-    H2D event additionally protects the CPU source even with a delayed copy.
-    All uploads and device binding run on the same stream as Forward.
+    A slot belongs to a physical dispatch until its output is consumed. Writing
+    a pinned slot immediately enqueues an asynchronous H2D DMA transfer onto a
+    dedicated copy stream into a double-buffered device staging slot so PCIe
+    transfers overlap with active GPU compute. ``upload()`` then waits on the
+    slot's H2D event and performs a fast device-to-device copy into the
+    fixed-address compute view captured by Decode CUDA Graphs.
     """
 
     def __init__(
@@ -65,8 +69,26 @@ class GRInputBuffers:
             "suffix_lengths": rows,
             "suffix_offsets": rows + 1,
         }
-        self.host = torch.empty((2, sum(sizes.values())), dtype=torch.int32, pin_memory=True)
-        self.device = torch.empty(sum(sizes.values()), dtype=torch.int32, device=device)
+        total = sum(sizes.values())
+        self.host = torch.empty((2, total), dtype=torch.int32, pin_memory=True)
+        self.device = torch.empty(total, dtype=torch.int32, device=device)
+        self._device_obj = self.device.device
+        self._use_async_h2d = self._device_obj.type == "cuda"
+        self.h2d_stream = (
+            torch.cuda.Stream(device=self._device_obj) if self._use_async_h2d else None
+        )
+        if self._use_async_h2d:
+            assert self.h2d_stream is not None
+            # Allocate staging storage on h2d_stream so its first DMA write is
+            # ordered after any prior allocator block reuse on that stream.
+            with torch.cuda.stream(self.h2d_stream):
+                self.staging_device: torch.Tensor | None = torch.empty(
+                    (2, total), dtype=torch.int32, device=self._device_obj
+                )
+        else:
+            self.staging_device = None
+        self._d2d_done = [torch.Event(), torch.Event()]
+        self._d2d_pending = [False, False]
         self.slices: dict[str, slice] = {}
         offset = 0
         for name, size in sizes.items():
@@ -149,15 +171,40 @@ class GRInputBuffers:
             host[span.start : span.start + len(values)] = values
         prepared = PreparedGRInputs(metadata, bindings, slot, layout, view)
         self.identities[slot] = prepared.identity
+        if self._use_async_h2d:
+            assert self.h2d_stream is not None and self.staging_device is not None
+            if not hasattr(self.h2d_done[slot], "record"):
+                self.h2d_done[slot] = torch.Event()
+            with torch.cuda.stream(self.h2d_stream):
+                if self._d2d_pending[slot]:
+                    if not self._d2d_done[slot].query():
+                        self.h2d_stream.wait_event(self._d2d_done[slot])
+                    self._d2d_pending[slot] = False
+                self.staging_device[slot].copy_(self.host[slot], non_blocking=True)
+                self.h2d_done[slot].record(self.h2d_stream)
+            self.uploaded[slot] = True
         return prepared
 
     def upload(self, prepared: PreparedGRInputs) -> dict[str, torch.Tensor]:
         slot = prepared.staging_slot
         if self.identities[slot] != prepared.identity:
             raise RuntimeError("Asynchronous scheduling staging identity changed before upload")
-        self.device.copy_(self.host[slot], non_blocking=True)
-        self.h2d_done[slot].record(torch.cuda.current_stream(self.device.device))
-        self.uploaded[slot] = True
+        stream = torch.cuda.current_stream(self._device_obj)
+        if self._use_async_h2d:
+            assert self.staging_device is not None
+            capturing = torch.cuda.is_current_stream_capturing()
+            if capturing or not self.h2d_done[slot].query():
+                stream.wait_event(self.h2d_done[slot])
+            # Inform the caching allocator that the compute stream reads this
+            # h2d_stream-allocated buffer so it stays live through the D2D copy.
+            self.staging_device.record_stream(stream)
+            self.device.copy_(self.staging_device[slot])
+            self._d2d_done[slot].record(stream)
+            self._d2d_pending[slot] = True
+        else:
+            self.device.copy_(self.host[slot], non_blocking=True)
+            self.h2d_done[slot].record(stream)
+            self.uploaded[slot] = True
         # Fresh views are intentional: no layout/view cache participates.
         return {
             name: self.device[span.start : span.start + len(prepared.layout[name])]
@@ -179,6 +226,40 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
     step = m.decode_step
     if step is None:
         raise ValueError("Asynchronous scheduling device binding requires Decode metadata")
+    width = BeamBatchExecutionView.from_stage_metadata(m).input_width
+    columns = min(step + 1, owner.prefixes.shape[1], state.sequence.shape[2])
+    decode_step_buf = owner.beam.session.context.decode_step_buf
+    suffix_lens = owner.metadata.suffix_seqlens_kv_device
+    suffix_cu = owner.metadata.suffix_cu_seqlens_k_device
+    contiguous_rows: slice | None = None
+    if isinstance(rows, slice):
+        contiguous_rows = rows
+    elif owner_bindings and all(
+        getattr(binding, "state_row", None) == idx for idx, binding in enumerate(owner_bindings)
+    ):
+        contiguous_rows = slice(0, len(owner_bindings))
+    if contiguous_rows is not None and bind_device_inputs_cuda(
+        initialized=state.is_initialized[contiguous_rows],
+        finished=state.is_finished[contiguous_rows],
+        error=state.error_code[contiguous_rows],
+        count=state.num_generated_tokens[contiguous_rows],
+        actual_step=state.num_decode_steps[contiguous_rows],
+        active_view=state.active_mask[contiguous_rows, :width],
+        in_ids_view=state.input_ids[contiguous_rows, :width],
+        seq_view=state.sequence[contiguous_rows, :width, :],
+        device_positions=owner.device_positions,
+        execution_mask=owner.execution_mask,
+        input_ids=owner.input_ids,
+        positions=owner.positions,
+        decode_step_buf=decode_step_buf,
+        prefixes=owner.prefixes,
+        suffix_lens=suffix_lens,
+        suffix_cu=suffix_cu,
+        step=step,
+        columns=columns,
+        error_code=ERROR_DISPATCH_STATE,
+    ):
+        return
     initialized, finished = state.is_initialized[rows], state.is_finished[rows]
     error = state.error_code[rows]
     count, actual_step = state.num_generated_tokens[rows], state.num_decode_steps[rows]
@@ -188,17 +269,13 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
     dispatch_error = torch.where(mismatch, ERROR_DISPATCH_STATE, error)
     state.error_code[rows] = dispatch_error
     running = initialized & ~finished & (dispatch_error == 0)
-    width = BeamBatchExecutionView.from_stage_metadata(m).input_width
     mask = running[:, None] & state.active_mask[rows, :width]
     flat_mask = mask.reshape(-1)
     owner.execution_mask.copy_(flat_mask)
     owner.input_ids.copy_(torch.where(flat_mask, state.input_ids[rows, :width].reshape(-1), 0))
     owner.positions.copy_(torch.where(flat_mask, owner.device_positions, 0))
-    owner.beam.session.context.decode_step_buf.copy_(
-        torch.where(running.all(), step, -1).reshape(1)
-    )
+    decode_step_buf.copy_(torch.where(running.all(), step, -1).reshape(1))
     owner.prefixes.fill_(-1)
-    columns = min(step + 1, owner.prefixes.shape[1], state.sequence.shape[2])
     owner.prefixes[:, :columns].copy_(
         torch.where(
             mask.reshape(-1, 1),
@@ -207,10 +284,10 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
         )
     )
     lengths = torch.where(running, step + 1, 1).repeat_interleave(width)
-    owner.metadata.suffix_seqlens_kv_device.copy_(lengths)
-    owner.metadata.suffix_cu_seqlens_k_device[0].zero_()
+    suffix_lens.copy_(lengths)
+    suffix_cu[0].zero_()
     torch.cumsum(
         lengths,
         dim=0,
-        out=owner.metadata.suffix_cu_seqlens_k_device[1:],
+        out=suffix_cu[1:],
     )

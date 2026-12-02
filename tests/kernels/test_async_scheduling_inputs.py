@@ -378,3 +378,110 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
             assert sequence.cumulative_logprob is not None
         assert owner.closed
         assert worker._beam_decode_graph is graph
+
+
+@pytest.mark.l2
+def test_async_h2d_double_buffering_preserves_fixed_compute_address():
+    buffers = GRInputBuffers(128, 128, 16, "cuda", max_batch=4)
+    assert buffers.staging_device is not None
+    assert buffers.staging_device.shape == (2, buffers.device.numel())
+    assert buffers.h2d_stream is not None
+    bindings = tuple(
+        SimpleNamespace(
+            session_id="session-0", native_request_id=f"session-0:{i}" if i else "session-0"
+        )
+        for i in range(4)
+    )
+    base_ptrs = None
+    for step in range(4):
+        prompt_lens = (17 + step, 19 + step, 21 + step, 23 + step)
+        m = replace(
+            metadata(step + 1, n=6),
+            num_prompt_tokens=sum(prompt_lens),
+            request_ids=tuple(b.native_request_id for b in bindings),
+            num_prompt_tokens_by_request=prompt_lens,
+            beam_params=msgspec.structs.replace(metadata(n=6).beam_params, beam_width=128),
+        )
+        blocks = tuple([[1 + step + i, 2 + step + i]] for i in range(4))
+        prepared = buffers.prepare_cpu_batch(
+            m, bindings, block_ids_by_request=blocks, slot=step % 2
+        )
+        views = buffers.upload(prepared)
+        ptrs = {name: tensor.data_ptr() for name, tensor in views.items()}
+        if base_ptrs is None:
+            base_ptrs = ptrs
+        else:
+            assert ptrs == base_ptrs
+        expected_positions = [
+            pos for p in prompt_lens for pos in [p + step] * 128
+        ]
+        assert views["positions"].tolist() == expected_positions
+
+
+@pytest.mark.l2
+def test_async_h2d_skipped_upload_failed_prepare_and_stage_control_ops():
+    from vllm_gr.ops.cuda.gr_stage_ops import (
+        MAX_FUSED_STAGE_BATCH_SIZE,
+        write_stage_control_cuda,
+    )
+
+    buffers = GRInputBuffers(4, 64, 16, "cuda", max_batch=1)
+    binding = SimpleNamespace(session_id="session-0", native_request_id="session-0")
+
+    # Skipped upload followed by a second prepare on the same slot must remain consistent.
+    buffers.prepare_cpu(metadata(1, n=5), binding, block_ids=[[1]], slot=0)
+    assert not buffers._d2d_pending[0]
+    prepared = buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[2]], slot=0)
+    assert not buffers._d2d_pending[0]
+    views = buffers.upload(prepared)
+    assert buffers._d2d_pending[0]
+    assert views["blocks"][:1].tolist() == [2]
+
+    # Failed validation in prepare_cpu (both bad slot and bad block_ids on slot 0)
+    # must not corrupt _d2d_pending or identities.
+    with pytest.raises(ValueError, match="slot mismatch"):
+        buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[3]], slot=2)
+    with pytest.raises(ValueError, match="Host block IDs"):
+        buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[-1]], slot=0)
+    assert buffers._d2d_pending[0]
+    assert buffers.identities[0] == prepared.identity
+
+    # Post-upload prepare clears _d2d_pending once h2d_stream orders after _d2d_done;
+    # if a downstream error then skips upload(), a subsequent prepare + upload stays exact.
+    skipped_after_upload = buffers.prepare_cpu(metadata(3, n=5), binding, block_ids=[[3]], slot=0)
+    assert not buffers._d2d_pending[0]
+    assert buffers.identities[0] == skipped_after_upload.identity
+    # Skipping upload() on skipped_after_upload and preparing a newer dispatch on the same slot:
+    prepared2 = buffers.prepare_cpu(
+        replace(metadata(3, n=5), dispatch_id=4), binding, block_ids=[[4]], slot=0
+    )
+    assert not buffers._d2d_pending[0]
+    with pytest.raises(RuntimeError, match="identity changed"):
+        buffers.upload(skipped_after_upload)
+    assert not buffers._d2d_pending[0]
+    views2 = buffers.upload(prepared2)
+    assert buffers._d2d_pending[0]
+    assert views2["blocks"][:1].tolist() == [4]
+
+    # Verify fused write_stage_control_cuda matches eager reductions across 1..MAX_FUSED_STAGE_BATCH_SIZE.
+    for batch_size in (1, 4, 8, MAX_FUSED_STAGE_BATCH_SIZE):
+        num_gen = torch.arange(2, 2 + batch_size, device="cuda", dtype=torch.int32)
+        is_fin = torch.ones(batch_size, device="cuda", dtype=torch.bool)
+        if batch_size > 1:
+            is_fin[-1] = False
+        err = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        if batch_size >= 4:
+            err[2] = 6
+        control = torch.tensor([1, 0, 0], device="cuda", dtype=torch.int32)
+        assert write_stage_control_cuda(num_gen, is_fin, err, control, batch_size)
+        expected_fin = int(is_fin.all().item() or (err != 0).any().item())
+        assert control.tolist() == [int(num_gen.amax().item()) - 1, expected_fin, int(err.amax().item())]
+    # Large batches (17, 32, 64) exceeding MAX_FUSED_STAGE_BATCH_SIZE return False for clean eager fallback.
+    for over in (MAX_FUSED_STAGE_BATCH_SIZE + 1, 32, 64):
+        assert not write_stage_control_cuda(
+            torch.ones(over, device="cuda", dtype=torch.int32),
+            torch.zeros(over, device="cuda", dtype=torch.bool),
+            torch.zeros(over, device="cuda", dtype=torch.int32),
+            torch.zeros(3, device="cuda", dtype=torch.int32),
+            over,
+        )

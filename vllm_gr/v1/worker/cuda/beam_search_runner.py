@@ -423,11 +423,14 @@ class BeamSearchRunner:
         if self._closed:
             return
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        capturing = torch.cuda.is_current_stream_capturing()
+        consumer_pending = consumer_done is not None and (capturing or not consumer_done.query())
+        if consumer_pending:
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+        if capturing or consumer_pending or not stream.query():
+            done = torch.Event()
+            done.record(stream)
+            done.synchronize()
         self.session.end_session()
         self._closed = True
 
@@ -753,11 +756,14 @@ class BeamBatchSearchRunner:
         if self.closed:
             return
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        capturing = torch.cuda.is_current_stream_capturing()
+        consumer_pending = consumer_done is not None and (capturing or not consumer_done.query())
+        if consumer_pending:
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+        if capturing or consumer_pending or not stream.query():
+            done = torch.Event()
+            done.record(stream)
+            done.synchronize()
         for runner in self.runners:
             if not runner._closed:
                 runner.session.end_session()
