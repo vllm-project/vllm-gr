@@ -31,51 +31,6 @@
           "thresholds": {}
         }
       }
-    },
-    "npu": {
-      "boards": {
-        "Ascend910B1": {
-          "thresholds": {
-            "accuracy": {
-              "pass_at_1_min": 0.05,
-              "pass_at_32_min": 0.21,
-              "recall_at_32_min": 0.03
-            }
-          }
-        },
-        "Ascend910B3": {
-          "thresholds": {
-            "accuracy": {
-              "pass_at_1_min": 0.05,
-              "pass_at_32_min": 0.21,
-              "recall_at_32_min": 0.03
-            }
-          }
-        },
-        "Ascend910_9362": {
-          "thresholds": {
-            "accuracy": {
-              "pass_at_1_min": 0.05,
-              "pass_at_32_min": 0.21,
-              "recall_at_32_min": 0.03
-            },
-            "performance": {
-              "p99_ttft_max": 280,
-              "online_elapsed_seconds_max": 20,
-              "offline_elapsed_seconds_max": 25
-            }
-          }
-        },
-        "Ascend_9362": {
-          "thresholds": {
-            "accuracy": {
-              "pass_at_1_min": 0.05,
-              "pass_at_32_min": 0.21,
-              "recall_at_32_min": 0.03
-            }
-          }
-        }
-      }
     }
   }
 }

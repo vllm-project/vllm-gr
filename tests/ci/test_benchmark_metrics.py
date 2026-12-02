@@ -93,7 +93,7 @@ def test_serving_metrics_reject_invalid_json(
     assert error in result.stderr
 
 
-@pytest.mark.parametrize("device", ["gpu", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["gpu"])  # type: ignore[misc]
 def test_video_baseline_unknown_model_warns_and_uses_defaults(device: str) -> None:
     from tests.e2e.test_onerec_video_benchmark import resolve_device_baseline
 
@@ -115,7 +115,6 @@ def test_video_baseline_unknown_model_warns_and_uses_defaults(device: str) -> No
     ("device", "model", "board", "accuracy", "ttft", "offline_elapsed"),
     [
         ("gpu", " nvidia l4 ", "NVIDIA L4", ("0.09", "0.29", "0.04"), "300", "20"),
-        ("npu", " ascend910_9362 ", "Ascend910_9362", ("0.05", "0.21", "0.03"), "280", "25"),
     ],
 )
 def test_video_baseline_known_model_preserves_overrides(

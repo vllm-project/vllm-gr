@@ -26,6 +26,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_online_trie_reload: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -46,6 +47,7 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_online_trie_reload) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):
@@ -76,27 +78,19 @@ def beam_limits(config: Any) -> BeamLimits:
     # Before admission a host config may carry only native placement.
     device = getattr(getattr(config, "device_config", None), "device", None)
     placement = str(device).split(":", 1)[0] if device is not None else None
-    scheduler = getattr(config, "scheduler_config", None)
-    budget = getattr(scheduler, "max_num_batched_tokens", None) if placement == "npu" else None
-    backend = placement if placement in ("cuda", "npu") else ("cuda" if placement is None else None)
+    backend = "cuda" if placement in ("cuda", None) else None
     generation = "v2" if getattr(config, "use_v2_model_runner", False) else "v1"
-    heads, size = None, None
-    if placement == "npu":
-        from vllm_gr.config import GRConfig
-
-        if GRConfig.from_vllm_config(config).beam_max_decode_steps > 3:
-            heads, size = local_kv_geometry(config)
     return BeamLimits(
         placement,
-        budget,
-        placement == "npu",
+        None,
+        False,
         backend,
         generation,
-        heads,
-        size,
+        None,
+        None,
         supports_unconstrained=backend is not None,
         supports_dynamic_width=backend is not None,
-        supports_sid_stage_vocab=placement == "npu",
+        supports_online_trie_reload=backend is not None,
     )
 
 

@@ -36,9 +36,7 @@ def worker(value: Any) -> Any:
             vllm_config=value,
             _gr_ready=True,
             _gr_loaded_config=GRConfig.from_vllm_config(value),
-            _gr_attention_execution=SimpleNamespace(
-                __name__="vendor.attention", DECODE_MODE="cascade"
-            ),
+            _gr_attention_execution=SimpleNamespace(__name__="vendor.attention"),
             gr_graph_status=lambda: {"captured": [], "fallback": {}},
         )
     )
@@ -89,19 +87,12 @@ def test_every_rank_must_report_same_initialized_implementation() -> None:
         )
 
 
-def test_explicit_decode_and_per_kind_attention_are_honored() -> None:
-    from dataclasses import replace
-
+def test_explicit_per_kind_attention_is_honored() -> None:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     value = config()
-    gr = GRConfig.from_vllm_config(value)
-    replace(gr, npu_decode_execution="xllm").write_to_vllm_config(value)
     value.attention_config.backend_per_kind = {"full_attention": AttentionBackendEnum.CUSTOM}
     report = readiness.worker_backend_readiness(worker(value))
-    with pytest.raises(RuntimeError, match="requested decode mode"):
-        readiness.validate_worker_readiness(value, [report], expected_workers=1)
-    report["decode_mode"] = "xllm"
     report["attention_by_kind"] = {"full_attention": ["FLASH_ATTN"]}
     with pytest.raises(RuntimeError, match="explicit full_attention"):
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
@@ -178,15 +169,15 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
     from dataclasses import asdict
 
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from tests.helpers.gr_config import test_platform
     from vllm_gr.platforms import beam_requests
 
     native = config()
     native.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
-    limits = asdict(AscendGRPlatform().get_beam_limits(native))
-    limits["platform_class"] = "vendor.platform.AnotherNPUPlatform"
+    limits = asdict(test_platform("vendor").get_beam_limits(native))
+    limits["platform_class"] = "vendor.platform.AnotherPlatform"
     native.additional_config["vllm_gr_limits"] = limits
-    builtin = AscendGRPlatform()
+    builtin = test_platform("vendor")
     builtin.validate_gr_request = Mock(side_effect=AssertionError("foreign policy was applied"))
     monkeypatch.setattr(vllm_gr.platforms, "get_current_gr_platform", lambda **kw: builtin)
     beam_requests.validate_gr_device_config(native)
@@ -205,3 +196,31 @@ def test_native_executor_rpc_reports_the_loaded_worker_class() -> None:
     reports = executor.collective_rpc(readiness.worker_backend_readiness)
     assert reports[0]["worker_classes"] == ["types.SimpleNamespace", "builtins.object"]
     readiness.validate_worker_readiness(value, reports, expected_workers=1)
+
+
+@pytest.mark.parametrize("count", [1, 2, 5])  # type: ignore[misc]
+def test_startup_publishes_the_loaded_backend_count_not_a_config_guess(
+    count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
+    from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
+
+    readiness_gate = Mock()
+    monkeypatch.setattr(readiness, "verify_engine_backend_readiness", readiness_gate)
+    local = worker(config())
+    local.model_runner.constraint_backend = SimpleNamespace(
+        info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=count))
+    )
+    engine = SimpleNamespace()
+
+    def initialize(owner: Any) -> None:
+        owner.vllm_config = config()
+        owner.scheduler = SimpleNamespace()
+        owner.model_executor = SimpleNamespace(
+            collective_rpc=Mock(side_effect=lambda function: [function(local)])
+        )
+
+    make_patched_engine_init(initialize)(engine)
+    readiness_gate.assert_called_once_with(engine)
+    assert engine._gr_trie_count == engine.scheduler._gr_trie_count == count
+    engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)

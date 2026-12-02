@@ -48,3 +48,17 @@ jobs:
             dist/*.whl
           if-no-files-found: error
           retention-days: 3
+      - name: Build independent Ascend plugin sdist and wheel
+        working-directory: plugins/ascend
+        run: python -m build
+      - name: Verify independent Ascend plugin archives
+        run: python tools/packaging/check_ascend_wheel_contents.py
+      - name: Upload Ascend plugin distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: vllm-gr-ascend-distributions-py3.12
+          path: |
+            plugins/ascend/dist/*.tar.gz
+            plugins/ascend/dist/*.whl
+          if-no-files-found: error
+          retention-days: 3

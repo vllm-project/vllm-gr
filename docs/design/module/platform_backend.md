@@ -32,25 +32,26 @@ outside token execution.
 
 [GRPlatform](../../../vllm_gr/platforms/interface.py) extends vLLM's `Platform`.
 [CudaGRPlatform](../../../vllm_gr/platforms/cuda/platform.py) also inherits the
-concrete native `CudaPlatform`; [AscendGRPlatform](../../../vllm_gr/platforms/ascend/platform.py)
-also inherits `vllm_ascend.platform.NPUPlatform`. This reuses native hardware
-methods while keeping GR-specific methods on the independent GR object.
+concrete native `CudaPlatform`. External integrations can likewise reuse their
+native hardware methods while keeping GR-specific methods on the independent
+GR object. The independently distributed `vllm-gr-ascend` plugin lives in
+`plugins/ascend/`; no legacy in-tree Ascend integration is registered.
 
 | Platform method | Responsibility |
 | --- | --- |
 | `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes remain authoritative. |
 | `check_environment()` | Validate the supported runtime before engine creation. |
-| `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
+| `prepare_gr_engine()` | Install any necessary platform-specific process compatibility hooks. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_gr_attention_backend_cls(...)` | Select the backend class for this engine's GR CUSTOM attention. |
-| `get_attention_execution()` | Supply Beam primitives for the current engine, including Ascend cascade/xllm selection. |
+| `get_attention_execution()` | Supply Beam primitives for the current engine. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 | `get_prefill_graph_runner_class()` | Supply the graph runner when the implementation supports GR Prefill capture. |
 
-CUDA and Ascend reuse the canonical constraint loader and select its existing
-`cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
-the `platform` operator. Algorithm selection follows platform selection.
+CUDA uses its canonical constraint implementation. External platforms select
+their own operator through the `platform` backend; a concrete backend ID must
+match the selected integration. Algorithm selection follows platform selection.
 
 ## Configuration and ownership
 
@@ -81,17 +82,15 @@ runner adapter registry or generic stage-binding object.
 
 CUDA's Worker selects `CudaGRModelRunnerV1` or `CudaGRModelRunnerV2` using the
 resolved native `use_v2_model_runner` value. Both inherit their native Runner
-and reuse existing Beam execution helpers. Ascend selects
-`AscendGRModelRunner`, preserving native NPU initialization before Runner
-construction. Ascend GR requires V1. Shared scheduling, protocol, EngineCore,
-constraint formats and CUDA Beam algorithms remain shared.
+and reuse existing Beam execution helpers. External integrations supply their own Worker and ModelRunner contracts.
+Shared scheduling, protocol, EngineCore and constraint formats remain common;
+CUDA-specific Beam algorithms stay in the CUDA implementation.
 
 vLLM 0.30's CUDA `Worker.init_device()` hard-codes its Runner constructors, so
 `CudaGRWorker.init_device()` adapts that pinned method with native distributed,
 allocation and workspace helpers. This version-specific override must be
-reviewed on vLLM upgrades. Ascend exposes `_init_device()`, which the GR Worker
-reuses directly. Neither path mutates a native Worker or ModelRunner class to
-install GR execution methods.
+reviewed on vLLM upgrades. The CUDA implementation does not mutate a native Worker or ModelRunner class
+to install GR execution methods.
 
 Loading a model initializes its canonical constraints and binds the selected
 attention primitives to that model's layers. Failed loads unwind acquired
@@ -114,9 +113,9 @@ method. Explicit other native backends pass through unchanged. The bridge
 never writes the shared CUSTOM registry slot or replaces the native platform.
 GR selections bypass the native selector cache, whose key omits GR settings.
 
-This preserves Ascend's behavior when its configuration resets native attention
-to auto, and selects Beam attention before its Runner constructor chooses ACL
-graph replay behavior. Plain vLLM engines keep native selection.
+An external native platform may leave native attention set to auto; the GR
+marker still selects its own implementation. Plain vLLM engines keep native
+selection.
 
 ## External platforms
 
@@ -142,6 +141,7 @@ only the relevant methods. Platform API 3 is the direct-method interface;
 plugins implementing the retired plan/binding API must migrate.
 
 Install the vendor's native vLLM platform and GR platform package in each engine
-and worker environment. GR's packaging continues to support its existing CUDA
-and NPU targets; this design does not add an `external` packaging target.
+and worker environment. The core package retains CUDA packaging. The independent Ascend package
+targets native vLLM 0.34.0; the shared core upgrade and public-service
+qualification are separate work. No built-in NPU packaging target is provided.
 See [runtime patches](runtime_patches.md) for the remaining compatibility hooks.

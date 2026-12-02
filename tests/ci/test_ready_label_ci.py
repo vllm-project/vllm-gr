@@ -798,7 +798,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
             "ubuntu-latest",
         )
         self.assertEqual(
-            evaluate(job["runs-on"].replace("matrix.device", "'npu'"), context()),
+            evaluate(job["runs-on"].replace("matrix.device", "'gpu'"), context()),
             "self-hosted",
         )
         expression = job["env"]["TEST_LEVEL"].strip().removeprefix("${{").removesuffix("}}")
@@ -835,7 +835,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         self.assertIn("VLLM_GR_TARGET_DEVICE == 'cuda'", steps["Run full OneRec recall gate"]["if"])
 
     @pytest.mark.l1  # type: ignore[misc]
-    def test_level_workflow_skips_npu_before_setup(self) -> None:
+    def test_level_workflow_reports_unsupported_runner_before_setup(self) -> None:
         workflow = yaml.safe_load((ROOT / ".github/workflows/test-levels.yml").read_text())
         steps = workflow["jobs"]["level"]["steps"]
         detect = steps[0]
@@ -934,7 +934,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         self.assertLess(names.index("Set up virtual environment"), names.index(install["name"]))
         self.assertLess(names.index(install["name"]), names.index("Refresh editable installation"))
         for hit in ("true", "false"):
-            for device in ("cuda", "npu"):
+            for device in ("cuda",):
                 with self.subTest(cache_hit=hit, device=device):
                     commands = []
                     for step in (create, install):
@@ -962,13 +962,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
                             commands.extend(result.stdout.splitlines())
                     expected = []
                     if hit == "false":
-                        expected.append(
-                            "venv --seed --system-site-packages .venv"
-                            if device == "npu"
-                            else "venv --seed .venv"
-                        )
-                        if device == "cuda":
-                            expected.append("pip install vllm==test")
+                        expected.extend(["venv --seed .venv", "pip install vllm==test"])
                     self.assertEqual(commands, expected)
 
 
@@ -976,14 +970,10 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
 @pytest.mark.parametrize(  # type: ignore[misc]
     "devices,lane,expected,exit_code",
     [
-        ((), "gpu", None, 1),
-        ((), "npu", None, 1),
+        ((), "gpu", "false", 0),
         (("npu-smi",), "gpu", "false", 0),
-        (("npu-smi",), "npu", "true", 0),
         (("nvidia-smi",), "gpu", "true", 0),
-        (("nvidia-smi",), "npu", "false", 0),
-        (("npu-smi", "nvidia-smi"), "gpu", "false", 0),
-        (("npu-smi", "nvidia-smi"), "npu", "true", 0),
+        (("npu-smi", "nvidia-smi"), "gpu", "true", 0),
     ],
 )
 def test_level_workflow_detects_accelerator(
@@ -994,7 +984,7 @@ def test_level_workflow_detects_accelerator(
     result = run_accelerator_detection(tmp_path, devices, lane)
     assert result.returncode == exit_code, result.stderr
     if expected is None:
-        assert "No supported GPU or NPU" in result.stderr
+        assert "No supported CUDA GPU" in result.stderr
     else:
         assert f"run={expected}" in (tmp_path / "output").read_text()
         if expected == "false":
@@ -1011,8 +1001,12 @@ def test_accelerator_detection_ignores_shell_startup(
     monkeypatch.setenv("BASH_ENV", str(startup))
     monkeypatch.setenv("BASH_FUNC_command%%", "() { return 0; }")
     result = run_accelerator_detection(tmp_path, (), "gpu")
-    assert result.returncode == 1
-    assert "No supported GPU or NPU" in result.stderr
+    # With only the CUDA lane remaining, a non-CUDA runner reports that the
+    # level was not run and skips setup. A leaked shell function could make
+    # command -v incorrectly identify this runner as CUDA.
+    assert result.returncode == 0
+    assert "run=false" in (tmp_path / "output").read_text()
+    assert "not run" in (tmp_path / "summary").read_text()
     assert "unexpected-shell-startup" not in result.stderr
 
 

@@ -83,7 +83,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "ascend"}
+assert set(BUILTIN_PROBES) == {"cuda"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
@@ -267,10 +267,10 @@ pytestmark = pytest.mark.cpu_test
 def test_runner_contracts_import_stays_hardware_free() -> None:
     code = """
 import sys
-from vllm_gr.v1.worker import cuda, model_runner_contracts, npu, runner
+from vllm_gr.v1.worker import cuda, model_runner_contracts, runner
 from vllm_gr.v1.worker.cuda import v1, v2
 
-for package in (cuda, v1, v2, npu):
+for package in (cuda, v1, v2):
     assert not any(
         name.startswith(package.__name__ + ".")
         and (package is not cuda or name not in (v1.__name__, v2.__name__))

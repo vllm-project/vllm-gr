@@ -43,9 +43,13 @@ def test_engine_config_entrypoint_preserves_unrelated_config(tmp_path: Path) -> 
     engine_args = engine_args_from_file(
         tmp_path, {"gr": {"beam_width": None, "candidate_width": None}}
     )
-    with mock.patch(
-        "vllm_gr.engine.arg_utils_gr.origin_create_engine_config",
-        return_value=vllm_config,
+    with (
+        mock.patch(
+            "vllm_gr.engine.arg_utils_gr.origin_create_engine_config", return_value=vllm_config
+        ),
+        mock.patch(
+            "vllm_gr.engine.arg_utils_gr.get_current_gr_platform", return_value=test_platform(None)
+        ),
     ):
         result = create_engine_config(engine_args)
 
@@ -89,9 +93,13 @@ def test_engine_config_preserves_opaque_additional_config_without_gr_overrides()
         attention_backend=None,
         attention_config=None,
     )
-    with mock.patch(
-        "vllm_gr.engine.arg_utils_gr.origin_create_engine_config",
-        return_value=vllm_config,
+    with (
+        mock.patch(
+            "vllm_gr.engine.arg_utils_gr.origin_create_engine_config", return_value=vllm_config
+        ),
+        mock.patch(
+            "vllm_gr.engine.arg_utils_gr.get_current_gr_platform", return_value=test_platform(None)
+        ),
     ):
         result = create_engine_config(engine_args)
 
@@ -132,8 +140,8 @@ def test_attention_selector_config_reader_propagates_validation_errors() -> None
         _get_current_gr_attention_backend()
 
 
-def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
-    """A catalog-free NPU deployment uses full-vocabulary generation."""
+def test_external_platform_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
+    """A catalog-free external platform deployment uses full-vocabulary generation."""
     from vllm_gr.engine.arg_utils_gr import create_engine_config
 
     vllm_config = config_host()
@@ -144,7 +152,7 @@ def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
         ),
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.get_current_gr_platform",
-            return_value=test_platform("npu"),
+            return_value=test_platform("vendor"),
         ),
     ):
         result = create_engine_config(
@@ -180,7 +188,7 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
     assert config.beam_worker_decision is True
 
 
-@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("platform", ["cpu", "cuda", "vendor"])  # type: ignore[misc]
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
 def test_engine_config_preserves_explicit_decision_controls(
     tmp_path: Path,
@@ -246,21 +254,6 @@ def test_engine_creation_preserves_beam_batch_sizes(
     GRConfig().write_to_vllm_config(host)
     assert host.scheduler_config.max_num_seqs == max_num_seqs
     assert GRConfig.from_vllm_config(host).deployment.beam_batch_sizes == (1, 2, 4)
-
-
-@pytest.mark.parametrize("batch_size", [1, 2, 4])  # type: ignore[misc]
-def test_engine_creation_preserves_flat_graph_batch_size(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
-) -> None:
-    from vllm_gr.engine import arg_utils_gr
-
-    config = config_host()
-    args = engine_args_from_file(tmp_path, {"gr": {"decode_graph_batch_size": batch_size}})
-    monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: config)
-    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
-
-    assert arg_utils_gr.create_engine_config(args) is config
-    assert GRConfig.from_vllm_config(config).beam_graph_batch_size == batch_size
 
 
 @pytest.mark.parametrize("use_v2", [False, True])  # type: ignore[misc]
@@ -390,7 +383,7 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
     assert offline.compute_hash() == online.compute_hash()
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda"])  # type: ignore[misc]
 def test_benchmark_server_command_uses_canonical_attention_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str
 ) -> None:
@@ -659,27 +652,6 @@ def test_gr_dispatcher_separates_mode_and_json_configuration(
     args = EngineArgs.from_cli_args(captured[0])
     assert args.model == str(tmp_path)
     assert GRConfig.from_vllm_config(args).deployment.result_width == 2
-
-
-@pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
-def test_npu_sid_stage_vocab_resolves_auto_before_validation(
-    worker_decision: bool | None,
-) -> None:
-    from vllm_gr.config.parser import resolve_startup_config
-    from vllm_gr.engine import arg_utils_gr
-
-    defaults = arg_utils_gr._beam_worker_decision_default(
-        test_platform("npu"), beam_width_configured=True, worker_decision=None
-    )
-    settings = {"sid_stage_vocab": True}
-    if worker_decision is not None:
-        settings["worker_decision"] = worker_decision
-    if worker_decision is False:
-        with pytest.raises(ValueError, match="worker_decision"):
-            resolve_startup_config({}, settings, worker_decision_default=defaults)[0]
-    else:
-        config = resolve_startup_config({}, settings, worker_decision_default=defaults)[0]
-        assert config.beam_sid_stage_vocab and config.beam_worker_decision is True
 
 
 @pytest.mark.parametrize("explicit", [False, True])  # type: ignore[misc]

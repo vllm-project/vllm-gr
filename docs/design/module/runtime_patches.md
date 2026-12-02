@@ -8,7 +8,7 @@ Three files describe the same patch set:
 | [Runtime patch inventory](../runtime_patch_inventory.md) | Checked index: active IDs in contract-test order, scope, backend ownership, owner, installer and risk. |
 | This page | Rationale: the behavior each hook protects and the upstream assumption it depends on. |
 
-Backend ownership identifies the shipped platform class responsible for an inventoried patch. Installation
+Backend ownership identifies the shipped CUDA integration responsible for an inventoried backend patch. Installation
 can still happen later in a worker or during native configuration.
 
 ## GR-PATCH-000 — Runtime Plugin Activation
@@ -106,21 +106,6 @@ lifetime and handles received read-only arrays.
 
 Risk: `high`; process roles: `gpu_worker`
 
-## GR-PATCH-012 - Ascend stage projection updates
-
-Scope: `backend`; backend ID: `ascend`
-
-Owner: `vllm_gr/v1/worker/npu/stage_projection.py`
-
-Installer: `vllm_gr.v1.worker.npu.stage_projection.install_npu_stage_weight_update_hooks`
-
-Weight-update wrappers are installed on `AscendGRWorker`. Model loading attaches
-the fixed-address projection to each logits processor instance. Invalidation
-precedes native weight writes; refresh follows finalization and synchronization.
-Native NPU Worker and Runner execution classes are unchanged.
-
-Risk: `high`; process roles: `npu_worker`
-
 ## GR-PATCH-015 — Sliced Vocabulary Projection
 
 Scope: `core`; backend ID: `null`
@@ -129,42 +114,6 @@ The worker binds the loaded table's token window to each model's logits processo
 Processors without a window use native full-vocabulary projection. Sliced
 projection also adapts log-probability collection. Head-derived caches must stay valid across
 native weight reload.
-
-## GR-PATCH-016 — NPU-aware Spawn Start Method
-
-Scope: `backend`; backend ID: `ascend`
-
-Ascend subprocesses must use a compatible start method when the parent has
-initialized the device. The Ascend integration installs spawn protection before
-the native worker initialization hook.
-
-## GR-PATCH-018 — Ascend Penalties Warmup OOM Guard
-
-Scope: `backend`; backend ID: `ascend`
-
-Ascend warmup can allocate penalty tensors that exceed available memory. The
-[NPU startup hook](../../../vllm_gr/v1/worker/npu/startup_patch.py) handles the
-warmup allocation failure while preserving other execution errors.
-The inventory lists no behavioural test for this guard.
-
-## GR-PATCH-019 — Ascend additional_config Sanitizer
-
-Scope: `backend`; backend ID: `ascend`
-
-The [Ascend configuration patch](../../../vllm_gr/platforms/ascend/config_patch.py)
-retains GR settings while filtering keys passed to the native configuration
-reader. Fresh EngineCore processes install the common plan before native
-construction. Worker startup also refreshes the filter's native bindings.
-
-## GR-PATCH-021 — Contiguous Beam Prefix KV
-
-Scope: `backend`; backend ID: `ascend`
-
-The [NPU cache layout patch](../../../vllm_gr/v1/worker/npu/kv_layout_patch.py)
-lets eligible Ascend xllm Beam layers request contiguous prefix K/V at native
-allocation. Attention row selection is a separate reader (`select_beam_rows`)
-that checks layout, strides and format before using the paged block table.
-An unsuitable layout keeps the gather path.
 
 ## Retired patches
 
@@ -177,6 +126,13 @@ installer.
 | `GR-PATCH-014` | LMCache request tracking | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation. |
 | `GR-PATCH-017` | `NPUWorker.profile_memory` | vllm-ascend 0.30.0rc2 replaced the method with `log_memory_stats`; no native method remained to wrap. |
 | `GR-PATCH-020` | `vllm.config.ModelConfig.maybe_untie_word_embeddings` | Model-specific tied-embedding compatibility was retired with its deployment recipe. |
+
+| `GR-PATCH-002` | `NPUWorker.init_device` | Legacy in-tree Ascend Worker initialization removed. |
+| `GR-PATCH-012` | `AscendGRWorker weight-update methods and model LogitsProcessor` | Legacy Ascend stage-projection update integration removed. |
+| `GR-PATCH-016` | `vllm.utils.system_utils._maybe_force_spawn` | Legacy Ascend spawn compatibility removed. |
+| `GR-PATCH-018` | `vllm_ascend.model_executor.warmup.kernel_warmup.penalties_triton_warmup` | Legacy vendor warmup guard removed. |
+| `GR-PATCH-019` | `EngineCoreProc.run_engine_core and vllm_ascend.ascend_config.init_ascend_config` | Legacy Ascend config filtering and child sanitizer removed. |
+| `GR-PATCH-021` | `vllm_ascend.attention.utils.requires_contiguous_pa_kv_cache` | Legacy vendor contiguous-KV policy hook removed. |
 
 ## Maintenance rules
 

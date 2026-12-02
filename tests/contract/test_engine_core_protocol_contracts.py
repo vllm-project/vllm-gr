@@ -421,7 +421,6 @@ def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
     [
         ("engine.arg_utils_gr", "engine.arg_utils"),
         ("v1.engine.async_llm", "v1.engine.output_processor"),
-        ("v1.engine.npu_admission", "platforms.npu_admission"),
     ],
 )
 def test_legacy_engine_import_uses_same_module(old, owner):
@@ -462,3 +461,48 @@ def test_legacy_openai_installers_forward_to_runtime_owners(
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("bad_root", ["outside", -1, True])
+def test_core_rejects_invalid_later_trie_member_before_queueing_and_accepts_retry(
+    count: int, bad_root: object
+) -> None:
+    from queue import Queue
+
+    import msgspec
+
+    from tests.helpers.beam_requests import make_multi_batch_request
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.engine.core import _handle_submit_gr_session
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+
+    register_engine_core_request_types()
+    core = SimpleNamespace(
+        _gr_trie_count=count,
+        input_queue=Queue(),
+        vllm_config=SimpleNamespace(additional_config={}),
+    )
+    request = make_multi_batch_request()
+    bad = msgspec.structs.replace(
+        request,
+        items=(
+            request.items[0],
+            msgspec.structs.replace(
+                request.items[1], trie_id=count if bad_root == "outside" else bad_root
+            ),
+        ),
+    )
+    with pytest.raises(GRAdmissionError, match="trie_id"):
+        _handle_submit_gr_session(core, bad)
+    assert core.input_queue.empty()
+    good = msgspec.structs.replace(
+        request,
+        items=(
+            msgspec.structs.replace(request.items[0], trie_id=count - 1),
+            request.items[1],
+        ),
+    )
+    _handle_submit_gr_session(core, good)
+    assert core.input_queue.get_nowait()[1] is good
+    assert core.input_queue.empty()

@@ -99,6 +99,7 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    supports_online_trie_reload = False
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
@@ -130,6 +131,7 @@ class GRPlatform(Platform):
             supports_unconstrained=self.supports_unconstrained,
             supports_dynamic_width=self.supports_dynamic_width,
             supports_sid_stage_vocab=self.supports_sid_stage_vocab,
+            supports_online_trie_reload=self.supports_online_trie_reload,
         )
 
     def validate_gr_request(self, config: VllmConfig, request: BeamBatchRequest | None) -> None:
@@ -143,6 +145,12 @@ class GRPlatform(Platform):
 
     def get_attention_execution(self) -> BeamAttentionExecution:
         raise NotImplementedError(f"{self.backend_id} has no Beam attention implementation")
+
+    def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k) -> None:
+        """Validate platform constraints before artifact loading."""
+
+    def release_accelerator_memory(self) -> None:
+        """Release platform-owned memory after engine shutdown."""
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         """Build a worker-owned canonical constraint operator from a validated table."""

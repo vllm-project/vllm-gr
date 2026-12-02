@@ -302,20 +302,9 @@ jobs:
         run: |
           device="gpu"
           board_id="unknown"
-          if command -v npu-smi > /dev/null 2>&1; then
-            device="npu"
-            board_id="$(
-              python -I -c 'import os, sys; sys.path.insert(0, os.path.join(os.environ.get("ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/ascend-toolkit/latest"), "python/site-packages")); import acl; print(acl.get_soc_name())' \
-                2>/dev/null || echo unknown
-            )"
-          fi
 
           if [[ "$POLICY_TARGET_BRANCH" == "main" ]]; then
-            if [[ "$device" == "npu" && "$board_id" == "Ascend910_9362" ]]; then
-              board_id="decode_graph_Ascend910_9362"
-            else
-              board_id="decode_graph_${device}"
-            fi
+            board_id="decode_graph_${device}"
           fi
 
           args=(
@@ -372,12 +361,7 @@ jobs:
       - name: Create virtual environment
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
-          if [[ "$VLLM_GR_TARGET_DEVICE" == "npu" ]]; then
-            # The selected base Python must already contain the vendor runtime.
-            uv venv --seed --system-site-packages .venv
-          else
-            uv venv --seed .venv
-          fi
+          uv venv --seed .venv
 
       - name: Set up virtual environment
         run: |
@@ -431,9 +415,6 @@ jobs:
             echo "::notice::$cuda_message"
             echo "$cuda_message" >> "$GITHUB_STEP_SUMMARY"
           fi
-          npu_message='Former L1 NPU tests now run as L2 in Buildkite Ready. Run L3 NPU tests in Buildkite Merge.'
-          echo "::notice::$npu_message"
-          echo "$npu_message" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run L2 resource probe if isolated
         if: github.event_name != 'workflow_dispatch'
@@ -490,11 +471,7 @@ jobs:
       - name: Create virtual environment
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
-          if [[ "$VLLM_GR_TARGET_DEVICE" == "npu" ]]; then
-            uv venv --seed --system-site-packages .venv
-          else
-            uv venv --seed .venv
-          fi
+          uv venv --seed .venv
 
       - name: Set up virtual environment
         run: |

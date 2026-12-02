@@ -122,9 +122,6 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
                 or report["attention_execution"] == "builtins.NoneType"
             ):
                 raise RuntimeError(f"GR worker {index} has no Beam attention implementation")
-            mode = report.get("decode_mode")
-            if gr.npu_decode_execution not in (None, "auto") and mode != gr.npu_decode_execution:
-                raise RuntimeError(f"GR worker {index} did not select the requested decode mode")
         overrides = getattr(config.attention_config, "backend_per_kind", None) or {}
         for kind, names in report.get("attention_by_kind", {}).items():
             expected = overrides.get(kind)

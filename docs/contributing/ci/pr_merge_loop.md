@@ -18,8 +18,8 @@ their own triggers. Maintainers apply any required labels and arrange
 hardware runs that need shared infrastructure.
 
 [Buildkite](../../../.buildkite/pipeline.yml) checks the diff for PRs targeting
-`main` before building CUDA or NPU CI images or uploading the `ready`,
-`merge-test`, and `nightly-test` pipelines. A PR skips those steps if every
+`main` before building the CUDA CI image or uploading the `ready` and
+`merge-test` pipelines. A PR skips those steps if every
 changed path is under `docs/`, ends in `.md`, or is the root `mkdocs.yml`.
 Changes to `docs/design/runtime_patch_inventory.md` or
 `docs/design/patch_inventory.yaml` use the usual Buildkite flow because the

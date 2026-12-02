@@ -3,7 +3,7 @@
 `GRLLM` and `vllm serve --gr` use the same startup YAML. Put native vLLM
 options at the top level and vLLM-GR options under `gr`. The
 [packaged defaults](../../vllm_gr/config/default_config.yaml) list the common,
-CUDA and Ascend settings. Native engines started without GR configuration use
+CUDA and common platform settings. Native engines started without GR configuration use
 the upstream vLLM defaults.
 
 GR stores its resolved configuration in `additional_config["vllm_gr"]`.
@@ -114,10 +114,10 @@ The vLLM ModelRunner executes model work on the device. For the library and
 general CLI, set `VLLM_USE_V2_MODEL_RUNNER` before importing vLLM or starting
 the CLI.
 
-| Setting | CUDA | Ascend |
-| --- | --- | --- |
-| Unset or `0` | ModelRunner V1, the vLLM-GR default | ModelRunner V1, required for Beam search |
-| `1` | Opt-in [ModelRunner V2](../design/module/model_runner_v2.md) for supported Beam workloads | Use `0` for Beam search |
+| Setting | CUDA |
+| --- | --- |
+| Unset or `0` | ModelRunner V1, the vLLM-GR default |
+| `1` | Opt-in [ModelRunner V2](../design/module/model_runner_v2.md) for supported Beam workloads |
 
 The CUDA direct offline Beam, HTTP serving and OneRec gRPC examples select
 ModelRunner V2 when the variable is unset. See the
@@ -136,21 +136,15 @@ artifact layout and have their own version identifiers.
 | `gr.beam_width` | Retained beams at each generated step. Set the request's `beam_width` (HTTP `n`) to the maximum of this list, including for a decreasing schedule such as `[8, 4, 2]`. |
 | `gr.candidate_width` | Candidates expanded per parent at each step. Supply one entry per retained width. The first entries must match because the first step has one parent. |
 | `max-logprobs` | Native vLLM setting. Its effective limit must cover the largest configured candidate width. The packaged default is 128. |
-| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
+| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
-Unconstrained generation accepts widths from 1 to 1024. On Ascend,
-unconstrained generation requires equal candidate and retained widths at each
-step. Independent candidate widths are available with a constraint table.
-
+On CUDA, unconstrained generation accepts widths from 1 to 1024.
 A dynamic-width request uses a matching prefix of its configured schedule and
-supports one to three effective steps. Fixed-width unconstrained generation on
-Ascend supports up to six steps, subject to the model's KV reorder capacity.
-CUDA has no corresponding six-step limit. A constraint table requires exactly
-three effective steps on either device. Ascend SID-stage vocabulary execution
-also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
+supports one to three effective steps. A constraint table requires exactly
+three effective steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
 for related features.
 
 ## Asynchronous scheduling
@@ -158,8 +152,7 @@ for related features.
 Beam execution requires `async-scheduling: true` and
 `enable-chunked-prefill: false`. Both are packaged defaults. In Python the
 corresponding arguments are `async_scheduling=True` and
-`enable_chunked_prefill=False`. See the [CUDA walkthrough](../user_guide/onerec_quickstart.md)
-or the [Ascend Beam example](../user_guide/beam_search_npu.md#configuration-and-python-entry-point).
+`enable_chunked_prefill=False`. See the [CUDA walkthrough](../user_guide/onerec_quickstart.md).
 
 ### Batch sizes and token budgets
 
@@ -167,15 +160,11 @@ or the [Ascend Beam example](../user_guide/beam_search_npu.md#configuration-and-
   multi-prompt HTTP completion. The default is `[1, 2, 4]`. Add `8` to enable
   the maximum size. Separate HTTP requests are not combined to fill a batch.
   Both CUDA model runners use this list for Prefill and Decode graph capture.
-  Ascend has separate Decode graph settings.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
 - `max-num-batched-tokens` must cover the total prompt tokens at Prefill.
   With chunked prefill disabled, an omitted budget grows to cover
   `max-model-len`. An explicit budget goes through native validation.
-  On Ascend, a request with a Decode stage must also fit the batch size times
-  the peak input beam width for those stages. Two prompts at fixed width 128
-  therefore require capacity for at least 256 Decode rows.
 
 ## Constraint table
 
@@ -234,19 +223,13 @@ args = AsyncEngineArgs(
 vllm_config = args.create_engine_config()
 ```
 
-If you previously passed only `additional_config["vllm_gr_backend_options"]`,
-supply `additional_config["vllm_gr"]` alongside your backend options and set
-the native Beam arguments as shown above. This also applies to an empty options
-dictionary. GR serve and `GRLLM` can prepare both sets of defaults from a
-startup file.
+External platform options belong to their native `additional_config` namespace,
+separate from the common `vllm_gr` mapping. For the independent Ascend plugin,
+the namespace is `ascend_gr` (under top-level `additional-config` in startup YAML).
+It accepts `sid_stage_vocab`, `stage_lm_head`, `decode_graph_widths`, and
+`bsnd_capture_specs`. The independent plugin targets native vLLM 0.34.0;
+public-service qualification requires the separate shared-core upgrade.
 
 `GRLLM` also forwards a native vLLM `additional_config` object that implements
 `compute_hash()` when both `gr=` and `config=` are omitted. Explicit GR
 configuration requires a mapping to carry the GR snapshot.
-
-For NPU SID-stage vocabulary execution through this native API, set
-`gr.worker_decision: true` explicitly in the YAML passed to `load_gr_config()`,
-along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
-`gr.max_decode_steps` of at most 3. The loader validates the GR settings before
-`AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
-integration's worker-decision default before that validation.

@@ -27,14 +27,12 @@ concurrency:
 
 jobs:
   level:
-    # The shared pool has no GPU/NPU labels, so each lane reports and exits
-    # when the selected runner does not match its target device. Giving the
-    # runners device labels would allow precise routing instead.
+    # The shared pool has no GPU labels; report a non-CUDA runner as not run.
     name: level (${{ matrix.device }})
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON((github.event_name == 'workflow_dispatch' && (inputs.level == 'l2' || inputs.level == 'l3')) && '["migrated"]' || (github.event_name == 'workflow_dispatch' && inputs.level == 'l1') && '["gpu"]' || '["gpu", "npu"]') }}
+        device: ${{ fromJSON((github.event_name == 'workflow_dispatch' && (inputs.level == 'l2' || inputs.level == 'l3')) && '["migrated"]' || '["gpu"]') }}
     runs-on: ${{ matrix.device == 'migrated' && 'ubuntu-latest' || 'self-hosted' }}
     timeout-minutes: 360
     env:
@@ -51,13 +49,10 @@ jobs:
         run: |
           set -euo pipefail
           target="$LANE_DEVICE"
-          if command -v npu-smi >/dev/null 2>&1; then
-            detected=npu
-          elif command -v nvidia-smi >/dev/null 2>&1; then
+          if command -v nvidia-smi >/dev/null 2>&1; then
             detected=gpu
           else
-            echo 'No supported GPU or NPU was detected on this self-hosted runner.' >&2
-            exit 1
+            detected=unsupported
           fi
           if [[ "$detected" != "$target" ]]; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
@@ -74,12 +69,10 @@ jobs:
           cpu_message='Manual runs exclude CPU-only tests. Run L1 CPU Unit tests in Buildkite Ready or Merge.'
           echo "::notice::$cpu_message"
           echo "$cpu_message" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$TEST_LEVEL" == l1 ]]; then
-            message='Former L1 NPU tests now run as L2 in Buildkite Ready.'
-          elif [[ "$TEST_LEVEL" == l2 ]]; then
-            message='L2 CUDA and NPU tests have moved to the Buildkite Ready pipeline.'
+          if [[ "$TEST_LEVEL" == l2 ]]; then
+            message='L2 CUDA tests have moved to the Buildkite Ready pipeline.'
           elif [[ "$TEST_LEVEL" == l3 ]]; then
-            message='L3 CUDA and NPU tests have moved to the Buildkite Merge pipeline.'
+            message='L3 CUDA tests have moved to the Buildkite Merge pipeline.'
           else
             exit 0
           fi
@@ -118,13 +111,7 @@ jobs:
         if: steps.accelerator.outputs.run == 'true' && steps.cache-venv.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          if [[ "$LANE_DEVICE" == npu ]]; then
-            # Reuse the vendor runtime (torch, torch_npu, custom ops) prepared
-            # in the runner image instead of installing a private copy.
-            uv venv --seed --system-site-packages .venv
-          else
-            uv venv --seed .venv
-          fi
+          uv venv --seed .venv
 
       - name: Activate virtual environment
         if: steps.accelerator.outputs.run == 'true'
@@ -157,19 +144,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$LANE_DEVICE" == npu ]]; then
-            python -c 'import torch, torch_npu, custom_ops_lib; assert torch.npu.is_available()'
-          else
-            python -c 'import torch; assert torch.cuda.is_available()'
-          fi
+          python -c 'import torch; assert torch.cuda.is_available()'
 
       - name: Run selected level
         if: steps.accelerator.outputs.run == 'true'
         env:
           VLLM_GR_EXCLUDE_CPU_TESTS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
-        run: >-
-          bash tools/ci/run_test_level.sh "$TEST_LEVEL"
-          --ignore=tests/e2e/test_onerec_video_benchmark.py
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: bash tools/ci/run_test_level.sh "$TEST_LEVEL"
 
       - name: Run L2 resource probe if isolated
         if: steps.accelerator.outputs.run == 'true' && env.TEST_LEVEL == 'l2'

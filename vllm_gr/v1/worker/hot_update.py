@@ -19,7 +19,11 @@ from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 def _sync(runner: Any) -> None:
     device = torch.device(runner.device)
     if device.type != "cpu":
-        torch.accelerator.synchronize(device)
+        synchronize = getattr(runner, "synchronize", None)
+        if callable(synchronize):
+            synchronize()
+        else:
+            torch.accelerator.synchronize(device)
 
 
 def _load_trie(runner: Any, path: str) -> Any:

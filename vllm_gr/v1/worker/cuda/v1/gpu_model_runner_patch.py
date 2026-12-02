@@ -14,13 +14,13 @@ from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
     BeamExecutionContractError,
 )
-from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
-from vllm_gr.v1.worker.gr_context import (
+from vllm_gr.v1.worker.cuda.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
     _create_beam_context,
-    _get_gr_config,
 )
+from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
+from vllm_gr.v1.worker.gr_context import _get_gr_config
 
 # Shared context helpers and installation contracts have independent owners.
 from vllm_gr.v1.worker.model_runner_contracts import (
@@ -95,7 +95,7 @@ def make_patched_determine_batch_execution_and_padding_gpu(_orig_determine):
     ``dispatch_cudagraph(disable_full=True)`` — preventing FULL CUDA Graph
     capture.  For beam search decode, we override the result to force
     ``CUDAGraphMode.FULL`` with ``uniform_decode=True``, the same explicit
-    override the vllm-GR ACL Graph integration applies for beam decode.
+    override needed for fixed-width Beam Decode.
 
     This patch is the single entry point that enables CUDA Graph capture
     for beam decode: all downstream logic (CUDAGraphWrapper lazy capture

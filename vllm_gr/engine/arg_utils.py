@@ -38,7 +38,8 @@ def _resolve_constraint_backend(config: GRConfig) -> GRConfig:
     if (
         config.constraint is None
         or config.constraint.table is None
-        or config.constraint.table.backend is not ConstraintBackendKind.AUTO
+        or config.constraint.table.backend
+        not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.PLATFORM)
     ):
         return config
     from vllm_gr.platforms import get_current_gr_platform
@@ -94,8 +95,8 @@ def create_engine_config(self, usage_context=None, headless=False):
     config = origin_create_engine_config(native_args, usage_context, headless)
     attention = getattr(config, "attention_config", None)
     backend = getattr(attention, "backend", None)
-    # Ascend resets the native selector to auto during VllmConfig creation.
-    # Preserve explicit CUSTOM intent so our worker selector can honor it.
+    # A native platform may reset the selector to auto during VllmConfig creation.
+    # Preserve explicit CUSTOM intent for its GR attention router.
     if (
         backend is None
         and isinstance(requested_backend_name, str)
@@ -122,8 +123,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # Beam attention is selected by the platform seam from the GR marker in
     # effective_gr_config: nothing is registered, installed, or restored at
     # engine construction, and attention_config keeps the value the vendor
-    # runtime left it (vllm-ascend clears an explicit backend during
-    # VllmConfig creation; CUDA configs keep theirs untouched).
+    # runtime left it after native configuration creation.
     config.additional_config.pop("vllm_gr_limits", None)
     service.check_and_update_gr_config(config)
     if effective_gr_config.beam_max_width is not None:

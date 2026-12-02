@@ -6,7 +6,7 @@ imports this file so supported tools share the same project rules.
 ## Find the relevant guidance
 
 vLLM-GR extends an installed vLLM with generative-recommendation inference.
-Sibling vLLM, vLLM-Ascend, and vLLM-GR checkouts are references unless the task
+Sibling vLLM, platform, and vLLM-GR checkouts are references unless the task
 explicitly targets them; they are not necessarily the imported runtime.
 
 - For setup and PR workflow, read [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -28,16 +28,19 @@ Read the linked skill directly if the agent does not discover it.
 
 ## Environment
 
-Follow the [CUDA](docs/getting_started/installation/gpu.md) or [Ascend](docs/getting_started/installation/npu.md)
-installation guide in an environment for the target device. Set
-`VLLM_GR_TARGET_DEVICE` explicitly for platform-specific installs or wheels.
-The deprecated `[gpu]`/`[npu]` extras do not provision those runtimes.
+Follow the [CUDA installation guide](docs/getting_started/installation/gpu.md)
+for built-in inference. For host and packaging checks, use the CPU
+installation target described in the [installation guide](docs/getting_started/installation/README.md).
+Set `VLLM_GR_TARGET_DEVICE` explicitly to `cuda` or `cpu` for installs or
+wheels. The deprecated `[gpu]` extra does not provision the CUDA runtime.
+Independent devices use the [GR platform plugin contract](docs/design/module/platform_backend.md)
+and own their device-specific runtime dependencies.
 
 Dependency and Python constraints belong to `pyproject.toml`, `setup.py`,
 and `requirements/`. Built-in runtime version pins live in
 `vllm_gr/platforms/compat.py`. Preserve these constraints unless compatibility
-is part of the task. In particular, the NPU requirements depend on a prepared
-vendor runtime. Confirm the interpreter and import origin before runtime work:
+is part of the task. Confirm the interpreter and import origin before runtime
+work:
 
 ```bash
 python --version
@@ -62,8 +65,8 @@ python -c 'import vllm_gr; print(vllm_gr.__file__)'
 ## Validation and reporting
 
 `pre-commit run --all-files` includes the full pytest suite with `--run-slow`.
-Use explicit hook IDs for documentation changes. `tools/run_test.sh` selects an
-accelerator and may build NPU operators; check its documented prerequisites.
+Use explicit hook IDs for documentation changes. `tools/run_test.sh` selects a
+CUDA device; check its documented prerequisites.
 
 Host-oriented tests can still require Torch and vLLM through
 `tests/conftest.py`. A CPU wheel or reference implementation does not establish

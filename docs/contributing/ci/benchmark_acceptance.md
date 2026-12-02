@@ -8,10 +8,10 @@ workflow.
 | Workload | When it runs | What it checks |
 | --- | --- | --- |
 | [OneRec five-task Recall](#gpu-five-task-recall) | GPU validation targeting `main` | Per-task SID Recall@32, input identity and graph replay |
-| [OneRec Video-100](#npu-video-100) | Buildkite [NPU nightly](../../../.buildkite/test-npu-nightly.yml) | Offline and HTTP accuracy and performance under the resolved policy |
+| [OneRec Video-100](#npu-video-100) | GPU L4 validation | Offline and HTTP accuracy and performance under the resolved policy |
 
 For GPU validation targeting `main`, the OneRec decode job must pass.
-NPU Video-100 runs in Buildkite nightly.
+Video-100 runs on CUDA in L4 validation; historical NPU baseline entries are not live device gates.
 
 ## Benchmark gates
 
@@ -63,8 +63,8 @@ must meet the pass@1, pass@32, and recall@32 floors in the
 An accuracy result below a blocking threshold fails the pytest case.
 
 The shared floors were calibrated using L20 and A100 measurements after the
-parent-score correction in `0f5018516f82`. Applying the same floors on Ascend
-is an acceptance policy decision. The test log records the thresholds used
+parent-score correction in `0f5018516f82`. Ascend records are historical;
+the active Video-100 test uses CUDA. The test log records the thresholds used
 for each measured metric.
 
 The test loads `benchmark_data` from the gated `OpenOneRec/OpenOneRec-RecIF`
@@ -75,11 +75,11 @@ starting pytest to use only cached files; the model and dataset must both
 be available locally. Downloads of uncached gated files require a token
 with access to the dataset.
 
-On a prepared Ascend runner with the model available, run:
+On a prepared CUDA runner with the model available, run:
 
 ```bash
 python -m pytest -sv --run-slow --strict-test-levels \
-  -m 'l4 and npu_test' tests/e2e/test_onerec_video_benchmark.py
+  -m 'l4 and gpu_test' tests/e2e/test_onerec_video_benchmark.py
 ```
 
 ## Changing a policy

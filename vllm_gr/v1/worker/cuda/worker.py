@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu_worker import (
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
-from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
+from vllm_gr.v1.worker.cuda.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
 

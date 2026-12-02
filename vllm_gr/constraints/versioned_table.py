@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Reloadable constraint tables; old versions expire lazily after a fixed interval."""
+"""Reloadable constraint tables with lazy retirement and optional leases."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ INITIAL_CONSTRAINT_VERSION = "__initial__"
 
 
 class VersionedConstraintTable:
-    """Default accesses use the latest table. API calls release expired old tables.
+    """Default accesses use the latest table; leases pin a version for execution.
 
-    Retention starts when reload replaces a version. There is no timer thread,
-    session tracking, preparation phase, or separate publication operation.
+    Retention starts when reload replaces a version. Expired versions are
+    released by API calls only when no execution owner holds a lease.
     """
 
     def __init__(
@@ -36,6 +36,7 @@ class VersionedConstraintTable:
         self._loader = loader
         self._before_release = before_release
         self._retired_at: dict[str, float] = {}
+        self._leases: dict[str, int] = {}
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("__"):
@@ -46,6 +47,24 @@ class VersionedConstraintTable:
         self._collect_expired()
         key = self.current if version is None else version
         return self.tables[key]
+
+    def acquire(self) -> tuple[str, Any]:
+        """Lease the current backend until its execution owner has drained."""
+        backend = self.get()
+        version = self.current
+        self._leases[version] = self._leases.get(version, 0) + 1
+        return version, backend
+
+    def release(self, version: str) -> None:
+        """Release a lease after its last device consumer has finished."""
+        count = self._leases.get(version, 0)
+        if count == 0:
+            raise RuntimeError(f"Trie version {version!r} has no active lease")
+        if count == 1:
+            del self._leases[version]
+        else:
+            self._leases[version] = count - 1
+        self._collect_expired()
 
     def reload(self, path: str, version: str) -> Any:
         self._collect_expired()
@@ -84,7 +103,9 @@ class VersionedConstraintTable:
         expired = [
             version
             for version, retired in self._retired_at.items()
-            if version != self.current and now - retired >= self.retention_seconds
+            if version != self.current
+            and now - retired >= self.retention_seconds
+            and version not in self._leases
         ]
         if expired and self._before_release is not None:
             self._before_release()
@@ -100,3 +121,4 @@ class VersionedConstraintTable:
             table.close()
         self.tables.clear()
         self._retired_at.clear()
+        self._leases.clear()

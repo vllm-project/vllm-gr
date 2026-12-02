@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Run the OneRec Video-100 benchmark gate on CUDA or Ascend."""
+"""Run the OneRec Video-100 benchmark gate on CUDA."""
 
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ from tools.ci.resolve_benchmark_policy import load_policy, resolve_policy
 pytestmark = [
     pytest.mark.l4,
     pytest.mark.gpu_test,
-    pytest.mark.npu_test,
     pytest.mark.model_test,
     pytest.mark.slow,
     pytest.mark.timeout(3000),
@@ -55,15 +54,7 @@ def detect_accelerator() -> tuple[str, str]:
 
     if torch.cuda.is_available():
         return "gpu", torch.cuda.get_device_name()
-    try:
-        import torch_npu
-    except ModuleNotFoundError as exc:
-        if exc.name != "torch_npu":
-            raise
-    else:
-        if torch_npu.npu.is_available():
-            return "npu", torch_npu.npu.get_device_name()
-    raise pytest.fail.Exception("OneRec Video-100 requires a visible CUDA or Ascend device")
+    raise pytest.fail.Exception("OneRec Video-100 requires a visible CUDA device")
 
 
 def resolve_device_baseline(device: str, model: str) -> dict[str, str]:
@@ -200,7 +191,7 @@ def test_onerec_video_benchmark() -> None:
     )
     dataset = Path(snapshot) / "benchmark_data"
     assert dataset.is_dir(), f"{DATASET_REPO} snapshot has no benchmark_data directory: {snapshot}"
-    backend = "npu" if device == "npu" else "cuda"
+    backend = "cuda"
     accuracy_mode = policy["ACCURACY_FAILURE_MODE"]
     accuracy_gates = [float(policy[key]) for key in ACCURACY_THRESHOLDS]
     performance_gates = {

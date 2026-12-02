@@ -25,7 +25,7 @@ from vllm_gr.config import (
     ConstraintTableSpec,
     GRAttentionBackend,
     GRConfig,
-    NPUDecodeExecution,
+    constraint_backend_name,
     gr_config_from_mapping,
     gr_config_to_mapping,
     load_gr_config,
@@ -36,22 +36,6 @@ _ARTIFACT_DIGEST = "sha256:" + "a" * 64
 _TOKENIZER_DIGEST = "sha256:" + "b" * 64
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
-
-
-def test_npu_decode_execution_defaults_to_unset() -> None:
-    # Unset (None): the runtime resolves per platform (xllm on NPU with the
-    # operator library, cascade otherwise).
-    assert GRConfig().npu_decode_execution is None
-    assert GRConfig.from_vllm_config(config_host()).npu_decode_execution is None
-    # Unset is not an explicit GR configuration; explicit cascade is.
-    assert GRConfig().enabled is False
-    assert GRConfig(npu_decode_execution=NPUDecodeExecution.CASCADE).enabled is True
-
-
-@pytest.mark.parametrize("value", [1, True, [], {}, "flash"])  # type: ignore[misc]
-def test_rejects_invalid_npu_decode_execution(value: object) -> None:
-    with pytest.raises(ValueError, match="npu_decode_execution"):
-        GRConfig.from_vllm_config(config_host({"vllm_gr": {"gr": {"npu_decode_execution": value}}}))
 
 
 @pytest.mark.parametrize("value", [1, True, [], "FLASH_ATTN"])  # type: ignore[misc]
@@ -102,53 +86,6 @@ def test_explicit_candidate_width_may_differ_from_the_beam_width(candidate_width
     assert resolve_candidate_width(config) == candidate_width
 
 
-@pytest.mark.parametrize("widths", [tuple(range(1, 8)), (*range(1, 8), 128)])  # type: ignore[misc]
-def test_beam_graph_capture_limit_counts_implicit_capacity_once(
-    widths: tuple[int, ...],
-) -> None:
-    config = GRConfig(beam_max_width=128, beam_graph_widths=widths)
-    assert config.beam_graph_active
-    assert config.beam_graph_widths == widths
-
-
-@pytest.mark.parametrize("widths", [tuple(range(1, 9)), (*range(1, 9), 128)])  # type: ignore[misc]
-def test_beam_graph_capture_limit_rejects_more_than_eight_effective_widths(
-    widths: tuple[int, ...],
-) -> None:
-    with pytest.raises(ValueError, match="at most 8 captured widths including max_width"):
-        GRConfig(beam_max_width=128, beam_graph_widths=widths)
-
-
-def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> None:
-    assert GRConfig().beam_graph_widths is None
-    default = GRConfig(beam_max_width=128)
-    assert default.beam_graph_widths is None
-    assert default.beam_graph_active
-    disabled = GRConfig(
-        beam_graph_enabled=False,
-        beam_max_width=128,
-        beam_graph_widths=tuple(range(1, 129)),
-    )
-    assert not disabled.beam_graph_active
-    assert disabled.beam_graph_widths == tuple(range(1, 129))
-
-
-@pytest.mark.parametrize("execution", list(NPUDecodeExecution))  # type: ignore[misc]
-def test_file_overrides_keep_npu_execution_choice(tmp_path: Path, execution: str | None) -> None:
-    path = tmp_path / "scenario.yaml"
-    path.write_text(
-        json.dumps(
-            gr_config_to_mapping(GRConfig(npu_decode_execution=execution, beam_graph_batch_size=4))
-        )
-    )
-    result = load_gr_config(
-        path, overrides={"beam_width": [32, 32, 32], "candidate_width": [32, 32, 32]}
-    )
-    assert result.npu_decode_execution is execution
-    assert result.beam_graph_batch_size == 4
-    assert result.beam_max_width == 32
-
-
 def test_canonical_mapping_round_trip_is_exact(tmp_path: Path) -> None:
     raw = fixed_beam_mapping(str(tmp_path / "table.safetensors"))
     config = gr_config_from_mapping(raw)
@@ -157,18 +94,6 @@ def test_canonical_mapping_round_trip_is_exact(tmp_path: Path) -> None:
     table = config.constraint_config.table
     assert table is not None
     assert table.backend is ConstraintBackendKind.CPU
-    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
-
-
-def test_canonical_graph_batch_shape_round_trip(tmp_path: Path) -> None:
-    raw = fixed_beam_mapping(str(tmp_path / "table.safetensors"))
-    beam = raw["gr"]
-    assert isinstance(beam, dict)
-    beam["decode_graph_batch_size"] = 2
-
-    config = gr_config_from_mapping(raw)
-
-    assert config.beam_graph_batch_size == 2
     assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
 
 
@@ -306,10 +231,10 @@ def test_canonical_mapping_requires_explicit_max_top_k(tmp_path: Path) -> None:
         gr_config_from_mapping(raw)
 
 
-def test_constraint_max_top_k_has_no_npu_upper_bound(tmp_path: Path) -> None:
+def test_constraint_max_top_k_is_not_limited_by_device_kernel(tmp_path: Path) -> None:
     config = ConstraintTableSpec(
         enabled=True,
-        backend=ConstraintBackendKind.NPU,
+        backend="vendor",
         path=str(tmp_path / "table.safetensors"),
         artifact_digest=_ARTIFACT_DIGEST,
         tokenizer_digest=_TOKENIZER_DIGEST,
@@ -469,22 +394,7 @@ def test_python_gr_requires_a_mapping(overrides: Any) -> None:
         load_gr_config(overrides=overrides)
 
 
-@pytest.mark.parametrize("mode", ["table", "none"])  # type: ignore[misc]
-@pytest.mark.parametrize("execution", [None, "cascade", "xllm"])  # type: ignore[misc]
-def test_python_decode_execution_round_trips_through_mapping(
-    mode: str, execution: str | None
-) -> None:
-    raw = (
-        stepped_table_mapping()
-        if mode == "table"
-        else {"gr": {"constraint_mode": "none", "constraint_table": None}}
-    )
-    config = replace(gr_config_from_mapping(raw), npu_decode_execution=execution)
-    restored = gr_config_from_mapping(gr_config_to_mapping(config))
-    assert restored.npu_decode_execution == config.npu_decode_execution
-
-
-@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "vendor"])  # type: ignore[misc]
 def test_auto_backend_remains_unbound_until_driver_selects_device(device: str) -> None:
     from vllm_gr.config.models import resolve_constraint_backend
 
@@ -493,7 +403,10 @@ def test_auto_backend_remains_unbound_until_driver_selects_device(device: str) -
     worker = gr_config_from_mapping(
         gr_config_to_mapping(resolve_constraint_backend(config, device))
     )
-    assert worker.constraint.table.enabled and worker.constraint.table.backend.value == device
+    assert (
+        worker.constraint.table.enabled
+        and constraint_backend_name(worker.constraint.table.backend) == device
+    )
 
 
 def test_first_candidate_width_must_match_first_beam_width() -> None:

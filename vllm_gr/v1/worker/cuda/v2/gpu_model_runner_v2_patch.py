@@ -60,9 +60,13 @@ _WORKER_V2_PROFILE_PATCH_MARKER = "_vllm_gr_beam_profile_v2_patch"
 
 
 def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
-    from vllm_gr.config import ConstraintBackendKind
+    from vllm_gr.config import constraint_backend_name
+    from vllm_gr.v1.worker.cuda.constraint_projection import (
+        prepare_cuda_constraint_projection,
+    )
 
-    if backend.info.backend is ConstraintBackendKind.CUDA:
+    if constraint_backend_name(backend.info.backend) == "cuda":
+        prepare_cuda_constraint_projection(runner, backend)
         backend.warmup_stage_topk(runner.model_config.dtype)
         head_dtype = getattr(runner.model_config, "head_dtype", None)
         if head_dtype is not None and head_dtype != runner.model_config.dtype:

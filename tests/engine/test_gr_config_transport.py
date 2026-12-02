@@ -106,24 +106,6 @@ def test_beam_batch_sizes_round_trip(sizes: list[int], tmp_path: Path) -> None:
     assert GRConfig.from_vllm_config(host).deployment.beam_batch_sizes == tuple(sizes)
 
 
-def test_graph_widths_and_beam_batch_sizes_survive_transport(tmp_path: Path) -> None:
-    raw = fixed_beam_mapping(str(tmp_path / "table.safetensors"))
-    beam = raw["gr"]
-    assert isinstance(beam, dict)
-    beam["decode_graph_widths"] = [8, 16, 32]
-    raw["gr"].update({"beam_batch_sizes": [1, 3, 7]})
-    config = gr_config_from_mapping(raw)
-    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
-
-    host = config_host()
-    config.write_to_vllm_config(host)
-    restored = GRConfig.from_vllm_config(
-        SimpleNamespace(additional_config=json.loads(json.dumps(host.additional_config)))
-    )
-    assert restored.beam_graph_widths == (8, 16, 32)
-    assert restored.deployment.beam_batch_sizes == (1, 3, 7)
-
-
 def test_canonical_write_invalidates_cached_defaults_for_uniproc(tmp_path: Path) -> None:
     host = config_host()
     assert GRConfig.from_vllm_config(host).beam_max_width is None
