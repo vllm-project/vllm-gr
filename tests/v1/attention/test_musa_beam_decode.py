@@ -181,6 +181,9 @@ def test_musa_write_paged_kv_rejects_quantized_cache() -> None:
 def test_musa_eager_prefill_ignores_padded_requests(
     has_cpu_metadata: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False
+    )
     query = torch.zeros(4, 2, 1)
     key_pages = torch.zeros(3, 2, 1, 1)
     value_pages = torch.tensor([2.0, 6.0, 10.0, 14.0, 20.0, 28.0]).view_as(key_pages)
