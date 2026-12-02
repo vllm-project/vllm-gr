@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-FROM quay.io/ascend/vllm-ascend:v0.30.0rc2
+ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0rc2
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
 
 ENV VLLM_GR_TARGET_DEVICE=npu
 
@@ -11,6 +13,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/vllm-gr
+COPY tools/ci/resolve_runtime.py tools/ci/check_image_runtime.py tools/ci/
+COPY docker/Dockerfile.npu.ci docker/Dockerfile.npu.ci
+COPY vllm_gr/platforms/compat.py vllm_gr/platforms/compat.py
+RUN python3 -m tools.ci.check_image_runtime record --device npu --base-image "${BASE_IMAGE}"
 # Keep GR source changes from invalidating the expensive operator build.
 # Pin before the optional ops-info dependency regression in xllm-ops #113.
 RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
@@ -46,5 +52,7 @@ RUN source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
 RUN python3 -c "from importlib.util import find_spec; \
     assert all(find_spec(name) is not None for name in \
     ('torch', 'torch_npu', 'custom_ops_lib'))"
+
+RUN python3 -m tools.ci.check_image_runtime verify --device npu
 
 ENTRYPOINT []

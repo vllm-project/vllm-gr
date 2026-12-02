@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Check Docker runtime declarations
+        run: python -m tools.ci.check_image_runtime config --device all
       - name: Install pre-commit
         run: python -m pip install pre-commit==4.6.2
       - name: Run pre-commit

@@ -9,6 +9,9 @@
 !pyproject.toml
 !setup.py
 !tools/packaging/git_version.py
+!tools/ci/resolve_runtime.py
+!tools/ci/check_image_runtime.py
+!docker/Dockerfile.ci
 !requirements/
 !vllm_gr/
 !benchmarks/open_one_rec/

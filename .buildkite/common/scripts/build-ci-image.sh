@@ -28,7 +28,8 @@ if [[ "$repository" == public.ecr.aws/* ]]; then
 fi
 
 cache_key="$(sha256sum "$dockerfile" "${dockerfile}.dockerignore" pyproject.toml setup.py \
-  tools/packaging/git_version.py requirements/*.txt | sha256sum | cut -c1-16)"
+  tools/packaging/git_version.py tools/ci/resolve_runtime.py tools/ci/check_image_runtime.py \
+  vllm_gr/platforms/compat.py requirements/*.txt | sha256sum | cut -c1-16)"
 cache_ref="${repository}:vllm-gr-deps-cache-${cache_key}"
 echo "Building ${image} with cache ${cache_ref}"
 

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-FROM vllm/vllm-openai:v0.30.0
+ARG BASE_IMAGE=vllm/vllm-openai:v0.30.0
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -19,6 +21,11 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
+COPY tools/ci/resolve_runtime.py tools/ci/check_image_runtime.py tools/ci/
+COPY docker/Dockerfile.ci docker/Dockerfile.ci
+RUN python3 -m tools.ci.check_image_runtime record --device cuda --base-image "${BASE_IMAGE}"
 RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]'
+
+RUN python3 -m tools.ci.check_image_runtime verify --device cuda
 
 ENTRYPOINT []

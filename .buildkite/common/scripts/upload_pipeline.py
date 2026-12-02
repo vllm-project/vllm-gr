@@ -95,7 +95,22 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         name = step.pop("mirror_hardwares")
         if not isinstance(name, str) or name not in presets:
             raise ValueError(f"Unknown mirror_hardwares preset: {name!r}")
-        preset = presets[name]
+        preset = dict(presets[name])
+        device = preset.pop("runtime_device", None)
+        if device not in {"cuda", "npu"}:
+            raise ValueError(f"Preset {name!r} must declare its runtime_device")
+        guard = (
+            "python3 -m tools.ci.check_image_runtime verify "
+            f"--device {device} --require-device || exit $?"
+        )
+        field = "commands" if "commands" in step else "command"
+        command = step.get(field)
+        if isinstance(command, str):
+            step[field] = guard + "\n" + command
+        elif isinstance(command, list):
+            step[field] = [guard, *command]
+        else:
+            raise ValueError(f"Hardware step {name!r} requires a command")
         conflicts = step.keys() & preset.keys()
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")

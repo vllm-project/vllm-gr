@@ -29,6 +29,8 @@ built from a source distribution must retain that distribution's version.
 See [setup.py](../../setup.py) and the [Git version helper](../../tools/packaging/git_version.py)
 for release tags and version overrides.
 
+For CI base-image changes, follow [CI runtime image upgrades](ci/runtime_images.md).
+
 ## Packaging validation
 
 With the development dependencies installed, run the packaging tests after

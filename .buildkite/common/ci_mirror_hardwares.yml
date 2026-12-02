@@ -3,6 +3,7 @@
 
 mirror_hardwares:
   a2b3_npu_1:
+    runtime_device: npu
     agents:
       queue: ascend-a2b3
       resource_class: npu-1
@@ -13,6 +14,7 @@ mirror_hardwares:
               - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-npu-${BUILDKITE_COMMIT?}-a2"
 
   l4_1:
+    runtime_device: cuda
     agents:
       queue: l4-k8s
     retry:

@@ -206,6 +206,46 @@ def _check_version_fallback(repo: Path, base: str) -> None:
         )
 
 
+def docker_runtime(repo: Path, device: str, expected: dict[str, str]) -> dict[str, str]:
+    """Validate the selected Dockerfile without importing its runtime.
+
+    Historical A/B checkouts and synthetic fixtures may not have CI images.
+    Their existing declaration-only resolution remains supported.
+    """
+    filename = "Dockerfile.npu.ci" if device == "npu" else "Dockerfile.ci"
+    path = repo / "docker" / filename
+    if not path.is_file():
+        return {}
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    sources = [line.split()[1] for line in lines if line.startswith("FROM ")]
+    if not sources:
+        raise ValueError(f"{path}: missing FROM")
+    reference = sources[0]
+    if reference == "${BASE_IMAGE}":
+        defaults = [line.partition("=")[2] for line in lines if line.startswith("ARG BASE_IMAGE=")]
+        if len(defaults) != 1:
+            raise ValueError(f"{path}: expected one literal BASE_IMAGE default")
+        reference = defaults[0]
+    if not reference or any(char.isspace() for char in reference) or "$" in reference:
+        raise ValueError(f"{path}: base image must have a literal version tag")
+    image, separator, checksum = reference.partition("@")
+    if separator and (
+        not checksum.startswith("sha256:")
+        or len(checksum[7:]) != 64
+        or any(char not in "0123456789abcdef" for char in checksum[7:])
+    ):
+        raise ValueError(f"{path}: malformed image sha256 digest")
+    tag = image.rsplit("/", 1)[-1].partition(":")[2]
+    package = "vllm-ascend" if device == "npu" else "vllm"
+    version_tag = "v" + expected[package]
+    if tag != version_tag and not tag.startswith(version_tag + "-"):
+        raise ValueError(f"{path}: image tag {tag!r} must match {package} {version_tag}")
+    return {
+        "reference": reference,
+        "dockerfile_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
 def source_digest(repo: Path) -> str:
     names = (
         "setup.py",
@@ -215,6 +255,9 @@ def source_digest(repo: Path) -> str:
         "vllm_gr/platforms/ascend/environment.py",
         "vllm_gr/version.py",
         "tools/ci/resolve_runtime.py",
+        "tools/ci/check_image_runtime.py",
+        "docker/Dockerfile.ci",
+        "docker/Dockerfile.npu.ci",
         "tools/packaging/git_version.py",
         ".pre-commit-config.yaml",
     )
@@ -293,6 +336,7 @@ def resolve(repo: Path, device: str) -> dict[str, Any]:
         "architecture": platform.machine(),
         "dependency_sha256": source_digest(repo),
     }
+    spec["docker"] = docker_runtime(repo, device, spec["expected"])
     if device == "npu":
         # Inherited packages are part of the cache identity, not an implicit
         # dependency on whichever vendor image happens to host a later job.
