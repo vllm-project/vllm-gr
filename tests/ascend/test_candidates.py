@@ -345,7 +345,7 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
     )
     try:
         output = backend.select_for_rows(logits, metadata, roots)
-        assert calls == [2, 1, 2, 1]
+        assert calls == ([1, 3, 2] if compact else [2, 1, 2, 1])
         request_output = backend.select_request(
             logits, SelectionRequest(prefixes, temperatures, step, 4, HostRoots(roots))
         )
