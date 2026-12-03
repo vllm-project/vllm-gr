@@ -55,6 +55,14 @@ including `rec_constrained_topk`, before and after a build. The runner loads
 the vendor's `bin/set_env.bash` when present. The fallback requires a single
 `set_env.bash` elsewhere in the vendor directory.
 
+To verify that CANN can execute the installed constrained TopK operator on your
+allocated device, run `bash tools/npu/install_xllm_ops.sh --check-device` in
+the same environment as the worker. The check inherits the caller's search
+paths without reloading the Toolkit or vendor scripts. It verifies the token
+ID and log probability for one legal SID without starting a build. A device
+execution failure reports the native error and the effective
+`ASCEND_CUSTOM_OPP_PATH` vendor order.
+
 ## Select devices and test levels
 
 On shared machines, pass the IDs allocated to your job. The runner uses
