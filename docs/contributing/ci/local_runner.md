@@ -47,6 +47,14 @@ The native runner preserves `ASCEND_RT_VISIBLE_DEVICES`. An explicit
 For Merge or Nightly tests, set `ONEREC_MODEL` to the checkpoint directory
 to avoid downloading the model.
 
+To verify that CANN can execute the installed constrained TopK operator on your
+allocated device, run `bash tools/npu/install_xllm_ops.sh --check-device` in
+the same environment as the worker. The check inherits the caller's search
+paths without reloading the Toolkit or vendor scripts. It verifies the token
+ID and log probability for one legal SID without starting a build. A device
+execution failure reports the native error and the effective
+`ASCEND_CUSTOM_OPP_PATH` vendor order.
+
 ## Cambricon MLU checks
 
 Use the Cambricon runtime from the [compatibility table](../../getting_started/installation.md#runtime-compatibility)
