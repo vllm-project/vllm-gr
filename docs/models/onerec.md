@@ -7,6 +7,8 @@ vLLM-GR supports OneRec on
 [MUSA quickstart](../user_guide/musa_quickstart.md) targets ModelRunner V2
 with device validation pending.
 
+The MUSA guide covers full-vocabulary Beam and catalog-constrained SID generation.
+
 ## Inputs and outputs
 
 The input represents a user's interaction history and the recommendation
