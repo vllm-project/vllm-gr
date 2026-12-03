@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from numpy.typing import NDArray
 
 from vllm_gr.config import ConstraintBackendKind
+from vllm_gr.constraints import npu_routing
 from vllm_gr.constraints.backend import (
     BackendState,
     Capabilities,
@@ -609,7 +610,9 @@ class AscendConstraintBackend:
             info,
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
-        return self._select_rows(logits, unrooted, trie_ids)
+        if stage_vocab is None:
+            return self._select_rows(logits, unrooted, trie_ids)
+        return npu_routing.select_compact_rows(logits, unrooted, trie_ids, self._select_rows)
 
     def _select_checked(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
