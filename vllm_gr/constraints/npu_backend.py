@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from enum import Enum, auto
+from itertools import groupby
 
 import torch
 
@@ -263,7 +264,34 @@ class NPUConstraintBackend:
             info,
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
-        return self._select_rows(logits, unrooted, trie_ids)
+        if stage_vocab is None:
+            return self._select_rows(logits, unrooted, trie_ids)
+        runs = [root for root, _ in groupby(trie_ids)]
+        if len(set(runs)) == len(runs):
+            return self._select_rows(logits, unrooted, trie_ids)
+
+        # Only compact logits take this path. Copying full-vocabulary rows can
+        # cost more than issuing an additional selector call for a repeated root.
+        order = sorted(range(len(trie_ids)), key=trie_ids.__getitem__)
+        inverse = [0] * len(order)
+        for grouped_row, original_row in enumerate(order):
+            inverse[original_row] = grouped_row
+        indices = torch.tensor(order, dtype=torch.int64, device=logits.device)
+        restore = torch.tensor(inverse, dtype=torch.int64, device=logits.device)
+        temps = unrooted.temperatures
+        grouped = replace(
+            unrooted,
+            prefix_token_ids=unrooted.prefix_token_ids.index_select(0, indices),
+            temperatures=temps if temps.numel() == 1 else temps.index_select(0, indices),
+        )
+        output = self._select_rows(
+            logits.index_select(0, indices), grouped, tuple(trie_ids[row] for row in order)
+        )
+        return ConstraintOutput(
+            output.token_ids.index_select(0, restore),
+            output.logprobs.index_select(0, restore),
+            output.valid_mask.index_select(0, restore),
+        )
 
     def _select_for_readiness(
         self,

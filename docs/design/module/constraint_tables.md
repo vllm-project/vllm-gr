@@ -94,10 +94,11 @@ the Tries.
 Stage vocabulary is optional. `build_npu_stage_vocab` returns `None` when it
 cannot shrink the vocabulary, and the backend falls back to full-vocabulary
 selection when the active logits width does not match the stage vocabulary.
-The [NPU backend](../../../vllm_gr/constraints/npu_backend.py) groups
-contiguous rows with the same selector and invokes `rec_constrained_topk` on
-their table. The worker path uses `select_for_rows` with one host Trie ID per
-physical row, which avoids a device readback and keeps the call capture-safe.
+The worker passes one host Trie ID per physical row to the
+[NPU backend](../../../vllm_gr/constraints/npu_backend.py). With compact
+logits, `select_for_rows` groups separated runs for the same Trie into one
+`rec_constrained_topk` call and restores the original row order in the
+result. Already grouped rows and full-vocabulary logits use contiguous slices.
 Selection runs outside the captured model forward. Scores are normalized over
 legal candidates at the current prefix.
 
