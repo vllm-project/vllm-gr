@@ -60,17 +60,40 @@ probe_xllm_ops() (
         source "${ASCEND_TOOLKIT_ENV}" || return 1
     fi
     load_xllm_env --if-installed || return 1
-    python3 - <<'PY'
+    python3 - "$@" <<'PY'
+import os
 import sys
 
 # Import Torch first, as the runtime does, to load the binding's dependencies.
-import torch  # noqa: F401
+import torch
 import custom_ops_lib
 
 required = ("cache_unshared_kv", "x_attention", "select_unshared_kv", "rec_constrained_topk")
 missing = [name for name in required if not callable(getattr(custom_ops_lib, name, None))]
 if missing:
     sys.exit(f"custom_ops_lib is missing callable operators: {', '.join(missing)}")
+
+if sys.argv[1:] == ["--check-device"]:
+    # One legal three-token SID (7, 8, 9). At step zero its log probability is zero.
+    def i32(values):
+        return torch.tensor(values, device="npu", dtype=torch.int32)
+
+    try:
+        ids, scores = custom_ops_lib.rec_constrained_topk(
+            torch.zeros((1, 128), device="npu", dtype=torch.float32),
+            i32([[[0, 0, 0]]]), i32([7]), i32([0] * 8 + [1] * 121), i32([8]),
+            torch.tensor([7 * 128 + 8], device="npu", dtype=torch.int64),
+            i32([0, 1]), i32([9]), torch.ones(1, device="npu", dtype=torch.float32),
+            0, 1, 1, 1,
+        )
+        result = (ids.item(), scores.item())
+        if result != (7, 0.0):
+            raise RuntimeError(f"expected token 7 with log probability 0, got {result}")
+    except (RuntimeError, OSError) as exc:
+        sys.exit(
+            f"rec_constrained_topk device check failed: {exc}\n"
+            f"ASCEND_CUSTOM_OPP_PATH={os.environ.get('ASCEND_CUSTOM_OPP_PATH', '<unset>')}"
+        )
 PY
 )
 
@@ -130,6 +153,13 @@ run_build() {
         bash build_and_run.sh
     )
 }
+
+if (( $# )); then
+    [[ $# == 1 && $1 == --check-device ]] || die "Usage: $0 [--check-device]"
+    probe_xllm_ops --check-device || die "xLLM device verification failed"
+    log "Verified rec_constrained_topk on the selected NPU."
+    exit 0
+fi
 
 is_npu_server || {
     log "No Ascend NPU detected; skipping xllm-ops installation."

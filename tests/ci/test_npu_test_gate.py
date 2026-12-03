@@ -291,3 +291,43 @@ def test_install_checks_callable_ops_before_and_after_build(
     assert (tmp_path / "built").exists() == built
     if after_build == "missing-topk":
         assert "missing callable operators: rec_constrained_topk" in result.stderr
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.skipif(shutil.which("bash") is None, reason="Bash required")  # type: ignore[misc]
+def test_xllm_device_check_reports_native_failure_without_building(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The binding imports and exposes all required functions, but CANN cannot
+    # resolve the operator when it is first invoked.
+    interpreter = tmp_path / "python3"
+    interpreter.write_text('#!/bin/bash\nexec "$TEST_PYTHON" -S "$@"\n', newline="\n")
+    interpreter.chmod(0o755)
+    monkeypatch.setenv("TEST_PYTHON", Path(sys.executable).as_posix())
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    (tmp_path / "torch.py").write_text(
+        "int32 = int64 = float32 = None\ndef tensor(*args, **kwargs): pass\nzeros = ones = tensor\n"
+    )
+    (tmp_path / "custom_ops_lib.py").write_text(
+        "def cache_unshared_kv(): pass\nx_attention = select_unshared_kv = cache_unshared_kv\n"
+        "def rec_constrained_topk(*args): raise RuntimeError('aclnnRecConstrainedTopK missing')\n"
+    )
+    build = tmp_path / "build.sh"
+    build.write_text("touch built\n")
+    for key in ("ASCEND_TOOLKIT_ENV", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PYTHONPATH", tmp_path.as_posix())
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", "/vendors/other:/vendors/xllm")
+    monkeypatch.setenv("XLLM_OPS_BUILD_SCRIPT", build.as_posix())
+
+    result = subprocess.run(
+        ["bash", (ROOT / "tools/npu/install_xllm_ops.sh").as_posix(), "--check-device"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode != 0
+    assert "aclnnRecConstrainedTopK missing" in result.stderr
+    assert "ASCEND_CUSTOM_OPP_PATH=/vendors/other:/vendors/xllm" in result.stderr
+    assert not (tmp_path / "built").exists()
