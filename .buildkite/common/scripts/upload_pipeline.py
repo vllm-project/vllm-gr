@@ -14,6 +14,13 @@ import yaml
 
 HARDWARE_PATH = Path(__file__).resolve().parents[1] / "ci_mirror_hardwares.yml"
 CI_STEPS_PATH = HARDWARE_PATH.parents[1] / "ci-steps.yml"
+# Scheduled build-level HF_TOKEN values can override a pod env entry with the
+# same name. Presets inject the Kubernetes secret under this alias. `$$` survives
+# Buildkite upload interpolation so the job shell exports HF_TOKEN afterwards.
+HF_TOKEN_ENV = "VLLM_CI_HF_TOKEN"
+HF_TOKEN_EXPORT = (
+    f'if [ -n "$${{{HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{HF_TOKEN_ENV}}}"; fi'
+)
 PATCH_INVENTORY_PATHS = {
     b"docs/design/patch_inventory.yaml",
     b"docs/design/runtime_patch_inventory.md",
@@ -84,6 +91,79 @@ def is_docs_only_pr() -> bool:
     )
 
 
+def _preset_uses_scoped_hf_token(preset: dict[str, Any]) -> bool:
+    plugins = preset.get("plugins")
+    if not isinstance(plugins, list):
+        return False
+    for plugin in plugins:
+        if not isinstance(plugin, dict):
+            continue
+        kubernetes = plugin.get("kubernetes")
+        if not isinstance(kubernetes, dict):
+            continue
+        pod = kubernetes.get("podSpec")
+        if not isinstance(pod, dict):
+            continue
+        containers = pod.get("containers")
+        if not isinstance(containers, list):
+            continue
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            env = container.get("env")
+            if not isinstance(env, list):
+                continue
+            for item in env:
+                if not isinstance(item, dict) or item.get("name") != HF_TOKEN_ENV:
+                    continue
+                value_from = item.get("valueFrom")
+                if not isinstance(value_from, dict):
+                    continue
+                secret = value_from.get("secretKeyRef")
+                if (
+                    isinstance(secret, dict)
+                    and secret.get("name") == "hf-readonly-token"
+                    and secret.get("key") == "token"
+                ):
+                    return True
+    return False
+
+
+def _prepend_hf_token_export(step: dict[str, Any]) -> None:
+    """Restore HF_TOKEN from the scoped secret after Buildkite merges env."""
+    export = HF_TOKEN_EXPORT
+
+    def _join(command: str) -> str:
+        if not command:
+            return export
+        if command.startswith(export):
+            return command
+        return f"{export}\n{command}"
+
+    if "commands" in step:
+        commands = step["commands"]
+        if isinstance(commands, str):
+            step["commands"] = _join(commands)
+            return
+        if isinstance(commands, list):
+            if not commands or commands[0] != export:
+                step["commands"] = [export, *commands]
+            return
+        raise ValueError("step commands must be a string or list when restoring HF_TOKEN")
+
+    command = step.get("command")
+    if command is None:
+        return
+    if isinstance(command, str):
+        step["command"] = _join(command)
+        return
+    if isinstance(command, list):
+        if not command or command[0] != export:
+            step["command"] = [export, *command]
+        return
+    raise ValueError("step command must be a string or list when restoring HF_TOKEN")
+
+
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
@@ -100,6 +180,8 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
+        if _preset_uses_scoped_hf_token(preset):
+            _prepend_hf_token_export(step)
 
 
 def main() -> int:
