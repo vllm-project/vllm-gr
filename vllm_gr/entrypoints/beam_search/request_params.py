@@ -21,17 +21,23 @@ def resolve_request_widths(
     config: GRConfig, params: NativeBeamSearchParams, *, limits: BeamLimits
 ) -> BeamSearchParams:
     """Keep runtime capacity separate from request length and width schedules."""
-    values = asdict(params)
+    return resolve_beam_options(config, limits=limits, **asdict(params))
+
+
+def resolve_beam_options(
+    config: GRConfig, *, limits: BeamLimits, beam_width: int, max_tokens: int, **values: Any
+) -> BeamSearchParams:
+    """Resolve inherited widths before validating a frontend's candidate schedule."""
     for name in ("dynamic_beam_widths", "per_parent_beam_widths"):
         if values.get(name) is not None:
             values[name] = list(values[name])
-    if config.beam_max_width is not None and params.beam_width != config.beam_max_width:
+    if config.beam_max_width is not None and beam_width != config.beam_max_width:
         raise BeamSearchRequestError(
             f"beam_width must equal the fixed runtime width {config.beam_max_width}"
         )
     options = config.deployment
     steps = (
-        params.max_tokens
+        max_tokens
         - int(values.get("begin_token") is not None)
         - int(values.get("end_token") is not None)
     )
@@ -63,7 +69,8 @@ def resolve_request_widths(
             del updates["per_parent_beam_widths"]
     # Construction validates result_width against this request's final retained
     # width, and validates explicit schedules too. msgspec.replace skips that.
-    return BeamSearchParams(**{**values, **updates})
+    values.update(updates)
+    return BeamSearchParams(beam_width=beam_width, max_tokens=max_tokens, **values)
 
 
 def apply_beam_request_defaults(
