@@ -83,6 +83,13 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
+    if (
+        effective_gr_config.beam_max_width is not None
+        and getattr(native_args, "quantization", None) == "fp8"
+    ):
+        from vllm_gr.config.execution import validate_beam_quantization_options
+
+        validate_beam_quantization_options("fp8", getattr(native_args, "quantization_config", None))
     service = get_current_gr_platform()
     needs_worker = (
         effective_gr_config.beam_max_width is not None

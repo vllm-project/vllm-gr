@@ -72,6 +72,12 @@ def _task_result(run_dir, task):
             "seed",
         )
     }
+    # Unquantized runs omit these keys, keeping the calibrated policy unchanged.
+    policy.update(
+        (key, metrics["engine_config"][key])
+        for key in ("quantization", "quantization_config")
+        if key in metrics["engine_config"]
+    )
     graph_profile = metrics.get("graph_profile")
     graph_runtime = metrics.get("graph_runtime")
     if (
@@ -207,7 +213,14 @@ def summarize(root, repeats, baseline_path=None):
             or baseline.get("sample_count_per_task") != 1000
             or baseline.get("execution_groups") != candidate["execution_groups"]
             or baseline.get("graph_profile") != candidate["graph_profile"]
-            or baseline.get("engine_policy") != candidate["engine_policy"]
+            # Quantized runs gate against the unquantized calibration; a baseline
+            # recorded with quantization never matches and is rejected.
+            or baseline.get("engine_policy")
+            != {
+                key: value
+                for key, value in candidate["engine_policy"].items()
+                if key not in ("quantization", "quantization_config")
+            }
             or set(baseline.get("tasks", {})) != set(TASKS)
         ):
             raise ValueError("invalid B=4 1000-sample Recall baseline")

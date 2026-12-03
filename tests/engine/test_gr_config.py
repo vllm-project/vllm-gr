@@ -747,3 +747,43 @@ def test_driver_rejects_inline_settings(extra: Any) -> None:
 
     with pytest.raises(ValueError, match="--config"):
         prepare_engine_settings(None, {"additional_config": extra}, {})
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("quantization", "quantization_config", "message"),
+    [
+        ("fp8_per_channel", {"linear": "fp8_per_channel"}, "only supports ignore"),
+        ("fp8", {"ignore": ["model.layers.0.*"]}, "requires quantization_config"),
+    ],
+)
+def test_beam_startup_rejects_explicit_quantization_override(
+    quantization: str, quantization_config: dict[str, Any], message: str
+) -> None:
+    from vllm_gr.engine.startup import prepare_engine_settings
+
+    options = {
+        "quantization": quantization,
+        "quantization_config": quantization_config,
+    }
+    gr = {"beam_width": [4], "candidate_width": [4]}
+    with pytest.raises(ValueError, match=message):
+        prepare_engine_settings(None, options, gr)
+
+
+def test_engine_config_rejects_legacy_fp8_options_before_vllm(tmp_path: Path) -> None:
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_gr.engine.arg_utils_gr import create_engine_config
+
+    args = EngineArgs(
+        model=str(tmp_path),
+        quantization="fp8",
+        quantization_config={"ignore": ["model.layers.0.*"]},
+        additional_config={GR_CONFIG_KEY: {"gr": {"beam_width": [4], "candidate_width": [4]}}},
+    )
+    with (
+        mock.patch("vllm_gr.engine.arg_utils_gr.origin_create_engine_config") as create_native,
+        pytest.raises(ValueError, match="requires quantization_config"),
+    ):
+        create_engine_config(args)
+    create_native.assert_not_called()

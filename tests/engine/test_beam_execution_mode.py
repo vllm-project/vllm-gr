@@ -39,6 +39,69 @@ def test_v1_requires_native_async() -> None:
     validate_gr_execution_config(config)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,quantization,options,error",
+    [
+        ("cuda", "fp8", None, None),
+        ("cuda", "fp8", {"ignore": ["model.layers.0.*"]}, "requires quantization_config"),
+        ("cuda", "fp8", {}, "requires quantization_config"),
+        ("cuda", "fp8_per_channel", None, None),
+        ("cuda", "fp8_per_channel", {"ignore": ["model.layers.0.*"]}, None),
+        ("cuda", "fp8_per_channel", {"linear": "fp8_per_block"}, "only supports ignore"),
+        ("cuda", "fp8_per_block", None, "supports only fp8"),
+        ("cuda", "awq", None, "supports only fp8"),
+        ("npu", "fp8", None, "supports only fp8"),
+    ],
+)
+def test_v1_quantization_admission(
+    device: str, quantization: str, options: dict[str, object] | None, error: str | None
+) -> None:
+    from vllm.config.quantization import resolve_quantization_config
+
+    config = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        device_config=SimpleNamespace(device=device),
+        model_config=SimpleNamespace(
+            dtype="torch.bfloat16",
+            quantization=quantization,
+            quantization_config=resolve_quantization_config(quantization, options),
+        ),
+    )
+    GRConfig(
+        beam_max_width=4, beam_worker_decision=True, constraint=ConstraintConfig()
+    ).write_to_vllm_config(config)
+    if error is None:
+        validate_gr_execution_config(config)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("block_size", [None, [128, 128]])  # type: ignore[misc]
+def test_v1_rejects_serialized_fp8_checkpoint(block_size: list[int] | None) -> None:
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    config = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        device_config=SimpleNamespace(device="cuda"),
+        model_config=SimpleNamespace(dtype="torch.bfloat16", quantization="fp8"),
+        quant_config=Fp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": block_size,
+            }
+        ),
+    )
+    GRConfig(
+        beam_max_width=4, beam_worker_decision=True, constraint=ConstraintConfig()
+    ).write_to_vllm_config(config)
+    with pytest.raises(ValueError, match="requires an FP16 or BF16 checkpoint"):
+        validate_gr_execution_config(config)
+
+
 def test_v1_npu_startup_routes_to_acl_graph_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

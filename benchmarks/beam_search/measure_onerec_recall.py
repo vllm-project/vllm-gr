@@ -229,6 +229,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-revision", help="Immutable model snapshot commit")
+    parser.add_argument("--quantization", help="Native vLLM quantization method")
+    parser.add_argument(
+        "--quantization-config", type=json.loads, help="Native vLLM quantization_config JSON object"
+    )
     parser.add_argument("--dataset-path", type=Path, required=True)
     parser.add_argument("--catalog-path", type=Path, required=True, help="Constraint triples JSON")
     parser.add_argument(
@@ -255,6 +259,8 @@ def parse_args():
         "--validate-only", action="store_true", help="Load/tokenize data without an engine"
     )
     args = parser.parse_args()
+    if args.quantization_config is not None and not isinstance(args.quantization_config, dict):
+        parser.error("--quantization-config must be a JSON object")
     if args.task_types is not None and len(set(args.task_types)) != len(args.task_types):
         parser.error("--task-types must not contain duplicates")
     if args.num_prompts is not None and args.num_prompts <= 0:
@@ -396,6 +402,10 @@ def main():
         "dtype": "auto",
         "seed": 0,
     }
+    # Omit unset keys so unquantized results keep the calibrated baseline policy.
+    for key in ("quantization", "quantization_config"):
+        if getattr(args, key) is not None:
+            engine_config[key] = getattr(args, key)
     logger.info("engine_config=%s", engine_config)
     if args.validate_only:
         print("Data, prompt lengths and batch plan validated; no GPU inference started.")

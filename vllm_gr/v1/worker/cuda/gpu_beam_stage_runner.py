@@ -20,6 +20,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.config import resolve_candidate_width
+from vllm_gr.config.execution import CUDA_FP8_QUANTIZATIONS
 from vllm_gr.config.models import (
     ConstraintMode,
     configured_constraint_mode,
@@ -1344,7 +1345,7 @@ def get_stage_runner(
     if (
         head_size <= 0
         or head_size & (head_size - 1)
-        or getattr(worker.model_config, "quantization", None) is not None
+        or getattr(worker.model_config, "quantization", None) not in (None, *CUDA_FP8_QUANTIZATIONS)
         or worker.cache_config.cache_dtype
         not in ("auto", str(worker.model_config.dtype).removeprefix("torch."))
     ):

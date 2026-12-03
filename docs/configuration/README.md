@@ -177,6 +177,31 @@ or the [Ascend Beam example](../user_guide/beam_search_npu.md#configuration-and-
   the peak input beam width for those stages. Two prompts at fixed width 128
   therefore require capacity for at least 256 Decode rows.
 
+### Quantization
+
+Asynchronous scheduling accepts two native vLLM online FP8 W8A8 methods on CUDA:
+`quantization: fp8` (per-tensor weight scale) and `quantization: fp8_per_channel`
+(per-output-channel weight scale). Both require an FP16 or BF16 checkpoint and
+quantize activations at runtime. The LM head and the KV cache stay in the model
+dtype, so leave `kv-cache-dtype` at `auto`. Ascend Beam requires an unquantized
+model.
+
+Omit `quantization_config` with `fp8`. With `fp8_per_channel`, use the
+`quantization_config.ignore` list to keep selected layers unquantized. Fused
+projections such as `qkv_proj` and `gate_up_proj` must match as a whole:
+
+```python
+GRLLM(
+    model=...,
+    quantization="fp8_per_channel",
+    quantization_config={"ignore": ["model.layers.0.*", "model.layers.27.*"]},
+)
+```
+
+Post-training FP8 changes Beam scores. Run the
+[OneRec accuracy benchmark](../benchmarking/accuracy.md) before serving a
+quantized model.
+
 ## Constraint table
 
 Use `gr.constraint_mode: none` for unconstrained generation. For catalog
