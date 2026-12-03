@@ -128,6 +128,7 @@ def evaluate(
     ab_fresh: bool = False,
     ab_passed: bool = False,
     docs_only: bool = False,
+    recall_required: bool = True,
 ) -> Any:
     # Evaluate only the small expression subset used by these tracked workflow
     # guards. Keep the expressions in YAML as the source of truth.
@@ -136,6 +137,9 @@ def evaluate(
     expression = expression.replace("needs.resolve-ab-freshness.outputs.fresh", "ab_fresh")
     expression = expression.replace("needs.resolve-ab-freshness.outputs.passed", "ab_passed")
     expression = expression.replace("needs.docs-scope.outputs.docs-only", "docs_only")
+    expression = expression.replace(
+        "needs.benchmark-policy.outputs.recall-required", "recall_required"
+    )
     expression = re.sub(r"needs\.([\w-]+)\.result", r"results['\1']", expression)
     expression = expression.replace("&&", " and ").replace("||", " or ")
     expression = re.sub(r"!(?!=)", " not ", expression)
@@ -151,6 +155,7 @@ def evaluate(
             "ab_fresh": "True" if ab_fresh else "False",
             "ab_passed": "True" if ab_passed else "False",
             "docs_only": "True" if docs_only else "False",
+            "recall_required": "True" if recall_required else "False",
             "always": lambda: True,
             "cancelled": lambda: cancelled,
             "contains": lambda items, value: value in items,
@@ -597,6 +602,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         ab_fresh: bool = False,
         ab_passed: bool = False,
         docs_only: bool = False,
+        recall_required: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         steps = self.workflows["ci.yml"]["jobs"]["benchmark-blocking"]["steps"]
         step = next(
@@ -612,12 +618,13 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
                     ab_fresh=ab_fresh,
                     ab_passed=ab_passed,
                     docs_only=docs_only,
+                    recall_required=recall_required,
                 )
             ).lower()
             for key, value in step["env"].items()
         }
         return run_workflow_command(
-            ["bash", "-eu", "-o", "pipefail", "-c", step["run"]],
+            [shutil.which("bash") or "bash", "-eu", "-o", "pipefail", "-c", step["run"]],
             env=env,
         )
 
@@ -676,15 +683,12 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
                 self.run_gate(dict.fromkeys(gate["needs"], "skipped"), event).returncode, 1
             )
 
-    def test_recall_and_decode_benchmark_cover_both_target_branches_and_devices(self) -> None:
-        steps = self.workflows["ci.yml"]["jobs"]["decode-benchmark"]["steps"]
-        by_name = {step.get("name"): step for step in steps}
-        recall_steps = (
-            "Cache OneRec Recall constraint tables",
-            "Build OneRec Recall constraint tables",
-            "Gate Beam V1 B=4 OneRec Recall on fixed samples",
-            "Upload Beam V1 Recall measurements",
-        )
+    def test_recall_benchmark_scope_by_target_branch_and_device(self) -> None:
+        workflow = self.workflows["ci.yml"]
+        scope = workflow["jobs"]["benchmark-policy"]["outputs"]["recall-required"]
+        job = workflow["jobs"]["decode-benchmark"]
+        steps = {step.get("name"): step for step in job["steps"]}
+        assert "if" not in steps["Gate Beam V1 B=4 OneRec Recall on fixed samples"]
         for branch in ("main", "decode_graph", "feature"):
             for device in ("gpu", "npu"):
                 for event in ("pull_request", "workflow_dispatch"):
@@ -693,31 +697,29 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
                         if event == "workflow_dispatch":
                             github.ref_name = branch
                             github.event.pull_request.base.ref = ""
-                        else:
-                            github.ref_name = "481/merge"
                         github.base_ref = github.event.pull_request.base.ref
-                        target = render(
-                            self.workflows["ci.yml"]["env"]["POLICY_TARGET_BRANCH"], github
+                        target = render(workflow["env"]["POLICY_TARGET_BRANCH"], github)
+                        condition = scope.replace("env.POLICY_TARGET_BRANCH", repr(target)).replace(
+                            "fromJSON(steps.benchmark-policy.outputs.policy-json).BENCHMARK_DEVICE",
+                            repr(device),
                         )
-                        expect_recall = device == "gpu" and (
-                            branch == "main"
-                            or (event == "workflow_dispatch" and branch == "decode_graph")
+                        required = evaluate(condition, github) == "True"
+                        self.assertEqual(required, device == "gpu" and branch == "main")
+                        prerequisites = {"benchmark-policy": "success", "pre-commit": "success"}
+                        self.assertEqual(
+                            bool(
+                                evaluate(job["if"], github, prerequisites, recall_required=required)
+                            ),
+                            required,
                         )
-                        for name in recall_steps:
-                            condition = (
-                                by_name[name]["if"]
-                                .replace("env.POLICY_TARGET_BRANCH", repr(target))
-                                .replace("env.BENCHMARK_DEVICE", repr(device))
-                                .replace(
-                                    "steps.cache-recall-constraints.outputs.cache-hit", "'false'"
-                                )
-                            )
-                            self.assertEqual(bool(evaluate(condition, github)), expect_recall, name)
-                        benchmark = by_name["Execute decode benchmark gates"]["if"].replace(
-                            "env.BENCHMARK_DEVICE", repr(device)
+                        results = dict.fromkeys(
+                            workflow["jobs"]["benchmark-blocking"]["needs"], "success"
                         )
-                        benchmark = benchmark.replace("env.POLICY_TARGET_BRANCH", repr(target))
-                        self.assertEqual(bool(evaluate(benchmark, github)), not expect_recall)
+                        results["decode-benchmark"] = "skipped"
+                        gate = self.run_gate(
+                            results, github, ab_fresh=True, ab_passed=True, recall_required=required
+                        )
+                        self.assertEqual(gate.returncode, int(required), gate.stdout + gate.stderr)
 
     def test_unready_and_draft_events_fail_required_gate(self) -> None:
         workflow = self.workflows["ci.yml"]
@@ -764,7 +766,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
     def test_level_workflow_schedule_and_resource_safety(self) -> None:
         workflow = yaml.safe_load((ROOT / ".github/workflows/test-levels.yml").read_text())
         triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertNotIn("push", triggers)  # Buildkite Merge covers L3 on main.
         self.assertNotIn("pull_request", triggers)  # PR levels run in the existing gate.
         self.assertEqual(
             [item["cron"] for item in triggers["schedule"]],
@@ -788,11 +790,20 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         )
 
         job = workflow["jobs"]["level"]
-        self.assertEqual(job["runs-on"], "self-hosted")
+        self.assertEqual(
+            evaluate(
+                job["runs-on"].replace("matrix.device", "'migrated'"),
+                context(event="workflow_dispatch"),
+            ),
+            "ubuntu-latest",
+        )
+        self.assertEqual(
+            evaluate(job["runs-on"].replace("matrix.device", "'npu'"), context()),
+            "self-hosted",
+        )
         expression = job["env"]["TEST_LEVEL"].strip().removeprefix("${{").removesuffix("}}")
         expression = expression.replace("&&", " and ").replace("||", " or ")
         for event, schedule, chosen, expected in (
-            ("push", "", "", "l3"),
             ("schedule", "0 18 * * *", "", "l4"),
             ("schedule", "0 19 * * 0", "", "l5"),
             ("workflow_dispatch", "", "l2", "l2"),
@@ -830,6 +841,7 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         detect = steps[0]
         self.assertEqual(detect["id"], "accelerator")
         self.assertEqual(detect["name"], "Detect runner accelerator")
+        self.assertFalse(evaluate(detect["if"].replace("matrix.device", "'migrated'"), context()))
 
         def enabled(step: dict[str, Any], runner: str, level: str, hit: str) -> bool:
             condition = step["if"]
@@ -841,6 +853,10 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
             return bool(evaluate(condition, context()))
 
         for step in steps[1:]:
+            if step.get("name") == "Report tests moved to Buildkite":
+                self.assertTrue(evaluate(step["if"], context(event="workflow_dispatch")))
+                self.assertFalse(evaluate(step["if"], context(event="push")))
+                continue
             self.assertIn("steps.accelerator.outputs.run", step["if"])
             for level in ("l1", "l2", "l3", "l4", "l5"):
                 for hit in ("true", "false"):
@@ -869,7 +885,12 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
     def test_level_ci_preserves_existing_benchmark_gates(self) -> None:
         workflow = self.workflows["ci.yml"]
         jobs = workflow["jobs"]
-        self.assertEqual(jobs["pre-commit"]["env"]["VLLM_GR_TEST_LEVEL"], "pr-device")
+        self.assertFalse(
+            any(
+                "tools/ci/run_test_level.sh" in step.get("run", "")
+                for step in jobs["pre-commit"]["steps"]
+            )
+        )
         self.assertIn(
             "vars.VLLM_GR_ISOLATED_RUNNER",
             jobs["pre-commit"]["env"]["VLLM_GR_ISOLATED_RUNNER"],

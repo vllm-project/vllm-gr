@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="misc"
-"""XPU provider admission and independent attention/Beam numerical contracts."""
+"""XPU platform admission and independent attention/Beam numerical contracts."""
 
 from dataclasses import dataclass
+from functools import cache
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,17 +14,33 @@ import torch
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import DeploymentOptions
-from vllm_gr.platforms.identity import PlatformIdentity
-from vllm_gr.platforms.xpu.provider import XPU_BACKEND, XPUConfigService
+from vllm_gr.platforms.xpu.platform import XPUGRPlatform
 
 
 @pytest.mark.l1
 @pytest.mark.cpu_test
-def test_xpu_identity_is_not_cuda_placement() -> None:
-    identity = PlatformIdentity("XPU", "xpu", "xpu", "vllm.platforms.xpu.XPUPlatform", ())
-    assert XPU_BACKEND.matches(identity)
-    assert not XPU_BACKEND.matches(PlatformIdentity("CUDA", "cuda", "cuda", "native", ()))
-    assert not XPU_BACKEND.matches(PlatformIdentity("OOT", "xpu", "xpu", "external", ()))
+def test_xpu_discovery_is_independent_of_native_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm.platforms as native
+
+    from vllm_gr import platforms
+    from vllm_gr.platforms.interface import UnspecifiedGRPlatform
+
+    monkeypatch.setattr(platforms.metadata, "entry_points", lambda **kw: [])
+    for enum in ("XPU", "OOT"):
+        from tests.helpers.native_platform import native_platform
+
+        platform = native_platform(enum, "xpu")
+        monkeypatch.setattr(native, "current_platform", platform)
+        if enum == "XPU":
+            # Discovery validates the concrete native class, not just its device.
+            platform = XPUGRPlatform.native_platform_type()
+            monkeypatch.setattr(native, "current_platform", platform)
+            assert isinstance(platforms.get_current_gr_platform(), XPUGRPlatform)
+        else:
+            assert isinstance(
+                platforms.get_current_gr_platform(required=False), UnspecifiedGRPlatform
+            )
+        assert native.current_platform is platform
 
 
 @pytest.mark.l1
@@ -42,6 +59,7 @@ def test_xpu_admission_rejects_unsupported_execution(field: str, value: object) 
     native = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         cache_config=SimpleNamespace(cache_dtype="auto"),
+        additional_config={},
     )
     settings = {
         "beam_max_width": 4,
@@ -58,20 +76,20 @@ def test_xpu_admission_rejects_unsupported_execution(field: str, value: object) 
         settings["deployment"] = DeploymentOptions(prefill_graph_enabled=True)
     else:
         settings[field] = value
+    GRConfig(**settings).write_to_vllm_config(native)
     with pytest.raises(ValueError, match="XPU Beam"):
-        XPUConfigService().validate_engine(native, GRConfig(**settings))
+        XPUGRPlatform().check_and_update_gr_config(native)
 
 
 @pytest.mark.l1
 @pytest.mark.cpu_test
-def test_xpu_admission_rejects_native_v1_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm import envs
-
-    monkeypatch.setattr(envs, "VLLM_USE_V2_MODEL_RUNNER", False)
+def test_xpu_admission_rejects_native_v1_runner() -> None:
     native = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         scheduler_config=SimpleNamespace(async_scheduling=True),
+        use_v2_model_runner=False,
+        additional_config={},
     )
     gr = GRConfig(
         beam_max_width=4,
@@ -80,8 +98,9 @@ def test_xpu_admission_rejects_native_v1_runner(monkeypatch: pytest.MonkeyPatch)
         beam_graph_enabled=False,
         deployment=DeploymentOptions(prefill_graph_enabled=False),
     )
+    gr.write_to_vllm_config(native)
     with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
-        XPUConfigService().validate_engine(native, gr)
+        XPUGRPlatform().check_and_update_gr_config(native)
 
 
 @pytest.mark.l2
@@ -128,19 +147,18 @@ def test_xpu_selection_normalizes_full_vocab_and_recombines_parents() -> None:
 
 @pytest.mark.l1
 @pytest.mark.cpu_test
-def test_xpu_selector_uses_provider_and_preserves_native_selection(
+def test_xpu_selector_uses_platform_and_preserves_native_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm.v1.attention.selector as native
 
-    from vllm_gr.platforms import registry
+    from vllm_gr import platforms
     from vllm_gr.v1.attention import selector_patch
 
-    selected = object()
     monkeypatch.setattr(
-        registry,
-        "get_active_backend",
-        lambda: SimpleNamespace(get_attention_backend=lambda: selected),
+        platforms,
+        "get_current_gr_platform",
+        lambda **kw: XPUGRPlatform(),
     )
     calls = []
 
@@ -148,11 +166,17 @@ def test_xpu_selector_uses_provider_and_preserves_native_selection(
         calls.append((backend, attn_selector_config, num_heads))
         return "native"
 
-    monkeypatch.setattr(native, "_cached_get_attn_backend", original)
-    selector_patch.apply_custom_attention_backend_patch()
+    monkeypatch.setattr(native, "_cached_get_attn_backend", cache(original))
+    monkeypatch.setattr(selector_patch, "_gr_attention_is_custom", lambda: True)
+    selector_patch.install_gr_attention_selector()
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    assert native._cached_get_attn_backend(AttentionBackendEnum.CUSTOM, None) is selected
+    from vllm_gr.v1.attention.backends.beam_attn_xpu import XPUBeamAttentionBackend
+
+    assert (
+        native._cached_get_attn_backend(AttentionBackendEnum.CUSTOM, None)
+        is XPUBeamAttentionBackend
+    )
     assert native._cached_get_attn_backend("native", None, num_heads=4) == "native"
     assert calls == [("native", None, 4)]
 
@@ -229,8 +253,8 @@ def test_xpu_owner_reorders_duplicate_parents_and_releases_terminal_state(
     output = owner.sample(scheduled)
     assert owner.sequence.tolist() == [[30, 0], [30, 1], [30, 2], [30, 3]]
     assert owner.parents[:, -1].tolist() == [2, 2, 2, 2]
-    for cache in owner.layer_kv["layer"][2:]:
-        torch.testing.assert_close(cache, suffix[2:3].expand_as(cache))
+    for kv in owner.layer_kv["layer"][2:]:
+        torch.testing.assert_close(kv, suffix[2:3].expand_as(kv))
     assert owner.layer_kv["layer"][0] is prefix
     assert not getattr(output, GR_WORKER_RESULT_ATTR)[owner.request.batch_id].finished
 
@@ -245,3 +269,68 @@ def test_xpu_owner_reorders_duplicate_parents_and_releases_terminal_state(
     assert owner.closed and owner.pending is None and not owner.layer_kv
     assert owner.sequence.numel() == owner.parents.numel() == owner.scores.numel() == 0
     assert worker.execute_model_state is None
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_xpu_subclass_load_and_shutdown_own_readiness_without_native_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.xpu_model_runner import XPUModelRunnerV2
+
+    from vllm_gr.v1.worker.xpu import runner
+
+    native_execute = XPUModelRunnerV2.execute_model
+    native_sample = XPUModelRunnerV2.sample_tokens
+    worker = runner.XPUGRModelRunnerV2.__new__(runner.XPUGRModelRunnerV2)
+    worker.vllm_config = SimpleNamespace()
+    owner = SimpleNamespace(closed=False, release=Mock())
+    worker._gr_xpu_stage_runner = owner
+    with pytest.raises(RuntimeError, match="model reload requires retirement"):
+        worker.load_model()
+    owner.closed = True
+    native_load = Mock()
+    monkeypatch.setattr(
+        runner.XPUGRModelRunnerV2,
+        "_load_gr_model",
+        runner.load_gr_model(native_load, close_runtime=runner.close_xpu_runtime),
+    )
+    worker.load_model()
+    native_load.assert_called_once_with(worker)
+    assert worker._gr_ready
+    assert worker._gr_xpu_stage_runner is None
+    shutdown_call = Mock()
+
+    def shutdown(self: Any) -> None:
+        shutdown_call(self)
+
+    runner.make_shutdown_with_constraint_backend(shutdown, close_runtime=runner.close_xpu_runtime)(
+        worker
+    )
+    assert not worker._gr_ready
+    shutdown_call.assert_called_once_with(worker)
+    assert XPUModelRunnerV2.execute_model is native_execute
+    assert XPUModelRunnerV2.sample_tokens is native_sample
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_xpu_subclass_propagates_execute_failure_to_sampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.worker import gr_execution
+    from vllm_gr.v1.worker.xpu.runner import XPUGRModelRunnerV2
+
+    worker = XPUGRModelRunnerV2.__new__(XPUGRModelRunnerV2)
+    worker._gr_ready = True
+    worker._gr_pending_stage_sample = False
+    monkeypatch.setattr(gr_execution, "worker_input", lambda scheduled: scheduled)
+    worker.execute_gr_stage = Mock(side_effect=RuntimeError("XPU dispatch failed"))
+    with pytest.raises(RuntimeError, match="XPU dispatch failed"):
+        gr_execution.execute_gr_stage(worker, object(), Mock())
+    with pytest.raises(RuntimeError, match="XPU dispatch failed"):
+        worker.sample_tokens(None)

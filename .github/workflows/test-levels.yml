@@ -1,8 +1,6 @@
 name: Test levels
 
 on:
-  push:
-    branches: [main]
   schedule:
     # 02:00 Asia/Shanghai, daily; 03:00 Monday, weekly (UTC cron).
     - cron: '0 18 * * *'
@@ -36,18 +34,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: [gpu, npu]
-    runs-on: self-hosted
+        device: ${{ fromJSON((github.event_name == 'workflow_dispatch' && (inputs.level == 'l2' || inputs.level == 'l3')) && '["migrated"]' || (github.event_name == 'workflow_dispatch' && inputs.level == 'l1') && '["gpu"]' || '["gpu", "npu"]') }}
+    runs-on: ${{ matrix.device == 'migrated' && 'ubuntu-latest' || 'self-hosted' }}
     timeout-minutes: 360
     env:
       LANE_DEVICE: ${{ matrix.device }}
-      TEST_LEVEL: ${{ github.event_name == 'push' && 'l3' || github.event_name == 'schedule' && (github.event.schedule == '0 19 * * 0' && 'l5' || 'l4') || inputs.level || 'l3' }}
+      TEST_LEVEL: ${{ github.event_name == 'schedule' && (github.event.schedule == '0 19 * * 0' && 'l5' || 'l4') || inputs.level || 'l3' }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       VLLM_GR_RUN_MODEL_SMOKE: '1'
       VLLM_GR_ISOLATED_RUNNER: ${{ vars.VLLM_GR_ISOLATED_RUNNER || 'false' }}
     steps:
       - name: Detect runner accelerator
         id: accelerator
+        if: matrix.device != 'migrated'
         shell: bash
         run: |
           set -euo pipefail
@@ -68,6 +67,24 @@ jobs:
             echo 'run=true' >> "$GITHUB_OUTPUT"
             echo "Running $TEST_LEVEL on a detected $detected runner."
           fi
+
+      - name: Report tests moved to Buildkite
+        if: "!cancelled() && github.event_name == 'workflow_dispatch'"
+        run: |
+          cpu_message='Manual runs exclude CPU-only tests. Run L1 CPU Unit tests in Buildkite Ready or Merge.'
+          echo "::notice::$cpu_message"
+          echo "$cpu_message" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$TEST_LEVEL" == l1 ]]; then
+            message='Former L1 NPU tests now run as L2 in Buildkite Ready.'
+          elif [[ "$TEST_LEVEL" == l2 ]]; then
+            message='L2 CUDA and NPU tests have moved to the Buildkite Ready pipeline.'
+          elif [[ "$TEST_LEVEL" == l3 ]]; then
+            message='L3 CUDA and NPU tests have moved to the Buildkite Merge pipeline.'
+          else
+            exit 0
+          fi
+          echo "::notice::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v4
         if: steps.accelerator.outputs.run == 'true'
@@ -148,7 +165,11 @@ jobs:
 
       - name: Run selected level
         if: steps.accelerator.outputs.run == 'true'
-        run: bash tools/ci/run_test_level.sh "$TEST_LEVEL"
+        env:
+          VLLM_GR_EXCLUDE_CPU_TESTS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: >-
+          bash tools/ci/run_test_level.sh "$TEST_LEVEL"
+          --ignore=tests/e2e/test_onerec_video_benchmark.py
 
       - name: Run L2 resource probe if isolated
         if: steps.accelerator.outputs.run == 'true' && env.TEST_LEVEL == 'l2'

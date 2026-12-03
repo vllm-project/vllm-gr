@@ -5,14 +5,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import wraps
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.xpu_model_runner import XPUModelRunnerV2
 
-from vllm_gr.platforms.xpu.provider import RUNNER_ID
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchOutput,
@@ -32,6 +31,13 @@ from vllm_gr.v1.beam.dispatch import (
     validate_dispatch,
     validate_dispatch_session,
 )
+from vllm_gr.v1.worker.gr_execution import (
+    _NOT_A_STAGE_FRAME,
+    _dispatch_retirement_frame,
+    _dispatch_stage_frame,
+)
+from vllm_gr.v1.worker.model_runner_patch import make_shutdown_with_constraint_backend
+from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 
 def prepare_native_prefill(scheduled: Any) -> Any:
@@ -255,62 +261,55 @@ class XPUBeamStageRunner:
         self.closed = True
 
 
-def discover_worker_runners() -> tuple[tuple[str, type[Any]], ...]:
-    from vllm.v1.worker.xpu_model_runner import XPUModelRunnerV2
-
-    return (("XPUModelRunnerV2", XPUModelRunnerV2),)
-
-
-def is_patched(runner_class: type[Any]) -> bool:
-    from vllm_gr.v1.worker.runner_lifecycle import has_runner_lifecycle
-
-    return has_runner_lifecycle(runner_class, RUNNER_ID)
+def close_xpu_runtime(runner: Any) -> None:
+    owner = getattr(runner, "_gr_xpu_stage_runner", None)
+    if owner is not None and not owner.closed:
+        owner.release()
+    runner._gr_xpu_stage_runner = None
+    runner._gr_xpu_scheduled = None
 
 
-def install() -> None:
-    from vllm.v1.worker.xpu_worker import XPUWorker
-
-    from vllm_gr.v1.worker.model_runner_patch import install_worker_utility_hooks
-    from vllm_gr.v1.worker.runner_binding import (
-        bind_after_model_load,
-        close_backend_binding,
+class XPUGRModelRunnerV2(XPUModelRunnerV2):
+    sample_tokens = sample_gr_tokens(XPUModelRunnerV2.sample_tokens)
+    _load_gr_model = load_gr_model(XPUModelRunnerV2.load_model, close_runtime=close_xpu_runtime)
+    shutdown = make_shutdown_with_constraint_backend(
+        XPUModelRunnerV2.shutdown, close_runtime=close_xpu_runtime
     )
-    from vllm_gr.v1.worker.runner_lifecycle import install_runner_lifecycle
 
-    install_worker_utility_hooks(XPUWorker)
-    ((_, runner_class),) = discover_worker_runners()
-    if is_patched(runner_class):
-        return
-    original_execute = runner_class.execute_model
-    original_sample = runner_class.sample_tokens
-    original_shutdown = runner_class.shutdown
+    def execute_model(self, scheduled: Any, *args: Any, **kwargs: Any) -> Any:
+        retired = _dispatch_retirement_frame(self, scheduled)
+        if retired is not None:
+            return retired
+        result = _dispatch_stage_frame(
+            self, scheduled, XPUModelRunnerV2.execute_model, *args, **kwargs
+        )
+        if result is not _NOT_A_STAGE_FRAME:
+            return result
+        return super().execute_model(scheduled, *args, **kwargs)
 
-    @wraps(original_execute)
-    def execute(self: Any, scheduled: Any, *args: Any, **kwargs: Any) -> Any:
-        retirement = getattr(scheduled, GR_RETIRE_OUTPUT_ATTR, None)
-        if retirement is not None:
-            owner = getattr(self, "_gr_xpu_stage_runner", None)
-            if owner is not None:
-                if (owner.session.session_id, owner.owner_generation) != (
-                    retirement.session_id,
-                    retirement.owner_generation,
-                ):
-                    raise RuntimeError("XPU retirement does not match the execution owner")
-                owner.close(scheduled)
-            self._gr_xpu_scheduled = None
-            output = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
-            setattr(
-                output,
-                GR_RETIRE_RESULT_ATTR,
-                GRRetireResult(
-                    retirement.session_id, retirement.owner_generation, retirement.retire_id, True
-                ),
-            )
-            return output
-        stages = getattr(scheduled, GR_STAGE_OUTPUT_ATTR, None)
-        if not stages:
-            return original_execute(self, scheduled, *args, **kwargs)
-        ((_, metadata),) = stages.items()
+    def retire_gr_stage(self, scheduled: Any) -> ModelRunnerOutput:
+        retirement = getattr(scheduled, GR_RETIRE_OUTPUT_ATTR)
+        owner = getattr(self, "_gr_xpu_stage_runner", None)
+        if owner is not None:
+            if (owner.session.session_id, owner.owner_generation) != (
+                retirement.session_id,
+                retirement.owner_generation,
+            ):
+                raise RuntimeError("XPU retirement does not match the execution owner")
+            owner.close(scheduled)
+        self._gr_xpu_scheduled = None
+        output = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+        setattr(
+            output,
+            GR_RETIRE_RESULT_ATTR,
+            GRRetireResult(
+                retirement.session_id, retirement.owner_generation, retirement.retire_id, True
+            ),
+        )
+        return output
+
+    def execute_gr_stage(self, scheduled: Any, original: Any, *args: Any, **kwargs: Any) -> None:
+        ((_, metadata),) = getattr(scheduled, GR_STAGE_OUTPUT_ATTR).items()
         owner = getattr(self, "_gr_xpu_stage_runner", None)
         if metadata.kind is GRStageKind.PREFILL:
             if owner is not None and not owner.closed:
@@ -321,44 +320,25 @@ def install() -> None:
             raise RuntimeError("XPU Beam Decode has no Prefill owner")
         self._gr_xpu_scheduled = scheduled
         try:
-            return owner.execute(scheduled, original_execute, *args, **kwargs)
+            return owner.execute(scheduled, original, *args, **kwargs)
         except Exception as error:
             owner.execution_error = error
             raise
 
-    @wraps(original_sample)
-    def sample(self: Any, grammar_output: Any, *args: Any, **kwargs: Any) -> Any:
-        scheduled = getattr(self, "_gr_xpu_scheduled", None)
-        if scheduled is None:
-            return original_sample(self, grammar_output, *args, **kwargs)
+    def sample_gr_stage(self, grammar_output: Any = None) -> ModelRunnerOutput:
         try:
-            output = self._gr_xpu_stage_runner.sample(scheduled)
+            output = self._gr_xpu_stage_runner.sample(self._gr_xpu_scheduled)
         except Exception as error:
             self._gr_xpu_stage_runner.execution_error = error
             raise
         self._gr_xpu_scheduled = None
         return output
 
-    @wraps(original_shutdown)
-    def shutdown(self: Any, *args: Any, **kwargs: Any) -> Any:
-        close_backend_binding(self)
-        owner = getattr(self, "_gr_xpu_stage_runner", None)
-        if owner is not None and not owner.closed:
-            owner.release()
-        self._gr_xpu_scheduled = None
-        return original_shutdown(self, *args, **kwargs)
-
-    bound_load = bind_after_model_load(runner_class.load_model)
-
-    @wraps(bound_load)
-    def load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def load_model(self, *args: Any, **kwargs: Any) -> Any:
         owner = getattr(self, "_gr_xpu_stage_runner", None)
         if owner is not None and not owner.closed:
             raise RuntimeError("XPU model reload requires retirement of the active Beam owner")
-        return bound_load(self, *args, **kwargs)
+        return self._load_gr_model(*args, **kwargs)
 
-    runner_class.execute_model = execute
-    runner_class.sample_tokens = sample
-    runner_class.shutdown = shutdown
-    runner_class.load_model = load_model
-    install_runner_lifecycle(runner_class, RUNNER_ID, prepare="prepare_inputs")
+    def gr_graph_status(self) -> dict[str, bool]:
+        return {"captured": False, "fallback": False}

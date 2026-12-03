@@ -47,6 +47,9 @@ Both entry points use native vLLM converters for values such as
 Save this example as `scenario.yaml`. It retains eight beams at the first
 step, four at the second and two at the third, and returns one result.
 
+For CUDA workloads, see the [GPU performance tuning guide](gpu_tuning.md)
+to choose settings and device-specific starting points.
+
 ```yaml
 max-model-len: 4096
 gr:
@@ -245,5 +248,5 @@ For NPU SID-stage vocabulary execution through this native API, set
 `gr.worker_decision: true` explicitly in the YAML passed to `load_gr_config()`,
 along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `gr.max_decode_steps` of at most 3. The loader validates the GR settings before
-`AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the NPU
-provider's worker-decision default before that validation.
+`AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
+integration's worker-decision default before that validation.

@@ -1,6 +1,6 @@
 # Intel XPU experimental backend
 
-The `xpu` provider is independent of CUDA and Ascend. Its first implementation
+The `xpu` platform is independent of CUDA and Ascend. Its first implementation
 connects the existing persistent GR session protocol to native XPU ModelRunner
 V2, native FlashAttention Prefill, Torch XPU candidate selection and shared-prefix
 SDPA Decode. Beam token histories, scores and suffix KV stay on XPU between
@@ -9,7 +9,7 @@ stages. Native placeholders are never used as Beam model inputs.
 ## Runtime and installation
 
 Use an isolated Python 3.12 environment and the official vLLM `0.30.0+xpu`
-wheel. The XPU provider uses the same `0.30.0` public version contract as CUDA
+wheel. The XPU platform uses the same `0.30.0` public version contract as CUDA
 and Ascend; it does not add compatibility branches for newer native runtimes.
 The wheel selects matching Torch XPU and vllm-xpu-kernels dependencies.
 GR XPU installation requires `VLLM_GR_TARGET_DEVICE=xpu`; automatic CUDA/NPU
@@ -77,21 +77,24 @@ nor benchmark performance.
 
 ## Code ownership
 
-XPU provider policy lives in `vllm_gr/platforms/xpu/provider.py`, persistent
+XPU platform policy lives in `vllm_gr/platforms/xpu/platform.py`, persistent
 Beam execution in `vllm_gr/v1/worker/xpu/runner.py`, and XPU attention in
 `vllm_gr/v1/attention/backends/beam_attn_xpu.py`.
 
-The existing runtime changes are limited to these platform entry points:
+The integration uses the existing platform extension points:
 
 | Shared file | XPU extension |
 | --- | --- |
-| `platforms/beam_requests.py` | Admit XPU and delegate its restrictions to the XPU provider. |
-| `v1/attention/selector_patch.py` | Let a provider own the CUSTOM attention implementation. |
+| `platforms/__init__.py` | Discover `XPUGRPlatform` independently of the native XPU platform. |
+| `platforms/xpu/platform.py` | Admit supported requests and select XPU Worker and CUSTOM attention classes. |
+| `v1/worker/xpu/worker.py` | Initialize the native single-device runtime and construct the GR Runner. |
 
 The shared scheduler, dispatch protocol, token buffer, prefix hash memoization
 and public Beam output processor retain their vLLM 0.30 implementations.
-XPU execution-state cleanup belongs to the XPU adapter; the native XPU runner
+XPU execution-state cleanup belongs to the XPU subclass; the native XPU runner
 and worker release model tensors and their allocator during shutdown.
 Native 0.30 Prefill staging requires lists. The XPU adapter copies GR token
 arrays at its own worker boundary without changing the caller's arrays or
 patching the shared native staging class.
+Worker readiness and model load/shutdown use the shared GR lifecycle helpers.
+No native Worker or ModelRunner class is mutated.
