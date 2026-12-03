@@ -16,11 +16,24 @@ from tests.helpers.vllm_subprocess import run_vllm_script
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_fixed_length_prompt_disables_thinking_in_http_payload() -> None:
+def test_http_client() -> None:
     run_vllm_script(
-        "from tests.benchmarks.open_one_rec.test_http_client import _assert_fixed_length_payload\n"
-        "_assert_fixed_length_payload()"
+        "from tests.benchmarks.open_one_rec.test_http_client import _assert_http_client\n"
+        "_assert_http_client()"
     )
+
+
+def _assert_http_client() -> None:
+    for check in (
+        _assert_fixed_length_payload,
+        _assert_streaming_across_network_chunks,
+        _assert_stream_completion,
+    ):
+        try:
+            check()
+        except AssertionError as exc:
+            exc.add_note(check.__name__)
+            raise
 
 
 def _assert_fixed_length_payload() -> None:
@@ -91,38 +104,25 @@ def _assert_fixed_length_payload() -> None:
     assert payload["chat_template_kwargs"]["enable_thinking"] is False
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("line_ending", "split_after"),
-    [
-        pytest.param(b"\n", b"\n\n", id="complete-events"),
-        pytest.param(b"\n", b"\n\ndata: ", id="split-done-prefix"),
-        pytest.param(b"\n", b"hello ", id="split-content-space"),
-        pytest.param(b"\r\n", b"}}]}", id="crlf-after-json"),
-        pytest.param(b"\r\n", b"\r", id="split-crlf"),
-        pytest.param(b"\r", b"\r", id="split-cr-separator"),
-    ],
-)
-def test_streaming_preserves_response_across_network_chunks(
-    line_ending: bytes, split_after: bytes
-) -> None:
-    separator = line_ending * 2
-    stream = b'data: {"choices": [{"delta": {"content": "hello world"}}]}' + separator
-    stream += b"data: [DONE]" + separator
-    offset = stream.index(split_after) + len(split_after)
-    run_vllm_script(
-        "import sys\n"
-        "from tests.benchmarks.open_one_rec.test_http_client import _assert_stream\n"
-        "_assert_stream([bytes.fromhex(arg) for arg in sys.argv[1:]], 'hello world', '')",
-        stream[:offset].hex(),
-        stream[offset:].hex(),
+def _assert_streaming_across_network_chunks() -> None:
+    cases = (
+        ("complete-events", b"\n", b"\n\n"),
+        ("split-done-prefix", b"\n", b"\n\ndata: "),
+        ("split-content-space", b"\n", b"hello "),
+        ("crlf-after-json", b"\r\n", b"}}]}"),
+        ("split-crlf", b"\r\n", b"\r"),
+        ("split-cr-separator", b"\r", b"\r"),
     )
-
-
-def test_streaming_completion() -> None:
-    run_vllm_script(
-        "from tests.benchmarks.open_one_rec.test_http_client import _assert_stream_completion\n"
-        "_assert_stream_completion()"
-    )
+    for name, line_ending, split_after in cases:
+        separator = line_ending * 2
+        stream = b'data: {"choices": [{"delta": {"content": "hello world"}}]}' + separator
+        stream += b"data: [DONE]" + separator
+        offset = stream.index(split_after) + len(split_after)
+        try:
+            _assert_stream([stream[:offset], stream[offset:]], "hello world", "")
+        except AssertionError as exc:
+            exc.add_note(name)
+            raise
 
 
 def _assert_stream_completion() -> None:
