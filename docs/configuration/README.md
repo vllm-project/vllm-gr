@@ -170,7 +170,10 @@ or the [Ascend Beam example](../user_guide/beam_search_npu.md#configuration-and-
   Ascend has separate Decode graph settings.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
-- `max-num-batched-tokens` must cover the total prompt tokens at Prefill.
+- `max-num-batched-tokens` must cover the tokens scheduled together at Prefill.
+  Caller-formed Beam batches can reuse prefix hits that are available at the first
+  Prefill when prefix caching is enabled and there is a single full-attention KV group.
+  Automatic HTTP completion batching checks the total prompt length before submitting a batch.
   With chunked prefill disabled, an omitted budget grows to cover
   `max-model-len`. An explicit budget goes through native validation.
   On Ascend, a request with a Decode stage must also fit the batch size times

@@ -229,7 +229,12 @@ def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:
             results[session_id] = BeamBatchResult(
                 protocol_version=request.protocol_version,
                 batch_id=session_id,
-                output=BeamBatchOutput((BeamRequestOutput(0, session_id, sequences),)),
+                output=BeamBatchOutput(
+                    tuple(
+                        BeamRequestOutput(item.item_index, item.request.request_id, sequences)
+                        for item in request.items
+                    )
+                ),
                 failure=None,
             )
         setattr(worker_output, GR_BATCH_RESULT_ATTR, results)
@@ -450,6 +455,33 @@ def test_inprocess_admission_error_propagates_to_caller(scheduler):
     core = bare_core(scheduler, EngineCore)
     with pytest.raises(GRAdmissionError, match="total native KV capacity"):
         _handle_submit_gr_session(core, batch("bad", prompt=65))
+    assert not scheduler.requests
+    assert not getattr(scheduler, "_gr_v1_sessions", {})
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("prompt_lengths", "token_budget", "reason"),
+    [
+        pytest.param((63, 18), 64, "scheduling token budget", id="token-budget"),
+        pytest.param((49, 49), 128, "total native KV capacity", id="kv-capacity"),
+    ],
+)
+def test_enqueue_respects_prefix_cache_read_opt_out(
+    scheduler, prompt_lengths, token_budget, reason
+):
+    scheduler.max_num_scheduled_tokens = token_budget
+    scheduler.scheduler_config.max_num_batched_tokens = token_budget
+    request = make_multi_batch_request(max_tokens=1)
+    for item, length in zip(request.items, prompt_lengths, strict=True):
+        item.request.prompt_token_ids = np.full(length, 1, dtype=np.int64)
+    request.items[0].request.sampling_params.skip_reading_prefix_cache = True
+    core = bare_core(scheduler, EngineCore)
+
+    with pytest.raises(GRAdmissionError, match=reason):
+        _handle_submit_gr_session(core, request)
+
     assert not scheduler.requests
     assert not getattr(scheduler, "_gr_v1_sessions", {})
 

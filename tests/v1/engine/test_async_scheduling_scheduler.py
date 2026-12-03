@@ -22,17 +22,20 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    SlidingWindowSpec,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.helpers.beam_requests import make_batch_request
+from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from vllm_gr.v1.beam.batch_contracts import (
+    ADMISSION_REJECTED_CODE,
     BeamBatchOutput,
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    GRAdmissionError,
 )
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -69,6 +72,10 @@ def scheduler(tmp_path, request):
 
     install_numpy_request_factory()
     install_numpy_scheduler_data()
+    cache_settings = getattr(request, "param", False)
+    if isinstance(cache_settings, bool):
+        cache_settings = (cache_settings, "full")
+    enable_caching, layout = cache_settings
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -92,9 +99,7 @@ def scheduler(tmp_path, request):
             enforce_eager=True,
             dtype="half",
         ),
-        cache_config=CacheConfig(
-            block_size=16, enable_prefix_caching=getattr(request, "param", False)
-        ),
+        cache_config=CacheConfig(block_size=16, enable_prefix_caching=enable_caching),
         scheduler_config=SchedulerConfig(
             max_model_len=64,
             is_encoder_decoder=False,
@@ -110,15 +115,18 @@ def scheduler(tmp_path, request):
     config.scheduler_config.async_scheduling = True
     # The model executor is simulated; admission still needs its CUDA identity.
     config.device_config.device = torch.device("cuda")
+    spec_args = {"block_size": 16, "num_kv_heads": 1, "head_size": 32, "dtype": torch.float16}
+    groups = []
+    if layout != "sliding-window":
+        groups.append(KVCacheGroupSpec(["layer"], FullAttentionSpec(**spec_args)))
+    if layout != "full":
+        groups.append(
+            KVCacheGroupSpec(["sliding"], SlidingWindowSpec(**spec_args, sliding_window=32))
+        )
     kv = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16),
-            )
-        ],
+        kv_cache_groups=groups,
     )
     config.cache_config.num_gpu_blocks = 8
     structured_output = SimpleNamespace(should_advance=lambda _: False)
@@ -128,13 +136,17 @@ def scheduler(tmp_path, request):
     return AsyncScheduler(config, kv, structured_output, block_size=16)
 
 
-def add(scheduler, name, prompt=7, n=3):
+def add(scheduler, name, prompt=7, n=3, *, token_id=1):
     batch = make_batch_request(n)
     batch.items[0].request.request_id = name
-    batch.items[0].request.prompt_token_ids = np.full(prompt, 1, dtype=np.int64)
+    batch.items[0].request.prompt_token_ids = np.full(prompt, token_id, dtype=np.int64)
     batch.items[0].request.sampling_params.ignore_eos = True
     batch.items[0].request.sampling_params.stop_token_ids = []
     batch = msgspec.structs.replace(batch, batch_id=name)
+    return add_batch(scheduler, batch)
+
+
+def add_batch(scheduler, batch):
     from vllm.utils.hashing import sha256
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher
@@ -142,20 +154,22 @@ def add(scheduler, name, prompt=7, n=3):
     if not hasattr(kv_cache_utils, "NONE_HASH"):
         kv_cache_utils.init_none_hash(sha256)
 
-    native = Request.from_engine_core_request(
-        batch.items[0].request, block_hasher=get_request_block_hasher(16, sha256)
-    )
-    native.gr_batch_request = batch
-    scheduler.add_request(native)
-    return scheduler._gr_v1_sessions[name]
+    block_hasher = get_request_block_hasher(16, sha256)
+    for item in batch.items:
+        native = Request.from_engine_core_request(item.request, block_hasher=block_hasher)
+        native.gr_batch_request = batch
+        scheduler.add_request(native)
+    return scheduler._gr_v1_sessions[batch.batch_id]
 
 
 def receipt(scheduled, *, finished=None, released=None):
     mapping = getattr(scheduled, GR_STAGE_OUTPUT_ATTR, {})
-    ids, sampled, results = [], [], {}
+    ids: list[str] = []
+    sampled: list[list[int]] = []
+    results: dict[str, GRWorkerResult] = {}
     for name, m in mapping.items():
-        ids.append(name)
-        sampled.append([0] if m.produces_output else [])
+        ids.extend(m.request_ids)
+        sampled.extend([0] if m.produces_output else [] for _ in m.request_ids)
         worker_finished = m.is_last_stage if finished is None else finished
         resources_released = (
             bool(worker_finished and m.is_last_stage) if released is None else released
@@ -337,15 +351,71 @@ def test_oversized_request_fails_before_owner_or_worker_allocation(scheduler):
     assert getattr(scheduler, "_gr_owner", None) is None
 
 
-def test_temporary_kv_shortage_applies_backpressure(scheduler):
-    pool = scheduler.kv_cache_manager.block_pool
-    held = pool.get_new_blocks(6)
-    session = add(scheduler, "A", prompt=33)
+@pytest.mark.parametrize(
+    ("build_batch", "prompt_length", "held_blocks"),
+    [
+        pytest.param(make_batch_request, 33, 6, id="single-request"),
+        pytest.param(make_multi_batch_request, 31, 3, id="multi-request"),
+    ],
+)
+def test_temporary_kv_shortage_applies_backpressure(
+    scheduler, build_batch, prompt_length, held_blocks
+):
+    batch = build_batch()
+    for index, item in enumerate(batch.items):
+        item.request.prompt_token_ids = np.full(prompt_length, index + 1, dtype=np.int64)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    held = pool.get_new_blocks(held_blocks)
+    session = add_batch(scheduler, batch)
+
     assert scheduler.schedule().total_num_scheduled_tokens == 0
+    assert not scheduler.running
+    assert pool.get_num_free_blocks() == 7 - held_blocks
     assert not session.worker_resources_allocated
     pool.free_blocks(held)
-    assert scheduler.schedule().num_scheduled_tokens == {"A": 33}
-    assert len(scheduler.kv_cache_manager.get_blocks("A").blocks[0]) == 3
+    assert scheduler.schedule().num_scheduled_tokens == dict.fromkeys(
+        session.request_ids, prompt_length
+    )
+    assert all(
+        len(manager.get_blocks(request_id).blocks[0]) == 3 for request_id in session.request_ids
+    )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_shared_prefix_batch_waits_for_kv_watermark(scheduler):
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    add(scheduler, "warmup", prompt=33, n=1)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, receipt(output))
+    assert not scheduler.has_requests()
+
+    batch = make_multi_batch_request(max_tokens=1)
+    for index, item in enumerate(batch.items):
+        item.request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+        item.request.prompt_token_ids[-1] = index + 2
+
+    # The batch needs two shared cached blocks, two new blocks and one block
+    # of headroom. With three blocks held, only four are available.
+    manager.watermark_blocks = 1
+    held = pool.get_new_blocks(3)
+    session = add_batch(scheduler, batch)
+    assert pool.get_num_free_blocks() == 4
+
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    assert not output.scheduled_new_reqs
+    assert not getattr(output, GR_STAGE_OUTPUT_ATTR)
+    assert pool.get_num_free_blocks() == 4
+
+    pool.free_blocks(held)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == dict.fromkeys(session.request_ids, 1)
+    scheduler.update_from_output(output, receipt(output))
+    assert not scheduler.has_requests()
+    assert pool.get_num_free_blocks() == 7
 
 
 def test_native_batch_queue_submits_successor_before_consuming_receipt(scheduler):
@@ -452,6 +522,120 @@ def test_prefix_cache_hit_reuses_only_full_prompt_blocks(scheduler):
     m = getattr(output, GR_STAGE_OUTPUT_ATTR)["B"]
     assert m.produces_output and m.stage_index == 0
     assert len(scheduler.kv_cache_manager.get_blocks("B").blocks[0]) == 3
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("scheduler", "watermark"),
+    [
+        pytest.param(False, 2, id="watermark"),
+        pytest.param((False, "multi-group"), 0, id="multi-group"),
+    ],
+    indirect=["scheduler"],
+)
+def test_cold_batch_rejects_native_kv_shortfall(scheduler, watermark):
+    batch = make_multi_batch_request()
+    for index, item in enumerate(batch.items):
+        item.request.prompt_token_ids = np.full(31, index + 1, dtype=np.int64)
+
+    # Six blocks for one group, plus either two watermark blocks or six more
+    # allocations for the second group. Only seven blocks are usable.
+    scheduler.kv_cache_manager.watermark_blocks = watermark
+    with pytest.raises(GRAdmissionError, match="total native KV capacity"):
+        add_batch(scheduler, batch)
+
+    assert not scheduler.has_requests()
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        pytest.param((True, "sliding-window"), id="sliding-window"),
+        pytest.param((True, "multi-group"), id="multi-group"),
+    ],
+    indirect=True,
+)
+def test_first_prefill_rejects_prefix_credit_for_unsupported_cache_layout(scheduler):
+    add(scheduler, "warmup", prompt=33, n=1)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, receipt(output))
+    add(scheduler, "A", prompt=33)
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(scheduler.requests["A"])
+    assert cached_tokens == 32
+    # At this lower budget, Prefill would only fit with a cache hit.
+    scheduler.max_num_scheduled_tokens = 16
+
+    output = scheduler.schedule()
+
+    assert not output.num_scheduled_tokens
+    assert not output.scheduled_new_reqs
+    assert not getattr(output, GR_STAGE_OUTPUT_ATTR)
+    (terminal,) = scheduler.update_from_output(output, EMPTY_MODEL_RUNNER_OUTPUT)[0].outputs
+    assert terminal.finish_reason == FinishReason.ERROR
+    result = terminal.kv_transfer_params["gr_batch_result"]
+    assert result.failure.code == ADMISSION_REJECTED_CODE
+    assert not scheduler.has_requests()
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_earlier_cold_member_preserves_later_prefix_hit(scheduler):
+    manager = scheduler.kv_cache_manager
+    add(scheduler, "warm", prompt=33, n=1)
+    output = scheduler.schedule()
+    cached_prefix = manager.get_block_ids("warm")[0][:2]
+    scheduler.update_from_output(output, receipt(output))
+    add(scheduler, "filler", prompt=49, n=1, token_id=2)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, receipt(output))
+    assert not scheduler.has_requests()
+
+    # Both full prompts fit the cold budget. The first member reserves three
+    # blocks and would evict the second member's cached tail without a pin.
+    batch = make_multi_batch_request()
+    batch.items[0].request.prompt_token_ids = np.full(31, 3, dtype=np.int64)
+    batch.items[1].request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+    session = add_batch(scheduler, batch)
+    cold_id, warm_id = session.request_ids
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {cold_id: 31, warm_id: 1}
+    assert manager.get_block_ids(warm_id)[0][:2] == cached_prefix
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("prompt_length", "token_budget", "physical_blocks"),
+    [
+        pytest.param(33, 64, 4, id="prefill-budget"),
+        pytest.param(49, 128, 5, id="kv-capacity"),
+    ],
+)
+def test_warm_prefix_batch_fits_one_prefill(
+    scheduler, prompt_length, token_budget, physical_blocks
+):
+    add(scheduler, "warmup", prompt=prompt_length, n=1)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, receipt(output))
+    assert not scheduler.has_requests()
+
+    scheduler.max_num_scheduled_tokens = token_budget
+    scheduler.scheduler_config.max_num_batched_tokens = token_budget
+    batch = make_multi_batch_request()
+    for index, item in enumerate(batch.items):
+        item.request.prompt_token_ids = np.full(prompt_length, 1, dtype=np.int64)
+        item.request.prompt_token_ids[-1] = index + 2
+    session = add_batch(scheduler, batch)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == dict.fromkeys(session.request_ids, 1)
+    block_ids = {
+        block_id
+        for request_id in session.request_ids
+        for block_id in scheduler.kv_cache_manager.get_block_ids(request_id)[0]
+    }
+    assert len(block_ids) == physical_blocks
 
 
 @pytest.mark.parametrize("n", [1, 2, 3])

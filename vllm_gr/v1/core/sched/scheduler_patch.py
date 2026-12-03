@@ -549,6 +549,9 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
         # drained, together with a genuinely finished native output.
         for session in updated_sessions:
             _finalize_ready_gr_session(self, result, session)
+        owner = sessions.get(getattr(self, "_gr_owner", None))
+        if owner is not None and not owner.issued_stages and owner.terminal_result_pending:
+            _finalize_ready_gr_session(self, result, owner)
 
         return result
 

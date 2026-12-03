@@ -233,7 +233,11 @@ def test_caller_formed_batch_publishes_kv_blocks_in_member_order(
     scheduler.kv_cache_manager = SimpleNamespace(
         get_blocks=get_blocks,
         block_pool=SimpleNamespace(touch=touched.extend, num_gpu_blocks=8),
+        coordinator=SimpleNamespace(get_num_blocks_to_allocate=lambda **_kwargs: 1),
+        empty_kv_cache_blocks=KVCacheBlocks(((),)),
+        enable_caching=False,
         max_model_len=4096,
+        watermark_blocks=0,
     )
     session = add_gr_session(scheduler, make_multi_batch_request())
     output = SimpleNamespace(num_scheduled_tokens={"session-0": 3, "session-0:1": 2})
@@ -986,6 +990,9 @@ def test_native_kv_dispatch_lease_survives_abort_until_receipt() -> None:
     scheduler.kv_cache_manager = SimpleNamespace(
         get_blocks=lambda req_id: SimpleNamespace(blocks=((block,),)),
         block_pool=SimpleNamespace(touch=touch, free_blocks=free, num_gpu_blocks=8),
+        coordinator=SimpleNamespace(get_num_blocks_to_allocate=lambda **_kwargs: 1),
+        empty_kv_cache_blocks=KVCacheBlocks(((),)),
+        enable_caching=False,
         max_model_len=4096,
     )
     session = add_gr_session(scheduler, make_batch_request())
@@ -1061,7 +1068,12 @@ def test_dispatch_lease_preserves_native_eviction_order(
     scheduler = _scheduler()
     kv = KVCacheBlocks(tuple(groups)) if native_block_ids else SimpleNamespace(blocks=groups)
     scheduler.kv_cache_manager = SimpleNamespace(
-        get_blocks=lambda _: kv, block_pool=pool, max_model_len=4096
+        get_blocks=lambda _: kv,
+        block_pool=pool,
+        coordinator=SimpleNamespace(get_num_blocks_to_allocate=lambda **_kwargs: num_groups),
+        empty_kv_cache_blocks=KVCacheBlocks(((),) * num_groups),
+        enable_caching=False,
+        max_model_len=4096,
     )
     session = add_gr_session(scheduler, make_batch_request())
     scheduled = []

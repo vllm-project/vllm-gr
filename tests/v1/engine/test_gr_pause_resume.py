@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="no-untyped-def,no-untyped-call,misc"
-"""Pause native GR queues and drain controlled CPU Futures without a GPU."""
+"""Exercise the native GR batch queue with controlled Worker futures."""
 
 from concurrent.futures import Future
 from contextlib import nullcontext
 
+import numpy as np
 import pytest
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineCoreOutput, FinishReason
@@ -13,10 +14,12 @@ from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
+from tests.helpers.beam_requests import make_multi_batch_request
 from tests.v1.engine.test_gr_admission_queue import batch
 from tests.v1.engine.test_gr_admission_queue import core as _core_fixture
 from tests.v1.engine.test_gr_admission_queue import scheduler as _scheduler_fixture
 from tests.v1.engine.test_gr_admission_queue import worker_receipt
+from vllm_gr.v1.beam.batch_contracts import ADMISSION_REJECTED_CODE
 from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
 
@@ -73,6 +76,8 @@ def core(admission_core):
     core._idle_state_callbacks = []
     core._notify_idle_state_callbacks = EngineCoreProc._notify_idle_state_callbacks.__get__(core)
     core.model_executor = Executor(core)
+    core.step_fn = core.step_with_batch_queue
+    core.check_for_draft_tokens = False
     core.log_error_detail = lambda _: nullcontext()
     # Exercise native capture_iteration_details with logging disabled.
     core.log_stats = False
@@ -89,10 +94,7 @@ def submit(core, name, **kwargs):
 
 
 def step(core):
-    outputs, executed = core.step_with_batch_queue()
-    for item in (outputs or {}).items():
-        core.output_queue.put_nowait(item)
-    return executed
+    core._process_engine_step()
 
 
 def drain(core):
@@ -278,6 +280,67 @@ def test_pause_after_last_cancel_waits_for_dispatches_and_release_proof(core, mo
     assert not core.scheduler._gr_v1_sessions
     assert core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     assert model_dispatches(core) == [("A", 0)]
+
+
+def cache_dependent_batch():
+    # Both prompts share 32 tokens. The 64-token budget requires a cache hit.
+    request = make_multi_batch_request(max_tokens=1)
+    for index, item in enumerate(request.items):
+        item.request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+        item.request.prompt_token_ids[-1] = index + 2
+    return request
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_queued_batch_uses_prefix_cached_by_preceding_batch(core):
+    core._handle_submit_gr_session(batch("warmup", prompt=33, n=1))
+    core._handle_submit_gr_session(cache_dependent_batch())
+    core._process_input_queue()
+    assert core.output_queue.empty()
+    assert core.scheduler._gr_owner == "warmup"
+    assert set(core.scheduler.requests) == {"warmup", "session-0", "session-0:1"}
+
+    drain(core)
+    assert_finished(core, ["warmup", "session-0"])
+    assert [
+        output.num_scheduled_tokens
+        for output in core.model_executor.submitted
+        if output.total_num_scheduled_tokens
+    ] == [{"warmup": 33}, {"session-0": 1, "session-0:1": 1}]
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_reset_prefix_cache_rejects_waiting_batch_and_core_drains(core):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    free_blocks = pool.get_num_free_blocks()
+    submit(core, "warmup", prompt=33, n=1)
+    drain(core)
+    assert_finished(core, ["warmup"])
+
+    core._handle_submit_gr_session(cache_dependent_batch())
+    next_session = submit(core, "next", n=1)
+    rejected = scheduler._gr_v1_sessions["session-0"]
+    assert core.output_queue.empty()
+    assert scheduler._gr_owner == "session-0"
+    assert core.reset_prefix_cache()
+
+    drain(core)
+    _, outputs = core.output_queue.get_nowait()
+    (error,) = outputs.outputs
+    assert error.request_id == "session-0"
+    assert error.finish_reason is FinishReason.ERROR
+    rejection = error.kv_transfer_params["gr_batch_result"]
+    assert rejection.batch_id == "session-0"
+    assert rejection.output is None
+    assert rejection.failure.code == ADMISSION_REJECTED_CODE
+    assert_finished(core, ["next"])
+    assert rejected.resource_status is next_session.resource_status is GRResourceStatus.CLOSED
+    assert scheduler._gr_owner is None
+    assert model_dispatches(core) == [("warmup", 0), ("next", 0)]
+    assert pool.get_num_free_blocks() == free_blocks
 
 
 pytestmark = pytest.mark.cpu_test

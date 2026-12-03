@@ -229,6 +229,41 @@ def test_online_request_without_a_tokenizer_names_the_startup_flag() -> None:
     assert (caught.value.parameter, caught.value.value) == ("skip_tokenizer_init", True)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "prefix_caching,max_model_len,max_num_seqs,error",
+    [
+        pytest.param(False, 32, 2, "exceeds max_num_batched_tokens", id="caching-disabled"),
+        pytest.param(True, 32, 2, None, id="defer-batch-budget"),
+        pytest.param(True, 19, 2, "exceeds max_model_len", id="model-length-limit"),
+        pytest.param(True, 32, 1, "exceeds max_num_seqs", id="sequence-limit"),
+    ],
+)
+def test_online_prefill_validation_with_prefix_caching(
+    prefix_caching: bool, max_model_len: int, max_num_seqs: int, error: str | None
+) -> None:
+    engine = _make_engine()
+    engine.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=prefix_caching)
+    engine.vllm_config.model_config.max_model_len = max_model_len
+    engine.vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    serving = SimpleNamespace(
+        input_processor=SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2)),
+    )
+    # The 34 raw prompt tokens exceed the batch budget of 32.
+    prompts = ([1] * 16 + [10], [1] * 16 + [11])
+    request = OnlineBeamSearchRequest(
+        prompts, "request-1", BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True)
+    )
+    processor = BeamSearchInputProcessor(engine)
+
+    if error is not None:
+        with pytest.raises(BeamSearchRequestError, match=error):
+            asyncio.run(processor.process_online_inputs(serving, request))
+    else:
+        batch = asyncio.run(processor.process_online_inputs(serving, request))
+        assert [item.request.prompt_token_ids.tolist() for item in batch.items] == list(prompts)
+
+
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(
     "begin,end", [(None, None), ("<begin>", None), (None, "<end>"), ("<begin>", "<end>")]
