@@ -183,6 +183,16 @@ jobs:
                       check=True,
                   )
           PY
+      - name: Build documentation
+        env:
+          # Link repository files to the PR head rather than the ephemeral merge
+          # commit, so the generated links stay resolvable after the build.
+          DOCS_REPO_REF: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -m pip install -r requirements/docs.txt
+          # Strict mode promotes missing pages, broken links and stale anchors
+          # to errors, including legacy redirect targets.
+          python -m mkdocs build --strict --site-dir "$RUNNER_TEMP/mkdocs-site"
 
   resolve-ab-freshness:
     name: Resolve Beam V1 A/B freshness
