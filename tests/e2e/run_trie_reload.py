@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from examples.online_serving.grpc.prepare_model import read_gr_settings, prepare_model
+from examples.online_serving.grpc.prepare_model import prepare_model, read_gr_settings
 from tests.e2e.run_checkpoint_reload import outputs, request, server
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler

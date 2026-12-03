@@ -8,33 +8,25 @@ import pytest
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.mark.l1  # type: ignore[misc]
-def test_read_gr_settings_returns_the_mapping_the_server_consumes(tmp_path: Path) -> None:
-    """The reload drivers mutate the settings prepare_model writes.
+@pytest.mark.l2  # type: ignore[misc]
+def test_trie_reload_prepare_returns_server_settings(tmp_path: Path) -> None:
+    pytest.importorskip("grpc", minversion="1.84.0")
+    pytest.importorskip("google.protobuf", minversion="7.35.1")
+    pytest.importorskip("triton", reason="the constraint package imports Triton")
+    from tests.e2e.run_trie_reload import prepare
 
-    prepare_model returns the config path, so those drivers must parse it
-    before editing. A Path reaching the server's ``{**config, ...}`` fails with
-    "object is not a mapping", which is what this guards against.
-    """
-    from examples.online_serving.grpc.prepare_model import prepare_model, read_gr_settings
+    model, config, first, second = prepare(tmp_path)
 
-    model, config_path = prepare_model(tmp_path, context_length=128)
     assert model.is_dir()
-    assert config_path.is_file()
-
-    settings = read_gr_settings(config_path)
-    assert isinstance(settings, dict)
-    assert settings["candidate_width"] == [4, 4, 4]
-    assert settings["constraint_mode"] == "none"
-
-    # The drivers edit the mapping and hand it to server(), which unpacks it.
-    settings["constraint_mode"] = "table"
-    unwrapped = {**settings, "admin_port": 1234}
-    assert unwrapped["constraint_mode"] == "table"
-    assert unwrapped["admin_port"] == 1234
-    # Editing the mapping must not silently drop the startup keys the server reads.
-    assert unwrapped["beam_width"] == [4, 4, 4]
-    assert unwrapped["max_decode_steps"] == 3
+    assert isinstance(config, dict)
+    assert config["candidate_width"] == [4, 4, 4]
+    assert config["beam_width"] == [4, 4, 4]
+    assert config["max_decode_steps"] == 3
+    assert config["constraint_mode"] == "table"
+    assert config["constraint_table"]["max_top_k"] == 4
+    assert config["constraint_table"]["path"] == str(first)
+    assert first.is_file()
+    assert second.is_file()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -45,3 +37,4 @@ def test_prepare_model_returns_a_path_not_a_mapping(tmp_path: Path) -> None:
     _, config_path = prepare_model(tmp_path, context_length=128)
     assert isinstance(config_path, Path)
     assert config_path.name == "gr-config.yaml"
+    assert config_path.is_file()

@@ -43,7 +43,10 @@ def prepare(
     from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
     from vllm.utils.torch_utils import set_random_seed
 
-    from examples.online_serving.grpc.prepare_model import read_gr_settings, prepare_model
+    from examples.online_serving.grpc.prepare_model import (
+        prepare_model,
+        read_gr_settings,
+    )
 
     first, config_path = prepare_model(output / "a", context_length=128)
     config = read_gr_settings(config_path)

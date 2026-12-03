@@ -172,7 +172,10 @@ def large_table(path: Path, odd: bool) -> str:
 def main() -> None:
     from transformers import AutoTokenizer
 
-    from examples.online_serving.grpc.prepare_model import read_gr_settings, prepare_model
+    from examples.online_serving.grpc.prepare_model import (
+        prepare_model,
+        read_gr_settings,
+    )
     from tests.e2e.run_checkpoint_reload import prepare, request, server
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
