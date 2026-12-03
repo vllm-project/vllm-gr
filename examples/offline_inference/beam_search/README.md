@@ -572,7 +572,8 @@ The first stage requires `K_1=W_1`. Each later stage must satisfy
 up to 1024; current constraint-table operators cap K at 256.
 
 An explicit `per_parent_beam_widths` overrides the startup
-`constraint_table.candidate_width`, subject to backend `max_top_k` capacity.
+`gr.beam_candidate_width` (resolved from `gr.candidate_width`), subject to
+backend `max_top_k` capacity.
 Without it, existing behavior and startup configuration restrictions remain.
 Each configured per-parent K is an upper bound: the shared execution policy uses
 `min(K, W_out)` candidates per parent because no parent can supply more than
