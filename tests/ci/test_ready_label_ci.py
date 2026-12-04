@@ -923,6 +923,17 @@ new AsyncFunction('github', 'context', 'core', fixture.script)(github, context, 
         self.assertIn("status=${PIPESTATUS[0]}", resource_runner)
 
     @pytest.mark.l1  # type: ignore[misc]
+    def test_decode_benchmark_creates_recall_cache_parent(self) -> None:
+        steps = self.workflows["ci.yml"]["jobs"]["decode-benchmark"]["steps"]
+        names = [step.get("name") for step in steps]
+        prepare = steps[names.index("Create generated data directory")]
+        self.assertEqual(prepare["run"], "mkdir -p generated_data")
+        self.assertLess(
+            names.index("Create generated data directory"),
+            names.index("Cache OneRec Recall constraint tables"),
+        )
+
+    @pytest.mark.l1  # type: ignore[misc]
     def test_parallel_benchmark_jobs_provision_on_cache_miss(self) -> None:
         jobs = self.workflows["ci.yml"]["jobs"]
         steps = jobs["decode-benchmark"]["steps"]
