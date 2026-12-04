@@ -103,6 +103,9 @@ The [configuration reference](../../configuration/README.md#batch-sizes-and-toke
 owns batch eligibility and capacity settings. An explicit Beam batch outside
 the CUDA capture list can still pass admission; its Prefill dispatch follows
 the [FULL and PIECEWISE selection rules](cuda_prefill_graph.md#capture-shape-selection).
+For MLU, the configured batch sizes also bound explicit Beam admission. The
+runner packs compatible suffixes together and replays out-of-range spans in
+the native geometry. See [MLU atomic batches](../../getting_started/installation/mlu.md#atomic-beam-batches).
 
 ## Performance
 

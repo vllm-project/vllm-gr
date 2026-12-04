@@ -28,6 +28,10 @@ hook. Its installer can run later, for example when a Worker initializes its
 device or when native configuration becomes available. The patch modules
 verify native bindings so repeated initialization can reuse existing wrappers.
 
+The [CLI dispatch patch](../cli/README.md#enable-gr-dispatch) adds `--gr` to the
+installed vLLM CLI, including the qualified Cambricon build. Apply it during
+CLI installation. The runtime hooks below are installed during engine startup.
+
 ## Maintaining a patch
 
 1. Update the [machine inventory](patch_inventory.yaml) and the
@@ -161,9 +165,18 @@ the wrong handler.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, hot_update.py, and worker_readiness.py`
 
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
+
+The spawned GR entrypoint prepares the selected platform before capturing its
+native EngineCore entrypoint and installing GR EngineCore hooks. This preserves
+vendor startup hooks that run before the core constructor. The MLU platform
+imports `vllm_mlu.mlu_hijack` first so GR can capture and call the Cambricon
+`EngineCoreProc.run_engine_core` delegate.
+
+MLU Beam readiness checks that the initialized EngineCore has a native
+BatchQueue with at least two slots before accepting requests.
 
 Risk: `critical`; process roles: `engine_core`
 
@@ -179,6 +192,9 @@ Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
 
 Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
 
+The MLU Beam profile uses a scheduler subclass to wrap the vendor scheduling
+pass with shared GR admission, dispatch metadata and retirement.
+
 Risk: `critical`; process roles: `engine_core`
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
@@ -192,6 +208,10 @@ Scope: `core`; backend ID: `null`
 Owner: `vllm_gr/v1/core/kv_cache_utils.py`
 
 Installer: `vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch`
+
+The memo uses the original two-argument hash factory. A factory with
+`num_hash_lookahead_tokens` keeps the native block hashing and EngineCore
+factory bindings so the native runtime can preserve its hash semantics.
 
 Risk: `high`; process roles: `engine_core`
 
@@ -236,6 +256,10 @@ Scope: `core`; backend ID: `null`
 Owner: `vllm_gr/v1/worker/sliced_logits_patch.py`
 
 Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
+
+Runtime initialization imports the installer after the required Beam plan when
+the selected platform enables `enable_sliced_logits_patch`. Full-logits
+integrations can disable the installer and its imports.
 
 Risk: `medium`; process roles: `worker`
 
@@ -307,6 +331,62 @@ An unsuitable layout keeps the gather path.
 The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
+
+### GR-PATCH-023 — MLU additional_config Filter
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/config_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
+
+The installer wraps `MluConfig.from_vllm_config` as a classmethod and marks
+the wrapper so repeated installation reuses it. The strict Cambricon parser
+receives a shallow copy of the engine config with `vllm_gr` and
+`vllm_gr_limits` removed from `additional_config`. Other entries still receive
+native validation. The live engine config retains the complete mapping for
+GR validation. Platform preparation installs the filter before frontend and
+EngineCore parsing. The Worker installs it before the vendor constructor.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
+
+### GR-PATCH-024 — MLU Prefill Graph Forward Scope
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/v1/worker/mlu/prefill_graph.py`
+
+Installer: `vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap`
+
+When GR Prefill graphs are enabled, the native runner prepares inputs, KV
+slots and Attention metadata for each request. The wrapper captures or replays
+the loaded model instance's forward only for a compatible shape and metadata
+layout. Unsupported layouts run eagerly. The wrapper restores the original
+forward on scope exit, including on an exception, before GR projects logits.
+Native Decode scoring calls the same exact-layout graph machinery directly
+under the private scratch KV scope in [GR-PATCH-025](#mlu-native-scoring-kv-binding).
+
+Risk: `high`; process roles: `worker`
+
+<a id="mlu-native-scoring-kv-binding"></a>
+
+### GR-PATCH-025 — MLU Native Scoring KV Binding
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/v1/worker/mlu/native_decode.py`
+
+Installer: `vllm_gr.v1.worker.mlu.native_decode.MLUNativeBeamDecode._cold_prefill`
+
+Native cold scoring temporarily binds each loaded Attention layer's `kv_cache`
+to GR-owned scratch pages. The scoring context supplies the corresponding
+block tables and slots. This keeps the temporary score forward off the
+scheduler's live KV pages. The context restores each original binding on
+normal and exceptional exit. The [model failure test](../../tests/platforms/test_mlu_platform.py)
+covers restoration. The binding can be removed when the native runner accepts
+explicit cache buffers for a scoring forward.
+
+Risk: `high`; process roles: `worker`
 
 ## Retired patches
 

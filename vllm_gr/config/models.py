@@ -72,6 +72,10 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    mlu_paged_decode: bool = False
+    """Use shared paged KV for Beam Decode on a supported MLU profile."""
+    mlu_streaming_head: bool = False
+    """Project and normalize wide Catalog Beam Decode logits in vocabulary tiles."""
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -121,7 +125,13 @@ class DeploymentOptions:
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
             )
-        for key in ("prefill_graph_enabled", "npu_stage_lm_head", "prefix_calibration"):
+        for key in (
+            "prefill_graph_enabled",
+            "mlu_paged_decode",
+            "mlu_streaming_head",
+            "npu_stage_lm_head",
+            "prefix_calibration",
+        ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):

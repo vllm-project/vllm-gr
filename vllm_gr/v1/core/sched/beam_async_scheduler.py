@@ -86,11 +86,30 @@ def _progress(scheduler: Any) -> None:
     scheduler._gr_progress = getattr(scheduler, "_gr_progress", 0) + 1
 
 
+def _native_requests_ahead(scheduler: Any) -> tuple[str, ...]:
+    """Keep native work ahead of the next GR request in native queue order."""
+    sessions = _request_sessions(scheduler)
+    waiting = []
+    for request in scheduler.waiting:
+        if request.request_id in sessions:
+            break
+        waiting.append(request.request_id)
+    return tuple(waiting)
+
+
 def _admit_owner(scheduler: Any) -> GRSessionState | None:
     sessions = _sessions(scheduler)
     owner_id = getattr(scheduler, "_gr_owner", None)
     if owner_id is not None:
         return sessions[owner_id]
+    if sessions and getattr(scheduler, "supports_gr_native_interleave", False):
+        # GR and native sampling use their own runner state. Drain the
+        # ordinary running set before admitting the next GR owner.
+        request_sessions = _request_sessions(scheduler)
+        if any(
+            request.request_id not in request_sessions for request in scheduler.running
+        ) or _native_requests_ahead(scheduler):
+            return None
     # Dict insertion order is the session FIFO, independent of native priority.
     for session in sessions.values():
         if session.resource_status is GRResourceStatus.WAITING:
@@ -133,13 +152,31 @@ class _AdmissionQueue:
 
 
 @contextmanager
+def _restrict_waiting_requests(scheduler: Any, request_ids: tuple[str, ...]):
+    waiting = scheduler.waiting
+    skipped = getattr(scheduler, "skipped_waiting", None)
+    scheduler.waiting = _AdmissionQueue(waiting, request_ids)
+    if skipped is not None:
+        scheduler.skipped_waiting = _AdmissionQueue(skipped, request_ids)
+    try:
+        yield
+    finally:
+        scheduler.waiting = waiting
+        if skipped is not None:
+            scheduler.skipped_waiting = skipped
+
+
+@contextmanager
 def gr_admission(scheduler: Any):
     """Gate native selection and reserve the full logical KV extent on first allocation."""
     owner = _admit_owner(scheduler)
     if owner is None:
-        yield
+        if getattr(scheduler, "supports_gr_native_interleave", False) and _sessions(scheduler):
+            with _restrict_waiting_requests(scheduler, _native_requests_ahead(scheduler)):
+                yield
+        else:
+            yield
         return
-    waiting, skipped = scheduler.waiting, scheduler.skipped_waiting
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     allocate = manager.allocate_slots
@@ -160,15 +197,13 @@ def gr_admission(scheduler: Any):
             )
         return result
 
-    scheduler.waiting = _AdmissionQueue(waiting, owner_ids)
-    scheduler.skipped_waiting = _AdmissionQueue(skipped, owner_ids)
     manager.allocate_slots = reserve
-    if not can_issue_gr_stage(scheduler, owner):
-        scheduler.max_num_scheduled_tokens = 0
     try:
-        yield
+        if not can_issue_gr_stage(scheduler, owner):
+            scheduler.max_num_scheduled_tokens = 0
+        with _restrict_waiting_requests(scheduler, owner_ids):
+            yield
     finally:
-        scheduler.waiting, scheduler.skipped_waiting = waiting, skipped
         scheduler.max_num_scheduled_tokens = budget
         manager.allocate_slots = allocate
 

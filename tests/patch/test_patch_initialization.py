@@ -89,7 +89,8 @@ def test_runtime_patch_order_preserves_ascend_initialization(
         call_order.append("sanitize")
         return 1
 
-    def apply_beam() -> int:
+    def apply_beam(integration: AscendGRPlatform) -> int:
+        assert isinstance(integration, AscendGRPlatform)
         call_order.append("beam")
         return 1
 
@@ -117,6 +118,8 @@ def test_optional_patch_count_tracks_actual_installation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm_gr.patch as runtime_patch
+    from vllm_gr.platforms.interface import GRPlatform
+    from vllm_gr.v1.worker import sliced_logits_patch
 
     monkeypatch.setattr(
         runtime_patch,
@@ -124,13 +127,14 @@ def test_optional_patch_count_tracks_actual_installation(
         lambda: BeamPatchReport(()),
     )
     monkeypatch.setattr(
-        runtime_patch.sliced_logits_patch,
+        sliced_logits_patch,
         "apply_sliced_logits_patch",
         mock.Mock(side_effect=(True, False)),
     )
 
-    assert runtime_patch._apply_gr_beam_patches() == 1
-    assert runtime_patch._apply_gr_beam_patches() == 0
+    integration = GRPlatform()
+    assert runtime_patch._apply_gr_beam_patches(integration) == 1
+    assert runtime_patch._apply_gr_beam_patches(integration) == 0
 
 
 def test_initialization_applies_required_patch_once(
@@ -200,6 +204,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm_gr.patch as runtime_patch
+    from vllm_gr import platforms
     from vllm_gr.v1.engine import engine_core_patch
 
     calls: list[str] = []
@@ -211,6 +216,9 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     def original_run(*args: object, **kwargs: object) -> None:
         calls.append("run")
 
+    platform = mock.Mock()
+    platform.prepare_gr_engine.side_effect = lambda: calls.append("prepare")
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda: platform)
     monkeypatch.setattr(runtime_patch, "initialize_engine_core_beam_patches", initialize)
     monkeypatch.setattr(engine_core_patch, "_run_engine_core_active", False)
     monkeypatch.setattr(
@@ -222,7 +230,50 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
 
     engine_core_patch.run_engine_core()
 
-    assert calls == ["initialize", "run"]
+    assert calls == ["prepare", "initialize", "run"]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_engine_core_child_prepares_vendor_delegate_before_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.engine.core import EngineCoreProc
+
+    import vllm_gr.patch as runtime_patch
+    from vllm_gr import platforms
+    from vllm_gr.v1.engine import engine_core_patch
+
+    calls: list[str] = []
+
+    def native_entry(**kwargs: object) -> None:
+        assert kwargs == {"dp_rank": 1, "local_dp_rank": 0}
+        calls.append("native")
+
+    def prepare() -> int:
+        calls.append("prepare")
+        captured = EngineCoreProc.run_engine_core
+
+        def vendor_entry(**kwargs: object) -> None:
+            calls.append("vendor")
+            captured(**kwargs)
+
+        monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(vendor_entry))
+        return 1
+
+    platform = mock.Mock(prepare_gr_engine=prepare)
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda: platform)
+    monkeypatch.setattr(
+        runtime_patch, "initialize_engine_core_beam_patches", lambda: calls.append("initialize")
+    )
+    monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
+    monkeypatch.setattr(engine_core_patch, "_run_engine_core_active", False)
+    monkeypatch.delattr(
+        engine_core_patch.run_engine_core, "_original_run_engine_core", raising=False
+    )
+
+    engine_core_patch.run_engine_core(dp_rank=1)
+
+    assert calls == ["prepare", "initialize", "vendor", "native"]
 
 
 def test_plugin_exposes_simple_per_patch_status(
@@ -386,6 +437,36 @@ def test_kv_hash_memo_plan_repairs_partial_install(monkeypatch: pytest.MonkeyPat
     assert install() is BeamPatchStatus.APPLIED
     assert core.get_request_block_hasher is kv_cache_utils.get_request_block_hasher is chain
     assert install() is BeamPatchStatus.ALREADY_APPLIED
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_kv_hash_memo_preserves_native_hash_lookahead(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.engine import core
+
+    from vllm_gr import patch
+    from vllm_gr.v1.core.kv_cache_utils import apply_kv_hash_memo_patch
+
+    block = mock.Mock()
+
+    def native_factory(hash_block_size, caching_hash_fn, num_hash_lookahead_tokens=0):
+        return hash_block_size, caching_hash_fn, num_hash_lookahead_tokens
+
+    bound_factory = mock.Mock(side_effect=native_factory)
+    monkeypatch.setattr(kv_cache_utils, "hash_block_tokens", block)
+    monkeypatch.setattr(kv_cache_utils, "get_request_block_hasher", native_factory)
+    monkeypatch.setattr(core, "get_request_block_hasher", bound_factory)
+    monkeypatch.setattr(patch, "_LAST_BEAM_PATCH_REPORT", None)
+    kv_patch = next(p for p in patch._engine_core_beam_patches() if p.name == "kv_hash_memo")
+
+    result = patch._initialize_beam_patch_plan((kv_patch,))
+    assert result.results[0].status is BeamPatchStatus.ALREADY_APPLIED
+    apply_kv_hash_memo_patch()
+
+    assert kv_cache_utils.hash_block_tokens is block
+    assert kv_cache_utils.get_request_block_hasher is native_factory
+    assert core.get_request_block_hasher is bound_factory
+    assert core.get_request_block_hasher(16, block, 3) == (16, block, 3)
 
 
 def test_block_hash_chain_memo_replays_full_chain() -> None:

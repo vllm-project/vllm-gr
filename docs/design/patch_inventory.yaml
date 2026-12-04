@@ -140,14 +140,18 @@ patches:
 - id: GR-PATCH-009
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
+  owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, hot_update.py, and worker_readiness.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
-  activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
-    dispatch or Trie-capacity initialization; the constructor also verifies actual Worker readiness before accepting
-    requests; the same installer mounts hot-update utilities independently of the optional management listener
+  activation: the spawned GR entrypoint prepares the selected platform before capturing its EngineCore entrypoint.
+    MLU preparation imports vllm_mlu.mlu_hijack before GR captures the Cambricon EngineCoreProc.run_engine_core delegate.
+    The shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request dispatch
+    or Trie-capacity initialization. The constructor verifies actual Worker readiness before accepting requests.
+    The MLU Beam scheduler also requires a live native BatchQueue with at least two slots.
+    The same installer mounts hot-update utilities independently of the optional management listener.
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
+  - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/constraints/test_npu_multi_trie_routing.py
   - tests/v1/test_ascend_compat.py
@@ -167,11 +171,13 @@ patches:
   owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
   shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py
   installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper
+  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
+    The MLU Beam profile wraps the vendor scheduling pass through its configured scheduler subclass.
   validator_or_test:
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+  - tests/v1/core/test_mlu_scheduler.py
   process_roles:
   - engine_core
   target: Scheduler.schedule and Scheduler.update_from_output in vllm.v1.core.sched.scheduler
@@ -183,12 +189,14 @@ patches:
   backend_id: null
   owner: vllm_gr/v1/core/kv_cache_utils.py
   installer: vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch
-  activation: the EngineCore plan detects a missing block or chain hash wrapper or a stale EngineCore factory binding
+  activation: the EngineCore plan detects a missing block or chain hash wrapper or a stale factory binding on the
+    original hash ABI. A native factory with hash lookahead retains the native hash bindings.
   validator_or_test:
   - vllm_gr.v1.core.kv_cache_utils.validate_kv_hash_memo_patch
   - tests/v1/core/test_gr_plain_hash_chain.py
   - tests/patch/test_patch_initialization.py::test_kv_hash_memo_patch_equivalence_and_hits
   - tests/patch/test_patch_initialization.py::test_kv_hash_memo_plan_repairs_partial_install
+  - tests/patch/test_patch_initialization.py::test_kv_hash_memo_preserves_native_hash_lookahead
   process_roles:
   - engine_core
   target: vllm.v1.core.kv_cache_utils.hash_block_tokens and get_request_block_hasher, plus vllm.v1.engine.core.get_request_block_hasher
@@ -233,13 +241,16 @@ patches:
   owner: vllm_gr/v1/worker/sliced_logits_patch.py
   shared_helpers: vllm_gr/ops/sliced_logits.py, vllm_gr/v1/worker/lm_head_cache.py
   installer: vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch
-  activation: projection uses the token window on the model's LogitsProcessor; cache reload hooks install after
-    model load by ParallelLMHead type, independent of module names
+  activation: Runtime initialization imports the optional projection installer after the required Beam plan
+    when the selected platform enables enable_sliced_logits_patch. Full-logits integrations can disable the
+    installer and its imports. Projection uses the token window on the model's LogitsProcessor. Cache reload
+    hooks install after model load by ParallelLMHead type, independent of module names.
   validator_or_test:
   - tests/ops/test_sliced_logits.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
   - tests/sidecar/test_worker_update.py::test_sliced_cache_survives_native_layerwise_reload
   - tests/patch/test_patch_initialization.py::test_optional_patch_count_tracks_actual_installation
+  - tests/platforms/test_import_isolation.py::test_full_logits_plugin_initialization_skips_sliced_logits_imports
   process_roles:
   - worker
   target: LogitsProcessor._get_logits, Sampler.gather_logprobs, V2 compute_topk_scores, and quant_method.process_weights_after_loading
@@ -317,6 +328,57 @@ patches:
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-023
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/config_patch.py
+  installer: vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch
+  activation: the frontend and EngineCore install the filter during MLU platform preparation.
+    The GR Worker installs it before calling the vendor constructor.
+    The classmethod wrapper filters only vllm_gr and vllm_gr_limits from a copy of additional_config.
+  validator_or_test:
+  - tests/platforms/test_mlu_config_patch.py
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: vllm_mlu.mlu_config.MluConfig.from_vllm_config classmethod descriptor
+  risk: high
+  contract: mlu-config-additional-config-keys
+  removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
+- id: GR-PATCH-024
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/v1/worker/mlu/prefill_graph.py
+  installer: vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap
+  activation: the MLU GR runner scopes the wrapper to native Prefill when the GR Prefill graph is enabled.
+    Compatible shapes and metadata layouts can replay captured forwards. Unsupported layouts run eagerly.
+    Native Decode scoring calls the same graph machinery directly under the GR-PATCH-025 scratch KV scope.
+  validator_or_test:
+  - tests/platforms/test_mlu_platform.py::ModelRunnerTest::test_prefill_graph_restores_forward_after_an_exception
+  - tests/v1/worker/test_mlu_score_graphs.py::test_prefill_graph_separates_batch_sizes_at_equal_max_lengths
+  - tests/v1/worker/test_mlu_score_graphs.py::test_long_native_scoring_replays_fresh_input_ids_at_exact_shape
+  process_roles:
+  - worker
+  target: the loaded native Qwen3 model instance forward called by MLUModelRunner.execute_model
+  risk: high
+  contract: null
+  removal_condition: Cambricon ModelRunner V2 exposes a model-forward graph callback for native Prefill
+- id: GR-PATCH-025
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/v1/worker/mlu/native_decode.py
+  installer: vllm_gr.v1.worker.mlu.native_decode.MLUNativeBeamDecode._cold_prefill
+  activation: native cold scoring temporarily binds the loaded Attention layer instances to GR-owned scratch KV pages.
+    The context restores the original bindings on normal and exceptional exit.
+  validator_or_test:
+  - tests/platforms/test_mlu_platform.py::ModelRunnerTest::test_wide_decode_restores_native_kv_on_model_failure
+  process_roles:
+  - worker
+  target: vllm.model_executor.layers.attention.attention.Attention.kv_cache instance attribute
+  risk: high
+  contract: null
+  removal_condition: Cambricon ModelRunner V2 accepts explicit cache buffers for a native scoring forward
 retired_patches:
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__

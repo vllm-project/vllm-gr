@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Check actual loaded workers before EngineCore accepts GR requests."""
 
+from collections import deque
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
@@ -129,6 +130,37 @@ def test_failed_engine_gate_shuts_down_executor() -> None:
         readiness.verify_engine_backend_readiness(engine)
     executor.shutdown.assert_called_once_with()
     assert not hasattr(engine, "_gr_validate_platform_request")
+
+
+def test_live_batch_queue_gate_precedes_worker_rpc() -> None:
+    validate_queue = Mock(side_effect=RuntimeError("invalid batch queue"))
+    executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    engine = SimpleNamespace(
+        vllm_config=config(),
+        model_executor=executor,
+        scheduler=SimpleNamespace(validate_gr_batch_queue=validate_queue),
+        batch_queue=deque(maxlen=2),
+        batch_queue_size=2,
+    )
+    with pytest.raises(RuntimeError, match="invalid batch queue"):
+        readiness.verify_engine_backend_readiness(engine)
+    validate_queue.assert_called_once_with(engine.batch_queue, engine.batch_queue_size)
+    executor.collective_rpc.assert_not_called()
+    executor.shutdown.assert_called_once_with()
+
+
+def test_plain_engine_does_not_validate_batch_queue_or_workers() -> None:
+    validate_queue = Mock()
+    executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={}),
+        model_executor=executor,
+        scheduler=SimpleNamespace(validate_gr_batch_queue=validate_queue),
+    )
+    readiness.verify_engine_backend_readiness(engine)
+    validate_queue.assert_not_called()
+    executor.collective_rpc.assert_not_called()
+    executor.shutdown.assert_not_called()
 
 
 @pytest.mark.parametrize("fails", [False, True])  # type: ignore[misc]
