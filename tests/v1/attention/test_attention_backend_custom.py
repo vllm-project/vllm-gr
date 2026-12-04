@@ -23,6 +23,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+@pytest.fixture(autouse=True)  # type: ignore[misc]
+def _cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise the CUDA backend marker, so the GR platform is CUDA on any host."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
 class TestCustomAttentionBackendMarker(unittest.TestCase):
     """Verify CUSTOM backend marker persistence across CLI/API paths."""
 

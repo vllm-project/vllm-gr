@@ -52,7 +52,7 @@ class _SyntheticAscendPlatform(AscendGRPlatform.native_platform_type):
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("backend_id", ["cuda", "ascend"])
+@pytest.mark.parametrize("backend_id", ["cuda", "rocm", "ascend"])
 def test_common_and_selected_platform_patch_ownership_is_unique(
     monkeypatch: pytest.MonkeyPatch, backend_id: str
 ) -> None:
@@ -70,12 +70,15 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
     )
     platforms = {
         "cuda": native_platform("CUDA", "cuda"),
+        "rocm": native_platform("ROCM", "cuda"),
         "ascend": _SyntheticAscendPlatform(),
     }
     monkeypatch.setattr(vllm.platforms, "current_platform", platforms[backend_id])
     assert get_current_gr_platform().backend_id == backend_id
     core_ids = {p["id"] for p in patches if p["scope"] == "core"}
-    backend_ids = {p["id"] for p in patches if p["backend_id"] == backend_id}
+    # The ROCm platform reuses the CUDA Worker and owns no separate hooks.
+    owner = {"rocm": "cuda"}.get(backend_id, backend_id)
+    backend_ids = {p["id"] for p in patches if p["backend_id"] == owner}
     assert set(CORE_PATCH_IDS) == core_ids
     # Ownership is documented where the retained compatibility hook is installed.
     # Platform selection no longer carries a second list of patch identifiers.

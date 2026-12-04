@@ -200,7 +200,7 @@ patches:
   backend_id: cuda
   owner: vllm_gr/v1/worker/cuda/numpy_staging.py
   installer: vllm_gr.v1.worker.cuda.numpy_staging.install_numpy_staging
-  activation: CudaGRWorker.init_device installs bulk array staging before native V2 buffer construction; native
+  activation: CudaGRWorker.init_device, which the ROCm GR platform also selects, installs bulk array staging before native V2 buffer construction; native
     Worker and ModelRunner execution methods are no longer mutated
   validator_or_test:
   - tests/kernels/test_gr_prefill_v2.py

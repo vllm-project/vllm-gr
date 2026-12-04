@@ -207,7 +207,8 @@ Owner: `vllm_gr/v1/worker/cuda/numpy_staging.py`
 
 Installer: `vllm_gr.v1.worker.cuda.numpy_staging.install_numpy_staging`
 
-`CudaGRWorker` retains native V2 buffer objects and installs bulk NumPy staging.
+`CudaGRWorker`, which the ROCm GR platform also selects, retains native V2 buffer
+objects and installs bulk NumPy staging.
 The native Worker and Runner execution classes are unchanged; GR execution is
 implemented by subclasses. The staging hook preserves asynchronous transfer
 lifetime and handles received read-only arrays.

@@ -89,7 +89,7 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "platform_name,placement", [("ROCM", "cuda"), ("CPU", "cpu"), ("UNSPECIFIED", "")]
+    "platform_name,placement", [("TPU", "tpu"), ("CPU", "cpu"), ("UNSPECIFIED", "")]
 )
 def test_ordinary_vllm_startup_on_platform_without_gr(
     monkeypatch: pytest.MonkeyPatch, platform_name: str, placement: str
