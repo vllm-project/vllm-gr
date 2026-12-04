@@ -24,6 +24,7 @@ case "${2:-}" in
 esac
 : "${ONEREC_MODEL:?Set ONEREC_MODEL to the pinned OneRec-1.7B snapshot}"
 port=${ONEREC_SMOKE_PORT:-18094}
+unset VLLM_USE_V2_MODEL_RUNNER
 
 python - <<'PYTHON'
 import torchada  # noqa: F401
@@ -56,7 +57,7 @@ cleanup() {
 }
 trap cleanup EXIT
 url="http://127.0.0.1:$port"
-export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 beam_args=(--gr.beam_width '[2,2,2,2]' --gr.candidate_width '[2,2,2,2]'
     --gr.max_decode_steps 4 --gr.constraint_mode none)
 if [[ "$mode" == catalog ]]; then
