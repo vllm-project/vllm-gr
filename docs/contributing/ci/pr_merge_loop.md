@@ -36,18 +36,24 @@ not give you that option, ask a maintainer in the PR.
 
 ## Production builds
 
-To trigger production builds, start a non-PR build on `main` or a
-`release/*` branch in the existing Buildkite pipeline and set
-`RELEASE_BUILD=1` in the build environment. The pipeline uploads
-`.buildkite/release/release-pipeline.yml` alongside the usual CI steps.
+Configure a separate Buildkite pipeline for the upstream repository. Set its
+entry command to
+`buildkite-agent pipeline upload .buildkite/release/release-pipeline.yml`.
+Disable pull request triggers and run it on trusted `main` or
+`release/*` branch builds.
 Use a full checkout with Git tags for version resolution. The wheel jobs
 require `uv` and Python 3.12 and upload the verified CUDA and Ascend wheels,
 source archives, and SHA-256 checksums as Buildkite artifacts.
 
-The image jobs require authenticated Docker Buildx on `cpu_queue_release`
-(CUDA amd64) and `arm64_cpu_queue_release` (Ascend A2 arm64). Configure
-`VLLM_GR_RELEASE_IMAGE_REPOSITORY` with a writable production image repository
-such as `registry.example.org/team/vllm-gr`. Each job verifies the package
+The image jobs require system-installed Docker Buildx on `cpu_queue_release`
+(CUDA amd64) and `arm64_cpu_queue_release` (Ascend A2 arm64). Use Buildkite
+agents that support step secrets (version 3.106.0 or later). Set
+`VLLM_GR_RELEASE_IMAGE_REPOSITORY` to the Docker Hub repository, such as
+`docker.io/vllm/vllm-gr`, and `VLLM_GR_DOCKERHUB_USERNAME` to the Docker Hub
+organization name for an organization token or the account name for a
+personal token. In the pipeline's cluster, create a Buildkite secret named
+`VLLM_GR_DOCKERHUB_TOKEN` with push access to that repository. Restrict access
+to the release pipeline. Each image job verifies the package
 checksums and installs the matching wheel using the corresponding target in
 `docker/Dockerfile.release`. Images are pushed as
 `<commit>-cuda-amd64` and `<commit>-npu-arm64`, with the image build metadata

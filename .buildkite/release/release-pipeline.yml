@@ -5,7 +5,6 @@ steps:
   - label: "Build and verify CUDA wheel"
     key: build-wheel-cuda
     if: &release_build >-
-      build.env("RELEASE_BUILD") == "1" &&
       build.pull_request.id == null &&
       (build.branch == "main" || build.branch =~ /^release\//)
     agents:
@@ -32,6 +31,8 @@ steps:
     agents:
       queue: cpu_queue_release
     command: bash .buildkite/release/scripts/build-image.sh cuda
+    secrets:
+      - VLLM_GR_DOCKERHUB_TOKEN
     artifact_paths: "artifacts/images/cuda-amd64.json"
 
   - label: "Build Ascend A2 production image (arm64)"
@@ -41,4 +42,6 @@ steps:
     agents:
       queue: arm64_cpu_queue_release
     command: bash .buildkite/release/scripts/build-image.sh npu
+    secrets:
+      - VLLM_GR_DOCKERHUB_TOKEN
     artifact_paths: "artifacts/images/npu-arm64.json"
