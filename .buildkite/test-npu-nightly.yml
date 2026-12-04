@@ -13,41 +13,13 @@ steps:
       python -m pytest -sv --run-slow --strict-test-levels
       -m 'l4 and npu_test' tests/e2e/test_onerec_video_benchmark.py
 
-  - label: "NPU E2E Offline Benchmark Matrix (batch 1)"
-    key: npu-e2e-benchmark-batch1
+  - label: "NPU E2E Offline Benchmark Matrix"
+    key: npu-e2e-benchmark
     depends_on: upload-npu-nightly-pipeline
-    timeout_in_minutes: 240
+    timeout_in_minutes: 120
     mirror_hardwares: a2b3_npu_1
     artifact_paths:
       - generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json
-    env:
-      NPU_BENCHMARK_BATCH_SIZE: "1"
     command: >-
       python -m pytest -sv --run-slow --strict-test-levels
-      -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark_nightly.py
-
-  - label: "NPU E2E Offline Benchmark Matrix (batch 2)"
-    key: npu-e2e-benchmark-batch2
-    depends_on: upload-npu-nightly-pipeline
-    timeout_in_minutes: 240
-    mirror_hardwares: a2b3_npu_1
-    artifact_paths:
-      - generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json
-    env:
-      NPU_BENCHMARK_BATCH_SIZE: "2"
-    command: >-
-      python -m pytest -sv --run-slow --strict-test-levels
-      -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark_nightly.py
-
-  - label: "NPU E2E Offline Benchmark Matrix (batch 4)"
-    key: npu-e2e-benchmark-batch4
-    depends_on: upload-npu-nightly-pipeline
-    timeout_in_minutes: 240
-    mirror_hardwares: a2b3_npu_1
-    artifact_paths:
-      - generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json
-    env:
-      NPU_BENCHMARK_BATCH_SIZE: "4"
-    command: >-
-      python -m pytest -sv --run-slow --strict-test-levels
-      -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark_nightly.py
+      -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark.py

@@ -56,7 +56,7 @@ pytestmark = [
     pytest.mark.npu_test,
     pytest.mark.model_test,
     pytest.mark.slow,
-    pytest.mark.timeout(13800),
+    pytest.mark.timeout(6600),
 ]
 
 MODEL = "OpenOneRec/OneRec-1.7B"

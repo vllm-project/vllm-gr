@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.e2e import run_offline_benchmark_npu as driver
-from tests.e2e import test_npu_offline_benchmark_nightly as nightly
+from tests.e2e import test_npu_offline_benchmark as benchmark
 from tests.e2e.npu_offline_scenarios import (
     DEFAULT_SCENARIO_SPECS,
     parse_scenario_spec,
@@ -41,29 +41,29 @@ def test_invalid_specs(spec: str) -> None:
 def test_matrix_shards_and_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NPU_BENCHMARK_SPECS", raising=False)
     monkeypatch.delenv("NPU_BENCHMARK_BATCH_SIZE", raising=False)
-    assert len(set(nightly._selected_specs())) == 30
+    assert len(set(benchmark._selected_specs())) == 30
     combined: list[str] = []
     for batch in (1, 2, 4):
         monkeypatch.setenv("NPU_BENCHMARK_BATCH_SIZE", str(batch))
-        shard = nightly._selected_specs()
+        shard = benchmark._selected_specs()
         assert len(shard) == 10
         assert all(parse_scenario_spec(spec)["batch"] == batch for spec in shard)
         combined.extend(shard)
     assert combined == list(DEFAULT_SCENARIO_SPECS)
     monkeypatch.setenv("NPU_BENCHMARK_SPECS", " 1:128:128 1:128:128 ")
-    assert nightly._selected_specs() == ["1:128:128"]
+    assert benchmark._selected_specs() == ["1:128:128"]
     assert scenario_slug(" 1:128:128 ") == "b1-bw128-in128"
     monkeypatch.delenv("NPU_BENCHMARK_SPECS")
     monkeypatch.setenv("NPU_BENCHMARK_BATCH_SIZE", "3")
     with pytest.raises(ValueError):
-        nightly._selected_specs()
+        benchmark._selected_specs()
 
 
 @pytest.mark.parametrize("spec", DEFAULT_SCENARIO_SPECS)
-def test_cli_matches_nightly(spec: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_matches_benchmark(spec: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NPU_BENCHMARK_DIAGNOSTIC_BATCHES", raising=False)
     output, triples = tmp_path / "result.json", tmp_path / "triples.json"
-    argv = nightly._scenario_argv(output=output, model="model", triples=triples, spec=spec)
+    argv = benchmark._scenario_argv(output=output, model="model", triples=triples, spec=spec)
     run = Mock(
         return_value={"distributions": {"e2e_ms_miss": {"p50": 1}, "e2e_ms_hit": {"p50": 2}}}
     )
@@ -93,7 +93,7 @@ def test_cli_matches_nightly(spec: str, tmp_path: Path, monkeypatch: pytest.Monk
 def test_cli_rejects_before_engine(
     extra: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    argv = nightly._scenario_argv(
+    argv = benchmark._scenario_argv(
         output=tmp_path / "out", model="model", triples=tmp_path / "triples", spec="1:128:128"
     )
     run = Mock()
@@ -131,7 +131,7 @@ def test_failed_child_removes_artifact(
     monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(os, "name", "posix")
     with pytest.raises((RuntimeError, subprocess.TimeoutExpired, ValueError)):
-        nightly._run_scenario(
+        benchmark._run_scenario(
             output=output, model="model", triples=tmp_path / "triples", spec="1:128:128"
         )
     assert not output.exists()
@@ -140,24 +140,24 @@ def test_failed_child_removes_artifact(
 
 def test_source_subject(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BUILDKITE_MESSAGE", "subject\n\nbody")
-    assert nightly._source()["git_subject"] == "subject"
+    assert benchmark._source()["git_subject"] == "subject"
     monkeypatch.setenv("BUILDKITE_MESSAGE", "")
-    assert nightly._source()["git_subject"] == ""
+    assert benchmark._source()["git_subject"] == ""
 
 
 def test_preparation_failure_clears_old_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(nightly, "ARTIFACT_ROOT", tmp_path)
+    monkeypatch.setattr(benchmark, "ARTIFACT_ROOT", tmp_path)
     monkeypatch.setenv("NPU_BENCHMARK_SPECS", "1:128:128")
     output = tmp_path / "b1-bw128-in128" / "vllm-gr-npu-e2e.json"
     output.parent.mkdir()
     output.write_text('{"old": true}')
     monkeypatch.setattr(
-        nightly, "_provision_catalog_triples", Mock(side_effect=RuntimeError("download failed"))
+        benchmark, "_provision_catalog_triples", Mock(side_effect=RuntimeError("download failed"))
     )
     with pytest.raises(RuntimeError, match="download failed"):
-        nightly._run_matrix("model", tmp_path)
+        benchmark._run_matrix("model", tmp_path)
     assert not output.exists()
 
 
@@ -227,7 +227,7 @@ def test_successful_child_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(os, "killpg", Mock(), raising=False)
     monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
     monkeypatch.setenv("BUILDKITE_COMMIT", "tested-sha")
-    raw = nightly._run_scenario(
+    raw = benchmark._run_scenario(
         output=output, model="model", triples=tmp_path / "triples", spec="1:128:128"
     )
     assert raw["source"]["git_sha"] == "tested-sha"
