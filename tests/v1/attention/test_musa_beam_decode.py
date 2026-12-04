@@ -18,9 +18,17 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("routing", ["identity", "materialized_identity", "remapped"])
 @pytest.mark.parametrize("has_num_reqs", [True, False])
-def test_musa_eager_beam_decode_isolates_requests(
-    batch_size: int, routing: str, has_num_reqs: bool
+@pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
+def test_musa_beam_decode_isolates_requests(
+    batch_size: int,
+    routing: str,
+    has_num_reqs: bool,
+    capturing: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: capturing), raising=False
+    )
     rng = torch.Generator().manual_seed(8)
     width, kv_heads, query_heads, dim = 3, 2, 4, 4
     rows = batch_size * width
@@ -41,7 +49,7 @@ def test_musa_eager_beam_decode_isolates_requests(
     value_cache[1, 1].fill_(torch.nan)
     key_cache[2, 1].fill_(torch.nan)
     value_cache[2, 1].fill_(torch.nan)
-    blocks = torch.tensor([[4, 1, 0], [2, 0, 0]])[:batch_size]
+    blocks = torch.tensor([[4, 1, -1], [2, -1, -1]])[:batch_size]
     prefix_lengths = [3, 1][:batch_size]
     suffix_length = 2
     slot = 1 if batch_size == 1 else 0
@@ -52,7 +60,11 @@ def test_musa_eager_beam_decode_isolates_requests(
         pool[slot, :rows, :, suffix_length:].fill_(torch.nan)
         pool[slot, :rows][~active] = torch.nan
 
-    session = SimpleNamespace(slot=slot, beam_width=rows)
+    session = SimpleNamespace(
+        slot=slot,
+        beam_width=rows,
+        context=SimpleNamespace(decode_step_buf=torch.tensor([suffix_length - 1])),
+    )
     if batch_size > 1:
         session.request_width = width
     metadata = SimpleNamespace(
@@ -61,9 +73,10 @@ def test_musa_eager_beam_decode_isolates_requests(
         prefix_indices=prefix_rows.int(),
         prefix_rows_are_identity=routing == "identity",
         beam_session=session,
-        incremental_suffix_kv_len=suffix_length,
+        incremental_suffix_kv_len=1 if capturing else suffix_length,
         prefix_block_table=blocks,
-        prefix_seqlens_kv_cpu=prefix_lengths,
+        prefix_seqlens_kv_cpu=[1] * batch_size if capturing else prefix_lengths,
+        prefix_seqlens_kv_device=torch.tensor(prefix_lengths),
         beam_active_mask=active,
     )
     output = torch.full_like(query, -100)
@@ -90,15 +103,16 @@ def test_musa_eager_beam_decode_isolates_requests(
     for row in active.nonzero().flatten().tolist():
         request = row // width
         prefix_length = prefix_lengths[request]
+        prompt_pages = blocks[request, : (prefix_length + 1) // 2]
         key = torch.cat(
             (
-                key_cache[blocks[request]].flatten(0, 1)[:prefix_length],
+                key_cache[prompt_pages].flatten(0, 1)[:prefix_length],
                 key_pool[slot, row, :, :suffix_length].transpose(0, 1),
             )
         ).repeat_interleave(query_heads // kv_heads, dim=1)
         value = torch.cat(
             (
-                value_cache[blocks[request]].flatten(0, 1)[:prefix_length],
+                value_cache[prompt_pages].flatten(0, 1)[:prefix_length],
                 value_pool[slot, row, :, :suffix_length].transpose(0, 1),
             )
         ).repeat_interleave(query_heads // kv_heads, dim=1)
