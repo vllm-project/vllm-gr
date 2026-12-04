@@ -11,6 +11,7 @@ from enum import Enum
 from inspect import signature
 from numbers import Integral
 from typing import Any
+from unittest.mock import patch
 
 import torch
 
@@ -45,7 +46,16 @@ def _snapshot(value: Any) -> Any:
 class NPUForwardTrace:
     """Observe the runner boundary outside compiled/captured model code."""
 
-    def __init__(self, runner: Any, get_context: Callable[[], Any]) -> None:
+    def __init__(
+        self,
+        runner: Any,
+        get_context: Callable[[], Any],
+        *,
+        batch_size: int = 2,
+        trace_user_kv: bool = False,
+    ) -> None:
+        if trace_user_kv and batch_size != 1:
+            raise ValueError("User KV tracing requires B=1")
         self.runner = runner
         self.events: list[dict[str, Any]] = []
         original = runner._model_forward
@@ -69,8 +79,8 @@ class NPUForwardTrace:
             compilation = runner.vllm_config.compilation_config
             descriptor = getattr(context, "batch_descriptor", None)
             padded = bound["num_tokens_padded"]
-            if execution.batch_size != 2 or not 0 < padded <= 512:
-                raise RuntimeError("forward tracing only supports the bounded B=2 test")
+            if execution.batch_size != batch_size or not 0 < padded <= 512:
+                raise RuntimeError(f"forward tracing requires B={batch_size} and at most 512 rows")
             event = dict(
                 stage=execution.stage_index,
                 kind=execution.kind,
@@ -115,9 +125,22 @@ class NPUForwardTrace:
                         "slot_mapping",
                     )
                 }
+                if trace_user_kv:
+                    assert first is not None, "B=1 Prefill trace requires attention metadata"
+                    computed = runner.input_batch.num_computed_tokens_cpu
+                    event["computed_tokens"] = int(computed[0])
+                    event["attention"]["block_size"] = _snapshot(first.block_size)
+                    event["attention"]["block_table"] = _snapshot(first.block_table)
             self.events.append(event)
             before = prefill_replays()
             try:
+                if trace_user_kv and execution.kind == "decode":
+                    entries = runner._gr_npu_graph_model.concrete_aclgraph_entries
+                    graph = entries[descriptor].aclgraph
+                    with patch.object(graph, "replay", wraps=graph.replay) as replay:
+                        result = original(*args, **kwargs)
+                        event["beam_acl_replays"] = replay.call_count
+                        return result
                 return original(*args, **kwargs)
             finally:
                 after = prefill_replays()

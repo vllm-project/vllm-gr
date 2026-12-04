@@ -9,6 +9,8 @@ native compilation, Beam FULL Decode, repeats and B=2 -> B=1 -> B=2 reuse.
 VLLM_GR_TEST_PADDED_PREFILL=1 selects the original 129+161-token case with
 caller-configured buckets, preserving the known padding precision reproducer.
 Only small forward metadata is observed; no operator hooks or tensor dumps.
+The B=1 User KV case checks history-page reuse, recovery after replay rejection,
+actual TND and Beam FULL replay, and same-shape scores against native controls.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -36,6 +38,7 @@ from tests.helpers.onerec_npu import (
 )
 from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
 from tests.helpers.paths import REPO_ROOT
+from vllm_gr.user_kv import UserKVRef, history_token_digest
 
 require_npu(allow_module_level=True)
 
@@ -48,6 +51,8 @@ if not beam_ops.is_available():
     )
 
 pytestmark = pytest.mark.npu_test
+
+_GRAPH_TEST_WORKER = "tests.e2e.test_onerec_public_api_npu.OneRecNPUGraphTestWorkerExtension"
 
 
 def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
@@ -95,6 +100,8 @@ def _run_case(
     steps: int,
     *,
     cache_salts: list[str] | None = None,
+    user_kv_ref: UserKVRef | None = None,
+    reset_cache: bool = True,
 ) -> list[Any]:
     from vllm_gr.sampling_params import BeamSearchParams
 
@@ -124,10 +131,12 @@ def _run_case(
         f"prompt_lengths={[len(prompt) for prompt in prompts]}; cache_salts={cache_salts}",
         flush=True,
     )
-    outputs = llm.beam_search(request_prompts, params, output_mode="full")
+    options = {"user_kv_refs": [user_kv_ref]} if user_kv_ref is not None else {}
+    outputs = llm.beam_search(request_prompts, params, output_mode="full", **options)
     _assert_public_outputs(tokenizer, prompts, outputs, legal, steps)
     assert not llm.llm_engine.has_unfinished_requests()
-    assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
+    if reset_cache:
+        assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(
         f"NPU V1 E2E: B={len(prompts)}, N={steps}, W={_BEAM_WIDTH}, passed",
         flush=True,
@@ -197,12 +206,17 @@ class OneRecNPUGraphTestWorkerExtension:
     def onerec_npu_graph_context_signature(self) -> tuple[int, tuple[int, ...]]:
         return _graph_context_signature(self)
 
-    def onerec_npu_trace_start(self) -> None:
+    def onerec_npu_trace_start(self, batch_size: int = 2, *, trace_user_kv: bool = False) -> None:
         from vllm.forward_context import get_forward_context
 
         if getattr(self, "_onerec_trace", None) is not None:
             raise RuntimeError("an NPU forward trace is already active")
-        self._onerec_trace = NPUForwardTrace(getattr(self, "model_runner"), get_forward_context)
+        self._onerec_trace = NPUForwardTrace(
+            getattr(self, "model_runner"),
+            get_forward_context,
+            batch_size=batch_size,
+            trace_user_kv=trace_user_kv,
+        )
 
     def onerec_npu_trace_stop(self) -> list[dict[str, Any]]:
         if self._onerec_trace is None:
@@ -211,6 +225,16 @@ class OneRecNPUGraphTestWorkerExtension:
             return self._onerec_trace.finish()
         finally:
             self._onerec_trace = None
+
+    def onerec_npu_reject_next_prefill(self) -> None:
+        graph_runner = getattr(self, "model_runner")._prefill_graph_runner
+        original = graph_runner.execute_model_prefill
+
+        def reject(*_args: Any, **_kwargs: Any) -> None:
+            graph_runner.execute_model_prefill = original
+            return None
+
+        graph_runner.execute_model_prefill = reject
 
 
 def _run_traced_case(
@@ -265,11 +289,9 @@ def _diagnose_batch(
         )
 
 
-def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
-    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
-    from vllm_gr.entrypoints.gr import GRLLM
-
-    exact_prefill = graph and not _padded_prefill_requested(os.environ)
+def _onerec_setup(
+    work_dir: Path,
+) -> tuple[Any, set[tuple[int, int, int]], dict[str, Any], dict[str, Any]]:
     model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
         model,
@@ -291,9 +313,6 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         "candidate_width": [_BEAM_WIDTH] * 3,
     }
 
-    if graph:
-        config.update(_graph_test_settings(os.environ))
-
     engine_kwargs: dict[str, Any] = {
         "model": model,
         "trust_remote_code": True,
@@ -308,10 +327,18 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         "max_logprobs": _BEAM_WIDTH,
         "gpu_memory_utilization": 0.5,
     }
+    return tokenizer, legal, config, engine_kwargs
+
+
+def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
+    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    exact_prefill = graph and not _padded_prefill_requested(os.environ)
+    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir)
     if graph:
-        engine_kwargs["worker_extension_cls"] = (
-            "tests.e2e.test_onerec_public_api_npu.OneRecNPUGraphTestWorkerExtension"
-        )
+        config.update(_graph_test_settings(os.environ))
+        engine_kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
     comparison_prompts = _comparison_prompts(tokenizer, exact_prefill=exact_prefill)
     if graph:
         print(
@@ -542,7 +569,146 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         )
 
 
-def _run_subprocess(tmp_path: Path, *, graph: bool = False) -> None:
+def _run_user_kv_graph(work_dir: Path) -> None:
+    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir)
+    seed = _prompt_tokens(tokenizer, 255)
+    warm = seed.copy()
+    warm[128] = next(token for token in seed[129:] if token != seed[128])
+    begin = int(tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN))
+    digest = history_token_digest(seed[:128])
+    config.update(
+        beam_graph_enabled=True,
+        decode_graph_batch_size=1,
+        npu_decode_execution="xllm",
+        npu_bsnd_capture_specs="",
+        prefill_token_buckets=[128, 256],
+        user_kv={"enabled": True, "namespace": "onerec-test", "max_users": 1, "max_blocks": 8},
+    )
+    engine_kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
+    with GRLLM(
+        attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
+    ) as llm:
+
+        def run(
+            label: str,
+            prompt: list[int],
+            cached: int,
+            *,
+            salt: str,
+            uid: str | None = None,
+            operation: Literal["populate", "reuse"] = "reuse",
+        ) -> tuple[list[Any], list[int], int]:
+            ref = UserKVRef(uid, "v1", 128, digest, operation) if uid is not None else None
+            llm.collective_rpc(
+                "onerec_npu_trace_start", kwargs={"batch_size": 1, "trace_user_kv": True}
+            )
+            try:
+                outputs = _run_case(
+                    llm,
+                    tokenizer,
+                    [prompt],
+                    legal,
+                    steps=3,
+                    cache_salts=[salt],
+                    user_kv_ref=ref,
+                    reset_cache=False,
+                )
+            finally:
+                events = llm.collective_rpc("onerec_npu_trace_stop")[0]
+            assert [event["kind"] for event in events] == ["prefill", "decode", "decode"]
+            prefill = events[0]
+            query = 256 - cached
+            assert prefill["computed_tokens"] == cached
+            assert prefill["actual_tokens"] == prefill["padded_tokens"] == query
+            assert prefill["input_ids"][:query] == [*prompt, begin][cached:]
+            assert prefill["positions"][:query] == list(range(cached, 256))
+            assert prefill["gr_prefill_replay_delta"] == {str(query): 1}
+            attention = prefill["attention"]
+            assert attention["seq_lens"][:1] == [256]
+            assert attention["query_start_loc"][:2] == [0, query]
+            size = attention["block_size"]
+            assert 128 % size == 0
+            blocks = attention["block_table"][0][: (256 + size - 1) // size]
+            assert all(block > 0 for block in blocks)
+            assert attention["slot_mapping"][:query] == [
+                blocks[position // size] * size + position % size for position in range(cached, 256)
+            ]
+            assert all(
+                e["runtime_mode"] == "FULL" and e["beam_acl_replays"] == 1 for e in events[1:]
+            )
+            print(
+                f"{label}: U={cached}, Q={query}, page_ids={blocks}, TND and Beam ACL replay",
+                flush=True,
+            )
+            return outputs, blocks, 128 // size
+
+        salt_a, salt_b = "user-kv-history-a", "user-kv-history-b"
+        cold, _, _ = run("native-cold", warm, 0, salt="user-kv-cold-control")
+        rejected_salt = "user-kv-rejected-prefill"
+        llm.collective_rpc("onerec_npu_reject_next_prefill")
+        with pytest.raises(BeamSearchEngineError) as rejected:
+            _run_case(
+                llm,
+                tokenizer,
+                [warm],
+                legal,
+                steps=3,
+                cache_salts=[rejected_salt],
+                user_kv_ref=UserKVRef("rejected", "v1", 128, digest, "populate"),
+                reset_cache=False,
+            )
+        assert rejected.value.failure.code == "user_kv_replay_rejected"
+        # Reuse the failed request's salt to detect any uncomputed APC pages.
+        recovered, _, _ = run("cold-after-replay-rejection", warm, 0, salt=rejected_salt)
+        _assert_batch_equal(cold, recovered, "native cold vs after replay rejection")
+        _, seed_blocks, pages = run(
+            "populate-a", seed, 0, salt=salt_a, uid="a", operation="populate"
+        )
+        native_warm, native_blocks, _ = run("native-apc-warm", warm, 128, salt=salt_a)
+        user_warm, warm_blocks, _ = run("user-a-warm", warm, 128, salt=salt_a, uid="a")
+        assert native_blocks[:pages] == warm_blocks[:pages] == seed_blocks[:pages]
+        assert set(warm_blocks[pages:]).isdisjoint(warm_blocks[:pages])
+
+        # A native warm entry already exists for this salt. User B must still miss.
+        other_user, _, _ = run("wrong-user-miss", warm, 0, salt=salt_a, uid="b")
+        _, seed_b, pages_b = run("evict-a", seed, 0, salt=salt_b, uid="b", operation="populate")
+        evicted, _, _ = run("evicted-a-miss", warm, 0, salt=salt_a, uid="a")
+        user_b, warm_b, _ = run("user-b-warm", warm, 128, salt=salt_b, uid="b")
+        assert warm_b[:pages_b] == seed_b[:pages_b]
+        assert set(warm_b[pages_b:]).isdisjoint(warm_b[:pages_b])
+        assert llm.reset_prefix_cache(), "user history pins survived reset"
+        after_reset, _, _ = run("reset-b-miss", warm, 0, salt=salt_b, uid="b")
+
+        # Native cold/warm changes the Prefill row count and can change Ascend QKV
+        # scores before KV reuse is exercised. Record that control independently.
+        assert [list(seq.tokens) for seq in cold[0].sequences] == [
+            list(seq.tokens) for seq in native_warm[0].sequences
+        ], "native APC cold vs warm: ordered tokens differ"
+        label = "native APC cross-shape score diagnostic"
+        _print_comparison(cold[0], native_warm[0], label=label, prompt_length=len(warm))
+        try:
+            _assert_batch_equal(cold, native_warm, label)
+        except AssertionError as exc:
+            print(f"{label}: FAIL (diagnostic only): {exc}", flush=True)
+        else:
+            print(f"{label}: PASS", flush=True)
+
+        for reference, actual, label in (
+            (native_warm, user_warm, "native APC vs user A warm (Q=128)"),
+            (native_warm, user_b, "native APC vs user B warm (Q=128)"),
+            (cold, other_user, "native cold vs wrong-user miss (Q=256)"),
+            (cold, evicted, "native cold vs evicted miss (Q=256)"),
+            (cold, after_reset, "native cold vs reset miss (Q=256)"),
+        ):
+            _print_comparison(reference[0], actual[0], label=label, prompt_length=len(warm))
+            _assert_batch_equal(reference, actual, label)
+        print("User KV B=1 same-shape scores and lifecycle: PASS (abs=1e-4, rel=1e-5)", flush=True)
+
+
+def _run_subprocess(tmp_path: Path, *, mode: str | None = None) -> None:
     env = dict(os.environ)
     env.update(
         USE_TF="0",
@@ -551,8 +717,8 @@ def _run_subprocess(tmp_path: Path, *, graph: bool = False) -> None:
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
     command = [sys.executable, "-m", "tests.e2e.test_onerec_public_api_npu", str(tmp_path)]
-    if graph:
-        command.append("--graph")
+    if mode is not None:
+        command.append(mode)
     with subprocess.Popen(
         command,
         cwd=REPO_ROOT,
@@ -585,8 +751,19 @@ def test_onerec_npu_public_api_end_to_end(tmp_path: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.timeout(660)
 def test_onerec_npu_graph_shape_switch(tmp_path: Path) -> None:
-    _run_subprocess(tmp_path, graph=True)
+    _run_subprocess(tmp_path, mode="--graph")
+
+
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(660)
+def test_onerec_npu_user_kv_graph_b1(tmp_path: Path) -> None:
+    _run_subprocess(tmp_path, mode="--user-kv")
 
 
 if __name__ == "__main__":
-    _run_npu_e2e(Path(sys.argv[1]), graph="--graph" in sys.argv[2:])
+    if "--user-kv" in sys.argv[2:]:
+        _run_user_kv_graph(Path(sys.argv[1]))
+    else:
+        _run_npu_e2e(Path(sys.argv[1]), graph="--graph" in sys.argv[2:])

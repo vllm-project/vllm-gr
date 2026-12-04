@@ -156,8 +156,12 @@ def create_engine_config(self, usage_context=None, headless=False):
     # right before building its runner; vllm-ascend clears that field during
     # VllmConfig creation, CUDA configs keep theirs untouched.
     config.additional_config.pop("vllm_gr_limits", None)
+    if effective_gr_config.user_kv.enabled:
+        from vllm_gr.config.execution import validate_user_kv_startup
+
+        validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
-    if effective_gr_config.beam_max_width is not None:
+    if effective_gr_config.beam_max_width is not None and not effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_gr_execution_config
 
         validate_gr_execution_config(config)

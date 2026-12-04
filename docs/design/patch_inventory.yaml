@@ -87,13 +87,15 @@ patches:
   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
   activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
-    local admission before publication asks the selected platform and never infers capabilities from device names
+    local admission before publication asks the selected platform and never infers capabilities from device names.
+    For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
   validator_or_test:
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
   - tests/v1/attention/test_attention_backend_custom.py
   - tests/engine/test_gr_config.py::test_canonical_inputs_produce_identical_worker_configuration
   - tests/platforms/test_admission_platform_policy.py
+  - tests/v1/engine/test_user_kv_init.py::test_user_kv_driver_rejects_static_config
   process_roles:
   - main
   - api_server
@@ -141,14 +143,18 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
+  shared_helpers: vllm_gr/v1/engine/user_kv_init.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
-    dispatch or Trie-capacity initialization; the constructor also verifies actual Worker readiness before accepting
-    requests; the same installer mounts hot-update utilities independently of the optional management listener
+    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    After Worker readiness and native KV validation, it binds Ascend B=1 history with the captured graph policy.
+    Hot-update utilities remain independent of the optional management listener.
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/v1/engine/test_gr_async_scheduler.py
+  - tests/v1/engine/test_user_kv_init.py
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/constraints/test_multi_catalog_routing_npu.py
   - tests/v1/test_ascend_compat.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
@@ -165,16 +171,25 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
-  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py
+  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
   installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper
+  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
+    The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
+    If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
+    It publishes history after Worker retirement and preserves directory pins on failed native resets.
   validator_or_test:
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+  - tests/v1/core/test_user_kv_cache.py
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
   process_roles:
   - engine_core
-  target: Scheduler.schedule and Scheduler.update_from_output in vllm.v1.core.sched.scheduler
+  target: Scheduler.schedule, Scheduler.update_from_output and Scheduler.reset_prefix_cache in vllm.v1.core.sched.scheduler,
+    with schedule-scoped KVCacheManager.allocate_slots and KVCacheManager.get_computed_blocks
   risk: critical
   contract: scheduler-contract
   removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state

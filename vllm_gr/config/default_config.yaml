@@ -50,6 +50,11 @@ gr:
   #     tokenizer: "sha256:<tokenizer-digest>" # Use tokenizer_digest printed by the builder, including sha256:.
 
   # Common: scheduling and graph capture
+  user_kv:
+    enabled: false                        # Offline single-prompt Ascend history residency.
+    namespace: null
+    max_users: null
+    max_blocks: null
   beam_batch_sizes: [1, 2, 4]              # Shared policy: HTTP atomic Beam batches and CUDA V1/V2 Prefill/Decode capture.
                                            # Strictly increasing integers in 1..8; maximum atomic Beam batch is 8.
                                            # Defaults enable 1, 2, 4; add 8 explicitly to enable that HTTP batch size.

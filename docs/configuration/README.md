@@ -270,6 +270,23 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
+### User-history KV residency
+
+Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
+The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
+dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+
+Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
+Use `history_token_digest` on all `history_length` leading tokens of the full
+prompt, even when history ends partway through a page. `populate` requires at
+least one complete history page. Reuse skips only complete cached pages and
+always leaves at least one query token. Any uncovered tail is computed as part
+of the request.
+Use `populate` to publish a version after success and `reuse` to resolve it by
+namespace, native cache salt, and user. A miss can recompute from the prompt.
+Idle histories may be evicted under cache limits or allocator pressure. A successful
+prefix-cache reset clears the directory. Busy or failed resets retain published pages.
+
 ## Constraint table
 
 Use `gr.constraint_mode: none` for unconstrained generation. For catalog

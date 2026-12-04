@@ -64,6 +64,7 @@ def _runner(trie_count: int = 2) -> NPUEagerBeamStageRunner:
     stage.previous = None
     stage.pending_plan = None
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.closed = False
     stage.attention_batch = None
     return stage
