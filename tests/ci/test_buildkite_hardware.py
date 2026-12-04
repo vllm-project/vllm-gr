@@ -39,8 +39,9 @@ def _pod(preset: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], preset["plugins"][0]["kubernetes"]["podSpec"])
 
 
-def test_hardware_presets_cover_l4_and_ascend_only(uploader: dict[str, Any]) -> None:
-    assert set(_presets(uploader)) == {"l4_1", "a2b3_npu_1"}
+def test_hardware_presets_cover_the_supported_pools_only(uploader: dict[str, Any]) -> None:
+    # amd_w7900_1 is the optional ROCm job in docs/contributing/ci/rocm_ci.md.
+    assert set(_presets(uploader)) == {"l4_1", "a2b3_npu_1", "amd_w7900_1"}
 
 
 def test_l4_preset_uses_isolated_pool_and_scoped_token(uploader: dict[str, Any]) -> None:
