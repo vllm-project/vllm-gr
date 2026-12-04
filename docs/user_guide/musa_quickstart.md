@@ -1,9 +1,11 @@
 # OneRec on Moore Threads MUSA
 
-The initial configuration uses one S5000, ModelRunner V1, eager execution,
-asynchronous scheduling, and CUSTOM attention. The validated runtime is
-vLLM 0.32.0 with MUSA 5.2.0 and PyTorch 2.13.0.post1. Install GR into the
-prepared vLLM-MUSA environment with:
+The quickstart targets one S5000 with vLLM-MUSA 0.34.0, ModelRunner V2,
+eager execution, asynchronous scheduling, and CUSTOM attention. S5000
+validation on this runtime is pending.
+
+Expose one S5000 to a prepared vLLM-MUSA 0.34.0 environment. From the GR checkout,
+install GR using the runtime dependencies provided by that environment.
 
 ```bash
 VLLM_GR_TARGET_DEVICE=musa python -m pip install --no-deps .
@@ -11,10 +13,11 @@ VLLM_GR_TARGET_DEVICE=musa python -m pip install --no-deps .
 
 Set `ONEREC_MODEL` to the local directory of
 [OpenOneRec/OneRec-1.7B](https://huggingface.co/OpenOneRec/OneRec-1.7B/tree/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b).
-Launch the server from this environment:
+Launch the server from this environment. The examples use a local HTTP endpoint and the pinned model snapshot.
 
 ```bash
-export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_V2_MODEL_RUNNER=0
+unset VLLM_USE_V2_MODEL_RUNNER
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 python -c 'import torchada; from vllm_gr.entrypoints.cli.main import dispatch_main; dispatch_main()' serve "$ONEREC_MODEL" --gr \
   --host 127.0.0.1 --port 18094 --served-model-name onerec --trust-remote-code \
   --enforce-eager --async-scheduling --enable-prefix-caching --no-enable-chunked-prefill \
@@ -35,8 +38,14 @@ curl --fail-with-body -sS --max-time 90 http://127.0.0.1:18094/v1/completions \
 ```
 
 The response should contain two ranked choices with `finish_reason=length`.
-The pinned smoke returned `<s_a_5719><s_b_324>` followed by
+The historical ModelRunner V1 smoke returned `<s_a_5719><s_b_324>` followed by
 `<s_a_4695><s_b_5383>` inside SID boundary markers.
+
+## Historical S5000 validation
+
+These results used ModelRunner V1, vLLM-MUSA 0.32.0, MUSA 5.2.0 and
+PyTorch 2.13.0.post1 in the image with digest
+`sha256:3bd17e280acd003685a88a337cde333022c713449bfd59a0a7ab6936619fa889`.
 
 | Feature | S5000 validation |
 | --- | --- |

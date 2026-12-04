@@ -15,10 +15,11 @@ and vendor runtime you will use.
 
 ## Runtime compatibility
 
-The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.34.0**. The
+The built-in CUDA, ROCm, Ascend, and MUSA platforms require **vLLM 0.34.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
 uses the native GR platform plugin and an empty-device vLLM build.
+The MUSA install uses a prepared vLLM-MUSA environment.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
