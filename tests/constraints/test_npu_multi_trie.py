@@ -132,7 +132,7 @@ def test_mixed_roots_preserve_row_order_prefix_isolation_and_single_root_scores(
     )
     try:
         output = backend.select_for_rows(logits, metadata, roots)
-        assert calls == [2, 1, 2, 1]
+        assert calls == ([1, 3, 2] if compact else [2, 1, 2, 1])
         checked = backend.select(logits, metadata)
         for name in ("token_ids", "logprobs", "valid_mask"):
             torch.testing.assert_close(
