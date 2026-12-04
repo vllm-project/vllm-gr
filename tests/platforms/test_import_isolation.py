@@ -83,7 +83,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "ascend"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
