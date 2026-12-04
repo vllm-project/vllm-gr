@@ -8,6 +8,7 @@ and vendor runtime you will use.
 | Device | Guide |
 | --- | --- |
 | CUDA (NVIDIA GPU) | [CUDA installation](installation/gpu.md) |
+| AMD Instinct and Radeon GPU (ROCm) | [ROCm installation](installation/rocm.md) |
 | Ascend NPU | [Ascend NPU installation](installation/npu.md) |
 
 ## Runtime compatibility

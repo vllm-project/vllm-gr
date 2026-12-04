@@ -49,6 +49,14 @@ from vllm_gr.v1.attention.backends.cuda.metadata import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+@pytest.fixture(autouse=True)  # type: ignore[misc]
+def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CUDA tests here need the CUDA GR platform on any host (ROCm included)."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     "backend,impl,builder",
     [
