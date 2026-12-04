@@ -151,6 +151,7 @@ def _new_stage(worker: Any) -> NPUEagerBeamStageRunner:
     stage.previous = None
     stage.pending_plan = None
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.logical_scheduler_output = None
     stage.prefill_candidates = None
     stage.latest_token_ids = None

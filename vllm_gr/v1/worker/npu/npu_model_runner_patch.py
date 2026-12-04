@@ -22,6 +22,7 @@ from vllm_gr.config.models import (
     deployment_for,
 )
 from vllm_gr.platforms.ascend.decode import create_beam_context
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind, GRStageMetadata
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
@@ -31,6 +32,7 @@ from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_MODEL_FORWARD_PATCH_MARKER,
     _WORKER_PREPARE_PATCH_MARKER,
     _WORKER_SAMPLE_TOKENS_PATCH_MARKER,
+    UserKVGraphReplayRejected,
 )
 from vllm_gr.v1.worker.npu.npu_model_runner_inputs import (
     InputBatchProxy,
@@ -931,6 +933,33 @@ def _select_bsnd_spec(runner, scheduler_output, p_runner, num_reqs):
     return (T, B, token_counts)
 
 
+def _user_kv_prefill_options(
+    stage: GRStageMetadata, *, num_reqs: int, total_tokens: int, num_tokens_padded: int
+) -> dict[str, int]:
+    cached_tokens = stage.user_kv_cached_tokens
+    if (
+        cached_tokens is None
+        or num_reqs != 1
+        or num_tokens_padded != total_tokens
+        or total_tokens != stage.num_prompt_tokens - cached_tokens
+    ):
+        raise UserKVGraphReplayRejected("user_kv TND Prefill geometry changed before replay")
+    return {"expected_kv_tokens": stage.num_prompt_tokens}
+
+
+def _require_user_kv_decode_graph(runner: Any) -> None:
+    from vllm.forward_context import get_forward_context
+
+    context = get_forward_context()
+    graph_model = getattr(runner, "_gr_npu_graph_model", None)
+    if (
+        graph_model is None
+        or runner.model is not graph_model
+        or not graph_model.can_replay_full_beam(context)
+    ):
+        raise UserKVGraphReplayRejected("user_kv requires a live xllm Beam Decode FULL graph")
+
+
 def make_patched_model_forward_npu(_orig_model_forward):
     """Wrap _model_forward to intercept and replay pure prefill NPU graphs."""
     if getattr(_orig_model_forward, _WORKER_MODEL_FORWARD_PATCH_MARKER, False):
@@ -951,8 +980,16 @@ def make_patched_model_forward_npu(_orig_model_forward):
             # Check before every route, including native and BSND forwards.
             p_runner.raise_if_failed()
         scheduler_output = getattr(self, "_current_scheduler_output", None)
+        stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None) or {}
+        stage = next(iter(stages.values()), None)
+        managed = getattr(stage, "user_kv_managed", False)
+        managed_prefill = managed and stage.kind == GRStageKind.PREFILL
+        if managed and not managed_prefill:
+            _require_user_kv_decode_graph(self)
         # BSND/TND graph wrappers cannot consume non-token model payloads.
         if intermediate_tensors is not None or inputs_embeds is not None or model_kwargs:
+            if managed_prefill:
+                raise UserKVGraphReplayRejected("user_kv TND Prefill requires live token inputs")
             return _orig_model_forward(
                 self,
                 num_tokens_padded,
@@ -986,7 +1023,10 @@ def make_patched_model_forward_npu(_orig_model_forward):
                 # Try optional BSND before TND; preserve compact logits indices.
                 # Each request must be a complete prompt without cached history.
                 bsnd_spec = None
-                if getattr(p_runner, "has_bsnd_captured_graph", None) is not None:
+                if (
+                    not managed_prefill
+                    and getattr(p_runner, "has_bsnd_captured_graph", None) is not None
+                ):
                     bsnd_spec = _select_bsnd_spec(self, scheduler_output, p_runner, num_reqs)
                 if bsnd_spec is not None:
                     T, B, token_counts = bsnd_spec
@@ -1012,7 +1052,17 @@ def make_patched_model_forward_npu(_orig_model_forward):
                         return output_buf
                     # BSND miss → fall through to the TND path below.
 
-                bucket = p_runner.match_bucket(total_tokens)
+                prefill_options = {}
+                if managed_prefill:
+                    bucket = total_tokens
+                    prefill_options = _user_kv_prefill_options(
+                        stage,
+                        num_reqs=num_reqs,
+                        total_tokens=total_tokens,
+                        num_tokens_padded=num_tokens_padded,
+                    )
+                else:
+                    bucket = p_runner.match_bucket(total_tokens)
                 if bucket is not None and p_runner.has_captured_graph(bucket, num_reqs):
                     # Extract the current batch's slot mapping from the
                     # attention metadata built by _prepare_inputs. The
@@ -1035,6 +1085,7 @@ def make_patched_model_forward_npu(_orig_model_forward):
                         positions=positions,
                         slot_mapping=slot_mapping,
                         num_scheduled_tokens=raw_scheduled_tokens,
+                        **prefill_options,
                     )
 
                     if output_buf is not None:
@@ -1047,6 +1098,8 @@ def make_patched_model_forward_npu(_orig_model_forward):
                             total_tokens,
                         )
                         return output_buf
+        if managed_prefill:
+            raise UserKVGraphReplayRejected("user_kv requires a live exact TND Prefill graph")
         return _orig_model_forward(
             self,
             num_tokens_padded,

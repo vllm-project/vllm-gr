@@ -939,6 +939,23 @@ def test_npu_beam_and_ordinary_graphs_isolate_matching_descriptors(
     assert beam.concrete_aclgraph_entries is not ordinary.concrete_aclgraph_entries
     assert npu_patch._verify_and_record_captured_graph_npu(runner, 4)
     assert not beam.graph_ready(8)
+    context = SimpleNamespace(
+        batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL, skip_compiled=False
+    )
+    assert not beam.can_replay_full_beam(context)
+    token = BEAM_DATA_VAR.set({"beam_session": object()})
+    try:
+        assert beam.can_replay_full_beam(context)
+        context.batch_descriptor = BatchDescriptor(num_tokens=4, uniform=False)
+        assert not beam.can_replay_full_beam(context)
+        context.batch_descriptor = descriptor
+        context.skip_compiled = True
+        assert not beam.can_replay_full_beam(context)
+        context.skip_compiled = False
+        context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+        assert not beam.can_replay_full_beam(context)
+    finally:
+        BEAM_DATA_VAR.reset(token)
 
 
 def test_npu_suffix_bank_storage_count_deduplicates_packed_views() -> None:
@@ -1541,6 +1558,7 @@ def test_npu_first_decode_native_contract_keeps_six_forward_tokens(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.previous = worker, prefill.execution
     stage.closed, stage.pending_plan, stage.execution_error = False, None, None
+    stage._rejected_stage = None
     stage.latest_token_ids = winners
     stage.session_request = None
     stage.attention_batch = SimpleNamespace(
@@ -1567,7 +1585,9 @@ def test_npu_first_decode_native_contract_keeps_six_forward_tokens(
 
     worker._update_states = npu_patch.make_patched_update_states(update).__get__(worker)
 
-    def prepare(self: Any, scheduled: Any, counts: np.ndarray) -> tuple[Any, ...]:
+    def prepare(
+        self: Any, scheduled: Any, counts: np.ndarray[Any, np.dtype[np.int32]]
+    ) -> tuple[Any, ...]:
         assert counts.dtype == np.int32
         assert torch.from_numpy(counts).tolist() == [3, 3]
         assert scheduled.total_num_scheduled_tokens == 6
@@ -1638,6 +1658,7 @@ def test_npu_failed_execute_reaches_sample_without_native_fallback(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.previous = worker, None
     stage.closed, stage.pending_plan, stage.execution_error = False, None, None
+    stage._rejected_stage = None
     worker._gr_npu_stage_runner = stage
     monkeypatch.setattr(npu_beam_stage_runner, "get_npu_stage_runner", lambda *args: stage)
     scheduled = _eager_stage_output(kind="prefill")
@@ -1704,6 +1725,7 @@ def test_npu_stage_runner_receipt_preserves_owner_generation() -> None:
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker = worker
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.pending_plan = plan
     stage.logits = torch.zeros((1, 16), dtype=torch.float32)
     stage.prefill_candidates = None
@@ -1759,6 +1781,7 @@ def test_npu_prefill_sample_preserves_candidate_and_winner_shape_errors(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     previous_candidates = object()
     previous_token_ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)
     logits = torch.zeros((2, 16))
@@ -1829,6 +1852,7 @@ def test_npu_decode_sample_accepts_candidate_width_distinct_from_winner_width(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.zeros((2, 16))
     stage.session_request = SimpleNamespace(
         output_options=SimpleNamespace(include_parent_beam_indices=False)
@@ -1981,6 +2005,7 @@ def test_npu_single_step_filters_candidates_before_return_limit(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.zeros((batch_size, 16), device=device)
     stage.attention_batch = None
     stage.session_request = SimpleNamespace(
@@ -2442,6 +2467,7 @@ def test_npu_parent_history_follows_output_options_through_session(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.session_request = worker, request
     stage.execution_error, stage.attention_batch, stage.parent_history = None, None, None
+    stage._rejected_stage = None
     stage.closed = False
     advance = Mock(wraps=stage._advance_parent_history)
     if not include_parents:
@@ -2638,6 +2664,7 @@ def test_npu_dynamic_parent_history_is_not_advanced_twice(
     dynamic_select = Mock(return_value=decision)
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.session_request, stage.pending_plan, stage.execution_error = request, plan, None
+    stage._rejected_stage = None
     stage.parent_history = None
     stage.dynamic_state = SimpleNamespace(
         select=dynamic_select,

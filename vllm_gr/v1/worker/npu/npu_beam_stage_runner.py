@@ -57,6 +57,7 @@ from vllm_gr.v1.beam.execution_batch import (
     BeamExecutionContractError,
 )
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.npu.beam_decision import run_beam_decision_candidates
 from vllm_gr.v1.worker.npu.beam_execution_batch import NPUBeamExecutionBatch
 from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
@@ -74,6 +75,7 @@ class NPUEagerBeamStageRunner:
         self.previous: BeamBatchExecutionView | None = None
         self.pending_plan: NPUEagerStagePlan | None = None
         self.execution_error: Exception | None = None
+        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
         self.logical_scheduler_output: Any = None
         self.prefill_candidates: Any = None
         self.latest_token_ids: torch.Tensor | None = None
@@ -126,7 +128,7 @@ class NPUEagerBeamStageRunner:
         expected_step = 0 if self.previous.kind == "prefill" else int(self.previous.decode_step) + 1
         if current.decode_step != expected_step:
             raise ValueError("NPU Batch Session Decode steps must be contiguous")
-        if self.latest_token_ids is None:
+        if self.latest_token_ids is None and self._rejected_stage is None:
             raise RuntimeError("Decode requires a device-resident previous winner")
 
     def _ensure_attention_batch(self, plan: NPUEagerStagePlan) -> None:
@@ -339,6 +341,10 @@ class NPUEagerBeamStageRunner:
         self.pending_plan = plan
         self.logical_scheduler_output = scheduler_output
         self.worker._gr_npu_stage_runner = self
+        if self._rejected_stage is not None:
+            # EngineCore may already have issued another stage of this owner.
+            # Acknowledge it through sample() without running model code.
+            return None
         token = None
         try:
             runtime_output = self._runtime_scheduler_output(scheduler_output, plan)
@@ -387,6 +393,18 @@ class NPUEagerBeamStageRunner:
                 raise RuntimeError("NPU GR stage did not publish model logits")
             self.logits = logits
             return result
+        except UserKVGraphReplayRejected as error:
+            self._rejected_stage = (
+                plan.execution.dispatch_id,
+                BeamBatchResult(
+                    protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
+                    batch_id=plan.execution.session_id,
+                    output=None,
+                    failure=BeamBatchFailure("user_kv_replay_rejected", str(error), None),
+                ),
+            )
+            self.logits = None
+            return None
         except Exception as error:
             self.execution_error = error
             self.pending_plan = None
@@ -465,7 +483,17 @@ class NPUEagerBeamStageRunner:
         if self.execution_error is not None:
             raise RuntimeError("NPU GR execute_model failed") from self.execution_error
         plan = self.pending_plan
-        if grammar_output is not None or plan is None or self.logits is None:
+        if grammar_output is not None or plan is None:
+            raise RuntimeError("NPU GR sample requires one pending stage and no grammar")
+        if self._rejected_stage is not None:
+            failed_dispatch, failure = self._rejected_stage
+            return self._complete_stage(
+                plan.execution,
+                self._metadata(self.logical_scheduler_output),
+                failure if plan.execution.dispatch_id == failed_dispatch else None,
+                rejected=True,
+            )
+        if self.logits is None:
             raise RuntimeError("NPU GR sample requires one pending stage and no grammar")
         from vllm_gr.v1.worker.gr_context import (
             _get_gr_config,
@@ -574,24 +602,35 @@ class NPUEagerBeamStageRunner:
             if terminal_result is None:
                 raise RuntimeError("terminal NPU Beam stage produced no result")
             self._release()
+        return self._complete_stage(execution, stage_metadata, terminal_result)
 
+    def _complete_stage(
+        self,
+        execution: BeamBatchExecutionView,
+        metadata: GRStageMetadata,
+        terminal_result: BeamBatchResult | None,
+        *,
+        rejected: bool = False,
+    ) -> Any:
         from vllm.v1.outputs import ModelRunnerOutput
 
         request_ids = list(execution.request_ids)
+        is_last = bool(metadata.is_last_stage)
+        produced = 0 if rejected else 1
         output = ModelRunnerOutput(
             req_ids=request_ids,
             req_id_to_index={request_id: index for index, request_id in enumerate(request_ids)},
-            sampled_token_ids=[[0] for _ in request_ids],
+            sampled_token_ids=[[0] * produced for _ in request_ids],
         )
         worker_result = GRWorkerResult(
             session_id=execution.session_id,
             dispatch_id=execution.dispatch_id,
             stage_index=execution.stage_index,
-            produced_token_count=1,
-            device_state=self._metadata(self.worker._current_scheduler_output).output_device_state,
-            finished=is_last,
+            produced_token_count=produced,
+            device_state=metadata.output_device_state,
+            finished=rejected or is_last,
             terminal_result=terminal_result,
-            resources_released=is_last,
+            resources_released=is_last and not rejected,
             owner_generation=execution.owner_generation,
         )
         setattr(output, GR_WORKER_RESULT_ATTR, {execution.session_id: worker_result})
@@ -934,6 +973,7 @@ class NPUEagerBeamStageRunner:
         self._trie_ids_by_width = {}
         self.logical_scheduler_output = None
         self.execution_error = None
+        self._rejected_stage = None
 
     def _validate_session_trie_ids(
         self, plan: NPUEagerStagePlan, request: BeamBatchRequest | None

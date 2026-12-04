@@ -446,6 +446,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             buf.captured_graphs[1] = graph
             buf.output_bufs[1] = output
             buf.static_attn_metadatas[1] = meta
+            buf.max_seq_len_bounds[1] = entry.max_kvlen
             self.entries[bucket] = entry
             if self.shared_workspace is None:
                 self.shared_workspace = entry.workspace
@@ -485,6 +486,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         positions: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         num_scheduled_tokens: list[int] | dict[Any, int],
+        *,
+        expected_kv_tokens: int | None = None,
     ) -> torch.Tensor | None:
         """Populates static buffers, rewrites task-group params, and replays the graph."""
         self.raise_if_failed()
@@ -502,6 +505,9 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             or not buf.has_captured_graph(1)
             or not 1 <= num_reqs <= SUPPORTED_NUM_REQS[-1]
         ):
+            return None
+        output = buf.output_bufs.get(1)
+        if output is None:
             return None
 
         # Refresh the static buffers with plain on-stream D2D copies from the
@@ -561,6 +567,26 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         # Cached-aware host lists copied from the current metadata (the
         # task-update re-binds them along with the block table).
+        if expected_kv_tokens is not None:
+            query = getattr(meta, "query_start_loc_cpu", None)
+            lengths = getattr(meta, "seq_lens_cpu", None)
+            block_size = getattr(meta, "block_size", 0)
+            live_table = getattr(meta, "block_table", None)
+            if not block_size or live_table is None or live_table.ndim != 2:
+                return None
+            pages = (expected_kv_tokens + block_size - 1) // block_size
+            if (
+                num_reqs != 1
+                or getattr(meta, "num_reqs", None) != 1
+                or total_actual != bucket
+                or expected_kv_tokens > entry.max_kvlen
+                or query is None
+                or list(query[:2]) != [0, bucket]
+                or lengths is None
+                or list(lengths[:1]) != [expected_kv_tokens]
+                or live_table.shape[1] < pages
+            ):
+                return None
         qlen_list, kvlen_list = build_update_lists_from_metadata(meta, token_counts, bucket)
 
         # Refresh the static block table (baked pointer) from the live
@@ -622,7 +648,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         graph = buf.captured_graphs[1]
         graph.replay()
-        return buf.output_bufs[1]
+        return output
 
     def match_bsnd_bucket(self, num_reqs: int, max_len: int) -> tuple[int, int] | None:
         # Choose the smallest successfully captured fitting shape, not env order.
