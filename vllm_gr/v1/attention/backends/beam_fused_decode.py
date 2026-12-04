@@ -124,7 +124,7 @@ def _fused_beam_decode_kernel(
 
 
 @lru_cache(maxsize=128)
-def _tile_shape(
+def _launch_config(
     device: torch.device,
     dtype: torch.dtype,
     batch: int,
@@ -133,7 +133,16 @@ def _tile_shape(
     kv_heads: int,
     dim: int,
     page_size: int,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
+    # On a full A100, widen the prefix tile and overlap successive KV loads.
+    if (
+        (batch, width, heads, kv_heads, dim, page_size) == (2, 128, 16, 8, 128, 16)
+        and dtype == torch.bfloat16
+    ):
+        props = torch.cuda.get_device_properties(device)
+        if (props.major, props.minor, props.multi_processor_count) == (8, 0, 108):
+            return 32, 128, 2
+
     # RTX 5090 graph sweeps at 128- and 1024-token prefixes favor wider
     # token tiles. The four-request, D=128 case also benefits from more rows.
     if (
@@ -143,8 +152,8 @@ def _tile_shape(
         and dim in (64, 128)
         and torch.cuda.get_device_capability(device) == (12, 0)
     ):
-        return (32, 64) if batch == 4 and dim == 128 else (16, 128)
-    return 16, 16 if page_size <= 16 else 32
+        return (32, 64, 1) if batch == 4 and dim == 128 else (16, 128, 1)
+    return 16, 16 if page_size <= 16 else 32, 1
 
 
 def fused_beam_decode_attention_(
@@ -175,7 +184,7 @@ def fused_beam_decode_attention_(
     _, page_size, kv_heads, _ = prefix_key.shape
     group = heads // kv_heads
     batch = prefix_lengths.shape[0]
-    block_m, block_n = _tile_shape(
+    block_m, block_n, num_stages = _launch_config(
         query.device, query.dtype, batch, beam_width, heads, kv_heads, dim, page_size
     )
     grid = (triton.cdiv(beam_width * group, block_m), kv_heads, batch)
@@ -212,5 +221,5 @@ def fused_beam_decode_attention_(
         block_n,
         max(16, triton.next_power_of_2(dim)),
         num_warps=4,
-        num_stages=1,
+        num_stages=num_stages,
     )

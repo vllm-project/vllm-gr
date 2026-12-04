@@ -156,11 +156,11 @@ def test_fused_beam_decode_against_dense(
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("batch", [1, 4], ids=["b1", "b4"])
+@pytest.mark.parametrize("batch", [1, 2, 4], ids=["b1", "b2", "b4"])
 @torch.inference_mode()
 def test_fused_beam_decode_onerec_page16(batch: int) -> None:
-    # On SM120, B1 and B4 select different tiles spanning several physical pages.
-    _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, False, torch.bfloat16)
+    # The A100 B2 graph replays lengths across boundaries of its 128-token KV tile.
+    _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, batch == 2, torch.bfloat16)
 
 
 def _check_fused_beam_decode(
