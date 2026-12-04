@@ -109,8 +109,12 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         self._dense_prefill_mode = _resolve_dense_prefill_mode()
         num_heads, num_kv_heads, head_size = self.num_heads, self.num_kv_heads, self.head_size
         kv_cache_dtype = self.kv_cache_dtype
+        from vllm_gr.platforms import get_current_gr_platform
+
         short_suffix_attention = (
-            config.beam_max_width is not None and config.enable_short_suffix_attention
+            config.beam_max_width is not None
+            and config.enable_short_suffix_attention
+            and get_current_gr_platform().supports_short_suffix_attention
         )
         if short_suffix_attention:
             from vllm_gr.v1.attention.backends.beam_attn_gpu import (
@@ -136,11 +140,7 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         # semantics. Resolve before capture; never change the global config.
         self.prefill_flash_attn_version = self.vllm_flash_attn_version
         if config.prefill_flash_attn_version is not None:
-            from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-                resolve_prefill_flash_attn_version,
-            )
-
-            self.prefill_flash_attn_version = resolve_prefill_flash_attn_version(
+            self.prefill_flash_attn_version = self._resolve_prefill_flash_attn_version(
                 config.prefill_flash_attn_version,
                 self.vllm_flash_attn_version,
                 head_size=head_size,
@@ -157,6 +157,14 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             )
         # The fused suffix consumes model-dtype queries, not quantized Q.
         self.supports_quant_query_input = not short_suffix_attention
+
+    def _resolve_prefill_flash_attn_version(self, requested, decode_version, **options) -> int:
+        """Resolve the prefill FlashAttention version; implementations with their own rules override."""
+        from vllm_gr.v1.attention.backends.beam_attn_gpu import (
+            resolve_prefill_flash_attn_version,
+        )
+
+        return resolve_prefill_flash_attn_version(requested, decode_version, **options)
 
     def _run_cascade_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, beam_pool=None

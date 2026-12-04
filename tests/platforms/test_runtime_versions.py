@@ -263,7 +263,7 @@ def test_check_env_cli_uses_shared_runtime_checks(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("platform_enum", "placement", "require_npu", "message"),
     [
-        ("ROCM", "cuda", False, "ROCM"),
+        ("TPU", "tpu", False, "TPU"),
         ("OOT", "npu", False, "OOT"),
         ("CUDA", "cuda", True, "--npu requires the native Ascend platform"),
     ],

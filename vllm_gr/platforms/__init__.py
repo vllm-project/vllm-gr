@@ -53,6 +53,15 @@ def cuda_platform_plugin() -> str | None:
     return None
 
 
+def rocm_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    is_rocm = getattr(current_platform, "is_rocm", None)
+    if callable(is_rocm) and is_rocm() and current_platform.device_type == "cuda":
+        return "vllm_gr.platforms.rocm.platform.RocmGRPlatform"
+    return None
+
+
 def ascend_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
@@ -67,7 +76,11 @@ def ascend_platform_plugin() -> str | None:
     return None
 
 
-BUILTIN_PROBES = {"cuda": cuda_platform_plugin, "ascend": ascend_platform_plugin}
+BUILTIN_PROBES = {
+    "cuda": cuda_platform_plugin,
+    "rocm": rocm_platform_plugin,
+    "ascend": ascend_platform_plugin,
+}
 
 
 def _origin(entry: metadata.EntryPoint) -> str:
