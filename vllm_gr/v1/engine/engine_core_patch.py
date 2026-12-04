@@ -256,8 +256,8 @@ def run_engine_core(
     multiprocessing 'spawn' can pickle it by qualified name.
 
     In the spawned child process, all modules are freshly imported, so
-    EngineCoreProc.run_engine_core is the original unpatched version.
-    We apply our patches first, then delegate to the original.
+    platform preparation resolves the native entry point before GR installs
+    its EngineCore hooks and delegates to it.
     """
     global _run_engine_core_active
 
@@ -270,6 +270,10 @@ def run_engine_core(
         )
 
     from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr.platforms import get_current_gr_platform
+
+    get_current_gr_platform().prepare_gr_engine()
 
     # Guard against recursion: if vllm_gr/init.py was auto-imported in
     # the child process, run_patch() will have replaced

@@ -87,7 +87,7 @@ def _runner_vocab_size(runner: object) -> int:
 def make_load_model_with_constraint_backend(
     original: Any,
     *,
-    max_batch: int = 1,
+    max_batch: int | None = 1,
     close_runtime: Any = None,
     prepare_backend: Callable[[Any, Any], None] | None = None,
 ) -> Any:
@@ -158,13 +158,16 @@ def make_load_model_with_constraint_backend(
                 if can_install_npu_stage_projection(self):
                     stage_options["enable_npu_stage_vocab"] = True
                     stage_options["stage_lm_head"] = gr_config.deployment.npu_stage_lm_head
+            batch_capacity = (
+                max(gr_config.deployment.beam_batch_sizes) if max_batch is None else max_batch
+            )
             backend = load_constraint_backend(
                 config=table_config,
                 device=getattr(self, "device", None),
                 vocab_size=_runner_vocab_size(self),
                 dtype=getattr(getattr(self, "model_config", None), "dtype", None),
                 # NPU V1 and CUDA V2 opt into batched sampling.
-                max_rows=max_batch * max_rows,
+                max_rows=batch_capacity * max_rows,
                 **stage_options,
             )
             if backend is None:

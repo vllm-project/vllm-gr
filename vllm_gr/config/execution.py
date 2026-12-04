@@ -27,6 +27,8 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if getattr(config.scheduler_config, "long_prefill_token_threshold", 0):
         raise ValueError("beam_search does not support partial Prefill scheduling")
     parallel = getattr(config, "parallel_config", None)
+    device = getattr(config, "device_config", None)
+    mlu = getattr(device, "device_type", None) == "mlu"
     for name in (
         "tensor_parallel_size",
         "pipeline_parallel_size",
@@ -34,7 +36,8 @@ def validate_gr_execution_runtime(config: Any) -> None:
         "decode_context_parallel_size",
         "prefill_context_parallel_size",
     ):
-        if getattr(parallel, name, 1) != 1:
+        size = getattr(parallel, name, 1)
+        if size != 1 and not (mlu and name == "tensor_parallel_size" and size == 2):
             raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
@@ -50,5 +53,6 @@ def validate_gr_execution_runtime(config: Any) -> None:
     dtype = getattr(model, "dtype", None)
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")
-    if getattr(model, "quantization", None) is not None:
+    quantization = getattr(model, "quantization", None)
+    if quantization is not None and not (mlu and quantization == "awq_mlu"):
         raise ValueError("Asynchronous scheduling does not support quantization")

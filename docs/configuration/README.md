@@ -172,6 +172,7 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
+| `gr.mlu_paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for BF16 Qwen3 profiles with maximum W of 4, 32, or 128. Defaults to `false`. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
@@ -202,6 +203,8 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
   the maximum size. Separate HTTP requests are not combined to fill a batch.
   Both CUDA model runners use this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
+- MLU admits the configured batch sizes from 1 through 8. Batches with more
+  than one prompt require paged Decode with W4, W32, or W128.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
 - `max-num-batched-tokens` must cover the total prompt tokens at Prefill.
@@ -209,7 +212,8 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
   `max-model-len`. An explicit budget goes through native validation.
   On Ascend, a request with a Decode stage must also fit the batch size times
   the peak input beam width for those stages. Two prompts at fixed width 128
-  therefore require capacity for at least 256 Decode rows.
+  therefore require capacity for at least 256 Decode rows. MLU checks this
+  budget at startup using the largest configured batch size and width.
 
 ## Ascend NPU execution limits
 

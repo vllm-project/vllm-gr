@@ -33,8 +33,9 @@ apply to a module, class, function, or individual parameter.
 | `cpu_test` | The case can run without an accelerator. Its Python dependencies and shared fixtures still apply. |
 | `gpu_test` | The case exercises CUDA. |
 | `npu_test` | The case needs the Ascend runtime or device. |
+| `mlu_test` | The case needs the Cambricon runtime or device. |
 
-Use both accelerator markers for a case that can run on either platform.
+Use each applicable accelerator marker for a case that can run on multiple platforms.
 The markers describe eligibility. Keep an availability check with a test
 that must skip when its device is unavailable. In `tests/kernels/` and
 `tests/e2e/`, cases with no platform marker default to `gpu_test`. Mark CPU

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 # Any declared tier wins, including an explicit cpu_test for host-side cases.
-_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test")
+_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
 _DIRECTORY = Path(__file__).resolve().parent
 
 

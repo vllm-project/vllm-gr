@@ -5,8 +5,9 @@ Select the test level and device for your change before running the suite locall
 ## Prerequisites
 
 Prepare the development environment for [CUDA](../../getting_started/installation/gpu.md)
-or [Ascend](../../getting_started/installation/npu.md). Identify the devices
-assigned to your job.
+or [Ascend](../../getting_started/installation/npu.md) for the general local
+runner. Use the [MLU runner](#cambricon-mlu-smoke) for a prepared Cambricon
+environment. Identify the devices assigned to your job.
 
 ## Run the test suite
 
@@ -54,6 +55,37 @@ The xllm-ops installer checks the Python bindings for the required operators,
 including `rec_constrained_topk`, before and after a build. The runner loads
 the vendor's `bin/set_env.bash` when present. The fallback requires a single
 `set_env.bash` elsewhere in the vendor directory.
+
+## Cambricon MLU smoke
+
+Activate the prepared [Cambricon environment](../../getting_started/installation/mlu.md)
+with the installed `+mlu` wheel and the native `--gr` CLI patch. Use local model
+snapshots and a scheduler-assigned MLU. Set `MLU_VISIBLE_DEVICES` to the assigned
+device when the runner exposes multiple cards.
+
+```bash
+bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+MLU_SMOKE_GRAPH_MODE=decode \
+  bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+MLU_SMOKE_GRAPH_MODE=combined \
+  bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+```
+
+The runner checks the environment, exercises the installed offline and HTTP
+paths, and saves a summary and raw reports in a fresh subdirectory of
+`MLU_REPORT_DIR`. The OneRec eager run checks startup, cancellation,
+admission and recovery from native execution and sampling failures. The
+graph modes check replay, cancellation and retirement. The OneRec
+width-four smoke uses paged Decode. Use `MLU_SMOKE_PAGED_DECODE=0` to run the
+split Attention comparison. Each additional width uses a separate
+invocation with an authorized local SID catalog as the fifth argument. See the
+[MLU probe guide](../../../tools/mlu/README.md) for fixture and catalog details.
+
+To select MLU component tests by level from the checkout, run:
+
+```bash
+VLLM_GR_TARGET_DEVICE=mlu bash tools/ci/run_test_level.sh pr-device
+```
 
 ## Select devices and test levels
 

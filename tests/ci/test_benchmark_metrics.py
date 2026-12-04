@@ -14,6 +14,20 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 READER = REPO_ROOT / "tools/ci/read_benchmark_metrics.py"
 
 
+def test_mlu_video_dataset_uses_explicit_local_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.e2e.test_onerec_video_benchmark import mlu_video_dataset
+
+    monkeypatch.setenv("VLLM_GR_BENCHMARK_DATASET", str(tmp_path))
+    (tmp_path / "sid2pid.json").touch()
+    with pytest.raises(pytest.fail.Exception, match="Video test parquet"):
+        mlu_video_dataset()
+    (tmp_path / "video").mkdir()
+    (tmp_path / "video/video_test.parquet").touch()
+    assert mlu_video_dataset() == tmp_path.resolve()
+
+
 def test_accuracy_metrics_require_exact_numeric_fields(tmp_path: Path) -> None:
     path = tmp_path / "metrics.json"
     command = [sys.executable, str(READER), "accuracy", str(path)]
