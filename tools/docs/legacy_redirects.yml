@@ -337,6 +337,7 @@ cli/bench/beam_performance.md:
   sections:
     benchmarking/throughput.md#controlled-beam-latency: ['', beam-performance, usage, beam-performance-arguments, measure-a-workload,
       prepare-inputs-and-record-the-offline-baseline, start-the-http-server, replay-the-requests-online]
+    contributing/ci/benchmark_acceptance.md#fixed-performance-baseline: [fixed-performance-baseline]
 cli/bench/beam_recall.md:
   page: benchmarking/accuracy.md
   sections:

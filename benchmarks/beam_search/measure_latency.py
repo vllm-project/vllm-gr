@@ -495,7 +495,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--request-timeout", type=float, default=180)
     parser.add_argument("--port", type=int, default=7001)
     parser.add_argument(
-        "--ab-prefill-grid", action="store_true", help="Capture the B=1,2,4 performance workload"
+        "--prefill-grid",
+        "--ab-prefill-grid",
+        dest="ab_prefill_grid",
+        action="store_true",
+        help="Capture the B=1,2,4 performance workload",
     )
     parser.add_argument(
         "--ab-legacy-config",

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Build fixed-sample Beam Recall results for benchmark and CI tests."""
+"""Build mock fixed-sample Beam Recall results for benchmark unit tests."""
 
 import json
 from pathlib import Path
@@ -10,7 +10,9 @@ import pytest
 from benchmarks.beam_search.compare_recall_baseline import TASKS
 
 
-def make_repeated_results(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def make_repeated_results(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, accelerator: str = "test GPU"
+) -> None:
     for name, value in {
         "VLLM_GR_PREFILL_GRAPH_BUCKETS": "16,24,32,48",
         "VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS": "4",
@@ -48,6 +50,8 @@ def make_repeated_results(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 "source_sha256": f"source-{task}",
                 "artifact_digest": "artifact",
                 "tokenizer_digest": "tokenizer",
+                "constraint_workload_digest": "sha256:" + "a" * 64,
+                "prompt_workload_digest": "sha256:" + "b" * 64,
                 "interactive_tailcut_count": 0,
                 "model_revision": "test-revision",
                 "engine_config": {
@@ -77,7 +81,7 @@ def make_repeated_results(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                     "expected_b4_replays": 250,
                 },
                 "runtime_provenance": {
-                    "accelerator": "test GPU",
+                    "accelerator": accelerator,
                     "cuda": "test",
                     "torch": "test",
                     "vllm": "test",

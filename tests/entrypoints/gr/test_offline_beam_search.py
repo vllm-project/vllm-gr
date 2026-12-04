@@ -243,8 +243,9 @@ def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> Non
     model, _, config, source, newline, _ = _inputs(work_dir)
     config.pop("constraint_table")
     config["constraint_mode"] = "none"
-    if full_prefill and os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "0":
-        config["prefill_token_buckets"] = [1024, 4224]
+    # B1 schedules 1024 tokens; B4 schedules 4102 and pads to 4224.
+    # Keep V2 from capturing the default 128..8192 grid on single-L4 CI.
+    config["prefill_token_buckets"] = [1024, 4224]
     _run_offline_beam_search(
         1,
         model,
@@ -276,7 +277,7 @@ def test_offline_unconstrained_beam_search(
     process.start()
     try:
         process.join(timeout=600)
-        assert process.exitcode == 0, "Unconstrained Beam V1 subprocess failed"
+        assert process.exitcode == 0, f"Unconstrained Beam {runner.upper()} subprocess failed"
     finally:
         if process.is_alive():
             process.kill()

@@ -9,23 +9,43 @@ from pathlib import Path
 import pytest
 
 from benchmarks.beam_search.compare_recall_baseline import TASKS, main, summarize
-from tests.helpers.beam_recall import make_repeated_results, set_sid_recall
-from tests.helpers.paths import REPO_ROOT
+from tests.benchmarks.beam_search.beam_recall import (
+    make_repeated_results,
+    set_sid_recall,
+)
+from tests.helpers.baseline import get_baseline_path, select_hardware_baseline
 
 
 def test_committed_baseline_uses_measured_upgrade_calibration() -> None:
-    path = REPO_ROOT / "benchmarks/beam_search/recall_baseline_batch4.json"
-    baseline = json.loads(path.read_text(encoding="utf-8"))
-    count = baseline["source_ci"]["calibration_repeats"]
-    assert count >= 3
-    assert baseline["runtime_provenance"]["vllm"] == "0.30.0"
-    assert baseline["runtime_provenance"]["accelerator"] == "NVIDIA A100-PCIE-40GB"
-    assert baseline["source_ci"]["workflow_run_id"] == 41385992758
-    for task in TASKS:
-        values = baseline["calibration_sid_recall32"][task]
-        assert len(values) == count
-        assert values[0] == baseline["tasks"][task]["recall@32"]
-        assert len(baseline["tasks"][task]["sample_ids"]) == 1000
+    path = get_baseline_path("beam_v1_recall.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert len(document["hardware_baselines"]) > 1
+    for model in document["hardware_baselines"]:
+        baseline, selected = select_hardware_baseline(document, model)
+        assert selected == baseline["runtime_provenance"]["accelerator"] == model
+        count = baseline["source_ci"]["calibration_repeats"]
+        assert count >= 3
+        for task in TASKS:
+            values = baseline["calibration_sid_recall32"][task]
+            assert len(values) == count
+            assert values[0] == baseline["tasks"][task]["recall@32"]
+            assert len(baseline["tasks"][task]["sample_ids"]) == 1000
+        source_ci = baseline["source_ci"]
+        if "calibration_runs" in source_ci:
+            assert source_ci["commit"] == baseline["commit"]
+            runs = source_ci["calibration_runs"]
+            assert len(runs) == count
+            for run in runs:
+                assert run["job_id"]
+                assert set(run["metrics_artifacts"]) == set(TASKS)
+            for task in TASKS:
+                assert len({run["metrics_artifacts"][task]["artifact_id"] for run in runs}) == count
+                for run in runs:
+                    source = run["metrics_artifacts"][task]
+                    assert source["artifact_id"] and len(source["sha256"]) == 64
+        else:
+            assert source_ci["workflow_run_id"] and source_ci["artifact_id"]
+            assert len(source_ci["artifact_sha256"]) == 64
 
 
 def test_cli_writes_repeat_artifacts_and_step_summary(

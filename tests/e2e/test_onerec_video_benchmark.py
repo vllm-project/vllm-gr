@@ -18,6 +18,8 @@ from typing import Any, cast
 
 import pytest
 
+from tests.helpers.baseline import get_baseline_path, select_hardware_baseline
+from tests.helpers.datasets import download_datasets
 from tests.helpers.paths import REPO_ROOT
 from tools.ci.read_benchmark_metrics import (
     ACCURACY_KEYS,
@@ -39,8 +41,7 @@ pytestmark = [
 BEAM_WIDTH = 128
 ENDPOINT = "/v1/completions"
 BENCHMARK_MODULE = "benchmarks.open_one_rec"
-DATASET_REPO = "OpenOneRec/OpenOneRec-RecIF"
-BASELINE_PATH = REPO_ROOT / "tests/baseline/onerec_video_benchmark.json"
+BASELINE_PATH = get_baseline_path("onerec_video_benchmark.json")
 PERFORMANCE_GATES = {
     "offline elapsed_time": ("ELAPSED_TIME_OFFLINE_THRESHOLD", "OFFLINE_ELAPSED_FAILURE_MODE"),
     "online elapsed_time": ("ELAPSED_TIME_ONLINE_THRESHOLD", "ONLINE_ELAPSED_FAILURE_MODE"),
@@ -69,8 +70,7 @@ def detect_accelerator() -> tuple[str, str]:
 def resolve_device_baseline(device: str, model: str) -> dict[str, str]:
     baseline = load_policy(BASELINE_PATH)
     boards = baseline["device_overrides"].get(device, {}).get("boards", {})
-    names = {name.casefold(): name for name in boards}
-    board = names.get(model.strip().casefold())
+    _, board = select_hardware_baseline({"hardware_baselines": boards}, model, allow_default=True)
     if board is None:
         warnings.warn(
             f"No Video-100 baseline for {device} model {model!r}; "
@@ -85,7 +85,7 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
     from vllm_gr.constraints.artifact_builder import build_single_trie_artifact
 
     digest, tokenizer_digest = build_single_trie_artifact(model, triples, artifact)
-    return {
+    overrides: dict[str, Any] = {
         "beam_width": [BEAM_WIDTH] * 3,
         "beam_graph_enabled": backend == "cuda",
         "worker_decision": True,
@@ -97,6 +97,11 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         },
         "candidate_width": [BEAM_WIDTH] * 3,
     }
+    if backend == "cuda":
+        # Offline B=1 and HTTP concurrency=1 need only single-request graphs.
+        # Keep full prompt coverage without capturing the dense default grid.
+        overrides.update(beam_batch_sizes=[1], prefill_token_buckets=[1024, 2048, 4096, 8192])
+    return overrides
 
 
 def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[str]:
@@ -179,8 +184,6 @@ def run_module(module: str, *args: str) -> None:
 
 
 def test_onerec_video_benchmark() -> None:
-    from huggingface_hub import snapshot_download
-
     model_path = os.environ.get("VLLM_GR_TEST_MODEL")
     model = "OpenOneRec/OneRec-1.7B"
     if model_path:
@@ -190,11 +193,7 @@ def test_onerec_video_benchmark() -> None:
 
     device, accelerator = detect_accelerator()
     policy = resolve_device_baseline(device, accelerator)
-    snapshot = snapshot_download(
-        DATASET_REPO, repo_type="dataset", allow_patterns="benchmark_data/*"
-    )
-    dataset = Path(snapshot) / "benchmark_data"
-    assert dataset.is_dir(), f"{DATASET_REPO} snapshot has no benchmark_data directory: {snapshot}"
+    dataset = download_datasets()
     backend = "npu" if device == "npu" else "cuda"
     accuracy_mode = policy["ACCURACY_FAILURE_MODE"]
     accuracy_gates = [float(policy[key]) for key in ACCURACY_THRESHOLDS]

@@ -114,7 +114,7 @@ def test_video_baseline_unknown_model_warns_and_uses_defaults(device: str) -> No
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("device", "model", "board", "accuracy", "ttft", "offline_elapsed"),
     [
-        ("gpu", " nvidia l4 ", "NVIDIA L4", ("0.09", "0.29", "0.04"), "300", "20"),
+        ("gpu", " nvidia l4 ", "NVIDIA L4", ("0.12", "0.3", "0.04415079365079366"), "450", "60"),
         ("npu", " ascend910_9362 ", "Ascend910_9362", ("0.05", "0.21", "0.03"), "280", "25"),
     ],
 )

@@ -56,9 +56,8 @@ pre-commit run mixed-line-ending --files "${files[@]}"
 git diff --check
 ```
 
-[Documentation CI](../../.github/workflows/ci.yml) also runs
-`pre-commit run check-filenames --all-files` on all tracked paths, including
-for deletion-only PRs. Verify changed links, anchors, and example commands as
+[Pre-commit CI](../../.github/workflows/pre-commit.yaml) checks all tracked files,
+including filenames for deletion-only PRs. Verify changed links, anchors, and example commands as
 described in the [documentation guide](docs_guide.md#checks).
 
 ## Mypy coverage

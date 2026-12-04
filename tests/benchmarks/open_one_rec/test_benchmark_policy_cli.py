@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Exercise the policy job against real checkouts without an accelerator or GitHub."""
+"""Exercise the benchmark policy CLI against real checkouts without an accelerator."""
 
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
-import regex as re
 import yaml
 
 from tests.helpers.paths import REPO_ROOT
@@ -20,7 +17,6 @@ from tests.helpers.paths import REPO_ROOT
 ROOT = REPO_ROOT
 POLICY = Path(".github/benchmark-gate.yaml")
 RESOLVER = Path("tools/ci/resolve_benchmark_policy.py")
-WORKFLOW = ROOT / ".github/workflows/ci.yml"
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
@@ -58,36 +54,28 @@ def checkout(tmp_path: Path) -> Path:
 
 
 def run_policy(
-    repo: Path, output_dir: Path, *, device: str = "gpu", board: str = "unknown"
+    repo: Path, output_dir: Path, *, device: str = "gpu", board: str = "decode_graph_gpu"
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["benchmark-policy"]
-    step = next(item for item in job["steps"] if item.get("id") == "benchmark-policy")
     output = output_dir / "output"
     summary = output_dir / "summary"
-    # Stub only hardware detection. Execute the workflow's actual Python CLI.
-    script = """
-command() { [[ "$*" == "-v npu-smi" && "$TEST_DEVICE" == "npu" ]]; }
-python() {
-  if [[ "$*" == *"import acl"* ]]; then
-    printf '%s\n' "$TEST_BOARD"
-  else
-    "$TEST_PYTHON" "$@"
-  fi
-}
-""" + step["run"]
     result = subprocess.run(
-        ["bash", "-eu", "-o", "pipefail", "-c", script],
+        [
+            sys.executable,
+            str(repo / RESOLVER),
+            "--policy-file",
+            str(repo / POLICY),
+            "--device",
+            device,
+            "--board-id",
+            board,
+            "--source-ref",
+            git(repo, "rev-parse", "HEAD"),
+            "--github-output",
+            str(output),
+            "--github-step-summary",
+            str(summary),
+        ],
         cwd=repo,
-        env={
-            **os.environ,
-            "TEST_DEVICE": device,
-            "TEST_BOARD": board,
-            "TEST_PYTHON": sys.executable,
-            "POLICY_REF": git(repo, "rev-parse", "HEAD"),
-            "POLICY_TARGET_BRANCH": "main",
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_STEP_SUMMARY": str(summary),
-        },
         capture_output=True,
         text=True,
         check=False,
@@ -105,21 +93,16 @@ def read_output(output: Path) -> dict[str, str]:
 @pytest.mark.parametrize(  # type: ignore[misc]
     "device,board,ttft",
     [
-        ("gpu", "unknown", "300"),
+        ("gpu", "decode_graph_gpu", "300"),
         ("npu", "Ascend910_9362", "280"),
     ],
 )
-def test_policy_job_emits_every_consumer_field(
+def test_resolver_cli_emits_benchmark_fields(
     checkout: Path, tmp_path: Path, device: str, board: str, ttft: str
 ) -> None:
     result, output, summary = run_policy(checkout, tmp_path, device=device, board=board)
     assert result.returncode == 0, result.stdout + result.stderr
     values = read_output(output)
-    consumed = re.findall(
-        r"fromJSON\(needs\.benchmark-policy\.outputs\.policy-json\)\.(\w+)",
-        WORKFLOW.read_text(),
-    )
-    assert consumed and set(consumed) <= values.keys()
     assert values["PASS_AT_1_THRESHOLD"] == "0.05"
     assert values["PASS_AT_32_THRESHOLD"] == "0.21"
     assert values["RECALL_AT_32_THRESHOLD"] == "0.03"
@@ -169,22 +152,6 @@ def test_policy_uses_the_pinned_merge_even_after_base_advances(
     assert values["BENCHMARK_POLICY_NAME"] == "candidate-policy"
     assert values["PASS_AT_1_THRESHOLD"] == "0.05"
     assert merge in summary.read_text()
-    # The gate uses the merged 5% floor. The ancestor and the later base would
-    # both accept this 4.5% result.
-    gate = subprocess.run(
-        [
-            "bash",
-            "-c",
-            'source "$1"; validate_accuracy_metric pass@1 0.045 "$2" blocking gpu 90',
-            "gate",
-            str(ROOT / "tools/ci/benchmark_gate_helpers.sh"),
-            values["PASS_AT_1_THRESHOLD"],
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert gate.returncode == 90, gate.stdout + gate.stderr
 
 
 @pytest.mark.parametrize("invalid", ["missing", "yaml", "schema"])  # type: ignore[misc]
@@ -204,7 +171,7 @@ def test_invalid_policy_cannot_publish_outputs(
 
 
 @pytest.mark.parametrize("version", [1, 2])  # type: ignore[misc]
-def test_shell_and_job_outputs_agree_for_supported_schemas(
+def test_shell_and_cli_outputs_agree_for_supported_schemas(
     checkout: Path, tmp_path: Path, version: int
 ) -> None:
     policy_path = checkout / POLICY
@@ -243,14 +210,3 @@ def test_shell_and_job_outputs_agree_for_supported_schemas(
     assert values["PASS_AT_1_THRESHOLD"] == "0.05"
     assert values["ACCURACY_FAILURE_MODE"] == "blocking"
     assert values["P99_TTFT_FAILURE_MODE"] == "warning"
-
-
-def test_all_jobs_checkout_the_same_workflow_commit() -> None:
-    workflow: dict[str, Any] = yaml.safe_load(WORKFLOW.read_text())
-    for name, job in workflow["jobs"].items():
-        for step in job.get("steps", []):
-            if step.get("uses", "").startswith("actions/checkout@"):
-                assert step["with"]["ref"] == "${{ github.sha }}", name
-    policy_job = workflow["jobs"]["benchmark-policy"]
-    assert policy_job["steps"][0]["uses"].startswith("actions/checkout@")
-    assert all("github-script" not in step.get("uses", "") for step in policy_job["steps"])

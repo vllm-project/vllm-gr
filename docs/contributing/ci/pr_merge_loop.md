@@ -10,8 +10,11 @@ marking the PR ready for review. Include the commands, outcomes and any
 checks you could not run in the PR description.
 
 GitHub shows the checks that apply to the target branch and changed files.
-[PR validation](../../../.github/workflows/ci.yml) selects either
-documentation checks or full validation. The
+The [pre-commit workflow](../../../.github/workflows/pre-commit.yaml)
+runs static checks on non-draft PRs without requiring a `ready` label.
+It also checks documentation: Markdown, YAML, spelling, allowed characters,
+filenames, line endings and whitespace. It checks all tracked files, including
+documentation in mixed code changes. These checks do not require an accelerator. The
 [wheel contents](../../../.github/workflows/wheel-contents.yml) and
 [wheel build](../../../.github/workflows/build_wheel.yml) workflows have
 their own triggers. Maintainers apply any required labels and arrange
@@ -27,6 +30,19 @@ CUDA `ready` pipeline checks both files for consistency.
 Both paths of a rename must qualify. GitHub still runs the applicable
 documentation and static checks. Buildkite runs its usual steps for mixed
 changes, an unresolved diff, and pushes to `main`.
+
+### Buildkite nightly tests
+
+The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
+[NPU nightly](../../../.buildkite/test-npu-nightly.yml) pipelines run L4
+device tests by directory, with separate jobs for full-model E2E tests.
+CUDA tests that inspect the in-process engine run in a separate kernel job.
+The E2E jobs upload JSON results from their pytest temporary directories.
+
+Both pipelines run on `main` builds with `NIGHTLY=1`, or non-draft PRs
+targeting `main` with the `nightly-test` label. Nightly uploads depend on
+their corresponding CUDA or NPU CI image build. A Buildkite schedule must
+set `NIGHTLY=1` to select these pipelines.
 
 ### CUDA L4 job credentials
 
@@ -56,9 +72,8 @@ not give you that option, ask a maintainer in the PR.
    [baseline and measurements](benchmark_acceptance.md).
 3. Verify that the PR meets the target branch's required checks and review requirements.
 
-After merge, [Buildkite](../../../.buildkite/pipeline.yml) runs L3 CUDA and
-Ascend tests. The [test-level workflow](../../../.github/workflows/test-levels.yml)
-selects L4 nightly and L5 weekly, except for NPU Video-100, which runs in
-Buildkite nightly. Use those runs to follow up on regressions.
+After merge, [Buildkite Merge](../../../.buildkite/ci-steps.yml) covers L3
+on pushes to `main`. The CUDA and NPU nightly pipelines cover L4 using
+the triggers described above. Use those runs to follow up on regressions.
 See [test levels](test_levels.md#running-by-level) for device coverage and
 how to reproduce a run.

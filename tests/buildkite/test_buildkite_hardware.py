@@ -130,3 +130,15 @@ def test_l4_upload_restores_hf_token_after_buildkite_env_merge(
 def test_unknown_hardware_preset_is_rejected(uploader: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Unknown mirror_hardwares preset"):
         uploader["expand_steps"]([{"mirror_hardwares": "h100_1"}], _presets(uploader))
+
+
+def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
+    presets = _presets(uploader)
+    paths = sorted((REPO_ROOT / ".buildkite").glob("test-*.yml"))
+    assert [path.name for path in paths]
+    for path in paths:
+        pipeline = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(pipeline, dict)
+        steps = pipeline.get("steps")
+        assert isinstance(steps, list)
+        uploader["expand_steps"](steps, presets)

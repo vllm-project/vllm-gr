@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 import json
-import os
-import shlex
-import shutil
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,10 +19,11 @@ from benchmarks.beam_search.recall_diagnostics import (
     effective_attention,
     model_file_manifest,
     prefix_environment,
+    prompt_workload_digest,
     token_digest,
 )
 from benchmarks.open_one_rec.tools.convert_catalog import process_json
-from tests.helpers.paths import REPO_ROOT
+from tests.helpers.baseline import get_baseline_path
 
 VALID = ["<|sid_begin|>", "<s_a_1>", "<s_b_2>", "<s_c_3>", "<|sid_end|>"]
 
@@ -70,137 +67,6 @@ def test_recall_rejects_malformed_or_truncated_beam_after_rank_32() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "kind", ["missing", "directory", "absolute", "relative", "empty", "unset"]
-)
-def test_recall_shell_checks_baseline_before_data(tmp_path: Path, kind: str) -> None:
-    bash = os.environ.get("TEST_BASH") or shutil.which("bash")
-    if bash is None:
-        raise pytest.skip.Exception("Bash is required to test the Recall launcher")
-
-    data = tmp_path / "missing-data"
-    output = tmp_path / "output"
-    baseline = tmp_path / "baseline.json"
-    env = {
-        **os.environ,
-        "V1_RECALL_DATASET_PATH": data.as_posix(),
-        "V1_RECALL_OUTPUT_DIR": output.as_posix(),
-    }
-    if kind == "absolute":
-        baseline.write_text("{}", encoding="utf-8")
-    elif kind == "directory":
-        baseline.mkdir()
-    if kind == "unset":
-        env.pop("V1_RECALL_BASELINE_FILE", None)
-    else:
-        env["V1_RECALL_BASELINE_FILE"] = {
-            "relative": "benchmarks/beam_search/recall_baseline_batch4.json",
-            "empty": "",
-        }.get(kind, baseline.as_posix())
-
-    completed = subprocess.run(
-        [bash, (REPO_ROOT / "tests/system/run_beam_v1_recall.sh").as_posix()],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    assert completed.returncode == 1, completed.stderr
-    if kind in ("missing", "directory"):
-        assert "V1_RECALL_BASELINE_FILE" in completed.stderr
-        assert baseline.as_posix() in completed.stderr
-        assert "Missing OneRec accuracy input" not in completed.stderr
-    else:
-        assert f"Missing OneRec accuracy input: {data.as_posix()}/sid2pid.json" in completed.stderr
-    assert not output.exists()
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("inherited_runner", [None, "0", "1"])  # type: ignore[misc]
-@pytest.mark.parametrize("startup_hook", [False, True])  # type: ignore[misc]
-def test_recall_shell_pins_calibrated_runner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    inherited_runner: str | None,
-    startup_hook: bool,
-) -> None:
-    bash = os.environ.get("TEST_BASH") or shutil.which("bash")
-    if bash is None:
-        raise pytest.skip.Exception("Bash is required to test the Recall launcher")
-
-    dataset = tmp_path / "data"
-    dataset.mkdir()
-    for name in ("sid2pid.json", "sid2iid.json"):
-        (dataset / name).write_text("{}", encoding="utf-8")
-    model = tmp_path / "model"
-    model.mkdir()
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    calls = tmp_path / "calls.tsv"
-    # Exercise the actual shell launcher, replacing only external probes and
-    # inference. Shell-only stubs avoid Python site hooks and real Git/GPU probes.
-    stubs = {
-        "python": (
-            '[ "$1" = -m ] || exit 64\n'
-            "printf '%s\\t%s\\t%s\\n' \"$2\" "
-            '"${VLLM_USE_V2_MODEL_RUNNER-unset}" '
-            '"${VLLM_ENABLE_V1_MULTIPROCESSING-unset}" '
-            f">> {shlex.quote(str(calls))}\n"
-        ),
-        "git": '[ "$*" = "rev-parse HEAD" ] || exit 64\nprintf "%040d\\n" 0\n',
-        "nvidia-smi": "exit 0\n",
-    }
-    for name, body in stubs.items():
-        stub = bin_dir / name
-        stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
-        stub.chmod(0o755)
-    if startup_hook:
-        hook = tmp_path / "shell-startup.sh"
-        hook.write_text("exit 97\n", encoding="utf-8")
-        monkeypatch.setenv("BASH_ENV", str(hook))
-        monkeypatch.setenv("ENV", str(hook))
-    env = {
-        **os.environ,
-        "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
-        "V1_RECALL_BASELINE_FILE": "",
-        "V1_RECALL_DATASET_PATH": str(dataset),
-        "V1_RECALL_OUTPUT_DIR": str(tmp_path / "output"),
-        "V1_RECALL_TRIPLES_PATH": str(dataset / "sid2pid.json"),
-        "V1_RECALL_TRIPLES_IID_PATH": str(dataset / "sid2iid.json"),
-        "V1_RECALL_REPEATS": "1",
-        "V1_RECALL_DIAGNOSTICS": "0",
-        "VLLM_GR_TEST_MODEL": str(model),
-    }
-    # A CI shell startup script may be slow or replace the stub PATH entirely.
-    for name in ("BASH_ENV", "ENV"):
-        env.pop(name, None)
-    if inherited_runner is None:
-        env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
-    else:
-        env["VLLM_USE_V2_MODEL_RUNNER"] = inherited_runner
-    completed = subprocess.run(
-        [bash, str(REPO_ROOT / "tests/system/run_beam_v1_recall.sh")],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert completed.returncode == 0, completed.stderr
-    invocations = [line.split("\t") for line in calls.read_text(encoding="utf-8").splitlines()]
-    assert [call[0] for call in invocations] == [
-        "benchmarks.beam_search.measure_onerec_recall",
-        "benchmarks.beam_search.measure_onerec_recall",
-        "benchmarks.beam_search.compare_recall_baseline",
-    ]
-    assert all(call[1:] == ["0", "0"] for call in invocations[:2])
-    assert invocations[-1][1] == (inherited_runner or "unset")
-
-
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_diagnostics_record_scores_without_changing_predictions() -> None:
     output = SimpleNamespace(
         sequences=[
@@ -221,6 +87,17 @@ def test_recall_diagnostics_record_scores_without_changing_predictions() -> None
     ]
     assert token_digest([99]) != token_digest([98])
     assert token_digest([99]) == token_digest((99,))
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_prompt_workload_digest_covers_token_order_and_sid_boundaries() -> None:
+    hashes = [token_digest([10, 20]), token_digest([30])]
+    expected = prompt_workload_digest(hashes, 1, 5)
+    assert expected == prompt_workload_digest(iter(hashes), 1, 5)
+    assert expected != prompt_workload_digest(list(reversed(hashes)), 1, 5)
+    assert expected != prompt_workload_digest([token_digest([10, 21]), hashes[1]], 1, 5)
+    assert expected != prompt_workload_digest(hashes, 2, 5)
+    assert expected != prompt_workload_digest(hashes, 1, 6)
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -294,7 +171,7 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
         get_prefill_graph_capture_num_reqs,
     )
 
-    baseline_path = REPO_ROOT / "benchmarks/beam_search/recall_baseline_batch4.json"
+    baseline_path = get_baseline_path("beam_v1_recall.json")
     profile = json.loads(baseline_path.read_text(encoding="utf-8"))["graph_profile"]
     assert ",".join(map(str, RECALL_PREFILL_BUCKETS)) == profile["prefill_bucket_grid"]
     token_budget = 22808
