@@ -82,6 +82,7 @@ buffers during replay.
 | `prefix_calibration` | `false` disables segmentation outright, not only measurement. |
 | `prefix_calibration_path`, `prefix_min_chain_us` | Select the calibration profile and the minimum predicted unsplit chain time for segmentation. |
 | `enable_short_suffix_attention` | Defaults to `true` on eligible CUDA CUSTOM engines. Set to `false` under `gr` at startup to use the packed path. |
+| `enable_fused_beam_decode` | Defaults to `false`. Opt in with `--gr-config '{"enable_fused_beam_decode":true}'` to evaluate single-kernel prefix and suffix attention for pure CUDA Beam decode. The existing dispatcher handles other cases, including calibrated segmented-prefix buckets. |
 
 `attention_config.flash_attn_version` affects segmentation; the
 `gr.prefill_flash_attn_version` option is resolved for Prefill only. An

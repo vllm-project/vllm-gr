@@ -106,6 +106,7 @@ class BeamAttentionContext:
         device: torch.device,
         dtype: torch.dtype,
         enable_short_suffix_attention: bool = False,
+        enable_fused_beam_decode: bool = False,
     ):
         if enable_short_suffix_attention:
             if device.type != "cuda":
@@ -127,6 +128,7 @@ class BeamAttentionContext:
                 )
         self.decode_mode = "cascade"
         self.enable_short_suffix_attention = enable_short_suffix_attention
+        self.enable_fused_beam_decode = enable_fused_beam_decode
         _validate_pool_dtype(dtype)
 
         self.max_batch = max_batch
