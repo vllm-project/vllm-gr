@@ -47,6 +47,22 @@ These results used ModelRunner V1, vLLM-MUSA 0.32.0, MUSA 5.2.0 and
 PyTorch 2.13.0.post1 in the image with digest
 `sha256:3bd17e280acd003685a88a337cde333022c713449bfd59a0a7ab6936619fa889`.
 
+Run the HTTP smoke with the pinned model snapshot. The smoke uses the
+historical S5000 ranking as its reference for the pending V2 validation.
+
+```bash
+bash examples/online_serving/beam_search/musa_smoke.sh full-vocabulary
+bash examples/online_serving/beam_search/musa_smoke.sh catalog
+bash examples/online_serving/beam_search/musa_smoke.sh full-vocabulary --atomic-batch
+bash examples/online_serving/beam_search/musa_smoke.sh catalog --atomic-batch
+```
+
+The smoke requires the MUSA GR backend and a visible MUSA device. Both
+modes check ranked SIDs and finish reasons. Catalog mode also runs two
+concurrent requests. The optional atomic check sends two different prompts
+in a single request, checks both input orders against individual responses,
+and verifies atomic dispatch. Atomic batches use a shared generation budget.
+
 | Feature | S5000 validation |
 | --- | --- |
 | Offline full-vocabulary Beam | Width 2, two scored SID tokens, CPU FP32 reference ordering |
