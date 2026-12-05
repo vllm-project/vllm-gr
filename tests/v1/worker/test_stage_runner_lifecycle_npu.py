@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.gr_config import publish_test_limits, table_constraint, worker_config
 from tests.v1.worker.test_model_runner_patch_npu import _eager_stage_output
 from tests.v1.worker.test_stage_preparation_rollback_npu import _retirement
 from tests.v1.worker.test_stage_preparation_rollback_npu import _stage as _failed_stage
@@ -305,6 +305,7 @@ def test_npu_capability_rejections_name_the_unsupported_layout(fault: str, messa
         worker.lora_config = SimpleNamespace()
     else:
         worker.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace())
+        publish_test_limits(worker.vllm_config, "npu")
 
     with pytest.raises(ValueError, match=message):
         validate_npu_eager_capabilities(worker)
@@ -328,6 +329,7 @@ def test_npu_capability_rejection_precedes_owner_creation() -> None:
             }
         ),
     )
+    publish_test_limits(worker.vllm_config, "npu")
     scheduled = _eager_stage_output(kind="prefill", batch_size=1, beam_width=_WIDTH)
 
     with pytest.raises(ValueError, match="requires async scheduling"):

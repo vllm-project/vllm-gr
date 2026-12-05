@@ -11,10 +11,15 @@ but implement the handoff differently.
 ### Batch ownership
 
 The GR scheduler gives one fixed batch at a time ownership of native
-scheduling, in arrival order. While a batch owns execution, the native
+scheduling. With the default FCFS policy, waiting batches are selected in
+submission order. With the priority policy, the first request in each batch
+sets its order by numeric priority, arrival time and request ID. Lower
+priority values are selected first. While a batch owns execution, the native
 scheduler can see and schedule only that batch's members: ordinary requests
 are held back, and any allocation outside the owner raises. Up to two stages
-of the owning batch can await acknowledgement.
+of the owning batch can await acknowledgement. The scheduler selects waiting
+batches when unpaused and can reconsider its selection until the first stage
+is issued.
 
 ### Native request accounting
 

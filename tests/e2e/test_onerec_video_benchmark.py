@@ -101,6 +101,8 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         # Offline B=1 and HTTP concurrency=1 need only single-request graphs.
         # Keep full prompt coverage without capturing the dense default grid.
         overrides.update(beam_batch_sizes=[1], prefill_token_buckets=[1024, 2048, 4096, 8192])
+    elif backend == "npu":
+        overrides["beam_only"] = True
     return overrides
 
 

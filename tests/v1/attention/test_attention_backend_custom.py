@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ from unittest import mock
 
 import pytest
 
+from tests.helpers.gr_config import test_platform
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
 from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
@@ -26,23 +26,20 @@ if str(ROOT) not in sys.path:
 class TestCustomAttentionBackendMarker(unittest.TestCase):
     """Verify CUSTOM backend marker persistence across CLI/API paths."""
 
+    def setUp(self):
+        self.enterContext(
+            mock.patch(
+                "vllm_gr.engine.arg_utils.get_current_gr_platform",
+                return_value=test_platform(None),
+            )
+        )
+
     @classmethod
     def setUpClass(cls):
         """Apply patches so EngineArgs.create_engine_config is wrapped."""
         from vllm_gr.engine.arg_utils_gr import patch_create_engine_config
 
         patch_create_engine_config()
-        # These tests verify marker reconciliation mechanics, not a platform
-        # runner-generation policy. Force ModelRunner V1 so the Ascend
-        # platform's own "NPU GR requires ModelRunner V1" admission rule (a
-        # real product rule, tested in the platform suites) cannot reject the
-        # marker-only configs these fixtures build.
-        cls._v2_env = mock.patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "0"})
-        cls._v2_env.start()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._v2_env.stop()
 
     def _make_fake_config(self, backend=None, marker=None):
         """Build a lightweight VllmConfig-like object for mocking."""
@@ -293,7 +290,7 @@ class TestNpuDefaultBlockSize(unittest.TestCase):
 
 
 class TestBeamAttentionVllmApiContract(unittest.TestCase):
-    """Pin the vLLM 0.30 attention APIs used only on accelerator paths."""
+    """Pin the native attention APIs used on accelerator paths."""
 
     def test_backend_accepts_native_configuration_validation(self):
         import torch
@@ -365,6 +362,21 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
                 ) == ("vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend")
                 assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
 
+    @pytest.mark.l1
+    def test_backend_accepts_native_kv_specs(self):
+        import torch
+        from vllm.v1.attention.backend import MultipleOf
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        for block_size in (16, 64):
+            spec = FullAttentionSpec(
+                block_size=block_size, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+            )
+            assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes(spec) == [
+                MultipleOf(16)
+            ]
+        assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes() == [MultipleOf(16)]
+
     @pytest.mark.l2
     @pytest.mark.npu_test
     def test_ascend_platform_routes_gr_engines_to_beam_class(self):
@@ -406,7 +418,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
             with set_current_vllm_config(beam_config):
                 assert AscendGRPlatform.get_attn_backend_cls(
                     AttentionBackendEnum.CUSTOM, object()
-                ) == ("vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend")
+                ) == ("vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend")
                 assert AscendGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
 
     def test_backend_pins_ascend_kv_cache_shape(self):

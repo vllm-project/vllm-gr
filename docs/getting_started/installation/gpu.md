@@ -63,6 +63,11 @@ dispatch to vLLM-GR.
 vllm check-env --gr
 ```
 
+## Upgrade from 0.30
+
+Rebuild catalog constraint tables with the tokenizer in the target environment.
+Verify both the artifact and tokenizer digests before switching serving traffic.
+
 ## Quick start
 
 [Run OneRec on CUDA](../quickstart.md#cuda) to verify model inference.

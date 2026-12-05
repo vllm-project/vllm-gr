@@ -35,10 +35,9 @@ from vllm_gr.config.beam_widths import (
 
 BEAM_BATCH_PROTOCOL_VERSION = 2
 DEFAULT_CONSTRAINT_RESOURCE_ID = "default"
-# Terminal failure code for a request the engine refused before the session
-# started. It is the one code the frontend reports as a client error; every
-# other code means the engine or its Worker failed.
+# Terminal codes for requests the engine refused before the session started.
 ADMISSION_REJECTED_CODE = "admission_rejected"
+PREFILL_BUDGET_EXCEEDED_CODE = "prefill_budget_exceeded"
 # Terminal result key on ``EngineCoreOutput.kv_transfer_params``. The field is
 # untyped IPC, so every reader has to tolerate the shapes in
 # ``admission_rejection`` below.
@@ -73,11 +72,10 @@ def to_int64_tokens(
 ) -> np.ndarray:
     """Normalize edge token values into the canonical GR token array.
 
-    ndarray inputs must already satisfy the contract because the engine hashes
-    raw token bytes: dtype, shape and contiguity are part of the cache-key
-    identity. Python sequences unbox once through ``array.array`` (about twice
-    as fast as ``np.asarray``) and fail closed on non-integers or int64
-    overflow instead of silently truncating.
+    ndarray inputs must already satisfy the wire format's dtype, shape and
+    contiguity. Python sequences unbox through ``array.array`` and reject
+    non-integers and int64 overflow. EngineCore converts the canonical array
+    to signed int32 before constructing the native Request.
     """
     if isinstance(values, np.ndarray):
         if (
@@ -266,7 +264,9 @@ class BeamBatchResult(
     failure: BeamBatchFailure | None
 
 
-def admission_rejected(batch_id: str, message: str) -> BeamBatchResult:
+def admission_rejected(
+    batch_id: str, message: str, *, code: str = ADMISSION_REJECTED_CODE
+) -> BeamBatchResult:
     """The terminal result for a session the engine refused before starting.
 
     Admission rejects a request on its own contents -- the caller's answer to
@@ -278,7 +278,7 @@ def admission_rejected(batch_id: str, message: str) -> BeamBatchResult:
         protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
         batch_id=batch_id,
         output=None,
-        failure=BeamBatchFailure(ADMISSION_REJECTED_CODE, message, None),
+        failure=BeamBatchFailure(code, message, None),
     )
 
 

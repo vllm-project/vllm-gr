@@ -299,6 +299,7 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
     import msgspec
 
     from tests.helpers.beam_requests import make_multi_batch_request
+    from tests.helpers.gr_config import publish_test_limits
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine.core import _handle_submit_gr_session
     from vllm_gr.v1.engine.wire import register_engine_core_request_types
@@ -311,6 +312,7 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
             device_config=SimpleNamespace(device="npu"), additional_config={}
         ),
     )
+    publish_test_limits(core.vllm_config, "npu")
     request = make_multi_batch_request()
     bad = msgspec.structs.replace(
         request,

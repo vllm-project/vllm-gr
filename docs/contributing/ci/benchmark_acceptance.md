@@ -7,7 +7,7 @@ workflow.
 
 | Workload | When it runs | What it checks |
 | --- | --- | --- |
-| [Beam V1 latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
+| [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
@@ -32,16 +32,15 @@ and whether the default baseline was used.
 
 <a id="fixed-performance-baseline"></a>
 
-### Beam V1 latency
+### Beam latency
 
 Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance.py`
 once on the current checkout. This uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
 1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
-and chunked prefill are disabled; Beam graphs and the V1 runner are enabled.
-The gate explicitly selects ModelRunner V1 independently of the application
-runner default on CUDA. The measurement includes caller-side output
-materialization. Graph capture configuration does not establish observed replay.
+and chunked prefill are disabled. CUDA runs with Beam graphs and native
+ModelRunner V2. The measurement includes caller-side output materialization.
+Graph capture configuration alone cannot establish observed replay.
 
 The test publishes one JSON result under
 `V1_PERF_OUTPUT_DIR`, named `result_{model}_{feature}_{timestamp}.json`.
@@ -170,16 +169,13 @@ hardware and workload; an incompatible reference fails the comparison.
 
 ### GPU five-task Recall
 
-The CUDA runner evaluates OneRec-1.7B with ModelRunner V1, batch size 4,
+The CUDA runner evaluates OneRec-1.7B with ModelRunner V2, batch size 4,
 beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
 
-V1 in the gate, test and baseline names refers to the native vLLM
-ModelRunner selected with `VLLM_USE_V2_MODEL_RUNNER=0`. The calibrated gate
-uses that runner and batch-four graph replay. This explicit baseline setting
-is separate from the application's automatic runner selection on CUDA. The
-[user guide](../../user_guide/feature_compatibility.md#support-matrix) covers
-the CUDA ModelRunner V2 deployment path.
+The checked-in floors were calibrated with vLLM 0.30 ModelRunner V1.
+The 0.34 gate keeps the five tasks, fixed inputs and floors, and checks
+actual native ModelRunner V2 FULL replay for every batch of four.
 
 CI checks SID Recall@32 for each task against the
 [calibrated baseline](../../../tests/baseline/beam_v1_recall.json).
@@ -259,6 +255,31 @@ The [Video-100 test](../../../tests/e2e/test_onerec_video_benchmark.py) evaluate
 must meet the pass@1, pass@32, and recall@32 floors in the
 [Video-100 baseline](../../../tests/baseline/onerec_video_benchmark.json). Equality passes.
 An accuracy result below a blocking threshold fails the pytest case.
+
+#### Ascend sampler warmup policy
+
+The Ascend Video-100 gate uses `gr.beam_only: true` for both offline and HTTP
+engines. The HTTP warmup, latency, and accuracy requests all use GR Beam.
+The OneRec [public API and graph-shape tests](../../../tests/e2e/test_onerec_public_api_npu.py)
+and [session tests](../../../tests/e2e/test_onerec_sessions_npu.py) use the same
+mode. These engines skip the native sampler profile during Worker startup
+and retain GR Beam warmup and automatic KV graph-memory profiling.
+
+The [dynamic Beam graph test](../../../tests/e2e/test_dynamic_beam_npu.py)
+issues ordinary `generate()` requests before and after Beam requests in
+the same GR engine. The [engine sequence test](../../../tests/e2e/test_engine_sequence_npu.py)
+uses ordinary generation in both GR and native engines. These tests keep
+native sampler profiling and protect ordinary generation and graph isolation.
+
+The sampler profile runs before the engine can accept requests. Deployments
+that serve only Beam can set `gr.beam_only: true`. Deployments that accept
+ordinary generation retain the default setting and its sampler peak-memory
+measurement. Before making Beam-only the default, confirm that supported
+OneRec callers no longer use ordinary generation, then review whether the
+mixed-path tests are still needed. Removing tests alone leaves existing
+callers able to submit ordinary requests.
+
+#### Accuracy and performance
 
 CUDA uses single-request graph captures with Prefill token buckets
 `[1024, 2048, 4096, 8192]` for both offline batch size 1 and HTTP concurrency 1.

@@ -17,9 +17,8 @@ or download the snapshot. On CUDA, use the default backend.
 python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, add `--constraint-backend npu --execution eager` to use ModelRunner V1.
-On CUDA the script inherits automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
+CUDA uses ModelRunner V2. On Ascend A2, add
+`--constraint-backend npu --execution eager` on the matching vendor stack.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -97,8 +96,7 @@ scripts use the configurations below.
 ### Public entrypoint
 
 Set the `gr` Beam configuration and call `GRLLM.beam_search()`.
-`GRLLM.beam_search()` requires V1 and never falls through to upstream vLLM's
-implementation. EngineCore owns scheduling for the V1 session.
+EngineCore schedules the GR Beam session on the platform's ModelRunner V2.
 
 The V1 flow is:
 
@@ -299,9 +297,7 @@ ASCEND_ENV=/absolute/path/to/CANN/set_env.sh
 source "$ASCEND_ENV"
 # Preserve paths installed by CANN, including the Python acl module.
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_RT_VISIBLE_DEVICES=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_USE_V2_MODEL_RUNNER=0
 export USE_TF=0
 
 MODEL=/absolute/path/to/OneRec_Qwen3_1.7B
@@ -537,12 +533,12 @@ check the captured shape and `fallbacks` when comparing graph performance.
 
 ### Per-stage Beam widths through the Python API
 
-CUDA and NPU V1 support a retained Beam width for each generated token, plus a
-separate final result limit. CUDA and constrained NPU V1 can additionally set
+CUDA and NPU Beam support a retained Beam width for each generated token, plus a
+separate final result limit. CUDA and constrained NPU Beam can additionally set
 a per-parent candidate count for each stage. Omitting it preserves the existing
 candidate-width policy.
 
-For an existing NPU V1 engine `llm` and a B=1, 2, or 4 batch `prompts`, use:
+For an existing NPU engine `llm` and a B=1, 2, or 4 batch `prompts`, use:
 
 ```python
 from vllm_gr.sampling_params import BeamSearchParams
@@ -562,7 +558,7 @@ params = BeamSearchParams(
 outputs = llm.beam_search(prompts, params)
 ```
 
-For CUDA and constrained NPU V1, K and W can be configured independently after
+For CUDA and constrained NPU Beam, K and W can be configured independently after
 the first stage:
 
 ```python
@@ -587,7 +583,7 @@ Without it, existing behavior and startup configuration restrictions remain.
 Each configured per-parent K is an upper bound: the shared execution policy uses
 `min(K, W_out)` candidates per parent because no parent can supply more than
 `W_out` winners to the retained set.
-NPU V1 also accepts this schedule and uses dynamic selection even when retained
+NPU Beam also accepts this schedule and uses dynamic selection even when retained
 widths are fixed. Candidate selection remains outside the model graph; graph
 input rows still depend on batch size and the preceding retained width.
 This NPU path requires an enabled canonical NPU Constraint Table; it does not
@@ -622,7 +618,7 @@ valid paths may produce fewer. If omitted, R is the final schedule width, or
 `beam_width` when no schedule is supplied. Setting only `result_width` limits
 returned results while retaining the fixed search widths.
 
-Use the existing NPU V1 constraints: an enabled canonical NPU Constraint Table,
+Use the existing NPU Beam constraints: an enabled canonical NPU Constraint Table,
 `async_scheduling=True`, `enable_chunked_prefill=False`, token/text prompts,
 `ignore_eos=True`, and `catalog_strategy=None`. Existing TP/PP/DP/DCP/PCP=1,
 FP16/BF16 and unsupported-model restrictions still apply. These options do not
@@ -763,7 +759,6 @@ prompt.
 ```bash
 set -o pipefail
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_RT_VISIBLE_DEVICES=0
 MODEL=/absolute/path/to/Qwen3-0.6B-OneRecVocab
 PROMPT=tests/resources/single_one_rec_prompt.txt
 DYNAMIC_RUN="$PWD/test-results/npu_dynamic_beam_$(date +%Y%m%d_%H%M%S)"

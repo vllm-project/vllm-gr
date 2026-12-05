@@ -3,7 +3,6 @@
 """GR subclasses reuse native execution without installing native Runner methods."""
 
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -13,28 +12,29 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA native classes required")  # type: ignore[misc]
-@pytest.mark.parametrize("v2", [False, True])  # type: ignore[misc]
-def test_cuda_worker_selects_runner_from_resolved_config(
-    v2: Any, monkeypatch: pytest.MonkeyPatch
+def test_cuda_worker_reuses_native_device_init_and_prefill(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner as NativeV2
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner as NativeV1
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
-    original = (Worker.init_device, NativeV1.execute_model, NativeV2.execute_model)
+    from vllm_gr.v1.worker.cuda.v2 import model_runner
     from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
-
-    worker = object.__new__(CudaGRWorker)
-    worker.use_v2_model_runner = v2
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0" if v2 else "1")
-    cls = worker.get_model_runner_cls()
-    assert issubclass(cls, NativeV2 if v2 else NativeV1)
-    assert cls.__module__.startswith("vllm_gr.")
-    assert original == (Worker.init_device, NativeV1.execute_model, NativeV2.execute_model)
-    assert issubclass(CudaGRWorker, Worker)
     from vllm_gr.v1.worker.hot_update import reload_trie
 
+    assert issubclass(model_runner.CudaGRModelRunnerV2, GPUModelRunner)
+    assert model_runner.CudaGRModelRunnerV2.prepare_inputs is GPUModelRunner.prepare_inputs
+    assert model_runner.CudaGRModelRunnerV2.add_requests is GPUModelRunner.add_requests
+    assert CudaGRWorker.init_device is Worker.init_device
     assert CudaGRWorker.reload_trie is reload_trie
+
+    worker = object.__new__(CudaGRWorker)
+    worker.vllm_config = SimpleNamespace(is_mm_encoder_only=False)
+    worker.device = object()
+    factory = Mock()
+    monkeypatch.setattr(model_runner, "CudaGRModelRunnerV2", factory)
+    assert worker._make_model_runner() is factory.return_value
+    factory.assert_called_once_with(worker.vllm_config, worker.device)
 
 
 def test_execute_failure_is_rethrown_at_native_sample_boundary() -> None:

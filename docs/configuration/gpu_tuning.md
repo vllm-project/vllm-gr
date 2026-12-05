@@ -107,13 +107,8 @@ Use the same startup YAML with the
 See the [offline Beam example](../../examples/offline_inference/beam_search/README.md)
 and [HTTP completion contract](../serving/completions.md) for requests and
 output. See [ModelRunner selection](README.md#modelrunner-selection) for the
-defaults of the current checkout. Leaving the variable unset preserves native
-fallback on releases with CUDA automatic selection. For a controlled runner
-comparison, set `VLLM_USE_V2_MODEL_RUNNER=0` or `=1` before process startup:
-explicit V2 selection can fail for unsupported configurations rather than
-falling back to V1. Record the effective runner for each experiment and see
-the [ModelRunner V2 design](../design/module/model_runner_v2.md) for its
-supported execution path.
+0.34 CUDA worker. Record the effective runner and graph replay counts for each
+experiment; see the [ModelRunner V2 design](../design/module/model_runner_v2.md).
 
 ## Search and capacity settings
 

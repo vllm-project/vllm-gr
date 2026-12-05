@@ -1,168 +1,137 @@
 # Ascend NPU installation
 
-Prepare the Ascend NPU runtime and operators, then verify the vLLM-GR
-installation.
+Use the official vLLM-Ascend 0.34.0rc1 runtime with vLLM 0.34.0. The GR
+A2 image targets Linux ARM64 and requires an Ascend 910B host with a driver
+compatible with CANN 9.3.0. See [Installation](../installation.md) for the
+shared checkout and interpreter steps.
 
-## Prerequisites
+## Vendor images
 
-- An Ascend NPU host (verified on 910B/950) with the matching driver
-- A container runtime (Docker or Podman)
-- 32 GB of host RAM (recommended)
-- A vendor image matching the host hardware and operating system; see the
-  image variants below
+The vendor publishes the following 0.34.0rc1 tags under
+`quay.io/ascend/vllm-ascend`. The operating system in the table describes
+the image user space.
 
-For the shared checkout, target-flag, and interpreter steps, see
-[Installation](../installation.md).
+| Vendor tag | Hardware | Image OS | GR 0.34 integration |
+| --- | --- | --- | --- |
+| `v0.34.0rc1` | A2 (910B) | Ubuntu 22.04 | GR A2 build and device test target |
+| `v0.34.0rc1-openeuler` | A2 (910B) | openEuler 24.03 | Unverified |
+| `v0.34.0rc1-a5` | A5 (950DT) | Ubuntu 22.04 | Unverified |
+| `v0.34.0rc1-a5-openeuler` | A5 (950DT) | openEuler 24.03 | Unverified |
 
-### Vendor images
+The A2 stack uses Python 3.12, CANN `9.3.0_20261128161700`, PyTorch
+`2.10.0`, `torch-npu==2.10.0.post7` and `triton-ascend==3.6.0.post2`.
+The vendor installs `flash-linear-attention-npu-a2==26.11.0.dev20261126`
+from the Ascend wheel index. See the
+[vendor release](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)
+and the [GR runtime compatibility table](../installation.md#runtime-compatibility).
 
-Select a tag for your Ascend generation and host operating system.
+## Build the A2 image
 
-| Image tag | Hardware | Operating system |
-| --- | --- | --- |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2` | A2 (910B) | Ubuntu |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-openeuler` | A2 (910B) | openEuler |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5` | A5 (950DT) | Ubuntu |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5-openeuler` | A5 (950DT) | openEuler |
-
-The validated stack includes Python 3.12, CANN 9.2.0, PyTorch and
-`torch-npu` 2.10.0, and the
-[supported runtime packages](../installation.md#runtime-compatibility). Keep the NumPy
-and OpenCV builds supplied by the image.
-
-## Setup
-
-### Start the container
-
-Follow the vendor's release-specific container instructions for
-[A2](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/docs/source/getting_started/quick_start/ascend_image/atlas-a2.inc.md)
-or [950DT / A5](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/docs/source/getting_started/quick_start/ascend_image/atlas-950dt.inc.md).
-Use the image tag for your host from the table above and pass the assigned
-NPU through to the container. Mount your GR checkout, or clone it inside the
-container using the [shared checkout steps](../installation.md#shared-steps).
-
-Inside the container, confirm that your assigned device appears, then change
-to the GR repository root for the remaining steps.
+From the GR checkout, run the following command on a Linux ARM64 Docker
+Buildx builder. Bake builds the vendor's
+[A2 Ubuntu Dockerfile](https://github.com/vllm-project/vllm-ascend/blob/f76408ca5744871adfe43a15a31a458d973b45fd/Dockerfile)
+and then builds the GR layer with six xLLM operators. For a cold build,
+refresh the base image and rebuild every layer.
 
 ```bash
-npu-smi info
+docker buildx bake -f docker/npu-ci.hcl --pull --no-cache --load \
+  --set npu.tags=vllm-gr:ascend-0.34.0rc1 npu
 ```
 
-### Install xllm-ops
-
-Use the pinned revision below to avoid the optional operator metadata dependency
-regression introduced by [xllm-ops #113](https://github.com/xLLM-AI/xllm-ops/pull/113).
+To reuse the release's published A2 Ubuntu base, build the same GR layer
+from the pinned vendor image. Both builds check the vendor source revisions
+and install native `vllm ... --gr` dispatch.
 
 ```bash
-gr_checkout="$PWD"
-git clone https://github.com/xLLM-AI/xllm-ops.git
+vendor=quay.io/ascend/vllm-ascend@sha256:d1e08b0bf3d85124c20a253adfa9d8ff10754367c432fd1e8cfb27bd8a8e070e
+docker buildx build --platform linux/arm64 --load \
+  --build-context "ascend-rc-base=docker-image://$vendor" \
+  -f docker/Dockerfile.npu.ci -t vllm-gr:ascend-0.34.0rc1 .
+```
 
-# Prepare the xllm-ops build
-cd xllm-ops
-git checkout --detach d5694d2248e24902b5a6331aa909b283a38f5bd6
-git submodule init
-git submodule update
+Start the resulting image with the assigned devices and host driver mounts
+from the [vendor A2 container guide](https://github.com/vllm-project/vllm-ascend/blob/f76408ca5744871adfe43a15a31a458d973b45fd/docs/source/getting_started/quick_start/ascend_image/atlas-a2.inc.md).
+GR is installed at `/opt/vllm-gr`. Continue with [runtime verification](#verify-the-runtime).
 
-# Load the CANN environment supplied by the base image
+## Install in an existing A2 vendor environment
+
+Start the vendor A2 Ubuntu image, mount the GR checkout, and confirm that
+`npu-smi info` reports the assigned 910B. From the GR checkout, build
+the six custom operators and their Python binding against the active CANN
+installation. Earlier builds use the same `custom_ops==1.0` package
+identifier, so force the rebuild when preparing this environment.
+
+An editable install reads Git tags to determine the package version. If Git
+reports `dubious ownership` when the container user differs from the owner of a
+bind-mounted checkout, add the trusted checkout from inside the container as
+the user running the install. Run this from the checkout root.
+
+```bash
+git config --global --add safe.directory "$(pwd -P)"
+```
+
+```bash
 source "${ASCEND_TOOLKIT_HOME}/set_env.sh"
-
-# Build the operator subset vllm-gr calls. CANN 9.2.0's op store ships a
-# built-in CausalConv1d that collides with xllm-ops' custom operator of the
-# same type name, so build only the required operators instead of the full
-# set; the --no-build-* flags skip the unrelated third-party operator
-# libraries.
-bash build.sh \
-  -n "beam_search_group;cache_unshared_kv;select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k" \
-  --no-build-transformer --no-build-flash
-
-# Load the freshly installed custom operator library
-source "${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math/bin/set_env.bash"
-
-# Install the xllm-ops library
-cd test/python_test
-bash build_and_run.sh
-cd "$gr_checkout"
-```
-
-### Install vLLM-GR
-
-```bash
+XLLM_OPS_FORCE_REBUILD=1 bash tools/npu/install_xllm_ops.sh
+source tools/npu/xllm_env.sh
+load_xllm_env
 VLLM_GR_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
+python tools/packaging/apply_gr_cli_patch.py
 ```
 
-For development tools, use the `dev` extra in the same vendor environment.
+The installer pins xLLM to `d5694d2248e24902b5a6331aa909b283a38f5bd6`
+and checks that the binding exports all six functions. For development
+tools, install `".[dev]"` in the same environment. The last command enables
+[CLI dispatch](../../cli/README.md#enable-gr-dispatch) in the active vLLM
+installation and can be rerun after reinstalling vLLM.
+
+## Verify the runtime
+
+In the GR image, load the environments supplied by CANN and the installed
+custom operators. For a source installation, use `load_xllm_env` from the
+previous step to locate your OPP.
 
 ```bash
-VLLM_GR_TARGET_DEVICE=npu python -m pip install -e ".[dev]" --no-build-isolation
-```
-
-### Verify the runtime
-
-In the same shell with the CANN and custom operator environment loaded, check
-the platform, NumPy/OpenCV import and the three fused Beam execution operators.
-
-```bash
-python -m vllm_gr.entrypoints.cli.main check-env --gr --npu
+source "${ASCEND_TOOLKIT_HOME}/set_env.sh"
+source /opt/xllm-opp/bin/set_env.bash
+vllm check-env --gr --npu
 python -c "import numpy, cv2; print('numpy', numpy.__version__, 'cv2', cv2.__version__)"
-python - <<'PYOPS'
+python - <<'PY'
 import torch_npu
 from vllm_gr.ops.npu import beam_ops
 
 if not beam_ops.is_available():
     raise SystemExit(beam_ops.unavailable_reason())
 print("Beam execution operators available")
-PYOPS
+PY
 ```
 
-The environment report should show `platform: npu`. The operator probe checks
-that the binding exports `cache_unshared_kv`, `x_attention` and
-`select_unshared_kv`. The quickstart below exercises inference on the device.
-
-To use `vllm ... --gr` commands, apply the
-[CLI dispatch patch](../../cli/README.md#enable-gr-dispatch).
-The vendor image installs vLLM in editable mode. Use the source root reported
-by `python -m pip show vllm` as the patch target. Then confirm that the
-executable dispatches to vLLM-GR.
+Before enabling native CLI dispatch in a source installation, the module
+entry point is `python -m vllm_gr.entrypoints.cli.main check-env --gr --npu`.
+Expect `platform: npu`, the A2 FLA distribution version, and
+`fla_npu.ops.ascendc: available`. To run the [OneRec quickstart](../quickstart.md#ascend)
+inside the GR image, mount the checkout used to build the image and the model
+directory when creating the container. Along with the vendor's device and
+driver arguments, pass the following options to `docker run`.
 
 ```bash
-vllm check-env --gr --npu
+--mount "type=bind,src=$GR_SOURCE,dst=/workspace/vllm-gr,readonly" \
+--mount "type=bind,src=$ONEREC_MODEL,dst=/model,readonly" \
+--workdir /workspace/vllm-gr
 ```
 
-## Quick start
-
-Run [OneRec on Ascend NPU](../quickstart.md#ascend) to generate ranked
-recommendation candidates.
-
-## Optional XAttention output binding
-
-For direct writes to the caller's attention buffer, follow the
-[optional extension build and verification steps](../../design/feature/npu_decode_execution.md#optional-xattention-output-binding).
+Set `GR_SOURCE` and `ONEREC_MODEL` to absolute host paths before launching the
+container. Inside the container, set `ONEREC_MODEL=/model` and run the Ascend
+quickstart command from `/workspace/vllm-gr`. The
+[XAttention output binding](../../design/feature/npu_decode_execution.md#optional-xattention-output-binding)
+documents direct writes into the caller's attention buffer.
 
 ## Dependency checking on Ascend
 
-For local validation, see the
-[Ascend test runtime](../../contributing/ci/local_runner.md#ascend-test-runtime).
-For the environment check's output and exit status, see [check-env](../../cli/check_env.md).
-
-### Vendor package metadata
-
-Keep the output of `python -m pip check` as a diagnostic. The validated
-image has the metadata conflicts below. Use the runtime checks above to
-confirm imports and operator availability.
-
-- The image's `opencv-python-headless` 5.x wheel declares `numpy>=2`, and
-  the installed `triton-ascend` declares `numpy==1.26.4`. The
-  successful runtime validation used the vendor-supplied cv2 build. Confirm
-  its actual import with NumPy 1.26.4; a version declaration or vLLM's lazy
-  import fallback is not evidence of binary compatibility.
-- The image's `vllm-ascend` metadata declares `triton-ascend` 3.2.2 and
-  `torch-npu` 2.10.0.post4. The image ships the
-  [supported Triton version](../installation.md#runtime-compatibility) and
-  `torch-npu` 2.10.0.post7.
-
-Treat these recorded vendor-image discrepancies separately from new missing
-or incompatible dependencies. Validate runtime versions, direct numpy/cv2
-imports, custom operator loading, and inference inside the selected image.
-Do not ignore unrelated `pip check` errors or replace vendor packages merely
-to silence the known reports. Package availability on PyPI and consistency
-of installed package metadata are separate questions.
+Save the output of `python -m pip check` with the device results. GR pins
+NumPy 2.2.6 for the Python 3.12 OpenCV wheel, while Triton-Ascend
+3.6.0.post2 declares `numpy==1.26.4`. Check the actual NumPy/OpenCV imports
+and review any additional dependency errors. The GR environment check also
+imports `triton._C.libtriton.ascend` to detect a standard Triton installation
+that displaced the Ascend backend. See [check-env](../../cli/check_env.md)
+and the [Ascend test runtime](../../contributing/ci/local_runner.md#ascend-test-runtime).

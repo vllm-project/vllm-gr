@@ -149,7 +149,7 @@ def _short_suffix_engine_config(
     fa_version: Literal[2, 3, 4] | None = None,
     custom: bool = True,
 ) -> tuple[SimpleNamespace, SimpleNamespace]:
-    from vllm.config import AttentionConfig, CacheConfig
+    from vllm.config import AttentionConfig, CacheConfig, ParallelConfig
 
     from vllm_gr.engine import arg_utils_gr
 
@@ -163,6 +163,8 @@ def _short_suffix_engine_config(
             backend="CUSTOM" if custom else None, flash_attn_version=fa_version
         ),
         cache_config=CacheConfig(enable_prefix_caching=False),
+        device_config=SimpleNamespace(device="cuda" if cuda else "npu"),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(
             async_scheduling=True, enable_chunked_prefill=False, max_num_batched_tokens=8192
         ),
@@ -737,6 +739,7 @@ def test_layer_constructor_validates_before_execution(
     flash_backend: ModuleType,
 ) -> None:
     import vllm.config
+    from vllm.config import ParallelConfig
 
     from vllm_gr.v1.attention.backends import beam_attn_gpu
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
@@ -744,6 +747,7 @@ def test_layer_constructor_validates_before_execution(
     config = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(enable_prefix_caching=False),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
     )
     GRConfig(

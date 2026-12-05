@@ -104,7 +104,6 @@ class OneRecSchedulerWorkerExtension:
 
         runner = getattr(self, "model_runner")
         is_v2 = hasattr(runner, "req_states")
-        assert is_v2 == (os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") == "1")
         assert not hasattr(self, "_onerec_events"), "observers already installed"
         events: list[dict[str, Any]] = []
         self._onerec_events = events
@@ -231,8 +230,8 @@ def _observe_runner_prefill(runner: Any, events: list[dict[str, Any]], wrap: Any
     original_prepare = runner.prepare_inputs
     manager = runner.cudagraph_manager
 
-    def prepare(scheduled: Any, request_state: Any, desc: Any) -> Any:
-        batch = original_prepare(scheduled, request_state, desc)
+    def prepare(scheduled: Any, request_state: Any, desc: Any, num_active_loras: int) -> Any:
+        batch = original_prepare(scheduled, request_state, desc, num_active_loras)
         stages = getattr(scheduled, "gr_stage_metadata", {})
         if stages and all(m.stage_index == 0 for m in stages.values()):
             events.append(
@@ -312,7 +311,7 @@ def _worker_snapshot(worker: Any) -> dict[str, Any]:
 
 
 def _check_runner_idle(snapshot: dict[str, Any]) -> None:
-    if os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") != "1":
+    if snapshot["native_requests"] is None:
         return
     assert snapshot["retired"]
     assert snapshot["native_requests"] == 0 and not snapshot["pending_native_output"], snapshot
@@ -329,7 +328,7 @@ def _check_unconstrained_mode(snapshot: dict[str, Any]) -> None:
 
 
 def _check_runner_graph_events(events: list[dict[str, Any]]) -> None:
-    if os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") != "1":
+    if not any(event.get("runner") == "v2" for event in events):
         return
     assert not any(e["method"] == "capture" for e in events), "request-time graph capture"
     if not _EAGER:
@@ -434,9 +433,10 @@ def _engine_kwargs(model: str, config: dict[str, Any]) -> dict[str, Any]:
         max_model_len=2048,
         max_num_batched_tokens=2048,
         max_logprobs=_BEAM_WIDTH,
+        block_size=16,
         enable_chunked_prefill=False,
         enable_prefix_caching=True,
-        gpu_memory_utilization=0.5,
+        kv_cache_memory_bytes=1024**3,
         enforce_eager=_EAGER,
         # These STs assert Prefill replay for full prompts and cached tails.
         # Native defaults depend on max_num_seqs and need not cover either.
@@ -477,7 +477,7 @@ def _check_snapshot(
     snapshot: dict[str, Any], steps: int, legal: set[tuple[int, ...]]
 ) -> list[tuple[tuple[int, ...], float]]:
     assert snapshot["retired"], "Public result arrived before Worker release"
-    generation = "2" if os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "1" else "1"
+    generation = "2" if snapshot["native_requests"] is not None else "1"
     expected_stage = (
         f"vllm_gr.v1.worker.cuda.v{generation}.gpu_beam_stage_runner_v{generation}."
         f"CudaStageHooksV{generation}"
@@ -1218,7 +1218,6 @@ async def _run_online_completion_batch(work_dir: Path) -> None:
 @pytest.mark.slow
 @pytest.mark.model_test
 @pytest.mark.timeout(1200)
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize(
     ("batch_sizes", "unconstrained"),
     [(None, False), ((1, 3, 7), False), (None, True)],
@@ -1228,13 +1227,13 @@ def test_onerec_completion_batch_online(
     tmp_path: Path,
     batch_sizes: tuple[int, ...] | None,
     unconstrained: bool,
-    runner: str,
 ) -> None:
     import torch
 
     if not torch.cuda.is_available():
         pytest.skip("OneRec completion batching ST requires CUDA")
     env = dict(os.environ)
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     env.pop("VLLM_GR_TEST_CAPTURE_BATCH_SIZES", None)
     env.pop("VLLM_GR_TEST_UNCONSTRAINED", None)
     if unconstrained:
@@ -1243,7 +1242,6 @@ def test_onerec_completion_batch_online(
         env["VLLM_GR_TEST_CAPTURE_BATCH_SIZES"] = json.dumps(batch_sizes)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER=str(int(runner == "v2")),
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
@@ -1277,17 +1275,16 @@ def test_onerec_completion_batch_online(
 @pytest.mark.slow
 @pytest.mark.model_test
 @pytest.mark.timeout(660)
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize("online", [False, True])
-def test_onerec_async_scheduling(tmp_path: Path, online: bool, runner: str) -> None:
+def test_onerec_async_scheduling(tmp_path: Path, online: bool) -> None:
     import torch
 
     if not torch.cuda.is_available():
         pytest.skip("OneRec V1 scheduling ST requires CUDA")
     env = dict(os.environ)
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER=str(int(runner == "v2")),
         VLLM_ENABLE_V1_MULTIPROCESSING=(
             "1" if online else os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
         ),

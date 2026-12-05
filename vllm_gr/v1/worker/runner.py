@@ -22,6 +22,8 @@ def initialize_gr_attention(runner: Any) -> None:
     """Validate the Backend/Impl pairs that native model construction selected."""
     from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
+    from vllm_gr.platforms import current_gr_platform
+    from vllm_gr.platforms.identity import qualified_class_name
     from vllm_gr.v1.attention.backends.beam_attn import (
         BeamAttentionBackend,
         BeamAttentionImpl,
@@ -44,10 +46,13 @@ def initialize_gr_attention(runner: Any) -> None:
                     AttentionType.ENCODER_DECODER,
                 ):
                     continue
-                raise RuntimeError(
-                    "GR CUSTOM attention misrouted a layer to a native attention backend"
-                )
-            impl_cls = backend.get_impl_cls()
+                # A backend can extend the vendor class directly when it must
+                # preserve the native builder and KV layout, as Ascend V2 does.
+                if qualified_class_name(backend) != current_gr_platform.beam_attention_backend_cls:
+                    raise RuntimeError(
+                        "GR CUSTOM attention misrouted a layer to a native attention backend"
+                    )
+            impl_cls = layer.attn_backend.get_impl_cls()
             if impl_cls is BeamAttentionImpl:
                 raise RuntimeError(
                     "GR Beam attention backend must declare a concrete implementation"

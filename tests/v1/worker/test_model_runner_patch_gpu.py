@@ -332,7 +332,8 @@ def _make_determine_wrapper(beam_info: Any, native_result: Any) -> Any:
 
 def test_patched_determine_no_beam_info_passthrough() -> None:
     """When _current_beam_info is None, the native result is returned unchanged."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     native = (CUDAGraphMode.NONE, BatchDescriptor(num_tokens=16))
     runner = SimpleNamespace(_current_beam_info=None)
@@ -344,7 +345,8 @@ def test_patched_determine_no_beam_info_passthrough() -> None:
 
 def test_patched_determine_session_missing_downgrades_full() -> None:
     """If beam_data has beam-decode entries but no beam_session, FULL -> NONE."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     beam_info: dict[str, Any] = {
         "beam_data": {"req-1": {"is_beam_decode": True, "decode_step": 0}},
@@ -375,7 +377,8 @@ def test_patched_determine_session_missing_downgrades_full() -> None:
 
 def test_patched_determine_mixed_batch_downgrades_full() -> None:
     """A mixed batch (beam + non-beam) must not get FULL even with a session."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     session = SimpleNamespace(is_active=True)
     beam_info: dict[str, Any] = {
@@ -410,7 +413,8 @@ def test_patched_determine_mixed_batch_downgrades_full() -> None:
 
 def test_patched_determine_pure_beam_batch_grants_full() -> None:
     """A pure beam batch with session + matching width should get FULL."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     session = SimpleNamespace(is_active=True)
     beam_info: dict[str, Any] = {
@@ -478,7 +482,7 @@ def test_patched_determine_active_lora_downgrades_full() -> None:
     """Active-LoRA beam batches must run eager: the beam graph is captured
     only for the no-LoRA descriptor, and the FULL rewrite would drop
     has_lora/num_active_loras (silently routing to the LoRA-free graph)."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
 
     session = SimpleNamespace(is_active=True)
     beam_info: dict[str, Any] = {
@@ -486,7 +490,9 @@ def test_patched_determine_active_lora_downgrades_full() -> None:
         "req_ids": ["beam-1"],
         "beam_session": session,
     }
-    native = (CUDAGraphMode.FULL, BatchDescriptor(num_tokens=4, uniform=True, has_lora=True))
+    # This wrapper accepts the V1 descriptor used before vLLM removed has_lora.
+    descriptor = SimpleNamespace(num_tokens=4, uniform=True, has_lora=True, num_active_loras=1)
+    native = (CUDAGraphMode.FULL, descriptor)
     runner = SimpleNamespace(
         _current_beam_info=beam_info,
         _beam_graph_keys={4},
@@ -510,7 +516,8 @@ def test_patched_determine_active_lora_downgrades_full() -> None:
 
 def test_patched_determine_graph_disabled_no_full() -> None:
     """If beam_graph_enabled is False, FULL is not granted even for pure batch."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     session = SimpleNamespace(is_active=True)
     beam_info: dict[str, Any] = {
@@ -542,7 +549,8 @@ def test_patched_determine_graph_disabled_no_full() -> None:
 
 def test_patched_determine_width_mismatch_no_full() -> None:
     """If captured width != real_num_tokens, FULL is not granted."""
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     session = SimpleNamespace(is_active=True)
     beam_info: dict[str, Any] = {
@@ -654,7 +662,7 @@ def test_capture_beam_decode_graph_forwards_run_under_inference_mode(
 ) -> None:
     import contextlib
 
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor
+    from vllm.forward_context import BatchDescriptor
 
     from vllm_gr.v1.worker.cuda import beam_decode_graph as shared
 
@@ -668,7 +676,6 @@ def test_capture_beam_decode_graph_forwards_run_under_inference_mode(
             deployment=SimpleNamespace(beam_batch_sizes=(1,)),
         ),
     )
-    monkeypatch.setattr(shared, "set_cudagraph_capturing_enabled", lambda _: None)
     stream = SimpleNamespace(wait_stream=lambda _: None, synchronize=lambda: None)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: stream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: stream)
@@ -835,7 +842,7 @@ def test_capture_create_dummy_context_creates_session_and_beam_info() -> None:
             assert beam_info["beam_session"] is mock_session
 
             # batch_descriptor matches width
-            from vllm.v1.cudagraph_dispatcher import BatchDescriptor
+            from vllm.forward_context import BatchDescriptor
 
             assert batch_descriptor == BatchDescriptor(num_tokens=4, uniform=True)
 
@@ -857,7 +864,8 @@ def test_beam_full_graph_ready_uses_worker_registry() -> None:
 def test_beam_full_graph_ready_ignores_other_native_graphs() -> None:
     from unittest.mock import MagicMock, patch
 
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor
 
     wrapper = SimpleNamespace(
         runtime_mode=CUDAGraphMode.FULL,

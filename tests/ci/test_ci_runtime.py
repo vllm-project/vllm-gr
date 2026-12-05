@@ -24,19 +24,37 @@ ROOT = REPO_ROOT
 
 
 class TestRuntimeResolution(unittest.TestCase):
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_npu_editable_source_matches_distribution_metadata(self) -> None:
+        root = Path(self.temp.name).resolve()
+        prefix, source = root / "base", root / "upstream"
+        origin = source / "vllm_ascend/__init__.py"
+        with patch.object(runtime.metadata, "distribution") as distribution:
+            dist = distribution.return_value
+            dist.locate_file.return_value = prefix / "site-packages"
+            dist.read_text.return_value = json.dumps(
+                {"url": source.as_uri(), "dir_info": {"editable": True}}
+            )
+            self.assertIsNone(runtime.check_origin("vllm_ascend", origin, root, [prefix], npu=True))
+            self.assertIsNotNone(runtime.check_origin("vllm_ascend", origin, root, [prefix]))
+            shadow = root / "foreign/vllm_ascend/__init__.py"
+            self.assertIsNotNone(
+                runtime.check_origin("vllm_ascend", shadow, root, [prefix], npu=True)
+            )
+
     def test_shipped_runtime_declarations_match_both_platforms(self) -> None:
-        gr_version = runtime.package_version(ROOT, "0.30.0")
+        gr_version = runtime.package_version(ROOT, "0.34.0")
         self.assertEqual(
             runtime.declarations(ROOT, "cuda"),
-            {"vllm": "0.30.0", "vllm-gr": gr_version},
+            {"vllm": "0.34.0", "vllm-gr": gr_version},
         )
         self.assertEqual(
             runtime.declarations(ROOT, "npu"),
             {
-                "vllm": "0.30.0",
+                "vllm": "0.34.0",
                 "vllm-gr": gr_version,
-                "vllm-ascend": "0.30.0rc2",
-                "triton-ascend": "3.6.0",
+                "vllm-ascend": "0.34.0rc1",
+                "triton-ascend": "3.6.0.post2",
             },
         )
 
@@ -88,7 +106,7 @@ class TestRuntimeResolution(unittest.TestCase):
         setup = self.repo / "setup.py"
         setup.write_text(
             setup.read_text().replace(
-                'VLLM_GR_BASE_VERSION = "0.30.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
+                'VLLM_GR_BASE_VERSION = "0.34.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
             )
         )
         (self.repo / "pyproject.toml").write_text("[tool.setuptools_scm]\n")

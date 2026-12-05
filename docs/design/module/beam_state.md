@@ -106,7 +106,7 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [CUDA runner tests](../../../tests/kernels/test_beam_search_runner_cuda.py) | Device state updates, ordering, error handling and retirement events. |
 | [Worker lifecycle tests](../../../tests/kernels/test_gpu_beam_stage_lifecycle.py) | Completion and resource retirement. |
 | [Workspace tests](../../../tests/v1/worker/test_postprocess_workspace_gpu.py) | Workspace prewarming, bucket reuse and memory accounting. |
-| [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the Ascend ModelRunner V1 path. |
+| [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the vendor Ascend ModelRunner V2. |
 
 ## Source map
 

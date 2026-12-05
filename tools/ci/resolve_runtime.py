@@ -58,14 +58,13 @@ def literal(path: Path, name: str) -> str:
     value = values[0].value
     if not isinstance(value, str):
         raise TypeError(f"{path}: {name} must be a version string")
-    release, separator, rc = value.partition("rc")
+    release, separator, suffix = value.partition("rc")
+    if not separator:
+        release, separator, suffix = value.partition(".post")
     parts = release.split(".")
-    if (
-        len(parts) != 3
-        or not all(part.isascii() and part.isdecimal() for part in parts)
-        or (separator and not (rc.isascii() and rc.isdecimal()))
-    ):
-        raise ValueError(f"{path}: {name} must be a release or rc version literal")
+    digit_parts = [*parts, suffix] if separator else parts
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() for part in digit_parts):
+        raise ValueError(f"{path}: {name} must be a release, rc or post-release version literal")
     return value
 
 
@@ -312,11 +311,25 @@ def resolve(repo: Path, device: str) -> dict[str, Any]:
     return spec
 
 
-def check_origin(module: str, origin: Path, repo: Path, prefixes: list[Path]) -> str | None:
+def check_origin(
+    module: str, origin: Path, repo: Path, prefixes: list[Path], *, npu: bool = False
+) -> str | None:
     if module == "vllm_gr":
         if origin != repo / "vllm_gr/__init__.py":
             return f"vllm_gr must import from {repo}, found {origin}"
     elif not any(origin.is_relative_to(prefix) for prefix in prefixes):
+        # Official Ascend images install both upstream runtimes editable in
+        # /vllm-workspace. Match PEP 610 metadata for this exact package root.
+        if npu and module in {"vllm", "vllm_ascend"}:
+            dist = metadata.distribution(module.replace("_", "-"))
+            if any(Path(dist.locate_file("")).resolve().is_relative_to(p) for p in prefixes):
+                direct = json.loads(dist.read_text("direct_url.json") or "{}")
+                if (
+                    direct.get("dir_info", {}).get("editable") is True
+                    and origin.parts[-2:] == (module, "__init__.py")
+                    and direct.get("url") == origin.parent.parent.as_uri()
+                ):
+                    return None
         return f"{module} imports outside the runtime prefixes: {origin}"
     return None
 
@@ -389,7 +402,7 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
                             "vllm_gr module/distribution version mismatch: "
                             f"{module_version} != {installed['vllm-gr']}"
                         )
-                error = check_origin(name, origin, repo, prefixes)
+                error = check_origin(name, origin, repo, prefixes, npu=spec["device"] == "npu")
                 if error:
                     errors.append(error)
             except Exception as exc:  # noqa: BLE001 - archive native runtime import failures

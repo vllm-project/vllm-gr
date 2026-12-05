@@ -22,6 +22,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.v1.engine.test_async_scheduling_scheduler import (
+    packed_request,
     receipt,
     release_receipt,
 )
@@ -30,6 +31,7 @@ from tests.v1.engine.test_async_scheduling_scheduler import (
 )
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
+    PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchOutput,
     BeamBatchResult,
     BeamOutputSequence,
@@ -71,6 +73,9 @@ def bare_core(scheduler, cls):
     core.batch_queue = deque()
     core.batch_queue_size = 2
     core.mm_receiver_cache = None
+    core.prefix_hash_config = None
+    core.is_mm_encoder_only = False
+    core._weight_version = "test"
     if not hasattr(kv_cache_utils, "NONE_HASH"):
         kv_cache_utils.init_none_hash(sha256)
     core.request_block_hasher = get_request_block_hasher(16, sha256)
@@ -84,6 +89,8 @@ def core(scheduler):
     core.input_queue = Queue()
     core.output_queue = Queue()
     core.aborts_queue = Queue()
+    core._deferred_inputs = deque()
+    core.reject_new_requests = False
     core.engines_running = False
     core.shutdown_state = EngineShutdownState.RUNNING
     core.process_input_queue_block = False
@@ -108,6 +115,152 @@ def assert_one_error(core, name, client=3):
     assert rejection.failure.code == ADMISSION_REJECTED_CODE
     assert rejection.failure.message.strip()
     assert core.output_queue.empty()
+
+
+@pytest.mark.l1
+def test_int32_overflow_in_second_member_rejects_whole_batch(core):
+    request = make_multi_batch_request()
+    request.items[1].request.prompt_token_ids = np.array([2**31], dtype=np.int64)
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    assert_one_error(core, request.batch_id, client=0)
+    assert not core.scheduler.requests
+    assert not getattr(core.scheduler, "_gr_v1_sessions", {})
+
+
+@pytest.mark.l1
+def test_public_pause_rejects_new_batch_without_registering_members(core):
+    request = make_multi_batch_request()
+    core.reject_new_requests = True
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    client_index, outputs = core.output_queue.get_nowait()
+    assert client_index == 0
+    assert len(outputs.outputs) == 1
+    output = outputs.outputs[0]
+    assert output.request_id == request.batch_id
+    assert output.error.code == "engine_paused" and output.error.retryable
+    assert output.kv_transfer_params["gr_batch_result"].failure.code == "engine_paused"
+    assert not core.scheduler.requests
+    assert not getattr(core.scheduler, "_gr_v1_sessions", {})
+
+
+@pytest.mark.l1
+def test_batch_rejects_active_limit_before_allocating(core):
+    scheduler = core.scheduler
+    scheduler.max_num_active_reqs = 1
+    request = make_multi_batch_request()
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    assert_one_error(core, request.batch_id, client=0)
+    assert not scheduler.requests
+    assert not getattr(scheduler, "_gr_v1_sessions", {})
+    core._handle_submit_gr_session(batch("next"))
+    core._process_input_queue()
+    assert scheduler.schedule().num_scheduled_tokens == {"next": 7}
+
+
+@pytest.mark.l1
+def test_batch_waits_until_all_kv_blocks_and_watermark_fit(core):
+    scheduler = core.scheduler
+    manager = scheduler.kv_cache_manager
+    request = make_multi_batch_request()
+    for index, item in enumerate(request.items):
+        item.request.prompt_token_ids = np.full(17, index, dtype=np.int64)
+    manager.watermark_blocks = 1
+    held = manager.block_pool.get_new_blocks(3)
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    assert scheduler.schedule().num_scheduled_tokens == {}
+    assert not scheduler.running
+    assert not scheduler._gr_v1_sessions[request.batch_id].worker_resources_allocated
+
+    manager.block_pool.free_blocks(held)
+    assert scheduler.schedule().num_scheduled_tokens == {
+        item.request.request_id: 17 for item in request.items
+    }
+
+
+@pytest.mark.l1
+def test_batch_rejects_watermark_shortage_in_empty_pool(core):
+    scheduler = core.scheduler
+    request = make_multi_batch_request()
+    for index, item in enumerate(request.items):
+        item.request.prompt_token_ids = np.full(32, index, dtype=np.int64)
+    scheduler.kv_cache_manager.watermark_blocks = 2
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    assert_one_error(core, request.batch_id, client=0)
+    assert not scheduler.requests
+    assert not getattr(scheduler, "_gr_owner", None)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [False, True], indirect=True)
+def test_batch_rejects_cold_prefill_over_native_input_budget(core, scheduler):
+    scheduler.max_num_scheduled_tokens = 96
+    scheduler.scheduler_config.max_num_batched_tokens = 64
+    request = make_multi_batch_request()
+    for index, item in enumerate(request.items):
+        item.request.prompt_token_ids = np.full(40, index, dtype=np.int64)
+    free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+
+    if scheduler.kv_cache_manager.enable_caching:
+        session = scheduler._gr_v1_sessions[request.batch_id]
+        scheduled = scheduler.schedule()
+        assert not scheduled.num_scheduled_tokens
+        assert not session.worker_resources_allocated and session.issued_stages == 0
+        result = scheduler.update_from_output(scheduled, ModelRunnerOutput(req_ids=[]))
+        (output,) = result[0].outputs
+        failure = output.kv_transfer_params["gr_batch_result"].failure
+        assert failure.code == PREFILL_BUDGET_EXCEEDED_CODE
+        assert "80 tokens with a scheduling budget of 64" in failure.message
+    else:
+        assert_one_error(core, request.batch_id, client=0)
+
+    assert not scheduler.requests and not scheduler.running
+    assert not getattr(scheduler, "_gr_owner", None)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("evict", [False, True])
+def test_warm_batch_rechecks_prefill_budget_before_first_stage(core, evict):
+    scheduler = core.scheduler
+    core._handle_submit_gr_session(batch("warm-cache", prompt=33, n=1))
+    core._process_input_queue()
+    complete(core, "warm-cache")
+
+    request = make_multi_batch_request()
+    for item in request.items:
+        item.request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+    core._handle_submit_gr_session(request)
+    core._process_input_queue()
+    if evict:
+        assert scheduler.reset_prefix_cache()
+    scheduled = scheduler.schedule()
+    if not evict:
+        assert scheduled.num_scheduled_tokens == {
+            item.request.request_id: 1 for item in request.items
+        }
+        return
+
+    assert scheduled.num_scheduled_tokens == {}
+    result = scheduler.update_from_output(scheduled, ModelRunnerOutput(req_ids=[]))
+    assert not scheduler.requests
+    assert not scheduler._gr_v1_sessions
+    assert scheduler._gr_owner is None
+    (output,) = result[0].outputs
+    assert output.request_id == request.batch_id
+    assert output.kv_transfer_params["gr_batch_result"].failure.code == PREFILL_BUDGET_EXCEEDED_CODE
 
 
 @pytest.mark.parametrize("count", [1, 2])
@@ -229,7 +382,12 @@ def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:
             results[session_id] = BeamBatchResult(
                 protocol_version=request.protocol_version,
                 batch_id=session_id,
-                output=BeamBatchOutput((BeamRequestOutput(0, session_id, sequences),)),
+                output=BeamBatchOutput(
+                    tuple(
+                        BeamRequestOutput(item.item_index, item.request.request_id, sequences)
+                        for item in request.items
+                    )
+                ),
                 failure=None,
             )
         setattr(worker_output, GR_BATCH_RESULT_ATTR, results)
@@ -237,7 +395,6 @@ def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:
         ids = list(scheduled.num_scheduled_tokens)
         worker_output = ModelRunnerOutput(
             req_ids=ids,
-            req_id_to_index={req_id: i for i, req_id in enumerate(ids)},
             sampled_token_ids=[[3] for _ in ids],
         )
     return worker_output
@@ -313,7 +470,10 @@ def test_queued_rejection_preserves_existing_gr_owner_and_in_flight_work(core, r
     rejected = batch(name, client=9, prompt=65 if rejection == "oversized_gr" else 7)
     if rejection == "ordinary":
         core.input_queue.put_nowait(
-            (EngineCoreRequestType.ADD, core.preprocess_add_request(rejected.items[0].request))
+            (
+                EngineCoreRequestType.ADD,
+                core.preprocess_add_request(packed_request(rejected.items[0].request)),
+            )
         )
     else:
         core._handle_submit_gr_session(rejected)
@@ -332,7 +492,7 @@ def test_queued_rejection_preserves_existing_gr_owner_and_in_flight_work(core, r
 
 
 def test_queued_gr_add_cannot_displace_existing_ordinary_request(core):
-    existing = batch("ordinary", n=1, client=2).items[0].request
+    existing = packed_request(batch("ordinary", n=1, client=2).items[0].request)
     core.input_queue.put_nowait((EngineCoreRequestType.ADD, core.preprocess_add_request(existing)))
     core._process_input_queue()
     native = core.scheduler.requests["ordinary"]
@@ -396,7 +556,9 @@ def test_native_finish_returns_entire_gr_batch_and_drains_before_release(core, s
     assert not scheduler.requests
     assert not scheduler.running
     assert not scheduler.waiting
-    assert not scheduler.skipped_waiting
+    assert not scheduler.kv_holding_waiting
+    assert not scheduler.async_kv_waiting
+    assert not scheduler.deferred_waiting
     assert session.status is GRSessionStatus.ABORTED
     assert scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED) == []
 

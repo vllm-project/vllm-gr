@@ -232,10 +232,7 @@ class CudaBeamAttentionMetadataBuilder(BeamAttentionMetadataBuilder):
                     vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
                 )
 
-        self._v2_gr_prefill_capture = bool(
-            vllm_config.use_v2_model_runner
-            and GRConfig.from_vllm_config(vllm_config).beam_worker_decision
-        )
+        self._v2_gr_prefill_capture = GRConfig.from_vllm_config(vllm_config).beam_worker_decision
 
     def _get_max_num_splits(self, num_actual_tokens: int) -> int:
         if envs.VLLM_BATCH_INVARIANT:

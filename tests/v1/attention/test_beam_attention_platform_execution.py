@@ -35,6 +35,8 @@ assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
+assert "vllm_gr.v1.worker.npu.v2.ops.cascade" not in sys.modules
+assert "vllm_gr.v1.worker.npu.v2.ops.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -104,7 +106,9 @@ def test_npu_dispatch_selects_execution_mode_module(
     from vllm_gr.platforms.ascend import decode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 
-    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}})
+    config = vllm.config.VllmConfig(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}}
+    )
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
     selected = SimpleNamespace(is_available=lambda: True)
     imported = []
@@ -462,8 +466,8 @@ def test_ascend_impl_keeps_engine_mode_after_another_engine_initializes(
     from vllm_gr.platforms.ascend.decode import engine_mode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 
-    auto = SimpleNamespace(additional_config={})
-    cascade = SimpleNamespace(
+    auto = vllm.config.VllmConfig()
+    cascade = vllm.config.VllmConfig(
         additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
     )
     modules = {name: SimpleNamespace(is_available=lambda: True) for name in ("cascade", "xllm")}

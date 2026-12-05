@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Measure Beam V1 latency once and compare with a fixed JSON baseline."""
+"""Measure native V2 Beam latency and compare with a fixed JSON baseline."""
 
 import hashlib
 import json
@@ -368,6 +368,7 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
     import torch
 
     assert torch.cuda.is_available(), "Beam performance requires a visible CUDA device"
+    # The pinned text model uses the native V2 runner in the CUDA GR worker.
     write_json(
         output_dir / "runtime.json",
         {
@@ -377,19 +378,20 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
             "vllm": version("vllm"),
             "vllm_gr": version("vllm-gr"),
             "device": torch.cuda.get_device_name(),
-            "runner": "v1",
+            "runner": "v2",
             "beam_graph_enabled": True,
             "graph_replay_verified": False,
         },
     )
     triples = _prepare_triples(tmp_path)
+    env = dict(os.environ)
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     subprocess.run(
         ["bash", "tests/system/run_beam_v1_performance.sh", "--prefill-grid"],
         cwd=REPO_ROOT,
         env={
-            **os.environ,
+            **env,
             "VLLM_GR_TARGET_DEVICE": "cuda",
-            "VLLM_USE_V2_MODEL_RUNNER": "0",
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
             "TRIPLES_PATH": str(triples),
             "V1_PERF_REPO_ROOT": str(REPO_ROOT),

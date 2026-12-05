@@ -16,6 +16,7 @@ async-scheduling: true                     # The scheduler advances GR Beam gene
 gr:
   # Common: Beam search
   beam_width: [128, 128, 128]              # Retained beams per step, each in 1..1024; capacity is max(list).
+  beam_only: false                        # Admit only GR Beam requests when enabled.
                                            # Three entries mean three steps. [128, 64, 32] returns 32 by default.
   candidate_width: [128, 128, 128]         # Candidates per parent per step, each in 1..1024; same length as beam_width.
                                            # The first entries must match: the first step has only one parent.

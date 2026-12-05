@@ -14,6 +14,7 @@ import torch
 from vllm.v1.core.sched.output import NewRequestData
 
 from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintMetadata,
@@ -1431,26 +1432,6 @@ def test_npu_stage_runner_binds_physical_decode_without_mutating_scheduler(
     assert remapped.temperature.is_contiguous() and remapped.top_p.is_contiguous()
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "cpu"])  # type: ignore[misc]
-def test_shared_stage_dispatch_requires_binding(
-    monkeypatch: pytest.MonkeyPatch, device: str
-) -> None:
-    from unittest.mock import Mock
-
-    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner
-    from vllm_gr.v1.worker.npu import npu_beam_stage_runner
-
-    cuda = Mock(side_effect=AssertionError("unbound CUDA allocation"))
-    npu = Mock(side_effect=AssertionError("unbound NPU allocation"))
-    monkeypatch.setattr(gpu_beam_stage_runner, "get_stage_runner", cuda)
-    monkeypatch.setattr(npu_beam_stage_runner, "get_npu_stage_runner", npu)
-    worker = SimpleNamespace(device=device)
-    with pytest.raises(RuntimeError, match="before model initialization"):
-        _gr_dispatch._dispatch_stage_frame(worker, _eager_stage_output(kind="prefill"), object())
-    cuda.assert_not_called()
-    npu.assert_not_called()
-
-
 def test_npu_graph_context_survives_shape_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.v1.attention.backends.ascend.context import (
         AscendBeamAttentionContext as BeamAttentionContext,
@@ -2823,7 +2804,7 @@ def test_npu_dynamic_beam_admission_requires_fixed_horizon(ignore_stop_tokens: b
             _validate_gr_generation_params(params)
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, requires_native_v1_runner]
 
 
 @pytest.mark.l1  # type: ignore[misc]

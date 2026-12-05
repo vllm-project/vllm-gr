@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Scoped GR bindings for the upstream vLLM gRPC server lifecycle."""
 
+import asyncio
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
@@ -38,6 +39,22 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
         add_file(file)
 
     with ExitStack() as stack:
+        shutdown_deadline: float | None = None
+        cleanup_waits: set[asyncio.Timeout] = set()
+
+        async def drain_before_deadline() -> None:
+            if shutdown_deadline is None or shutdown_deadline <= asyncio.get_running_loop().time():
+                return
+            timeout = asyncio.timeout_at(shutdown_deadline)
+            try:
+                async with timeout:
+                    cleanup_waits.add(timeout)
+                    await drain_async_cleanup()
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+            finally:
+                cleanup_waits.discard(timeout)
 
         def replace(target, name, value):
             original = getattr(target, name)
@@ -73,16 +90,36 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
                 finally:
                     if admin is not None:
                         await admin.stop()
-                    # Request cancellation may leave retrying cleanup tasks.
-                    # Finish them before upstream calls AsyncLLM.shutdown().
-                    await drain_async_cleanup()
+                    await drain_before_deadline()
 
-            replace(server, "stop", stop_and_drain)
+            def stop_with_deadline(grace):
+                nonlocal shutdown_deadline
+                now = asyncio.get_running_loop().time()
+                if grace is None:
+                    # Upstream's force-stop must also end any pending GR drain.
+                    shutdown_deadline = now
+                    for timeout in cleanup_waits:
+                        if not timeout.expired():
+                            timeout.reschedule(now)
+                elif shutdown_deadline is None:
+                    # Set the budget when upstream calls stop(), before it
+                    # schedules the listener and in-flight request waiters.
+                    shutdown_deadline = now + grace
+                return stop_and_drain(grace)
+
+            replace(server, "stop", stop_with_deadline)
             rpc.add_VllmEngineServicer_to_server(servicer, server)
 
         def enable_reflection(service_names, server):
             reflection.enable_server_reflection(service_names, server, pool=pool)
 
+        wait_for_requests = upstream._wait_for_requests
+
+        async def wait_for_requests_and_cleanup(rpcs, engine, inflight):
+            await wait_for_requests(rpcs, engine, inflight)
+            await drain_before_deadline()
+
+        replace(upstream, "_wait_for_requests", wait_for_requests_and_cleanup)
         replace(upstream, "vllm_engine_pb2", pb)
         replace(
             upstream,

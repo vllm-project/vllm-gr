@@ -29,9 +29,9 @@ class FailedDecodeWorkerExtension(OneRecParityWorkerExtension):
     def onerec_parity_snapshot(self) -> dict[str, Any]:
         snapshot: dict[str, Any] = super().onerec_parity_snapshot()
         if snapshot.get("retired"):
-            # One refusal in temporary profiling and one in real startup.
-            # Serving requests must never retry capture after either fallback.
-            refusals = self.model_runner._test_decode_capture_refusals
-            assert refusals == 2
+            # This test specifies KV bytes, so vLLM skips temporary profiling.
+            # Startup refuses B=1 once, and serving must not retry capture.
+            refusals = getattr(self.model_runner, "_test_decode_capture_refusals", 0)
+            assert refusals == 1, f"expected one startup Decode capture refusal, got {refusals}"
             snapshot["decode_capture_refusals"] = refusals
         return snapshot

@@ -106,14 +106,22 @@ def test_execute_entry_binds_hooks_independently_of_environment(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_cuda_dispatch_requires_bound_stage(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker.gr_execution import execute_gr_stage
+@pytest.mark.parametrize("device", ["cuda", "npu", "cpu"])  # type: ignore[misc]
+def test_shared_stage_dispatch_requires_binding(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    from vllm_gr.v1.worker.gr_execution import _dispatch_stage_frame
+    from vllm_gr.v1.worker.npu import npu_beam_stage_runner
 
-    get_owner = Mock(side_effect=AssertionError("unbound dispatch allocated an owner"))
-    monkeypatch.setattr(stages, "get_stage_runner", get_owner)
+    cuda_owner = Mock(side_effect=AssertionError("unbound CUDA dispatch allocated an owner"))
+    npu_owner = Mock(side_effect=AssertionError("unbound NPU dispatch allocated an owner"))
+    monkeypatch.setattr(stages, "get_stage_runner", cuda_owner)
+    monkeypatch.setattr(npu_beam_stage_runner, "get_npu_stage_runner", npu_owner)
+    output = _scheduled_frame(**{GR_STAGE_OUTPUT_ATTR: {"session": object()}})
     with pytest.raises(RuntimeError, match="before model initialization"):
-        execute_gr_stage(SimpleNamespace(device="cuda"), _scheduled_frame(), _unexpected_native)
-    get_owner.assert_not_called()
+        _dispatch_stage_frame(SimpleNamespace(device=device), output, _unexpected_native)
+    cuda_owner.assert_not_called()
+    npu_owner.assert_not_called()
 
 
 def test_v2_retirement_does_not_read_startup_config(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -147,7 +147,7 @@ def standard(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 class _Harness:
     def __init__(self, module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-        from vllm.v1.cudagraph_dispatcher import CUDAGraphMode
+        from vllm.config import CUDAGraphMode
 
         self.module = module
         self.api = _NPUAPI()

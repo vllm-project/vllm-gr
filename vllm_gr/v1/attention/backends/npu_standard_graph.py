@@ -14,8 +14,8 @@ from typing import Any, NoReturn
 
 import torch
 import torch_npu
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
-from vllm.v1.cudagraph_dispatcher import CUDAGraphMode
 from vllm_ascend.compilation.acl_graph import (
     ACLGraphEntry,
     ACLGraphWrapper,

@@ -5,87 +5,171 @@
 from __future__ import annotations
 
 import sys
-from textwrap import dedent
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.cuda_platform import CudaGRPlatform
-from tests.helpers.vllm_subprocess import run_vllm_script
+from tests.helpers.gr_config import table_constraint
+from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.config.models import DeploymentOptions
 
 cuda = CudaGRPlatform()
 npu = AscendGRPlatform()
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_cuda_startup_preserves_native_runner_fallback() -> None:
-    # Isolate native config from vllm-ascend monkey patches in other tests.
-    run_vllm_script(
-        dedent("""
-            import os
-            from types import SimpleNamespace
-            from unittest.mock import patch
+def test_cuda_encoder_only_runner_uses_native_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.platforms import current_platform
 
-            import pytest
-            from vllm import platforms
-            from vllm.config import vllm as native
+    if not current_platform.is_cuda():
+        pytest.skip("CUDA native classes required")
+    from vllm.v1.worker.gpu_worker import Worker
 
-            from tests.helpers.cuda_platform import CudaGRPlatform
-            from vllm_gr.engine.startup import configure_model_runner_default
+    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
 
-            class Config(SimpleNamespace):
-                use_v2_model_runner = native.VllmConfig.use_v2_model_runner
-                _get_v2_model_runner_unsupported_features = (
-                    native.VllmConfig._get_v2_model_runner_unsupported_features
-                )
-
-            config = Config(
-                attention_config=SimpleNamespace(hisparse_config=None),
-                model_config=SimpleNamespace(logits_processors=[]),
-                speculative_config=None,
-                compilation_config=SimpleNamespace(
-                    mode=native.CompilationMode.NONE,
-                    pass_config=SimpleNamespace(enable_sp=False),
-                ),
-                parallel_config=SimpleNamespace(
-                    distributed_executor_backend=None,
-                    use_ubatching=False,
-                    enable_elastic_ep=False,
-                ),
-                cache_config=SimpleNamespace(mamba_cache_mode="none"),
-            )
-            runner_flag = "VLLM_USE_V2_MODEL_RUNNER"
-            with (
-                patch.dict(os.environ),
-                patch.object(native, "HAS_TRITON", True),
-                patch.object(platforms, "current_platform", SimpleNamespace(is_rocm=lambda: False)),
-                patch("importlib.metadata.entry_points", return_value=()),
-                patch("vllm_gr.platforms.get_current_gr_platform", CudaGRPlatform),
-            ):
-                os.environ.pop(runner_flag, None)
-                configure_model_runner_default()
-                assert config.use_v2_model_runner is True
-                config.model_config.logits_processors = ["example.CustomLogitsProcessor"]
-                assert config.use_v2_model_runner is False
-
-                os.environ[runner_flag] = "1"
-                configure_model_runner_default()
-                assert config.use_v2_model_runner is True
-                with pytest.raises(ValueError, match="custom logits processors"):
-                    native.VllmConfig._validate_v2_model_runner(config)
-
-                os.environ[runner_flag] = "0"
-                configure_model_runner_default()
-                config.model_config.logits_processors = []
-                assert config.use_v2_model_runner is False
-            """)
-    )
+    worker = object.__new__(CudaGRWorker)
+    worker.vllm_config = SimpleNamespace(is_mm_encoder_only=True)
+    native_factory = mock.Mock()
+    monkeypatch.setattr(Worker, "_make_model_runner", native_factory)
+    assert worker._make_model_runner() is native_factory.return_value
+    native_factory.assert_called_once_with()
 
 
 def test_cuda_runtime_patch_is_noop() -> None:
     assert cuda.prepare_gr_engine() == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    (
+        "batch_sizes",
+        "max_num_seqs",
+        "active_limit",
+        "prefill_enabled",
+        "mode",
+        "backend",
+        "extensible",
+    ),
+    [
+        pytest.param((4,), 4, None, True, CUDAGraphMode.FULL, "CUSTOM", False, id="full-multi"),
+        pytest.param((1,), 4, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="full-single"),
+        pytest.param(
+            (4,), 4, None, False, CUDAGraphMode.FULL, "CUSTOM", True, id="prefill-disabled"
+        ),
+        pytest.param((4,), 4, None, True, CUDAGraphMode.PIECEWISE, "CUSTOM", True, id="piecewise"),
+        pytest.param((4,), 4, None, True, CUDAGraphMode.FULL, None, True, id="native-attention"),
+        pytest.param(
+            (1, 2, 4), 1, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="capacity-one"
+        ),
+        pytest.param(
+            (1, 2, 4), 8, 1, True, CUDAGraphMode.FULL, "CUSTOM", True, id="active-limit-one"
+        ),
+        pytest.param(
+            (4,), 2, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="case-over-capacity"
+        ),
+        pytest.param(
+            (1, 2, 4), 2, None, True, CUDAGraphMode.FULL, "CUSTOM", False, id="case-at-capacity"
+        ),
+    ],
+)
+def test_cuda_prefill_cache_allocation(
+    batch_sizes: tuple[int, ...],
+    max_num_seqs: int,
+    active_limit: int | None,
+    prefill_enabled: bool,
+    mode: CUDAGraphMode,
+    backend: str | None,
+    extensible: bool,
+) -> None:
+    config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        model_config=SimpleNamespace(enforce_eager=False),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs, max_num_active_seqs=active_limit
+        ),
+    )
+    GRConfig(
+        beam_max_width=128,
+        attention_backend=GRAttentionBackend(backend) if backend is not None else None,
+        deployment=DeploymentOptions(
+            beam_batch_sizes=batch_sizes,
+            prefill_graph_enabled=prefill_enabled,
+        ),
+    ).write_to_vllm_config(config)
+
+    cuda.check_and_update_gr_config(config)
+
+    assert config.cache_config.enable_extensible_kv_cache is extensible
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("model_type", "dtype", "table", "quantization", "use_default"),
+    [
+        ("qwen3", torch.bfloat16, True, None, True),
+        ("qwen3", torch.bfloat16, False, None, False),
+        ("qwen3", torch.float16, True, None, False),
+        ("qwen3", torch.bfloat16, True, "fp8", False),
+        ("llama", torch.bfloat16, True, None, False),
+    ],
+)
+@pytest.mark.parametrize("explicit_precision", [False, True])  # type: ignore[misc]
+def test_cuda_qwen3_table_beam_precision_default(
+    model_type: str,
+    dtype: torch.dtype,
+    table: bool,
+    quantization: str | None,
+    use_default: bool,
+    explicit_precision: bool,
+) -> None:
+    key = "emulate_precision_casts"
+    options = {"combo_kernels": True}
+    hf_config = SimpleNamespace()
+    if explicit_precision:
+        options[key] = False
+        hf_config.head_dtype = "model"
+    config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=CUDAGraphMode.FULL,
+            backend="inductor",
+            inductor_compile_config=options,
+        ),
+        model_config=SimpleNamespace(
+            dtype=dtype,
+            hf_config=hf_config,
+            hf_text_config=SimpleNamespace(model_type=model_type),
+            enforce_eager=False,
+            quantization=quantization,
+        ),
+    )
+    GRConfig(
+        beam_max_width=128,
+        attention_backend=GRAttentionBackend.CUSTOM,
+        constraint=table_constraint() if table else None,
+    ).write_to_vllm_config(config)
+
+    cuda.check_and_update_gr_config(config)
+
+    if explicit_precision:
+        assert options[key] is False
+        assert hf_config.head_dtype == "model"
+    elif use_default:
+        assert options[key] is True
+        assert hf_config.head_dtype == "float32"
+    else:
+        assert key not in options
+        assert not hasattr(hf_config, "head_dtype")
+    assert options["combo_kernels"] is True
 
 
 def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:

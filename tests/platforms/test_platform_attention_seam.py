@@ -304,6 +304,9 @@ def test_discovery_adopts_installed_platform_without_re_probing(
     monkeypatch.setattr(platforms, "_current_gr_platform", None)
     monkeypatch.setattr(platforms, "_native_platform", None)
     probes = _CountingProbe(f"{__name__}._SeamHostPlatform")
+    # Model a fresh worker even if another test discovered the host platform.
+    monkeypatch.setattr(platforms, "_current_gr_platform", None)
+    monkeypatch.setattr(platforms, "_native_platform", None)
     monkeypatch.setattr(platforms, "BUILTIN_PROBES", {"cuda": probes})
     monkeypatch.setattr(platforms, "_vendor_platform", None)
     saved_platform = vllm.platforms.current_platform

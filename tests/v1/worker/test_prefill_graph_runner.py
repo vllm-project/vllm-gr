@@ -1132,7 +1132,7 @@ def test_fatal_prefill_capture_error_reaches_worker_startup(
 
     # Native imports evaluate Stream type annotations; load them before the
     # capture-only stream constructor is replaced with a test function.
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    GPUModelRunner = pytest.importorskip("vllm.v1.worker.gpu_model_runner").GPUModelRunner
 
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch

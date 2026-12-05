@@ -8,7 +8,7 @@ import asyncio
 import gc
 import weakref
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -57,11 +57,14 @@ class _FakeCore:
         self.shut_down = True
 
 
-def _client(error: BaseException | None) -> tuple[Any, _FakeCore]:
+def _client(
+    error: BaseException | None, core_type: type[_FakeCore] = _FakeCore
+) -> tuple[Any, _FakeCore]:
     apply_engine_client_patches()
-    core = _FakeCore(error)
+    core = core_type(error)
     client = object.__new__(InprocClient)
     client.engine_core = core
+    client._finalizer = weakref.finalize(client, core.shutdown)
     return client, core
 
 
@@ -151,9 +154,7 @@ def test_shutdown_releases_the_failure_frames_but_keeps_the_cause() -> None:
             probe_ref.append(weakref.ref(logits))
             raise RuntimeError("CUDA out of memory (test)")
 
-    apply_engine_client_patches()
-    client = object.__new__(InprocClient)
-    client.engine_core = _LeakyCore(None)
+    client, _ = _client(None, _LeakyCore)
     try:
         client.get_output()
     except EngineDeadError:
@@ -187,6 +188,8 @@ def _frontend_engine(core: Any) -> tuple[Any, dict[str, Any]]:
         engine_core=core,
         output_processor=SimpleNamespace(add_request=add_request, abort_requests=abort_requests),
         _run_output_handler=lambda: None,
+        scheduler_config=SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None),
+        check_admission=lambda *_: None,
     )
     return engine, states
 
@@ -235,6 +238,93 @@ def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
     assert states == {}
 
 
+def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from vllm.exceptions import MaxQueuedTokensError, QueueOverflowError
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.output_processor import OutputProcessor
+
+    from tests.helpers.beam_requests import make_multi_batch_request
+    from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
+    from vllm_gr.v1.engine.output_processor import install_beam_queue_accounting
+
+    for method in (
+        "get_num_unfinished_requests",
+        "get_num_queued_tokens",
+        "_finish_request",
+        "abort_requests",
+    ):
+        monkeypatch.setattr(OutputProcessor, method, getattr(OutputProcessor, method))
+    install_beam_queue_accounting()
+    stats = Mock()
+    processor = OutputProcessor(None, log_stats=False, admission_stats=stats)
+    scheduler = SimpleNamespace(max_num_queued_reqs=3, max_num_queued_tokens=4)
+    send = AsyncMock()
+    engine = SimpleNamespace(
+        output_processor=processor,
+        scheduler_config=scheduler,
+        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_fault_tolerance=False)),
+        admission_stats=None,
+        get_num_unfinished_requests=processor.get_num_unfinished_requests,
+        get_num_queued_tokens=processor.get_num_queued_tokens,
+        _record_admission_rejection=lambda _: None,
+        _run_output_handler=lambda: None,
+        engine_core=SimpleNamespace(submit_gr_session_async=send),
+    )
+    engine.check_admission = lambda count, request_id: AsyncLLM.check_admission(
+        engine, count, request_id
+    )
+    batch = make_multi_batch_request()
+    leader = batch.items[0].request
+    leader.external_req_id = batch.batch_id
+
+    async def run() -> None:
+        # Native admission permits a whole batch when the queue is empty.
+        await submit_gr_session_async(engine, batch)
+        assert processor.get_num_unfinished_requests() == 2
+        assert processor.get_num_queued_tokens() == 5
+
+        class NoScan(dict[str, object]):
+            def values(self) -> NoReturn:
+                raise AssertionError("unfinished request count scanned native states")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(processor, "request_states", NoScan(processor.request_states))
+            assert processor.get_num_unfinished_requests() == 2
+        with pytest.raises(QueueOverflowError):
+            await submit_gr_session_async(engine, batch)
+        scheduler.max_num_queued_reqs = 4
+        with pytest.raises(MaxQueuedTokensError):
+            await submit_gr_session_async(engine, batch)
+        send.assert_awaited_once_with(batch)
+        stats.set_num_requests.reset_mock()
+        processor.abort_requests([leader.external_req_id], internal=False)
+        stats.set_num_requests.assert_called_once_with(0)
+        assert processor.get_num_unfinished_requests() == processor.get_num_queued_tokens() == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(processor, "request_states", NoScan(ordinary=object()))
+            assert processor.get_num_unfinished_requests() == 1
+        await submit_gr_session_async(engine, batch)
+        assert send.await_count == 2
+        state = processor.request_states[leader.request_id]
+        state.is_prefilling = False
+        assert processor.get_num_queued_tokens() == 0
+        assert processor.get_num_unfinished_requests() == 2
+        processor._finish_request(state)
+        assert processor.get_num_unfinished_requests() == 0
+        assert processor._gr_beam_queue_usage == {}
+
+        send.side_effect = EngineDeadError()
+        with pytest.raises(EngineDeadError):
+            await submit_gr_session_async(engine, batch)
+        assert processor.get_num_unfinished_requests() == 0
+        assert processor.get_num_queued_tokens() == 0
+        assert processor._gr_beam_queue_usage == {}
+
+    asyncio.run(run())
+
+
 def _ordinary_request() -> Any:
     """A native request before vLLM assigns its external and internal IDs."""
     from vllm import SamplingParams
@@ -253,11 +343,14 @@ def _ordinary_request() -> Any:
     )
 
 
-def _native_request_ids() -> Any:
+def _input_processor() -> Any:
+    from vllm.config import VllmConfig
     from vllm.v1.engine.input_processor import InputProcessor
 
-    # The real ID assignment: external ID kept, internal ID made unique.
-    return SimpleNamespace(assign_request_id=InputProcessor.assign_request_id)
+    processor = object.__new__(InputProcessor)
+    processor.vllm_config = object.__new__(VllmConfig)
+    processor.vllm_config.watermark_config = None
+    return processor
 
 
 def _output_processor() -> Any:
@@ -296,7 +389,7 @@ def test_ordinary_requests_to_a_dead_engine_leave_no_frontend_state(make_core: A
     apply_async_llm_patches()
     engine = object.__new__(LLMEngine)
     engine.output_processor = _output_processor()
-    engine.input_processor = _native_request_ids()
+    engine.input_processor = _input_processor()
     engine.engine_core = make_core()
 
     for _ in range(3):
@@ -317,12 +410,15 @@ def test_ordinary_async_requests_to_a_dead_engine_leave_no_frontend_state() -> N
     engine.output_processor = _output_processor()
     engine.engine_core = _dead_mp_core()
     engine.scheduler_config = SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None)
+    engine.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
     engine.log_requests = False
 
     async def run() -> None:
         for _ in range(3):
             request = _ordinary_request()
-            _native_request_ids().assign_request_id(request)
+            _input_processor().assign_request_id(request)
             with pytest.raises(EngineDeadError):
                 await engine._add_request(request, None, None, 0, None)
             assert _frontend_state(engine.output_processor) == (0, 0, 0)
@@ -341,7 +437,7 @@ def test_frontend_rollback_keeps_a_live_registration_on_other_errors() -> None:
     apply_async_llm_patches()
     engine = object.__new__(LLMEngine)
     engine.output_processor = _output_processor()
-    engine.input_processor = _native_request_ids()
+    engine.input_processor = _input_processor()
     engine.engine_core = SimpleNamespace(add_request=reject)
     request = _ordinary_request()
     with pytest.raises(ValueError, match="not a dead engine"):

@@ -146,7 +146,10 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
                         f"GR worker {index} has an invalid Beam attention implementation"
                     )
                 mode = _checked_decode_mode(implementation.get("decode_mode"))
-                if gr.npu_decode_execution is not None and mode != gr.npu_decode_execution:
+                if (
+                    gr.npu_decode_execution not in (None, "auto")
+                    and mode != gr.npu_decode_execution
+                ):
                     raise RuntimeError(
                         f"GR worker {index} did not select the requested decode mode"
                     )

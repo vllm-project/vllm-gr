@@ -413,16 +413,15 @@ def validate_dispatch_step(
         computed = None
         if request_id in new_requests:
             native = new_requests[request_id]
+            if m.kind is GRStageKind.DECODE:
+                # Native resume recreates the request and its block table.
+                raise ValueError("GR rejects recompute after generation")
             if (
-                m.kind is GRStageKind.DECODE
-                or (len(native.prompt_token_ids) if native.prompt_token_ids is not None else 0)
-                != prompt_tokens
-            ):
+                len(native.prompt_token_ids) if native.prompt_token_ids is not None else 0
+            ) != prompt_tokens:
                 raise ValueError("GR native request identity or prompt geometry changed")
             computed = native.num_computed_tokens
         elif cached is not None and request_id in cached.req_ids:
-            if request_id in cached.resumed_req_ids and m.stage_index > 0:
-                raise ValueError("GR rejects recompute after generation")
             computed = cached.num_computed_tokens[cached.req_ids.index(request_id)]
         if computed is None and (new_requests or cached is not None):
             raise ValueError("GR metadata has no matching native request")

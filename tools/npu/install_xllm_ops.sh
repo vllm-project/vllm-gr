@@ -23,6 +23,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 XLLM_OPS_REPOSITORY="${XLLM_OPS_REPOSITORY:-https://github.com/xLLM-AI/xllm-ops.git}"
 XLLM_OPS_DIR="${XLLM_OPS_DIR:-${REPO_ROOT}/third_party/xllm-ops}"
+XLLM_OPS_PIN="${XLLM_OPS_REVISION:-d5694d2248e24902b5a6331aa909b283a38f5bd6}"
 
 # Set XLLM_OPS_SKIP_NPU_CHECK=1 when the script is invoked by a scheduler that
 # has already selected an Ascend device but does not expose npu-smi in PATH.
@@ -67,7 +68,14 @@ import sys
 import torch  # noqa: F401
 import custom_ops_lib
 
-required = ("cache_unshared_kv", "x_attention", "select_unshared_kv", "rec_constrained_topk")
+required = (
+    "beam_search_group",
+    "cache_unshared_kv",
+    "select_unshared_kv",
+    "x_attention",
+    "beam_search_rec_final_select",
+    "rec_constrained_topk",
+)
 missing = [name for name in required if not callable(getattr(custom_ops_lib, name, None))]
 if missing:
     sys.exit(f"custom_ops_lib is missing callable operators: {', '.join(missing)}")
@@ -76,6 +84,8 @@ PY
 
 run_build() {
     if [[ -n "${XLLM_OPS_BUILD_SCRIPT:-}" ]]; then
+        [[ -z "${XLLM_OPS_REVISION:-}" ]] ||
+            die "XLLM_OPS_REVISION requires the built-in build path; unset XLLM_OPS_BUILD_SCRIPT"
         [[ -f "${XLLM_OPS_BUILD_SCRIPT}" ]] || die "build script not found: ${XLLM_OPS_BUILD_SCRIPT}"
         log "Running build script: ${XLLM_OPS_BUILD_SCRIPT}"
         bash "${XLLM_OPS_BUILD_SCRIPT}"
@@ -88,16 +98,23 @@ run_build() {
         die "xllm-ops target path exists but is not a directory: ${XLLM_OPS_DIR}"
     fi
 
-    if [[ ! -d "${XLLM_OPS_DIR}/.git" ]]; then
+    if [[ ! -e "${XLLM_OPS_DIR}/.git" ]]; then
         if [[ -e "${XLLM_OPS_DIR}" && -n "$(find "${XLLM_OPS_DIR}" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
             die "xllm-ops directory is not an empty Git checkout: ${XLLM_OPS_DIR}"
         fi
         mkdir -p "$(dirname "${XLLM_OPS_DIR}")"
         log "Cloning ${XLLM_OPS_REPOSITORY} into ${XLLM_OPS_DIR}"
         git clone "${XLLM_OPS_REPOSITORY}" "${XLLM_OPS_DIR}"
+        git -C "${XLLM_OPS_DIR}" checkout --detach "${XLLM_OPS_PIN}"
     else
         log "Using existing xllm-ops checkout: ${XLLM_OPS_DIR}"
     fi
+
+    local actual expected
+    actual=$(git -C "${XLLM_OPS_DIR}" rev-parse --verify HEAD) || die "xllm-ops checkout has no HEAD"
+    expected=$(git -C "${XLLM_OPS_DIR}" rev-parse --verify "${XLLM_OPS_PIN}^{commit}") ||
+        die "xllm-ops revision ${XLLM_OPS_PIN} is missing from this checkout"
+    [[ $actual == "$expected" ]] || die "xllm-ops checkout is $actual; expected $expected"
 
     log "Initializing xllm-ops submodules"
     (cd "${XLLM_OPS_DIR}" && git submodule init && git submodule update)
@@ -112,22 +129,32 @@ run_build() {
         "Ascend Toolkit environment script not found: ${ascend_toolkit_env}"
     [[ -f "${XLLM_OPS_DIR}/build.sh" ]] || die \
         "xllm-ops build script not found: ${XLLM_OPS_DIR}/build.sh"
-    [[ -f "${XLLM_OPS_DIR}/test/python_test/build_and_run.sh" ]] || die \
-        "xllm-ops test script not found: ${XLLM_OPS_DIR}/test/python_test/build_and_run.sh"
+    [[ -f "${XLLM_OPS_DIR}/test/python_test/RegisterOps.cpp" ]] || die \
+        "xllm-ops binding not found: ${XLLM_OPS_DIR}/test/python_test/RegisterOps.cpp"
 
     log "Sourcing Ascend Toolkit environment: ${ascend_toolkit_env}"
     log "Building xllm-ops"
-    log "Running xllm-ops Python operator tests"
     (
         cd "${XLLM_OPS_DIR}"
         # shellcheck disable=SC1090
         source "${ascend_toolkit_env}"
-        bash build.sh \
+        # The A2 image exports a chip identifier, whereas xLLM's compiler
+        # accepts the family name. Other runtimes retain upstream detection.
+        local chip_args=()
+        if [[ ${SOC_VERSION:-} == ascend910b* ]]; then
+            chip_args=(-c ascend910b)
+        fi
+        bash build.sh "${chip_args[@]}" \
             -n 'beam_search_group;cache_unshared_kv;select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k' \
             --no-build-transformer --no-build-flash
         load_xllm_env
         cd test/python_test
-        bash build_and_run.sh
+        local wheel_dir
+        wheel_dir=$(mktemp -d)
+        trap 'rm -rf -- "$wheel_dir"' EXIT
+        TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 "${SCRIPT_DIR}/build_xllm_binding.py" \
+            build --build-base "$wheel_dir/build" bdist_wheel --dist-dir "$wheel_dir"
+        python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/custom_ops-*.whl
     )
 }
 
@@ -136,12 +163,13 @@ is_npu_server || {
     exit 0
 }
 
-if probe_xllm_ops; then
+# The symbol probe cannot identify the revision of an installed binding.
+if [[ ${XLLM_OPS_FORCE_REBUILD:-0} != 1 && -z ${XLLM_OPS_REVISION:-} ]] && probe_xllm_ops; then
     log "xllm-ops is already installed; nothing to do."
     exit 0
 fi
 
-log "xllm-ops was not found on this NPU server."
+log "Building the xllm-ops kernels and Python binding."
 run_build
 
 probe_xllm_ops || die \

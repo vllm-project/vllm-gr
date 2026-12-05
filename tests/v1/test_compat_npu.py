@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 
+from tests.helpers.gr_config import publish_test_limits
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.platforms.ascend import config_patch
 
@@ -219,7 +220,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
 
     import vllm_gr.patch as runtime_patch
     from tests.helpers.beam_requests import make_multi_batch_request
-    from vllm_gr.v1 import token_buffer
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine import engine_core_patch
     from vllm_gr.v1.engine.core import loaded_constraint_trie_count
@@ -232,6 +232,8 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
         if beam
         else {},
     )
+    if beam:
+        publish_test_limits(config, "npu")
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(
             constraint_backend=SimpleNamespace(
@@ -265,8 +267,6 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     monkeypatch.setattr(native_core, "EngineCore", Core)
     monkeypatch.setattr(native_core, "EngineCoreProc", CoreProc)
     monkeypatch.setattr(native_core, "DPEngineCoreProc", DPCoreProc)
-    monkeypatch.setattr(token_buffer, "install_numpy_request_factory", mock.Mock())
-    monkeypatch.setattr(token_buffer, "install_numpy_scheduler_data", mock.Mock())
     monkeypatch.setattr(engine_core_patch, "UPSTREAM_PROCESS_INPUT_SOCKETS", None)
     monkeypatch.setattr(runtime_patch, "_LAST_BEAM_PATCH_REPORT", None)
     # Keep the real requests applicator and verifier. Other child capabilities

@@ -5,8 +5,10 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from numpy.typing import NDArray
 from vllm.config import CUDAGraphMode
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -32,26 +34,17 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unav
 
 
 @pytest.mark.parametrize("cached", [0, 2, 7])
-@pytest.mark.parametrize("specialized", [False, True])
+@pytest.mark.parametrize("array_backed", [False, True])
 def test_full_prefill_advances_native_state_without_counting_padding(
-    monkeypatch, cached, specialized
+    monkeypatch, cached, array_backed
 ):
     prompt = list(range(10, 18))
-    worker = make_native_v2_worker(prompt, cached)
+    tokens: list[int] | NDArray[np.int32] = prompt
+    if array_backed:
+        tokens = np.asarray(prompt, dtype=np.int32)
+        tokens.flags.writeable = False
+    worker = make_native_v2_worker(tokens, cached)
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-    if specialized:
-        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-        worker.model_state = DefaultModelState.__new__(DefaultModelState)
-        worker.model_state.rope_state = None
-        worker.use_pp = False
-        worker.dp_size = 1
-        worker.supports_mm_inputs = False
-        worker.is_encoder_decoder = False
-        worker.is_pooling_model = False
-        worker.lora_config = None
-        worker.speculative_config = None
-        worker.max_num_tokens = 64
     hooks = CudaStageHooksV2(worker)
     req_index = worker.req_states.req_id_to_index["session-0"]
     observed = []
@@ -64,20 +57,12 @@ def test_full_prefill_advances_native_state_without_counting_padding(
         # Padding must not advance the request's logical token count.
         desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 1)
         batch_state, _ = runner.gather_batch_req_state(scheduled, dummy_run=False)
-        if specialized:
-            from vllm_gr.v1.worker.cuda.v2.gpu_prefill_v2 import (
-                try_prepare_gr_prefill_inputs_v2,
-            )
-
-            batch = try_prepare_gr_prefill_inputs_v2(runner, scheduled, batch_state, desc)
-            assert batch is not None
-            assert batch.has_prefill and batch.is_prefilling_np.tolist() == [True]
-            assert batch.num_computed_tokens_np.tolist() == [cached]
-            assert batch.prefill_len_np.tolist() == [len(prompt)]
-            assert batch.num_computed_prefill_tokens_np.tolist() == [cached]
-            assert batch.input_ids.data_ptr() == runner.input_buffers.input_ids.data_ptr()
-        else:
-            batch = runner.prepare_inputs(scheduled, batch_state, desc)
+        batch = runner.prepare_inputs(scheduled, batch_state, desc, num_active_loras=0)
+        assert batch.has_prefill and batch.is_prefilling_np.tolist() == [True]
+        assert batch.num_computed_tokens_np.tolist() == [cached]
+        assert batch.prefill_len_np.tolist() == [len(prompt)]
+        assert batch.num_computed_prefill_tokens_np.tolist() == [cached]
+        assert batch.input_ids.data_ptr() == runner.input_buffers.input_ids.data_ptr()
         assert batch.is_padding.tolist() == [False] * count + [True] * (8 - count)
         ids = batch.input_ids[:count].clone()
         positions = batch.positions[:count].clone()
@@ -125,7 +110,9 @@ def test_terminal_output_retires_native_v2_request():
     owner.admit(dispatch(metadata(n=1)))
     owner.logits = torch.zeros((1, 6), dtype=torch.float16, device=worker.device)
 
-    output = owner.sample().get_output()
+    sample = owner.sample()
+    assert sample.get_kv_connector_output() is None
+    output = sample.get_output()
     result = getattr(output, GR_WORKER_RESULT_ATTR)["session-0"]
     assert result.finished and result.resources_released
     assert owner.closed
@@ -162,7 +149,7 @@ def test_ordinary_prefill_chunks_keep_native_state_and_token_progress():
         runner.update_requests(scheduled)
         desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, scheduled.total_num_scheduled_tokens, 1)
         batch_state, _ = runner.gather_batch_req_state(scheduled, dummy_run=False)
-        batch = runner.prepare_inputs(scheduled, batch_state, desc)
+        batch = runner.prepare_inputs(scheduled, batch_state, desc, num_active_loras=0)
         count = scheduled.total_num_scheduled_tokens
         observed.append((batch.input_ids[:count].clone(), batch.positions[:count].clone()))
         runner.execute_model_state = SimpleNamespace(input_batch=batch)
@@ -226,7 +213,10 @@ def test_multibatch_native_sort_and_reused_slots_preserve_member_results():
     def native_prefill(runner, scheduled):
         batch_state, _ = runner.gather_batch_req_state(scheduled, dummy_run=False)
         batch = runner.prepare_inputs(
-            scheduled, batch_state, BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4)
+            scheduled,
+            batch_state,
+            BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4),
+            num_active_loras=0,
         )
         assert batch.req_ids == ["b", "d", "c", "a"]
         runner.execute_model_state = SimpleNamespace(

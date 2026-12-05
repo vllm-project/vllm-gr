@@ -16,6 +16,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 
 from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintOutput,
@@ -262,6 +263,7 @@ def _prefill_runner(batch_size: int, constrained: bool) -> NPUEagerBeamStageRunn
     return stage
 
 
+@requires_native_v1_runner
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
     batch_size: int, monkeypatch: pytest.MonkeyPatch
@@ -293,6 +295,7 @@ def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
     assert stage.pending_plan is stage.logits is None
 
 
+@requires_native_v1_runner
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_constrained_prefill_keeps_backend_scores_and_prefix_metadata(batch_size: int) -> None:
     stage = _prefill_runner(batch_size, constrained=True)

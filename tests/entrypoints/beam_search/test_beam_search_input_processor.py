@@ -80,6 +80,7 @@ def _make_engine(
         ),
         model_config=SimpleNamespace(max_model_len=32, is_encoder_decoder=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, async_scheduling=True),
+        watermark_config=None,
         parallel_config=parallel_config
         or SimpleNamespace(
             data_parallel_size=1, data_parallel_size_local=1, local_engines_only=False
@@ -91,16 +92,15 @@ def _make_engine(
     native.vllm_config = config
     native.model_config = config.model_config
     native.generation_config_fields = {}
-    # 0.30 renders raw prompts through Renderer, not InputPreprocessor.
-    # Keep native prompt parsing and request construction; only token rendering
-    # is stubbed so these metadata/routing tests need no model or tokenizer.
+    # Keep native prompt parsing and request construction. Stub the rendering
+    # and model-specific validation so no model or tokenizer is needed.
     native.renderer = SimpleNamespace(
         tokenizer=None,
         get_eos_token_id=lambda: 2,
         default_cmpl_tok_params=TokenizeParams(max_total_tokens=32),
         render_cmpl=lambda prompts, params: [tokens_input(p["prompt_token_ids"]) for p in prompts],
     )
-    native._validate_params = lambda *args: None
+    native._validate_params = lambda *args: False
     native._validate_lora = lambda *args: None
     native._validate_model_inputs = lambda *args: None
     return SimpleNamespace(

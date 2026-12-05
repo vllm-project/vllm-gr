@@ -65,7 +65,8 @@ prepare_checkout() (
   source "$2/bin/activate"
   VLLM_GR_TARGET_DEVICE=cuda python -m pip install -e .
   site_packages=$(python -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-  cli_patch=docs/cli/patches/vllm-0.30.0-gr-cli.patch
+  vllm_version=$(python -I -c 'from importlib.metadata import version; print(version("vllm").partition("+")[0])')
+  cli_patch="docs/cli/patches/vllm-${vllm_version}-gr-cli.patch"
   patch --dry-run --forward -d "$site_packages" -p1 < "$cli_patch"
   patch --forward -d "$site_packages" -p1 < "$cli_patch"
 )

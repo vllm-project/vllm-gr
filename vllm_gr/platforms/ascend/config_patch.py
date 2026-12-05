@@ -64,6 +64,7 @@ def install_ascend_config_filter() -> None:
     for module_name in (
         "vllm_ascend.patch.platform.patch_engine_core",
         "vllm_ascend.worker.worker",
+        "vllm_ascend.platform",
     ):
         mod = sys.modules.get(module_name)
         if mod is not None and getattr(mod, "init_ascend_config", None) is original:

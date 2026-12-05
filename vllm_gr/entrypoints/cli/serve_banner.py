@@ -5,7 +5,7 @@ from logging import Logger
 from string import Template
 
 from vllm import envs
-from vllm.entrypoints.serve.utils import api_utils
+from vllm.entrypoints.common import startup
 from vllm.logger import current_formatter_type
 
 
@@ -44,4 +44,4 @@ def _log_version_and_model(lgr: Logger, version: str, model_name: str) -> None:
 
 
 def patch_banner():
-    api_utils.log_version_and_model = _log_version_and_model
+    startup.log_version_and_model = _log_version_and_model

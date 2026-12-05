@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm_gr.config.models import (
     ConstraintMode,
@@ -51,18 +51,6 @@ def _validate_extended_unconstrained_kv_capacity(limits: BeamLimits, capacity: i
         )
 
 
-def validate_npu_unconstrained_runner(config: Any) -> None:
-    """Check the catalog-free NPU adapter before model or request allocation."""
-    _validate_runner_generation("v2" if getattr(config, "use_v2_model_runner", False) else "v1")
-
-
-def _validate_runner_generation(generation: str) -> None:
-    if generation != "v1":
-        raise ValueError(
-            "NPU unconstrained beam_search requires ModelRunner V1; set VLLM_USE_V2_MODEL_RUNNER=0"
-        )
-
-
 def validate_npu_device_config(
     limits: BeamLimits, gr_config: GRConfig, request: BeamBatchRequest | None = None
 ) -> None:
@@ -76,7 +64,8 @@ def validate_npu_device_config(
     ):
         raise ValueError("independent per-step candidate_width schedules require CUDA")
     if unconstrained:
-        _validate_runner_generation(limits.runner_generation)
+        if limits.runner_generation != "v2":
+            raise ValueError("Ascend Beam requires the vLLM-Ascend 0.34 ModelRunner V2")
         # Keep admission bounded to the validated decision/KV/graph horizon;
         # this does not admit CUDA's arbitrary generation horizons.
         if gr_config.beam_max_decode_steps > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS or (

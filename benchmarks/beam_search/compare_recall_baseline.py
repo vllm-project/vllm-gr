@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Summarize repeated fixed-sample Beam V1 Recall gates without loading a model."""
+"""Summarize repeated fixed-sample CUDA Beam Recall gates without loading a model."""
 
 import argparse
 import json
@@ -112,6 +112,12 @@ def _task_result(run_dir, task):
         )
     ):
         raise ValueError(f"{run_dir.name}/{task}: B=4 graph execution was not verified")
+    effective_budget = metrics.get("effective_max_num_batched_tokens")
+    if (
+        graph_runtime.get("stats_api") == "native_v2"
+        and effective_budget != identity["engine_config"]["max_num_batched_tokens"]
+    ):
+        raise ValueError(f"{run_dir.name}/{task}: effective V2 engine token budget differs")
     return {
         "recall@32": metrics["recall@32"],
         "pid_recall@32": metrics["pid_recall@32"],
@@ -123,6 +129,7 @@ def _task_result(run_dir, task):
         },
         "graph_profile": graph_profile,
         "graph_runtime": graph_runtime,
+        "effective_max_num_batched_tokens": effective_budget,
         "engine_policy": policy,
         "runtime_provenance": metrics.get("runtime_provenance"),
     }
@@ -315,8 +322,14 @@ def summarize(root, repeats, baseline_path=None):
         "confirmation_runs": 3 if baseline is not None else None,
         "baseline_failures": failures,
     }
+    uses_native_v2 = all(
+        run["tasks"][task]["graph_runtime"].get("stats_api") == "native_v2"
+        for run in runs
+        for task in TASKS
+    )
+    runner_label = "ModelRunner V2" if uses_native_v2 else "ModelRunner V1"
     lines = [
-        f"## Beam V1 B=4 OneRec Recall@32: {repeats} "
+        f"## {runner_label} B=4 OneRec Recall@32: {repeats} "
         f"{'run' if repeats == 1 else 'runs'} × five tasks × 1000 samples",
         "",
         "Each run starts two fresh engines, uses the same fixed samples, and includes "
@@ -334,6 +347,29 @@ def summarize(root, repeats, baseline_path=None):
         ),
         "",
     ]
+    if uses_native_v2:
+        lines.extend(
+            (
+                "### Effective ModelRunner V2 graph profile",
+                "",
+                "The checked-in floors were calibrated on ModelRunner V1. This run records "
+                "native V2 FULL replays and matches the calibrated scheduler token budget. "
+                "Requested buckets above that budget are clamped to the V1 effective boundary.",
+                "",
+                "| Task | Effective scheduler token budget | Largest captured FULL B=4 bucket |",
+                "| --- | ---: | ---: |",
+            )
+        )
+        for task in TASKS:
+            item = runs[0]["tasks"][task]
+            largest = max(
+                tokens
+                for worker in item["graph_runtime"]["captures"]
+                for tokens, batch in worker
+                if batch == 4
+            )
+            lines.append(f"| {task} | {item['effective_max_num_batched_tokens']} | {largest} |")
+        lines.append("")
     if baseline is not None:
         lines.extend(
             (

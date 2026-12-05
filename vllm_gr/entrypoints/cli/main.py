@@ -70,7 +70,8 @@ def _gr_main(argv: list[str]) -> None:
     from vllm_gr.engine.startup import configure_model_runner_default
 
     configure_model_runner_default()
-    from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+    from vllm.entrypoints.common.startup import cli_env_setup
+    from vllm.logger import configure_logging_from_args
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     cli_env_setup()
@@ -107,6 +108,7 @@ def _gr_main(argv: list[str]) -> None:
         else parser.parse_args(argv)
     )
     if args.subparser in commands:
+        configure_logging_from_args(args)
         commands[args.subparser].validate(args)
     if hasattr(args, "dispatch_function"):
         args.dispatch_function(args)

@@ -8,7 +8,7 @@ requests; the worker allocates the expanded Decode rows. See
 widths and generation limits; the [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine)
 covers engine setup. See
 [ModelRunner selection](../../configuration/README.md#modelrunner-selection)
-for CUDA defaults, fallback, and explicit overrides.
+for the supported CUDA and Ascend runtimes.
 
 ## Reuse of native vLLM
 
@@ -51,13 +51,15 @@ before they invalidate the Prefill and Decode bindings; a live borrower is
 rejected. A subsequent capture uses fresh output storage.
 `profile_cudagraph_memory` re-runs the GR capture plan and closes the V2
 runtime in its `finally`, which deletes the runtime and the Decode graph.
+An empty Prefill capture grid still profiles the memory required by any
+configured Beam Decode graphs.
 
 The V2 runner also has these limits:
 
 - A legacy `beam_data` frame fails fast with a `ValueError` naming both
   remediations.
 - Startup Decode capture covers only configured batch sizes that fit
-  `max_num_seqs`; a larger configured size never captures.
+  the effective Beam admission limit.
 - Capture is disabled entirely when `beam_max_decode_steps <= 1`, because a
   one-token session completes in Prefill and never replays a Decode graph.
 - A runtime capture refusal is recorded per `(batch_size, width,

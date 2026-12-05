@@ -32,17 +32,17 @@ def test_finish_native_output_preserves_resources_and_bookkeeping(
         "_update_states": Mock(side_effect=AssertionError("native bookkeeping")),
     }
     worker = SimpleNamespace(**resources)
+    expected = {**resources, "execute_model_state": None}
     if has_native_output:
         worker.execute_model_state = object()
         worker.kv_connector_output = object()
+        expected["kv_connector_output"] = worker.kv_connector_output
+    if hooks_type is CudaStageHooksV1:
+        expected["kv_connector_output"] = None
     hooks = hooks_type(worker)
     for _ in range(2):
         hooks.finish_native_output()
-        assert vars(worker) == {
-            **resources,
-            "execute_model_state": None,
-            "kv_connector_output": None,
-        }
+        assert vars(worker) == expected
 
 
 def test_v1_prefill_retains_native_state_until_output_completion() -> None:

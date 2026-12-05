@@ -8,7 +8,7 @@ from collections.abc import Callable
 from copy import copy, deepcopy
 from typing import Any
 
-from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_gr.v1.worker.runner import require_gr_runner
 
@@ -16,7 +16,7 @@ from vllm_gr.v1.worker.runner import require_gr_runner
 def _copy_record(value: Any) -> Any:
     # These native dataclasses store their fields (including GR metadata) in
     # __dict__. Preserve the complete shallow state without copy's reducer.
-    if type(value) in (SchedulerOutput, NewRequestData, CachedRequestData):
+    if type(value) in (SchedulerOutput, NewRequestData):
         local = object.__new__(type(value))
         local.__dict__ = value.__dict__.copy()
         return local
@@ -26,8 +26,8 @@ def _copy_record(value: Any) -> Any:
 def worker_input(scheduled: Any) -> Any:
     """Detach mutable fields retained by native Worker request state.
 
-    Tensors, immutable GR metadata and ordinary cached-step data stay shared.
-    Native resumed requests retain their replacement block lists as well.
+    Tensors, immutable GR metadata and cached-step data stay shared.
+    Native resume sends a new request record with replacement block lists.
     """
     local = _copy_record(scheduled)
     local.num_scheduled_tokens = dict(scheduled.num_scheduled_tokens)
@@ -36,10 +36,11 @@ def worker_input(scheduled: Any) -> Any:
     for request in scheduled.scheduled_new_reqs:
         owned = _copy_record(request)
         owned.block_ids = tuple(list(group) for group in request.block_ids)
-        owned.prompt_token_ids = request.prompt_token_ids.copy()
+        prompt = request.prompt_token_ids
+        owned.prompt_token_ids = copy(prompt)
         prefill = getattr(request, "prefill_token_ids", None)
         if prefill is not None:
-            owned.prefill_token_ids = prefill.copy()
+            owned.prefill_token_ids = owned.prompt_token_ids if prefill is prompt else copy(prefill)
         # Native SamplingParams retains flat scalar containers and optional
         # nested parameters. Detach both; remaining fields are immutable scalars.
         # clone() is shallow when skip_clone=True. A shared memo preserves
@@ -74,15 +75,6 @@ def worker_input(scheduled: Any) -> Any:
                     setattr(owned.sampling_params, name, deepcopy(value, memo))
             owned.sampling_params.__dict__ = deepcopy(params.__dict__, memo)
         local.scheduled_new_reqs.append(owned)
-    cached = scheduled.scheduled_cached_reqs
-    if cached.resumed_req_ids:
-        local.scheduled_cached_reqs = _copy_record(cached)
-        local.scheduled_cached_reqs.new_block_ids = [
-            tuple(list(group) for group in blocks)
-            if req_id in cached.resumed_req_ids and blocks is not None
-            else blocks
-            for req_id, blocks in zip(cached.req_ids, cached.new_block_ids)
-        ]
     return local
 
 

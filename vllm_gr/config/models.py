@@ -54,6 +54,7 @@ class DeploymentOptions:
     beam_width: tuple[int, ...] | None = None
     candidate_width: tuple[int, ...] | None = None
     result_width: int | None = None
+    beam_only: bool = False
     prefill_graph_enabled: bool = True
     dense_prefill: str = "off"
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
@@ -121,7 +122,12 @@ class DeploymentOptions:
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
             )
-        for key in ("prefill_graph_enabled", "npu_stage_lm_head", "prefix_calibration"):
+        for key in (
+            "beam_only",
+            "prefill_graph_enabled",
+            "npu_stage_lm_head",
+            "prefix_calibration",
+        ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
@@ -500,6 +506,8 @@ class GRConfig:
 
         validate_config_fields(self)
         self._resolve_beam_widths()
+        if self.deployment.beam_only and self.beam_max_width is None:
+            raise ValueError("gr.beam_only requires a configured Beam width")
         if self.beam_graph_widths is not None and (
             self.beam_max_width is None or max(self.beam_graph_widths) > self.beam_max_width
         ):

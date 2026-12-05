@@ -580,7 +580,6 @@ class NPUEagerBeamStageRunner:
         request_ids = list(execution.request_ids)
         output = ModelRunnerOutput(
             req_ids=request_ids,
-            req_id_to_index={request_id: index for index, request_id in enumerate(request_ids)},
             sampled_token_ids=[[0] for _ in request_ids],
         )
         worker_result = GRWorkerResult(
@@ -1042,7 +1041,7 @@ def execute_npu_gr_retirement(worker: Any, scheduler_output: Any) -> Any:
 
     from vllm.v1.outputs import ModelRunnerOutput
 
-    output = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+    output = ModelRunnerOutput(req_ids=[])
     setattr(
         output,
         GR_RETIRE_RESULT_ATTR,

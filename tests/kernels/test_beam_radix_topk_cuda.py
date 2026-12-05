@@ -20,9 +20,7 @@ from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
 )
-from vllm_gr.v1.attention.backends.cuda.context import (
-    CudaBeamAttentionContext as BeamAttentionContext,
-)
+from vllm_gr.v1.attention.backends.cuda.context import CudaBeamAttentionContext
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
 from vllm_gr.v1.worker.cuda import beam_search_runner
@@ -369,7 +367,7 @@ def _batch_runner(
 ) -> BeamBatchSearchRunner:
     width, candidates = layout.beam_width, layout.candidate_top_k
     device, dtype = torch.device("cuda"), torch.float16
-    context = BeamAttentionContext(layout.batch_size, width, 1, 3, 8, 2, device, dtype)
+    context = CudaBeamAttentionContext(layout.batch_size, width, 1, 3, 8, 2, device, dtype)
     state = BeamSearchState(
         context.decision, beam_width=width, max_new_tokens=3, candidate_width=candidates
     )

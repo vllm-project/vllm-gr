@@ -11,7 +11,11 @@ import grpc
 import numpy as np
 from smg_grpc_servicer.vllm.servicer import VllmEngineServicer
 from vllm import SamplingParams
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import (
+    GracefulHTTPError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_gr.config import GRConfig
@@ -25,6 +29,7 @@ from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
+    PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchItem,
     BeamBatchParams,
     BeamBatchRequest,
@@ -163,14 +168,12 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                     tokens = tokens[:length]
             if not tokens.size or tokens.min() < 0:
                 raise ValueError("token IDs must be nonempty and nonnegative")
-            # Match native InputProcessor: tokenizer-only IDs may exceed the
-            # model vocabulary; skip this upper-bound check without a tokenizer.
+            # Match the native renderer's bound, including tokenizer-only IDs.
+            max_token_id = self.engine.model_config.get_vocab_size() - 1
             if tokenizer is not None:
-                max_token_id = max(
-                    tokenizer.max_token_id, self.engine.model_config.get_vocab_size() - 1
-                )
-                if tokens.max() > max_token_id:
-                    raise ValueError("token IDs are out of vocabulary")
+                max_token_id = max(tokenizer.max_token_id, max_token_id)
+            if tokens.max() > max_token_id:
+                raise ValueError("token IDs are out of vocabulary")
             if len(tokens) + source.max_tokens > self.engine.model_config.max_model_len:
                 raise ValueError("prompt plus generation exceeds model length")
             # Beam fanout belongs to BeamBatchParams, not native sampling n.
@@ -324,15 +327,18 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             except VLLMValidationError as exc:
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
                 raise
+            except (GracefulHTTPError, RetryableRequestError) as exc:
+                await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
+                raise
             except Exception as exc:
                 await context.abort(grpc.StatusCode.INTERNAL, str(exc))
                 raise
             if result.failure is not None:
-                status = (
-                    grpc.StatusCode.INVALID_ARGUMENT
-                    if result.failure.code == ADMISSION_REJECTED_CODE
-                    else grpc.StatusCode.INTERNAL
-                )
+                status = {
+                    ADMISSION_REJECTED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                    PREFILL_BUDGET_EXCEEDED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                    "engine_paused": grpc.StatusCode.UNAVAILABLE,
+                }.get(result.failure.code, grpc.StatusCode.INTERNAL)
                 await context.abort(status, result.failure.message)
             return self.build_response(
                 request, identities, result, response_batch_id, compact=compact, binary=binary

@@ -139,8 +139,14 @@ elif not overridden:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
-if target == "cuda" and requirements.get("vllm") != "==0.30.0":
-    raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
+if target == "cuda":
+    pin = next(
+        line.split("#", 1)[0].strip()
+        for line in (Path(os.environ["SOURCE_DIR"]) / "requirements/cuda.txt").read_text().splitlines()
+        if line.startswith("vllm==")
+    )
+    if requirements.get("vllm") != pin.removeprefix("vllm"):
+        raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
 if target in {"cpu", "npu"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
 print(f"vllm-gr {version} from {origin}")

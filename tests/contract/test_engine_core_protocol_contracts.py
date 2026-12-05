@@ -11,6 +11,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 import zmq
@@ -52,6 +53,8 @@ ENGINE_CORE_REQUEST_FIELDS = (
     "reasoning_parser_kwargs",
     "abort_immediately",
     "session_id",
+    "kv_hints",
+    "block_hashes",
 )
 
 
@@ -62,7 +65,7 @@ def _sampling_params() -> SamplingParams:
 def _native_request() -> EngineCoreRequest:
     return EngineCoreRequest(
         request_id="request-0",
-        prompt_token_ids=[1, 2],
+        prompt_token_ids=np.array([1, 2], dtype=np.int32),
         mm_features=None,
         sampling_params=_sampling_params(),
         pooling_params=None,
@@ -71,6 +74,7 @@ def _native_request() -> EngineCoreRequest:
         cache_salt=None,
         data_parallel_rank=None,
         session_id="native-session",
+        block_hashes=[b"test-hash"],
     )
 
 
@@ -79,9 +83,9 @@ def test_native_request_payload_schema() -> None:
     assert EngineCoreRequest.__struct_fields__ == ENGINE_CORE_REQUEST_FIELDS
 
     request = _native_request()
-    encoded = msgspec.msgpack.encode([request])
+    encoded = MsgpackEncoder().encode([request])
 
-    raw_payload = msgspec.msgpack.decode(encoded)
+    raw_payload = msgspec.msgpack.decode(encoded[0])
     assert isinstance(raw_payload, list)
     assert len(raw_payload) == 1
     assert isinstance(raw_payload[0], list)
@@ -92,10 +96,13 @@ def test_native_request_payload_schema() -> None:
     assert isinstance(decoded[0], EngineCoreRequest)
     assert decoded[0].request_id == "request-0"
     assert decoded[0].session_id == "native-session"
+    assert decoded[0].block_hashes == [b"test-hash"]
+    np.testing.assert_array_equal(decoded[0].prompt_token_ids, request.prompt_token_ids)
 
 
 def _transport_engine(optional_features: bool):
     from vllm.config.kv_events import KVEventsConfig
+    from vllm.v1.engine import PrefixHashConfig
     from vllm.v1.engine.core import EngineCoreProc
 
     config = SimpleNamespace(
@@ -105,9 +112,11 @@ def _transport_engine(optional_features: bool):
         cache_config=SimpleNamespace(
             num_gpu_blocks=11,
             block_size=32,
+            effective_attention_block_size=32,
             mamba_block_size=64 if optional_features else None,
             kv_cache_size_tokens=352,
             kv_cache_max_concurrency=0.34375,
+            metrics_info=lambda: {},
         ),
         parallel_config=SimpleNamespace(
             world_size=8,
@@ -115,6 +124,8 @@ def _transport_engine(optional_features: bool):
             tensor_parallel_size=2,
             pipeline_parallel_size=2,
             decode_context_parallel_size=1,
+            _coord_store_port=0,
+            enable_expert_parallel=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=17, max_num_batched_tokens=512),
         instance_id="transport-test",
@@ -128,6 +139,9 @@ def _transport_engine(optional_features: bool):
         engine_index=1,
         frontend_stats_publish_address="tcp://127.0.0.1:9999",
         tensor_ipc_receiver=None,
+        addresses=SimpleNamespace(coordinator_input=None, coordinator_output=None),
+        prefix_hash_config=PrefixHashConfig("sha256", 32, b"test-none-hash"),
+        _config_hash=lambda: "test-config-hash",
         input_queue=Queue(),
         aborts_queue=Queue(),
         output_queue=Queue(),
@@ -146,6 +160,12 @@ def _transport_engine(optional_features: bool):
         wraps=MethodType(EngineCoreProc._make_ready_response, engine)
     )
     engine._handle_mm_cache_miss = MethodType(EngineCoreProc._handle_mm_cache_miss, engine)
+    engine._handle_request_validation_error = MethodType(
+        EngineCoreProc._handle_request_validation_error, engine
+    )
+    engine._send_finish_outputs_to_client = MethodType(
+        EngineCoreProc._send_finish_outputs_to_client, engine
+    )
     return engine
 
 
@@ -275,12 +295,17 @@ def test_process_input_sockets_adapter_preserves_upstream_handshake(
                     ),
                 ),
                 stats_update_address=None,
+                _effective_attention_block_sizes=set(),
+                _kv_event_sources={},
             )
+            client.vllm_config.parallel_config = SimpleNamespace(_coord_store_port=0)
             MPClient._apply_ready_response(client, payload)
             assert client.vllm_config.model_config.max_model_len == 1024
             cache = client.vllm_config.cache_config
             assert cache.num_gpu_blocks == 16
             assert cache.block_size == 32
+            assert cache.effective_attention_block_size == 32
+            assert response.prefix_hash_config == transport.engine.prefix_hash_config
             assert cache.mamba_block_size == expected.mamba_block_size
             assert cache.kv_cache_size_tokens == 352
             assert cache.kv_cache_max_concurrency == 0.34375
@@ -290,6 +315,7 @@ def test_process_input_sockets_adapter_preserves_upstream_handshake(
 @pytest.mark.parametrize("implementation", ["native", "gr"])
 @pytest.mark.parametrize("coordinator", [False, True])
 def test_input_socket_control_and_error_routes(monkeypatch, implementation, coordinator):
+    from vllm.exceptions import VLLMValidationError
     from vllm.multimodal.cache import MultiModalCacheMissError
     from vllm.v1.engine import FinishReason
     from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
@@ -302,7 +328,9 @@ def test_input_socket_control_and_error_routes(monkeypatch, implementation, coor
         transport.send(EngineCoreRequestType.ADD, request, frontend=1)
         kind, (decoded, wave) = engine.input_queue.get(timeout=5)
         assert kind == EngineCoreRequestType.ADD
-        assert decoded == request and wave == 7
+        assert decoded.request_id == request.request_id and wave == 7
+        assert decoded.block_hashes == request.block_hashes
+        np.testing.assert_array_equal(decoded.prompt_token_ids, request.prompt_token_ids)
 
         misses = ["image-a", "image-b"]
         engine.preprocess_add_request.side_effect = MultiModalCacheMissError(misses)
@@ -315,12 +343,23 @@ def test_input_socket_control_and_error_routes(monkeypatch, implementation, coor
         assert output.finished_requests == {request.request_id}
         engine._handle_request_preproc_error.assert_not_called()
 
+        engine.preprocess_add_request.side_effect = VLLMValidationError("invalid grammar")
+        transport.send(EngineCoreRequestType.ADD, request)
+        client_idx, output = engine.output_queue.get(timeout=5)
+        assert client_idx == 1
+        assert output.outputs[0].error.code == "validation_error"
+        assert output.outputs[0].error.message == "invalid grammar"
+        engine._handle_request_preproc_error.assert_not_called()
+
         engine.preprocess_add_request.side_effect = ValueError("invalid input")
         transport.send(EngineCoreRequestType.ADD, request)
         command = {"command": "test"}
         transport.send(EngineCoreRequestType.UTILITY, (1, 31, FT_UTILITY_METHOD, [command]))
         assert engine.ft_commands.get(timeout=5) == (1, 31, command)
-        engine._handle_request_preproc_error.assert_called_once_with(request)
+        engine._handle_request_preproc_error.assert_called_once()
+        rejected = engine._handle_request_preproc_error.call_args.args[0]
+        assert rejected.request_id == request.request_id
+        np.testing.assert_array_equal(rejected.prompt_token_ids, request.prompt_token_ids)
         assert engine.input_queue.empty()  # failed ADD and sentinel command never enter busy loop
 
         utility = (1, 32, "ordinary_utility", ["argument"])

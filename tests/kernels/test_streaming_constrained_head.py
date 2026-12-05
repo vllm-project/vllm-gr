@@ -195,6 +195,8 @@ def _processor(vocab: int, head_dtype: torch.dtype | None) -> Any:
 
 
 def _worker_model(worker: Any, weight: torch.Tensor, head_dtype: torch.dtype | None = None) -> None:
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
     head = plain_head(weight)
     processor = _processor(weight.shape[0], head_dtype)
     worker.parallel_config = SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1)
@@ -205,6 +207,9 @@ def _worker_model(worker: Any, weight: torch.Tensor, head_dtype: torch.dtype | N
         logits_processor=processor,
         compute_logits=lambda hidden: processor(head, hidden, skip_gather=True),
     )
+    if head_dtype == torch.float32:
+        head.tp_size = 1
+        worker.model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(worker.model)
 
 
 def _test_weight(vocab: int) -> torch.Tensor:
@@ -323,7 +328,7 @@ def test_head_slice_matches_native_gemm(dtype: torch.dtype, head_dtype: torch.dt
         entry = owner.admit(dispatch(metadata(1))).entries[0]
         prepare_binding(owner, entry)
         owner.logits = _hidden_logits(owner, hidden)
-        if streaming and head_dtype is None:
+        if streaming:
             assert owner.logits is None and owner.hidden is not None
         else:
             assert owner.logits is not None and owner.logits.dtype == (head_dtype or dtype)
@@ -342,7 +347,59 @@ def test_head_slice_matches_native_gemm(dtype: torch.dtype, head_dtype: torch.dt
         assert reference[3][0].item() == 8
         assert reference[2][0].sum().item() == 4
         for expected, value in zip(reference, actual, strict=True):
-            torch.testing.assert_close(value, expected, atol=0, rtol=0)
+            # FP32 normalization can accumulate tiles in a different order.
+            atol = 2e-6 if head_dtype == torch.float32 and value.is_floating_point() else 0
+            torch.testing.assert_close(value, expected, atol=atol, rtol=0)
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("head_slice", ["auto", 8192])
+@torch.inference_mode()
+def test_fp32_head_preserves_large_beam_candidate_order(head_slice: int | str) -> None:
+    from vllm_gr.constraints.backend import ConstraintMetadata
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+
+    rows, vocab, width = 1024, 65536, 128
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    weight = torch.zeros((vocab, 32), dtype=dtype, device=device)
+    # Every legal candidate rounds to 1.0 in BF16. Only FP32 retains the
+    # intended descending order. An illegal logit affects the final tile's LSE.
+    weight[10 : 10 + width, 0] = 1
+    weight[10 : 10 + width, 1] = torch.arange(width, device=device, dtype=dtype) / 65536
+    weight[-1, 0] = 6
+    hidden = torch.zeros((rows, 32), dtype=dtype, device=device)
+    hidden[:, :2] = 1
+    prefixes = torch.ones((rows, 3), dtype=torch.int32, device=device)
+    temperatures = torch.ones(rows, dtype=torch.float32, device=device)
+    worker = SimpleNamespace(vllm_config=engine_config(head_slice=head_slice))
+    _worker_model(worker, weight, torch.float32)
+    backend, _ = _upload_cuda_backend(
+        _table_for_reload(width, vocab), device=device, max_top_k=width, max_rows=rows
+    )
+    backend.vocab_slice = None
+    backend.mark_ready()
+    try:
+        head = StreamingConstrainedHead.for_worker(worker, backend, rows, width)
+        assert head is not None and head.logits_dtype == torch.float32
+        assert 0 < head.cols < vocab
+        expected, actual = outputs(rows, width), outputs(rows, width)
+        logits = worker.model.compute_logits(hidden)
+        backend.select_out_unchecked(
+            logits,
+            ConstraintMetadata(prefixes, temperatures, 1, width),
+            out_token_ids=expected[0],
+            out_logprobs=expected[1],
+            out_valid_mask=expected[2],
+            out_valid_counts=expected[3],
+        )
+        head.select(hidden, prefixes, temperatures, actual[:3], actual[3], None, current_step=1)
+        assert actual[0][0].tolist() == list(range(10 + width - 1, 9, -1))
+        for expected_tensor, actual_tensor in zip(expected, actual, strict=True):
+            atol = 2e-6 if actual_tensor.is_floating_point() else 0
+            torch.testing.assert_close(actual_tensor, expected_tensor, atol=atol, rtol=0)
+        assert head.workspace.workspace_bytes < rows * vocab * torch.float32.itemsize
     finally:
         backend.close()
 
