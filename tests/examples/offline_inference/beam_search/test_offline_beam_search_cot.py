@@ -102,8 +102,10 @@ def test_exact_token_handoff_and_per_row_ownership(
     before = json.dumps(prompts)
     options = args()
     params = object()
-    outputs = example.execute_beam_batch(state.llm, options, prompts, params)
-    assert len(outputs) == batch
+    result = example.execute_beam_batch_with_report(state.llm, options, prompts, params)
+    assert len(result.outputs) == batch
+    cot_report = result.cot_report
+    assert cot_report is not None
     assert state.generated == [prompts]
     assert state.sampling[0]["stop_token_ids"] == [11]
     assert state.sampling[0]["max_tokens"] == 100
@@ -120,7 +122,7 @@ def test_exact_token_handoff_and_per_row_ownership(
         ]
         assert transferred_row["cache_salt"] == prompts[index]["cache_salt"] + f"-sid-row-{index}"
     assert json.dumps(prompts) == before
-    assert len(options.cot_last_report["requests"]) == batch
+    assert len(cot_report["requests"]) == batch
 
 
 @pytest.mark.parametrize("completion", [[], [300], [300, 12]])  # type: ignore[misc]
@@ -498,9 +500,13 @@ def test_explicit_budget_truncation_is_marked_and_keeps_every_generated_token(
     options = args()
     options.cot_max_tokens = 2
     options.cot_on_limit = "truncate"
-    example.execute_beam_batch(state.llm, options, [{"prompt_token_ids": [100]}], object())
+    result = example.execute_beam_batch_with_report(
+        state.llm, options, [{"prompt_token_ids": [100]}], object()
+    )
+    cot_report = result.cot_report
+    assert cot_report is not None
     assert state.beam_calls[0][0][0]["prompt_token_ids"] == [100, 300, 301, 11, 20, 20]
-    report = options.cot_last_report["requests"][0]
+    report = cot_report["requests"][0]
     assert report["forced_close"] and report["thinking_truncated"]
     assert report["generated_thinking_tokens"] == 2
 
@@ -545,13 +551,175 @@ def test_cot_benchmark_repeats_both_stages(monkeypatch: pytest.MonkeyPatch, tmp_
         ],
     )
     options = example.parse_args()
-    _, report = example.benchmark_beam_search(
+    result = example.benchmark_beam_search_with_report(
         state.llm, options, [{"prompt_token_ids": [100], "cache_salt": "row"}], object()
     )
     assert len(state.generated) == len(state.beam_calls) == 5
+    assert result.cot_report is not None
+    report = result.benchmark_report
+    assert report is not None
     assert report["mode"] == "cot_beam"
     assert report["input_len"] is None
     assert "CoT generation" in report["timing_scope"]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("repeat", [None, 0, -1])  # type: ignore[misc]
+def test_benchmark_helper_rejects_invalid_repeat(repeat: int | None) -> None:
+    options = SimpleNamespace(repeat=repeat, warmup_runs=0)
+    with pytest.raises(ValueError, match="repeat"):
+        example.benchmark_beam_search_with_report(object(), options, [], object())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "profile_warmup_runs,profile_runs,message",
+    [(-1, 1, "profile-warmup-runs"), (0, 0, "profile-runs"), (0, -1, "profile-runs")],
+)
+def test_run_helper_rejects_invalid_profile_counts(
+    tmp_path: Path,
+    profile_warmup_runs: int,
+    profile_runs: int,
+    message: str,
+) -> None:
+    options = SimpleNamespace(
+        profile_dir=tmp_path,
+        profile_warmup_runs=profile_warmup_runs,
+        profile_runs=profile_runs,
+    )
+    with pytest.raises(ValueError, match=message):
+        example.run_beam_search_with_report(object(), options, [], object())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_compatibility_wrappers_keep_legacy_shapes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state = runtime(monkeypatch, [[300, 11]])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "example",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            "p",
+            "--catalog",
+            "c",
+            "--cot",
+            "--repeat",
+            "1",
+            "--warmup-runs",
+            "0",
+        ],
+    )
+    options = example.parse_args()
+    prompts = [{"prompt_token_ids": [100], "cache_salt": "row"}]
+    params = object()
+    outputs = example.execute_beam_batch(state.llm, options, prompts, params)
+    assert isinstance(outputs, list)
+    benchmark_outputs, report = example.benchmark_beam_search(state.llm, options, prompts, params)
+    assert isinstance(benchmark_outputs, list)
+    assert isinstance(report, dict)
+    run_outputs = example.run_beam_search(state.llm, options, prompts, params)
+    assert isinstance(run_outputs, list)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_cot_benchmark_output_json_is_written_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from examples.offline_inference.beam_search import _beam_runner
+
+    tokenizer = SimpleNamespace(
+        encode=lambda text, **kwargs: [20, 20],
+        convert_ids_to_tokens=lambda ids: ids,
+    )
+
+    class FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+            return tokenizer
+
+    class FakeLLM:
+        def get_tokenizer(self) -> Any:
+            return tokenizer
+
+    class FakeGRLLM:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeLLM:
+            return FakeLLM()
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    class FakeCot:
+        @staticmethod
+        def make_cot_prompt(tokenizer: Any, path: Path) -> list[int]:
+            return [1, 2]
+
+    sequence = SimpleNamespace(
+        tokens=[1, 2], cum_logprob=-0.5, finish_reason="length", stop_reason=None
+    )
+    result = _beam_runner.BeamExecutionResult(
+        outputs=[SimpleNamespace(sequences=[sequence])],
+        benchmark_report={"mode": "cot_beam"},
+        cot_report={"requests": [{"thinking_truncated": False}]},
+    )
+    monkeypatch.setattr(_beam_runner, "_cot_module", lambda: FakeCot)
+    monkeypatch.setattr(
+        _beam_runner,
+        "benchmark_beam_search_with_report",
+        lambda *args, **kwargs: result,
+    )
+    transformers = ModuleType("transformers")
+    transformers.AutoTokenizer = FakeAutoTokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    inputs = ModuleType("vllm.inputs")
+    inputs.tokens_input = lambda ids, **kwargs: dict(prompt_token_ids=ids, **kwargs)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.inputs", inputs)
+    gr = ModuleType("vllm_gr.entrypoints.gr")
+    gr.GRLLM = FakeGRLLM  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm_gr.entrypoints.gr", gr)
+    sampling = ModuleType("vllm_gr.sampling_params")
+    sampling.BeamSearchParams = SimpleNamespace  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm_gr.sampling_params", sampling)
+
+    output_path = tmp_path / "cot.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "example",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            "p",
+            "--catalog",
+            "c",
+            "--cot",
+            "--repeat",
+            "1",
+            "--warmup-runs",
+            "0",
+            "--output-json",
+            str(output_path),
+        ],
+    )
+    options = example.parse_args()
+    options.catalog = None
+    example.run(options)
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "cot_beam"
+    assert payload["benchmark"] == {"mode": "cot_beam"}
+    assert payload["results"] == [[{"tokens": [1, 2], "cumulative_logprob": -0.5}]]
+    captured = capsys.readouterr()
+    assert "benchmark_json=" not in captured.out
+    assert f"cot_json={output_path.resolve()}" in captured.out
 
 
 @pytest.mark.parametrize("failed_stage", ["generate", "beam_search"])  # type: ignore[misc]

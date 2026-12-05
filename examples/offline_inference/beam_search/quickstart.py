@@ -3,7 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Run offline OneRec Beam Search with the prompt at its natural length."""
 
-from offline_beam_search import main
+try:
+    from .offline_beam_search import main
+except ImportError:
+    if __package__:
+        raise
+    from offline_beam_search import main
 
 if __name__ == "__main__":
-    main(quickstart=True)
+    main(quickstart=True, mode="beam")

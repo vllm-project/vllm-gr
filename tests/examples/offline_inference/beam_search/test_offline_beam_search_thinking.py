@@ -524,8 +524,7 @@ def test_main_dispatches_thinking_without_catalog_check_or_artifact(
         raise AssertionError("Thinking dispatch must not allocate a Beam artifact")
 
     monkeypatch.setattr(example, "run_thinking", lambda options: received.append(options))
-    monkeypatch.setattr(example, "run", unexpected_beam_call)
-    monkeypatch.setattr(example.tempfile, "TemporaryDirectory", unexpected_beam_call)
+    monkeypatch.setattr(example, "run_entry", unexpected_beam_call)
     example.main()
     assert received == [args]
     assert "--catalog is ignored in --enable-thinking mode" in capsys.readouterr().err

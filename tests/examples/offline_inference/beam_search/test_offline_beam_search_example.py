@@ -273,7 +273,7 @@ def test_npu_graph_example_requires_replay_only_for_decode(
         "vllm_gr.constraints.artifact_builder",
         SimpleNamespace(build_single_trie_artifact=lambda *args: ("artifact", "tokenizer")),
     )
-    monkeypatch.setattr(example, "make_prompt", lambda *args: [11, 12])
+    monkeypatch.setattr(example.common, "make_prompt", lambda *args: [11, 12])
     if fails:
         with pytest.raises(RuntimeError, match="capture/replay was not observed"):
             example.run(args, tmp_path / "unused.safetensors")
@@ -285,14 +285,23 @@ def test_npu_graph_example_requires_replay_only_for_decode(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,override,expected",
+    "backend,override,flag,expected",
     [
-        ("cuda", None, None),
-        ("cuda", "", ""),
-        ("cuda", "0", "0"),
-        ("cuda", "1", "1"),
-        ("npu", None, "0"),
-        ("npu", "1", "0"),
+        ("cuda", None, None, None),
+        ("cuda", "", None, "0"),
+        ("cuda", "0", None, "0"),
+        ("cuda", "false", None, "0"),
+        ("cuda", "true", None, "1"),
+        ("cuda", "yes", None, "1"),
+        ("cuda", "off", None, "0"),
+        ("cuda", None, "v1", "0"),
+        ("cuda", None, "v2", "1"),
+        ("cuda", "0", "v2", "1"),
+        ("cuda", "1", "v1", "0"),
+        ("npu", None, None, "0"),
+        ("npu", "", None, "0"),
+        ("npu", "0", None, "0"),
+        ("npu", None, "v1", "0"),
     ],
 )
 @pytest.mark.parametrize("mode", ["beam", "thinking", "cot"])  # type: ignore[misc]
@@ -301,6 +310,7 @@ def test_offline_example_selects_model_runner(
     tmp_path: Path,
     backend: str,
     override: str | None,
+    flag: str | None,
     expected: str | None,
     mode: str,
 ) -> None:
@@ -311,34 +321,68 @@ def test_offline_example_selects_model_runner(
     else:
         monkeypatch.setenv(key, override)
     prompt = tmp_path / "prompt.txt"
-    prompt.write_text("Recommend an item.")
+    prompt.write_text("Recommend an item.", encoding="utf-8")
     catalog = tmp_path / "catalog.json"
-    catalog.write_text("[]")
+    catalog.write_text("[]", encoding="utf-8")
     options = {
         "beam": [],
         "thinking": ["--enable-thinking"],
         "cot": ["--cot", "--catalog", str(catalog)],
     }[mode]
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "example",
-            "--model",
-            str(tmp_path),
-            "--constraint-backend",
-            backend,
-            "--prompt",
-            str(prompt),
-            *options,
-        ],
-    )
-    monkeypatch.setattr(example, "run", lambda *args: None)
+    argv = [
+        "example",
+        "--model",
+        str(tmp_path),
+        "--constraint-backend",
+        backend,
+        "--prompt",
+        str(prompt),
+        *options,
+    ]
+    if flag is not None:
+        argv.extend(["--model-runner", flag])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(example, "run_entry", lambda args: None)
     monkeypatch.setattr(example, "run_thinking", lambda args: None)
 
     example.main()
 
-    assert os.environ.get(key) == expected
+    if expected is None:
+        assert key not in os.environ
+    else:
+        assert os.environ[key] == expected
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "override,flag", [("1", None), ("true", None), (None, "v2"), ("0", "v2")]
+)
+def test_offline_example_rejects_v2_on_npu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: str | None, flag: str | None
+) -> None:
+    key = "VLLM_USE_V2_MODEL_RUNNER"
+    if override is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, override)
+    argv = ["example", "--model", str(tmp_path), "--constraint-backend", "npu"]
+    if flag is not None:
+        argv.extend(["--model-runner", flag])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(example, "run_entry", lambda args: None)
+
+    with pytest.raises(SystemExit, match="NPU Beam examples require ModelRunner V1"):
+        example.main()
+
+
+def test_offline_example_rejects_invalid_model_runner_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "maybe")
+    monkeypatch.setattr(sys, "argv", ["example", "--model", str(tmp_path)])
+    monkeypatch.setattr(example, "run_entry", lambda args: None)
+
+    with pytest.raises(SystemExit, match="invalid VLLM_USE_V2_MODEL_RUNNER"):
+        example.main()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -385,4 +429,4 @@ def test_quickstart_submits_prompt_at_natural_length(
     assert submitted[1] == ([42] * max(0, 1023 - length) + tokens[-1023:])
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
