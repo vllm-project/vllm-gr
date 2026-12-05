@@ -1361,4 +1361,35 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
     asyncio.run(run())
 
 
+@pytest.mark.l2  # type: ignore[misc]
+def test_admin_stop_error_propagates_after_beam_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.entrypoints.beam_search.client import _start_async_cleanup
+    from vllm_gr.entrypoints.grpc.serve import patch_grpc_server
+    from vllm_gr.entrypoints.serve.management import AdminServer
+
+    async def run() -> None:
+        admin_stopped = asyncio.Event()
+        error = RuntimeError("admin stop failed")
+
+        async def fail_stop(self: AdminServer) -> None:
+            admin_stopped.set()
+            raise error
+
+        async def cleanup() -> None:
+            await admin_stopped.wait()
+
+        monkeypatch.setattr(AdminServer, "stop", fail_stop)
+        with patch_grpc_server(admin_port=8080) as upstream:
+            server = grpc.aio.server()
+            servicer = BeamVllmEngineServicer(engine(), 0.0)
+            upstream.vllm_engine_pb2_grpc.add_VllmEngineServicer_to_server(servicer, server)
+            pending, _ = _start_async_cleanup(cleanup, "session")
+            with pytest.raises(RuntimeError) as exc:
+                await server.stop(0)
+            assert exc.value is error
+            assert pending.done() and not pending.cancelled()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 pytestmark = pytest.mark.cpu_test
