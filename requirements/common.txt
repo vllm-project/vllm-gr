@@ -11,7 +11,8 @@
 
 msgspec
 regex
-pandas>=3.0.0
+# The benchmark loaders support the pandas version pinned by Cambricon's vLLM-MLU wheel.
+pandas>=2.3.3
 requests>=2.32.0
 scikit-learn>=1.8.0
 # Preserve the existing data-loading baseline. No exclusive API requirement

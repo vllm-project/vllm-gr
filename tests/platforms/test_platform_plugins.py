@@ -378,9 +378,30 @@ def test_external_canonical_table_load_and_reload(
     _run_platform_check(
         platform_wheel,
         """
+        import importlib.abc
         import os
+        import sys
         from pathlib import Path
         from types import SimpleNamespace
+
+        blocked = (
+            "vllm_gr.constraints.cuda_backend",
+            "vllm_gr.constraints.npu_backend",
+            "vllm_gr.constraints.npu_tables",
+            "vllm_gr.ops.cuda",
+            "vllm_gr.ops.npu",
+        )
+
+        def is_builtin_backend(name):
+            return any(name == prefix or name.startswith(prefix + ".") for prefix in blocked)
+
+        class RejectBuiltinBackend(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if is_builtin_backend(fullname):
+                    raise AssertionError(f"external constraint backend imported {fullname}")
+
+        sys.meta_path.insert(0, RejectBuiltinBackend())
+
         import torch
         import gr_plugin_fixture as vendor
         from tests.constraints.test_table import make_table
@@ -452,6 +473,7 @@ def test_external_canonical_table_load_and_reload(
             raise AssertionError("missing factory accepted")
         assert versions.get() is original
         versions.close()
+        assert not any(is_builtin_backend(name) for name in sys.modules)
         """,
         ENUM=enum,
         DEVICE=device,

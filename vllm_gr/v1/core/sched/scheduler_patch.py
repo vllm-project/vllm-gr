@@ -116,7 +116,6 @@ def apply_scheduler_patch():
     from vllm.v1.core.sched.scheduler import Scheduler
 
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
     from vllm_gr.v1.core.sched.beam_async_scheduler import (
         _prepare_gr_session,
         _register_gr_session,
@@ -214,9 +213,16 @@ def apply_scheduler_patch():
     if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False):
         return
 
-    _original_schedule = Scheduler.schedule
+    Scheduler.schedule = wrap_gr_schedule(Scheduler.schedule)
+    Scheduler._patched_for_beam_requests = True
+    logger.debug("Scheduler.schedule patched for beam-requests propagation.")
 
-    @wraps(_original_schedule)
+
+def wrap_gr_schedule(original_schedule):
+    """Apply GR admission and dispatch around one native scheduling pass."""
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    @wraps(original_schedule)
     def patched_schedule(self, throttle_prefills: bool = False):
         # Some platform plugins replace Scheduler with a subclass whose
         # schedule() delegates to super().schedule(). If both implementations
@@ -226,7 +232,7 @@ def apply_scheduler_patch():
         # subclass' normal super() chain without processing the output twice.
         schedule_patch_depth = getattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, 0)
         if schedule_patch_depth:
-            return _original_schedule(self, throttle_prefills=throttle_prefills)
+            return original_schedule(self, throttle_prefills=throttle_prefills)
 
         # Cache only real prompt KV for V1: generated tokens are device-owned
         # placeholders. Ordinary requests retain native cache semantics.
@@ -250,7 +256,7 @@ def apply_scheduler_patch():
         setattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, schedule_patch_depth + 1)
         try:
             with gr_admission(self):
-                output = _original_schedule(self, throttle_prefills=throttle_prefills)
+                output = original_schedule(self, throttle_prefills=throttle_prefills)
 
             gr_stages = {}
             sessions = getattr(self, "_gr_v1_sessions", {})
@@ -279,10 +285,8 @@ def apply_scheduler_patch():
                 else:
                     delattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR)
 
-    Scheduler.schedule = patched_schedule
-    setattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, True)
-    Scheduler._patched_for_beam_requests = True
-    logger.debug("Scheduler.schedule patched for beam-requests propagation.")
+    setattr(patched_schedule, _SCHEDULER_PATCH_MARKER, True)
+    return patched_schedule
 
 
 def _find_gr_output(result, request_id):
