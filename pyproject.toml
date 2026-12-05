@@ -116,6 +116,7 @@ markers = [
     "cpu_test: mark test as CPU-only test",
     "gpu_test: mark test as requiring a CUDA device",
     "npu_test: mark test as requiring an Ascend NPU runtime",
+    "mlu_test: mark test as requiring a Cambricon MLU runtime or device",
     "model_test: mark test as requiring model weights",
     "network: mark test as requiring network access",
     # Also registered by tests/level_plugin.py. Listed here so entry points that

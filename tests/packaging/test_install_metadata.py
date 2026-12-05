@@ -89,6 +89,12 @@ def _load_setup_module() -> _SetupModule:
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
+        (
+            "mlu",
+            {"numpy==2.2.6", "opencv-python-headless==4.14.0.94", "pandas==2.3.3"},
+            {"msgspec", "regex", "safetensors", "pyyaml"},
+            {"vllm", "vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"},
+        ),
     ],
 )
 def test_get_install_requires_by_device(
@@ -183,7 +189,7 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "cpu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu", "mlu", "cpu"])  # type: ignore[misc]
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
@@ -268,7 +274,9 @@ def test_failed_version_write_restores_override(
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu", "0.30.1+mlu"]
+)
 def test_sdist_version_is_authoritative_across_devices(
     version_source: _SetupModule, source_version: str
 ) -> None:
@@ -277,7 +285,7 @@ def test_sdist_version_is_authoritative_across_devices(
     (version_source.ROOT_DIR / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {source_version}\n"
     )
-    for device in ("cuda", "npu", "cpu"):
+    for device in ("cuda", "npu", "mlu", "cpu"):
         version_source._cached_device = device
         _assert_version(version_source, source_version)
 
@@ -316,7 +324,14 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("source_device", "device"),
-    [("cuda", "cuda"), ("npu", "npu"), ("cpu", "cpu"), ("cpu", "cuda"), ("cuda", "npu")],
+    [
+        ("cuda", "cuda"),
+        ("npu", "npu"),
+        ("mlu", "mlu"),
+        ("cpu", "cpu"),
+        ("cpu", "cuda"),
+        ("cuda", "npu"),
+    ],
 )
 def test_sdist_wheel_metadata(
     tmp_path: Path,
@@ -388,6 +403,9 @@ def test_sdist_wheel_metadata(
     requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
     runtime = [str(req) for req in requirements if req.name == "vllm" and req.marker is None]
     assert runtime == ([_requirement_line("cuda", "vllm")] if device == "cuda" else [])
+    if device == "mlu":
+        direct = {str(req) for req in requirements if req.marker is None}
+        assert {"numpy==2.2.6", "opencv-python-headless==4.14.0.94", "pandas==2.3.3"} <= direct
     assert not any(req.name == "black" for req in requirements)
 
 

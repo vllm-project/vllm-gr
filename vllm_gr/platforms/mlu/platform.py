@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""GR platform integration for the pinned Cambricon ModelRunner V2 stack."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+from vllm_mlu.platforms.mlu import MLUPlatform
+
+from vllm_gr.config import CONSTRAINT_TABLE_FORMAT, ConstraintBackendKind, GRAttentionBackend
+from vllm_gr.config.models import GRConfig, runtime_constraint_table
+from vllm_gr.platforms.admission import local_kv_geometry
+from vllm_gr.platforms.errors import GRDeviceRequestError
+from vllm_gr.platforms.interface import GRPlatform, _building_gr_attention_engine
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+_WIDTH = 4
+_STEPS = 3
+
+
+class MLUGRPlatform(GRPlatform, MLUPlatform):
+    """Keep the native platform ABI and select the GR MLU Worker."""
+
+    backend_id = "mlu"
+    native_platform_type = MLUPlatform
+    vendor_distribution = "vllm-mlu"
+    beam_attention_backend_cls = "vllm_gr.v1.attention.backends.beam_attn_mlu.MLUBeamAttentionBackend"
+    default_worker_decision = True
+    enable_sliced_logits_patch = False
+
+    def get_gr_worker_cls(self) -> str:
+        return "vllm_gr.v1.worker.mlu.worker.MLUGRWorker"
+
+    def check_environment(self) -> dict[str, str]:
+        from vllm_gr.platforms.compat import check_mlu_runtime
+
+        return check_mlu_runtime()
+
+    def prepare_gr_engine(self) -> int:
+        # The vendor hooks replace the native EngineCore entry point. Let
+        # them register before the GR wrapper captures its delegate, even if
+        # the GR general plugin or GRLLM initializes first in this process.
+        import_module("vllm_mlu.mlu_hijack")
+        from .config_patch import apply_mlu_config_patch
+
+        return apply_mlu_config_patch()
+
+    def check_and_update_gr_config(self, config: VllmConfig) -> None:
+        gr = GRConfig.from_vllm_config(config)
+        table = runtime_constraint_table(gr)
+        if (
+            gr.beam_max_width is None
+            and gr.attention_backend is not GRAttentionBackend.CUSTOM
+            and table is None
+        ):
+            return
+        if (
+            table is None
+            or not table.enabled
+            or table.backend is not ConstraintBackendKind.PLATFORM
+            or table.format != CONSTRAINT_TABLE_FORMAT
+            or table.max_top_k != _WIDTH
+        ):
+            raise ValueError(
+                "MLU GR requires an enabled single-Trie platform table with max_top_k=4"
+            )
+        deployment = gr.deployment
+        widths = (_WIDTH,) * _STEPS
+        if (
+            deployment.beam_batch_sizes != (1,)
+            or deployment.beam_width != widths
+            or deployment.candidate_width != widths
+            or deployment.result_width not in (None, _WIDTH)
+            or gr.beam_max_decode_steps != _STEPS
+            or gr.beam_worker_decision is not True
+        ):
+            raise ValueError("MLU GR requires B=1 and three stages with W=K=4")
+        if gr.attention_backend is not GRAttentionBackend.CUSTOM:
+            raise ValueError("MLU GR requires CUSTOM Beam attention")
+        if (
+            not config.use_v2_model_runner
+            or not config.model_config.enforce_eager
+            or str(config.model_config.dtype) != "torch.bfloat16"
+            or gr.beam_graph_enabled
+            or deployment.prefill_graph_enabled
+            or gr.beam_sid_stage_vocab
+            or deployment.head_slice != 0
+            or config.cache_config.cache_dtype not in ("auto", "bfloat16")
+        ):
+            raise ValueError("MLU GR requires eager BF16 ModelRunner V2 with the full logits head")
+        if config.scheduler_config.max_num_batched_tokens < _WIDTH:
+            raise ValueError("MLU GR requires a token budget for four physical Decode rows")
+        from vllm_gr.v1.core.sched.mlu_scheduler import configure_gr_scheduler
+
+        configure_gr_scheduler(config)
+
+    def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
+        limits = super().get_beam_limits(config)
+        if GRConfig.from_vllm_config(config).beam_max_width is None:
+            return limits
+        kv_heads, head_size = local_kv_geometry(config)
+        return replace(
+            limits,
+            max_decode_rows=_WIDTH,
+            retain_candidate_widths=True,
+            local_kv_heads=kv_heads,
+            head_size=head_size,
+        )
+
+    def validate_gr_request(self, config: VllmConfig, request: BeamBatchRequest | None) -> None:
+        if request is None:
+            return
+        params = request.beam_params
+        if (
+            GRConfig.from_vllm_config(config).beam_max_width != _WIDTH
+            or len(request.items) != 1
+            or request.items[0].trie_id != 0
+            or params.beam_width != _WIDTH
+            or params.candidate_width not in (None, _WIDTH)
+            or params.dynamic_beam_widths is not None
+            or params.per_parent_beam_widths is not None
+            or params.max_tokens != _STEPS
+            or request.output_options.num_return_sequences != _WIDTH
+        ):
+            raise GRDeviceRequestError(
+                "MLU GR requires one prompt, Trie 0 and three stages with W=K=4"
+            )
+
+    def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
+        from vllm_gr.constraints.mlu_backend import MLUConstraintBackend
+
+        if str(dtype) != "torch.bfloat16":
+            raise ValueError("MLU GR constraint selection requires BF16 model logits")
+        return MLUConstraintBackend(table, device=device, max_rows=max_rows, max_top_k=max_top_k)
+
+    @classmethod
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: AttentionBackendEnum | None,
+        attn_selector_config: AttentionSelectorConfig,
+        num_heads: int | None = None,
+    ) -> str:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if selected_backend is AttentionBackendEnum.CUSTOM and _building_gr_attention_engine():
+            if getattr(attn_selector_config, "use_batch_invariant", False):
+                raise ValueError("MLU GR Beam attention requires standard TMO attention mode")
+        return super().get_attn_backend_cls(
+            selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
+        )

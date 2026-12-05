@@ -32,6 +32,7 @@ def _dispatch(
     params: Any = "params",
     session_id: str | None = None,
     *,
+    priority: int | None = None,
     trie_ids: list[int] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -52,6 +53,7 @@ def _dispatch(
                 "lora",
                 {"trace": "id"},
                 session_id=session_id,
+                priority=priority,
                 trie_ids=trie_ids,
             )
         ]
@@ -74,6 +76,7 @@ def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any) -> None:
                 "lora_request": "lora",
                 "trace_headers": {"trace": "id"},
                 "session_id": None,
+                "priority": None,
             },
         )
     ]
@@ -112,6 +115,12 @@ def test_dispatch_preserves_session_hint(monkeypatch: Any) -> None:
     for config in ({"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}},):
         calls = _dispatch(config, monkeypatch, session_id="caller-session")
         assert calls[0][1]["session_id"] == "caller-session"
+
+
+def test_dispatch_preserves_explicit_priority(monkeypatch: Any) -> None:
+    config = {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}}
+    calls = _dispatch(config, monkeypatch, priority=0)
+    assert calls[0][1]["priority"] == 0
 
 
 def test_trie_ids_are_forwarded_only_to_gr(monkeypatch: Any) -> None:
