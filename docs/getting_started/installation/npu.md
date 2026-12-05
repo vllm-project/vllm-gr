@@ -22,8 +22,8 @@ Select a tag for your Ascend generation and host operating system.
 | --- | --- | --- |
 | `quay.io/ascend/vllm-ascend:v0.30.0rc2` | A2 (910B) | Ubuntu |
 | `quay.io/ascend/vllm-ascend:v0.30.0rc2-openeuler` | A2 (910B) | openEuler |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5` | A5 (950DT) | Ubuntu |
-| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5-openeuler` | A5 (950DT) | openEuler |
+| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5` | A5 (950DT/950PR) | Ubuntu |
+| `quay.io/ascend/vllm-ascend:v0.30.0rc2-a5-openeuler` | A5 (950DT/950PR) | openEuler |
 
 The validated stack includes Python 3.12, CANN 9.2.0, PyTorch and
 `torch-npu` 2.10.0, and the
