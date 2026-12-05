@@ -11,7 +11,11 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import (
+    GracefulHTTPError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_gr.entrypoints.beam_search.exceptions import failure_exception
@@ -259,7 +263,7 @@ class AsyncBeamSearchClient:
         except asyncio.CancelledError:
             await self._rollback_submission(request.batch_id, submission)
             raise
-        except EngineDeadError:
+        except (EngineDeadError, GracefulHTTPError):
             raise
         except Exception as exc:
             await self._rollback_submission(request.batch_id, submission)
@@ -313,6 +317,10 @@ class AsyncBeamSearchClient:
                 return materialize_beam_result(result)
             return result
         except EngineDeadError:
+            raise
+        except (RetryableRequestError, VLLMValidationError):
+            session.terminal = True
+            session.failed = True
             raise
         except Exception as exc:  # noqa: BLE001 - EngineCore failure boundary
             session.failed = True

@@ -88,7 +88,7 @@ for the host regression file.
 
 | File | Responsibility |
 | --- | --- |
-| [Ascend Prefill graph runner](../../../vllm_gr/v1/worker/npu/npu_prefill_graph_runner.py) | Parses shapes, captures buffers and compacts replay output. |
-| [NPU ModelRunner dispatch helpers](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py) | Select BSND at dispatch and fall back to TND or native Prefill. |
+| [Ascend V2 graph manager](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py) | Parses shapes, captures buffers and compacts replay output. |
+| [Ascend V2 Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Select BSND at dispatch and fall back to TND or native Prefill. |
 | [Packaged configuration](../../../vllm_gr/config/default_config.yaml) | Defines Prefill buckets and BSND settings. |
 | [Ascend Decode execution](npu_decode_execution.md) | Describes how beams consume the prompt pages after Prefill. |

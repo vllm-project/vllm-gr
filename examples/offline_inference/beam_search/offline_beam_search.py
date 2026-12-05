@@ -918,8 +918,6 @@ def main(*, quickstart: bool = False) -> None:
             raise FileNotFoundError(path)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
-    if args.constraint_backend == "npu":
-        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     if args.enable_thinking:
         if args.catalog is not None:
             print("--catalog is ignored in --enable-thinking mode", file=sys.stderr)

@@ -1,18 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Ascend GR Worker; device initialization remains with vllm-ascend."""
+"""Ascend GR Beam integration for the official vLLM-Ascend Worker."""
 
-from vllm.v1.utils import report_usage_stats
-from vllm.v1.worker.workspace import init_workspace_manager
+from contextlib import contextmanager
+
+from vllm import envs
+from vllm.logger import init_logger
 from vllm_ascend.worker.worker import NPUWorker
 
+from vllm_gr.config import GRAttentionBackend, GRConfig
+from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
+from vllm_gr.platforms.beam_requests import beam_execution_batch_limit
+from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
 
+logger = init_logger(__name__)
+_KV_BUDGET_VERSION = 1
+
 
 class AscendGRWorker(NPUWorker):
-    get_gr_beam_graph_runtime_stats = get_beam_graph_runtime_stats
+    get_gr_worker_readiness = worker_backend_readiness
     gr_freeze_gc_after_warmup = freeze_gc_after_warmup
     reload_trie = reload_trie
 
@@ -28,20 +37,81 @@ class AscendGRWorker(NPUWorker):
         # any runner is built (vllm-ascend resets the field at config creation).
         install_gr_platform_on_worker(self.vllm_config)
 
-    def init_device(self):
-        from .kv_layout_patch import apply_npu_contiguous_kv_cache_patch
-        from .stage_projection import install_npu_stage_weight_update_hooks
-        from .startup_patch import apply_penalties_warmup_oom_guard
+    def _make_model_runner(self):
+        gr = GRConfig.from_vllm_config(self.vllm_config)
+        if (
+            gr.beam_max_width is not None
+            and envs.VLLM_ENABLE_STARTUP_PLAN
+            and self.cache_config.kv_cache_memory_bytes is None
+        ):
+            # vLLM fingerprints additional_config but omits the active sequence limit.
+            self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = (
+                _KV_BUDGET_VERSION,
+                beam_execution_batch_limit(self.vllm_config.scheduler_config),
+            )
+        runner = super()._make_model_runner()
+        if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
+            return runner
 
-        if self.use_v2_model_runner:
-            raise ValueError("Ascend GR requires ModelRunner V1")
-        apply_npu_contiguous_kv_cache_patch()
-        apply_penalties_warmup_oom_guard()
-        install_npu_stage_weight_update_hooks(type(self))
-        self.device = self._init_device()
-        init_workspace_manager(self.device, 1)
-        from .model_runner import AscendGRModelRunner
+        from .v2.runner import bind_beam_runner
 
-        self.model_runner = AscendGRModelRunner(self.vllm_config, self.device)
-        if self.rank == 0:
-            report_usage_stats(self.vllm_config)
+        return bind_beam_runner(runner, gr)
+
+    def get_gr_beam_graph_runtime_stats(self):
+        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
+        if beam is None:
+            return get_beam_graph_runtime_stats(self)
+        return beam.graph_statistics()
+
+    @contextmanager
+    def _include_gr_memory_in_native_budget(self, *, include_decode_graph_banks: bool):
+        runner = self.model_runner
+        beam = getattr(runner, "_gr_ascend_beam", None)
+        if beam is None or self.cache_config.kv_cache_memory_bytes is not None:
+            yield 0
+            return
+        reserved = beam.reserved_memory_bytes(include_decode_graph_banks=include_decode_graph_banks)
+        model_bytes = runner.model_memory_usage
+        runner.model_memory_usage = model_bytes + reserved
+        try:
+            yield reserved
+        finally:
+            runner.model_memory_usage = model_bytes
+
+    def determine_available_memory(self) -> int:
+        # Vendor measures activation growth from a snapshot after GR setup.
+        # Include GR memory before vendor converts physical bytes to KV budget.
+        with self._include_gr_memory_in_native_budget(include_decode_graph_banks=True) as reserved:
+            available = super().determine_available_memory()
+        if reserved and available <= 0 and self.cache_config.kv_cache_memory_bytes is None:
+            raise RuntimeError("Insufficient NPU memory for KV cache and GR Beam workspaces")
+        if reserved and self.cache_config.kv_cache_memory_bytes is None:
+            logger.info("Ascend GR reserved %d bytes before native KV cache planning", reserved)
+        return available
+
+    def compile_or_warm_up_model(self):
+        # Vendor's saved startup plan includes measured graph capture memory.
+        # Keep the other GR reservations in that budget without charging the
+        # captured Decode banks again.
+        with self._include_gr_memory_in_native_budget(include_decode_graph_banks=False):
+            return super().compile_or_warm_up_model()
+
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        runner = self.model_runner
+        if (
+            not is_draft
+            and hasattr(runner, "prepare_gr_weight_update")
+            and not self._weight_update_active
+        ):
+            # These vendor checks do not mutate weights. Complete them before
+            # closing graphs, but tear down before the transfer engine can
+            # move parameters used by a captured graph.
+            self._check_nz_disabled()
+            self._check_weight_transfer_engine()
+            runner.prepare_gr_weight_update()
+        super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        super().finish_weight_update()
+        if hasattr(self.model_runner, "finish_gr_weight_update"):
+            self.model_runner.finish_gr_weight_update()

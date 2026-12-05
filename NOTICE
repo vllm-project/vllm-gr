@@ -260,3 +260,41 @@ test/python_test/ and their copyright statement:
     (Copyright 2025 and 2026 The xLLM Authors. All Rights Reserved.)
 
 This NOTICE is informational and does not modify any applicable license.
+
+Native Ascend backend
+Copyright contributors to the vLLM-GR project
+
+Native interfaces follow vLLM v0.34.0 (Apache License 2.0):
+https://github.com/vllm-project/vllm/tree/v0.34.0
+
+Ascend device initialization, hardware identification, and the runtime stack
+were investigated against vLLM-Ascend commit 65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+(Apache License 2.0), specifically platform.py, worker/worker.py,
+device/hardware.py, and the build requirements:
+https://github.com/vllm-project/vllm-ascend/tree/65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+The plugin implements the required native contracts independently and does not
+import or depend on that distribution.
+
+PR-03 native runner and attention contract references:
+vLLM v0.34.0 scheduler output, Qwen3, AttentionBackend and KV cache planning;
+vLLM-Ascend 65cfb06d attention/attention_v1.py, device/device_op.py and
+worker/v2/attn_utils.py (public ScatterPa and FIA, separate contiguous KV).
+OneRec-1.7B model configuration was checked at upstream revision
+be2a2a5bb3bf913f0e72e3ab0d5385797d8b11a2.
+
+PR-04 GR Beam execution references:
+vLLM-GR main ea9691af0b853ab3aae041bc7da8412af7f82f75 (Apache-2.0),
+v1/beam/dynamic_width.py, ops/npu/beam_ops.py, ops/npu/sid_stage_vocab.py,
+ops/npu/unconstrained_topk.py, constraints/npu_backend.py and npu_tables.py.
+https://github.com/vllm-project/vllm-gr/tree/ea9691af0b853ab3aae041bc7da8412af7f82f75
+The independently owned runner reuses the current GR dispatch and platform
+contracts; the xLLM custom_ops_lib ABI is a required device operator dependency:
+xLLM-ops binding and operator definitions inspected at 6bda7623e4b07374e936d91a5b2dde9242c656f8:
+https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8
+
+The A2 QKV split, Q/K RMSNorm and NeoX RoPE SIMD kernel in
+vllm_gr/platforms/npu/ops/qkv_kernel.py is adapted from
+vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+(Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
+https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+The independent kernel uses the public Triton-Ascend 3.6.0.post2 runtime.

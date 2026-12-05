@@ -34,11 +34,14 @@ class StreamingConstrainedHead:
         cols: int,
         workspace: ProjectionSliceWorkspace,
         max_bytes: int = 0,
+        *,
+        logits_dtype: torch.dtype | None = None,
     ) -> None:
         self.weight, self.backend = weight, backend
         self.top_k, self.cols, self.workspace = top_k, cols, workspace
         self.candidate_columns = backend.candidate_capacity(top_k)
         self.max_bytes = max_bytes
+        self.logits_dtype = logits_dtype or weight.dtype
 
     @classmethod
     def for_worker(
@@ -52,7 +55,7 @@ class StreamingConstrainedHead:
             request == SLICE_AUTO and not prewarm and rows < settings.head_slice_min_rows
         ):
             return None
-        projection = eligible_head(worker)
+        projection = eligible_head(worker, allow_fp32_output=True)
         if projection is None:
             return None
         weight, processor = projection
@@ -64,7 +67,8 @@ class StreamingConstrainedHead:
             or offset + size > processor.org_vocab_size
         ):
             return None
-        itemsize = weight.element_size()
+        logits_dtype = processor.head_dtype or weight.dtype
+        itemsize = logits_dtype.itemsize
         max_bytes = int(settings.head_slice_max_mb * 2**20)
         sliced, cols = head_slice_plan(
             rows,
@@ -84,7 +88,15 @@ class StreamingConstrainedHead:
             if prewarm
             else worker_slice_workspace(worker, weight.device)
         )
-        return cls(weight[offset : offset + size], backend, top_k, cols, workspace, max_bytes)
+        return cls(
+            weight[offset : offset + size],
+            backend,
+            top_k,
+            cols,
+            workspace,
+            max_bytes,
+            logits_dtype=logits_dtype,
+        )
 
     def supports(self, hidden: torch.Tensor) -> bool:
         return projection_accepts(hidden, self.weight.T)
@@ -106,7 +118,7 @@ class StreamingConstrainedHead:
         if any(tuple(output.shape) != (rows, self.top_k) for output in outputs):
             raise ValueError("streaming head candidate output geometry changed")
         tile, candidates, stats = self.workspace.acquire_constrained(
-            rows, self.cols, self.candidate_columns, self.weight.dtype, self.max_bytes
+            rows, self.cols, self.candidate_columns, self.logits_dtype, self.max_bytes
         )
         self.backend.select_slices_out_unchecked(
             project_slices(hidden, self.weight.T, tile),

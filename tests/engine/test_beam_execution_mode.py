@@ -86,28 +86,17 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     error.assert_called_once_with(request.items[0].request)
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "device_type,use_v2,with_beam,backend,expected_default",
-    [
-        ("cuda", False, True, "inductor", False),
-        ("cuda", True, True, "inductor", None),
-        ("cuda", False, False, "inductor", None),
-        ("cuda", False, True, "eager", None),
-        ("npu", False, True, "inductor", None),
-        ("cpu", False, True, "inductor", None),
-    ],
-)
+@pytest.mark.parametrize("backend", ["inductor", "eager"])  # type: ignore[misc]
+@pytest.mark.parametrize("with_beam", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("override", [None, True, False])  # type: ignore[misc]
-def test_v1_reduction_policy_scope_overrides_and_cache_identity(
+def test_cuda_compilation_settings_preserve_native_cache_identity(
     monkeypatch: pytest.MonkeyPatch,
-    device_type: str,
-    use_v2: bool,
     with_beam: bool,
     backend: str,
-    expected_default: bool | None,
     override: bool | None,
 ) -> None:
     from vllm.config import CompilationConfig
+    from vllm.config.utils import hash_config
 
     from vllm_gr.engine import arg_utils_gr
 
@@ -116,17 +105,16 @@ def test_v1_reduction_policy_scope_overrides_and_cache_identity(
         settings["dynamic_scale_rblock"] = override
     compilation = CompilationConfig(backend=backend, inductor_compile_config=settings)
     previous = dict(compilation.inductor_compile_config)
-    original_hash = compilation.compute_hash()
+    original_hash = hash_config(compilation)
     config = SimpleNamespace(
         additional_config={},
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
-        use_v2_model_runner=use_v2,
         compilation_config=compilation,
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
-    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device_type))
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform("cuda"))
     args = SimpleNamespace(
         additional_config={
             "vllm_gr": {
@@ -138,24 +126,17 @@ def test_v1_reduction_policy_scope_overrides_and_cache_identity(
         }
     )
     assert arg_utils_gr.create_engine_config(args) is config
-    expected = override if override is not None else expected_default
-    assert compilation.inductor_compile_config == (
-        previous if expected is None else previous | {"dynamic_scale_rblock": expected}
-    )
-    changed = override is None and expected_default is not None
-    assert (compilation.compute_hash() != original_hash) is changed
+    assert compilation.inductor_compile_config == previous
+    assert hash_config(compilation) == original_hash
     # Public JSON compilation settings and repeated setup retain the cache key.
     restored = CompilationConfig(
         backend=backend,
         inductor_compile_config=json.loads(json.dumps(compilation.inductor_compile_config)),
     )
-    assert restored.compute_hash() == compilation.compute_hash()
+    assert hash_config(restored) == original_hash
     config.additional_config = {}  # upstream returns a fresh transport on each setup
     arg_utils_gr.create_engine_config(args)
-    assert compilation.compute_hash() == restored.compute_hash()
-
-
-# Exercise each admission branch; non-V2 and non-Beam paths ignore V2 policy.
+    assert hash_config(compilation) == original_hash
 
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]

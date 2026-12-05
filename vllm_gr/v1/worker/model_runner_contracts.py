@@ -18,10 +18,8 @@ _WORKER_MODEL_FORWARD_PATCH_MARKER = "_vllm_gr_prefill_model_forward_patch"
 # ``_prepare_inputs``/``_bookkeeping_sync``/``_sample``), so the V2 wrappers
 # stamp their own markers. Independent V1/V2 execute wrappers share the
 # execute installation marker.
-_WORKER_V2_PREPARE_PATCH_MARKER = "_vllm_gr_beam_prepare_v2_patch"
 _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER = "_vllm_gr_beam_sample_tokens_v2_patch"
 # Optional GR Prefill registration specialization.
-_WORKER_V2_ADD_REQUESTS_PATCH_MARKER = "_vllm_gr_beam_add_requests_v2_patch"
 
 # Canonical Constraint Backend load/shutdown markers.  Defined here (the shared
 # home) so both the V1 dispatcher and the V2-aware validation gate can read the

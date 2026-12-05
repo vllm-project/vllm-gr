@@ -7,7 +7,7 @@ workflow.
 
 | Workload | When it runs | What it checks |
 | --- | --- | --- |
-| [Beam V1 latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
+| [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
@@ -32,16 +32,15 @@ and whether the default baseline was used.
 
 <a id="fixed-performance-baseline"></a>
 
-### Beam V1 latency
+### Beam latency
 
 Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance.py`
 once on the current checkout. This uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
 1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
-and chunked prefill are disabled; Beam graphs and the V1 runner are enabled.
-The gate explicitly selects ModelRunner V1 independently of the application
-runner default on CUDA. The measurement includes caller-side output
-materialization. Graph capture configuration does not establish observed replay.
+and chunked prefill are disabled. CUDA runs with Beam graphs and native
+ModelRunner V2. The measurement includes caller-side output materialization.
+Graph capture configuration alone cannot establish observed replay.
 
 The test publishes one JSON result under
 `V1_PERF_OUTPUT_DIR`, named `result_{model}_{feature}_{timestamp}.json`.
@@ -170,16 +169,13 @@ hardware and workload; an incompatible reference fails the comparison.
 
 ### GPU five-task Recall
 
-The CUDA runner evaluates OneRec-1.7B with ModelRunner V1, batch size 4,
+The CUDA runner evaluates OneRec-1.7B with ModelRunner V2, batch size 4,
 beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
 
-V1 in the gate, test and baseline names refers to the native vLLM
-ModelRunner selected with `VLLM_USE_V2_MODEL_RUNNER=0`. The calibrated gate
-uses that runner and batch-four graph replay. This explicit baseline setting
-is separate from the application's automatic runner selection on CUDA. The
-[user guide](../../user_guide/feature_compatibility.md#support-matrix) covers
-the CUDA ModelRunner V2 deployment path.
+The checked-in floors were calibrated with vLLM 0.30 ModelRunner V1.
+The 0.34 gate keeps the five tasks, fixed inputs and floors, and checks
+actual native ModelRunner V2 FULL replay for every batch of four.
 
 CI checks SID Recall@32 for each task against the
 [calibrated baseline](../../../tests/baseline/beam_v1_recall.json).

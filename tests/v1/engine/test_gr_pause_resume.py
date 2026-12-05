@@ -82,8 +82,10 @@ def core(admission_core):
     return core
 
 
-def submit(core, name, **kwargs):
-    core._handle_submit_gr_session(batch(name, **kwargs))
+def submit(core, name, *, priority=0, **kwargs):
+    request = batch(name, **kwargs)
+    request.items[0].request.priority = priority
+    core._handle_submit_gr_session(request)
     core._process_input_queue()
     return core.scheduler._gr_v1_sessions[name]
 
@@ -136,9 +138,7 @@ def assert_finished(core, names):
 def test_pause_with_only_queued_gr_sessions_completes_and_resumes(core, mode):
     first = submit(core, "A")
     second = submit(core, "B")
-    # GR resource ownership is assigned at ADD; native execution has not
-    # started. PAUSED_NEW must follow the native running queue, not this enum.
-    assert first.resource_status is GRResourceStatus.RUNNING
+    assert first.resource_status is GRResourceStatus.WAITING
     assert core.scheduler.requests["A"].status is RequestStatus.WAITING
     assert core.pause_scheduler(mode=mode, clear_cache=False) is None
     assert not core.has_work()
@@ -164,13 +164,44 @@ def test_new_gr_add_while_paused_stays_queued_until_resume(core, mode):
     assert_finished(core, ["A"])
 
 
+@pytest.mark.l1
+@pytest.mark.parametrize("queued_at", ["paused", "before_pause", "blocked_attempt"])
+def test_keep_resumes_waiting_beams_in_priority_order(core, monkeypatch, queued_at):
+    core.scheduler.scheduler_config.policy = "priority"
+    if queued_at != "paused":
+        submit(core, "low", priority=10)
+    if queued_at == "blocked_attempt":
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm_gr.v1.core.sched.beam_async_scheduler._first_prefill_cache_pins",
+                lambda *_: None,
+            )
+            assert not core.scheduler.schedule().num_scheduled_tokens
+    assert core.pause_scheduler(mode="keep", clear_cache=False) is None
+    if queued_at == "paused":
+        submit(core, "low", priority=10)
+    submit(core, "high", priority=-10)
+    assert not core.has_work()
+    assert model_dispatches(core) == []
+
+    core.resume_scheduler()
+    drain(core)
+    assert model_dispatches(core) == [
+        (name, stage) for name in ("high", "low") for stage in range(3)
+    ]
+    assert_finished(core, ["high", "low"])
+
+
 @pytest.mark.parametrize(("queue_size", "in_flight"), [(1, False), (2, False), (2, True)])
 def test_keep_retains_active_state_and_kv_after_in_flight_drain(core, queue_size, in_flight):
+    core.scheduler.scheduler_config.policy = "priority"
     active = submit(core, "A")
-    waiting = submit(core, "B")
+    waiting = submit(core, "B") if queue_size == 1 else None
     core.batch_queue_size = queue_size
     core.model_executor.immediate = not in_flight
     step(core)
+    if waiting is None:
+        waiting = submit(core, "B", priority=-10)
     core.model_executor.immediate = False
     # 0.30 retains even a completed Future when the native batch queue has room.
     pending = queue_size > 1

@@ -271,9 +271,9 @@ def test_modelrunner_stage_parity(tmp_path: Path) -> None:
     if not torch.cuda.is_available():
         pytest.skip("OneRec V2 requires CUDA")
     env = dict(os.environ)
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER="1",
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         VLLM_GR_TEST_WIDTH="128",
@@ -327,6 +327,136 @@ def test_modelrunner_stage_parity(tmp_path: Path) -> None:
                     reference,
                     result,
                 )
+
+
+class OneRecVocabularyWorkerExtension:
+    """Observe projected vocabulary widths after engine startup."""
+
+    model_runner: Any
+
+    def onerec_vocabulary_observe(self) -> None:
+        (processor,) = self.model_runner._gr_vocab_slice_processors
+        self._onerec_vocab_window = processor._gr_vocab_slice
+        self._onerec_vocab_widths: list[int] = []
+        original = processor._get_logits
+
+        @wraps(original)
+        def observe(*args: Any, **kwargs: Any) -> Any:
+            logits = original(*args, **kwargs)
+            assert logits is not None
+            self._onerec_vocab_widths.append(logits.shape[-1])
+            return logits
+
+        processor._get_logits = observe
+
+    def onerec_vocabulary_stats(self) -> dict[str, Any]:
+        return {
+            "vocab_size": self.model_runner.model_config.get_vocab_size(),
+            "window": self._onerec_vocab_window,
+            "widths": self._onerec_vocab_widths,
+        }
+
+
+@pytest.mark.slow
+@pytest.mark.model_test
+@pytest.mark.timeout(420)
+def test_constrained_cuda_generate_matches_native_vocab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("OneRec requires CUDA")
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+    from vllm import LLM, SamplingParams
+
+    from tests.e2e.test_onerec_scheduler_gpu import _engine_kwargs, _inputs, _params
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    model, tokenizer, config, source, _, _ = _inputs(tmp_path)
+    config["beam_graph_enabled"] = False
+    kwargs = _engine_kwargs(model, config)
+    kwargs.pop("worker_extension_cls")
+    kwargs.update(enforce_eager=True, enable_prefix_caching=False, shutdown_timeout=10)
+    prompts = [
+        {"prompt_token_ids": tokenizer.encode(text, add_special_tokens=False)}
+        for text in ("The capital of France is", "1, 2, 3, 4,")
+    ]
+
+    def ordinary_generate(llm: Any) -> list[tuple[list[int], list[dict[int, float]]]]:
+        params = [
+            SamplingParams(temperature=0, max_tokens=2, ignore_eos=True, logprobs=logprobs)
+            for logprobs in (None, 5)
+        ]
+        records = []
+        for output in llm.generate(prompts, params, use_tqdm=False):
+            (completion,) = output.outputs
+            scores = [
+                {token: entry.logprob for token, entry in row.items()}
+                for row in completion.logprobs or []
+            ]
+            records.append((list(completion.token_ids), scores))
+        return records
+
+    native = LLM(attention_config={"backend": "FLASH_ATTN"}, **kwargs)
+    try:
+        expected = ordinary_generate(native)
+    finally:
+        native.llm_engine.engine_core.shutdown()
+
+    extension = "tests.e2e.test_modelrunner_stage_parity_gpu.OneRecVocabularyWorkerExtension"
+    with GRLLM(
+        attention_config={"backend": "CUSTOM"}, gr=config, worker_extension_cls=extension, **kwargs
+    ) as llm:
+        llm.collective_rpc("onerec_vocabulary_observe")
+        before_beam = ordinary_generate(llm)
+        before = llm.collective_rpc("onerec_vocabulary_stats")[0]
+        offset, width = before["window"]
+        vocab_size = before["vocab_size"]
+        assert 0 < offset and 0 < width < vocab_size
+        assert any(
+            token < offset or token >= offset + width for ids, _ in expected for token in ids
+        )
+        assert before["widths"] and set(before["widths"]) == {vocab_size}
+
+        (beam,) = llm.beam_search(
+            [{"prompt_token_ids": source[-128:]}], _params(3), output_mode="full"
+        )
+        assert beam.sequences
+        after_beam = llm.collective_rpc("onerec_vocabulary_stats")[0]
+        beam_widths = after_beam["widths"][len(before["widths"]) :]
+        assert beam_widths and set(beam_widths) == {width}
+
+        ordinary = ordinary_generate(llm)
+        after = llm.collective_rpc("onerec_vocabulary_stats")[0]
+        after_widths = after["widths"][len(after_beam["widths"]) :]
+        assert after_widths and set(after_widths) == {vocab_size}
+
+    assert len(expected) == 2 and expected[1][1]
+    for results in (before_beam, ordinary):
+        for (tokens, scores), (native_tokens, native_scores) in zip(results, expected, strict=True):
+            assert tokens == native_tokens
+            for row, native_row in zip(scores, native_scores, strict=True):
+                assert row.keys() == native_row.keys()
+                assert row == pytest.approx(native_row, abs=0.05)
+
+    (tmp_path / "vocab-slice-ordinary-generate.json").write_text(
+        json.dumps(
+            {
+                "vocab_size": vocab_size,
+                "window": [offset, width],
+                "ordinary_before": before["widths"],
+                "beam": beam_widths,
+                "ordinary_after": after_widths,
+                "native_results": expected,
+                "gr_results": ordinary,
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -257,6 +257,7 @@ def install_decode_model(
     worker.model = Model()
     worker.vllm_config.compilation_config = CompilationConfig(mode=0)
     worker.vllm_config.parallel_config = ParallelConfig()
+    worker.vllm_config.use_cumem_cudagraph_pool = False
     worker._model_forward = lambda **kw: worker.model(
         input_ids=kw["input_ids"], positions=kw["positions"]
     )

@@ -17,6 +17,7 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -28,11 +29,14 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.helpers.beam_requests import make_batch_request
+from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.v1.beam.batch_contracts import (
+    PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchOutput,
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    admission_rejected,
 )
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -62,13 +66,6 @@ def scheduler(tmp_path, request):
     from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
 
     apply_scheduler_patch()
-    from vllm_gr.v1.token_buffer import (
-        install_numpy_request_factory,
-        install_numpy_scheduler_data,
-    )
-
-    install_numpy_request_factory()
-    install_numpy_scheduler_data()
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -110,6 +107,7 @@ def scheduler(tmp_path, request):
     config.scheduler_config.async_scheduling = True
     # The model executor is simulated; admission still needs its CUDA identity.
     config.device_config.device = torch.device("cuda")
+    publish_test_limits(config, "cuda")
     kv = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
@@ -125,6 +123,7 @@ def scheduler(tmp_path, request):
     structured_output.accept_tokens = MethodType(
         StructuredOutputManager.accept_tokens, structured_output
     )
+    register_all_kvcache_specs(config)
     return AsyncScheduler(config, kv, structured_output, block_size=16)
 
 
@@ -143,19 +142,26 @@ def add(scheduler, name, prompt=7, n=3):
         kv_cache_utils.init_none_hash(sha256)
 
     native = Request.from_engine_core_request(
-        batch.items[0].request, block_hasher=get_request_block_hasher(16, sha256)
+        packed_request(batch.items[0].request), block_hasher=get_request_block_hasher(16, sha256)
     )
     native.gr_batch_request = batch
     scheduler.add_request(native)
     return scheduler._gr_v1_sessions[name]
 
 
+def packed_request(request):
+    return msgspec.structs.replace(
+        request, prompt_token_ids=request.prompt_token_ids.astype(np.int32)
+    )
+
+
 def receipt(scheduled, *, finished=None, released=None):
     mapping = getattr(scheduled, GR_STAGE_OUTPUT_ATTR, {})
-    ids, sampled, results = [], [], {}
+    ids, results = [], {}
+    sampled: list[list[int]] = []
     for name, m in mapping.items():
-        ids.append(name)
-        sampled.append([0] if m.produces_output else [])
+        ids.extend(m.request_ids)
+        sampled.extend([0] if m.produces_output else [] for _ in m.request_ids)
         worker_finished = m.is_last_stage if finished is None else finished
         resources_released = (
             bool(worker_finished and m.is_last_stage) if released is None else released
@@ -170,16 +176,14 @@ def receipt(scheduled, *, finished=None, released=None):
             resources_released=resources_released,
             owner_generation=m.owner_generation,
         )
-    out = ModelRunnerOutput(
-        req_ids=ids, req_id_to_index={r: i for i, r in enumerate(ids)}, sampled_token_ids=sampled
-    )
+    out = ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled)
     setattr(out, GR_WORKER_RESULT_ATTR, results)
     return out
 
 
 def release_receipt(scheduled):
     m = getattr(scheduled, GR_RETIRE_OUTPUT_ATTR)
-    out = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+    out = ModelRunnerOutput(req_ids=[])
     setattr(
         out,
         GR_RETIRE_RESULT_ATTR,
@@ -197,14 +201,14 @@ def test_native_prefill_throttle_preserves_decode_progress(
     for name in ("decode", "prefill"):
         request = make_batch_request().items[0].request
         request.request_id = name
-        scheduler.add_request(Request.from_engine_core_request(request, block_hasher=None))
+        scheduler.add_request(
+            Request.from_engine_core_request(packed_request(request), block_hasher=None)
+        )
         if name == "decode":
             first = scheduler.schedule()
             scheduler.update_from_output(
                 first,
-                ModelRunnerOutput(
-                    req_ids=[name], req_id_to_index={name: 0}, sampled_token_ids=[[3]]
-                ),
+                ModelRunnerOutput(req_ids=[name], sampled_token_ids=[[3]]),
             )
 
     scheduler.prefill_capacity_bound = capacity_bound
@@ -222,7 +226,7 @@ def test_native_prefill_throttle_preserves_decode_progress(
 @pytest.mark.parametrize("status", [RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR])
 def test_native_finish_returns_original_requests_and_cleans_queues(scheduler, running, status):
     request = Request.from_engine_core_request(
-        make_batch_request().items[0].request, block_hasher=None
+        packed_request(make_batch_request().items[0].request), block_hasher=None
     )
     request.client_index = 7
     scheduler.add_request(request)
@@ -236,7 +240,9 @@ def test_native_finish_returns_original_requests_and_cleans_queues(scheduler, ru
     assert not scheduler.requests
     assert not scheduler.running
     assert not scheduler.waiting
-    assert not scheduler.skipped_waiting
+    assert not scheduler.kv_holding_waiting
+    assert not scheduler.async_kv_waiting
+    assert not scheduler.deferred_waiting
     assert not getattr(scheduler, "_gr_v1_sessions", {})
     assert scheduler.finish_requests(request.request_id, status) == []
 
@@ -390,13 +396,16 @@ def test_native_batch_queue_submits_successor_before_consuming_receipt(scheduler
         batch_queue=deque(),
         batch_queue_size=2,
         is_ec_consumer=True,
+        is_mm_encoder_only=False,
         is_pooling_model=False,
         model_executor=Executor(),
         _should_throttle_prefills=lambda: False,
         log_error_detail=lambda _: nullcontext(),
         capture_iteration_details=lambda _: nullcontext(),
         _attach_iteration_details=lambda *_: None,
+        _attach_weight_version=lambda *_: None,
         _process_aborts_queue=lambda: None,
+        _wait_for_output=lambda future: future.result(),
     )
     add(scheduler, "A")
     first, ran = EngineCore.step_with_batch_queue(core)
@@ -423,6 +432,9 @@ def test_async_output_failure_reaches_native_multiproc_failure_channel():
     from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
 
     class BrokenD2H(AsyncModelRunnerOutput):
+        def get_kv_connector_output(self):
+            return None
+
         def get_output(self):
             raise RuntimeError("injected D2H failure")
 
@@ -543,25 +555,39 @@ def test_duplicate_and_old_generation_do_not_consume_new_placeholders(scheduler)
     second_owner = add(scheduler, "A", n=3)
     new = scheduler.schedule()
     native = scheduler.requests["A"]
-    before = (native.num_computed_tokens, native.num_output_placeholders, native.num_output_tokens)
+    assert native.num_in_flight_tokens == new.num_scheduled_tokens["A"]
+    before = (
+        native.num_computed_tokens,
+        native.num_output_placeholders,
+        native.num_output_tokens,
+        native.num_in_flight_tokens,
+    )
     assert scheduler.update_from_output(old, old_receipt) == {}
     assert before == (
         native.num_computed_tokens,
         native.num_output_placeholders,
         native.num_output_tokens,
+        native.num_in_flight_tokens,
     )
     assert second_owner._in_flight_dispatches == {0}
     scheduler.update_from_output(new, receipt(new))
-    before = (native.num_computed_tokens, native.num_output_placeholders, native.num_output_tokens)
+    assert native.num_in_flight_tokens == 0
+    before = (
+        native.num_computed_tokens,
+        native.num_output_placeholders,
+        native.num_output_tokens,
+        native.num_in_flight_tokens,
+    )
     assert scheduler.update_from_output(new, receipt(new)) == {}
     assert before == (
         native.num_computed_tokens,
         native.num_output_placeholders,
         native.num_output_tokens,
+        native.num_in_flight_tokens,
     )
 
 
-@pytest.mark.parametrize("fault", ["missing", "generation", "dispatch"])
+@pytest.mark.parametrize("fault", ["missing", "generation", "dispatch", "prefill_budget"])
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_active_receipt_failure_requires_retirement_and_preserves_cancel(
     scheduler, fault, cancelled
@@ -574,6 +600,9 @@ def test_active_receipt_failure_requires_retirement_and_preserves_cancel(
     result = getattr(out, GR_WORKER_RESULT_ATTR)["A"]
     if fault == "missing":
         setattr(out, GR_WORKER_RESULT_ATTR, {})
+    elif fault == "prefill_budget":
+        terminal = admission_rejected("A", "prefill budget", code=PREFILL_BUDGET_EXCEEDED_CODE)
+        setattr(out, GR_WORKER_RESULT_ATTR, {"A": replace(result, terminal_result=terminal)})
     else:
         attr = "owner_generation" if fault == "generation" else "dispatch_id"
         setattr(
@@ -584,6 +613,8 @@ def test_active_receipt_failure_requires_retirement_and_preserves_cancel(
         scheduler.finish_requests("A", RequestStatus.FINISHED_ABORTED)
     assert scheduler.update_from_output(scheduled, out) == {}
     assert native.num_output_tokens == 0
+    if not cancelled:
+        assert native.num_in_flight_tokens == 0
     assert session.worker_resources_allocated
     assert session.resource_status is GRResourceStatus.DRAINING
     assert not session._in_flight_dispatches and not session._kv_dispatch_leases

@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tests.helpers.gr_config import worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.attention.backends.ascend.context import (
@@ -25,7 +26,7 @@ from vllm_gr.v1.worker.npu.npu_beam_stage_runner import (
     execute_npu_gr_retirement,
 )
 
-pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1, requires_native_v1_runner]
 
 
 def _scheduled(*, prefill: bool = False, dynamic: bool = False) -> Any:

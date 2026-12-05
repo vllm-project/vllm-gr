@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import torch
 from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
-from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import (
     BatchDescriptor,
@@ -173,7 +172,6 @@ class BeamDecodeGraph:
         stream = torch.cuda.current_stream(self.worker.device)
         side = torch.cuda.Stream(device=self.worker.device)
         side.wait_stream(stream)
-        set_cudagraph_capturing_enabled(True)
         self.capturing = True
         try:
             with torch.cuda.stream(side):
@@ -217,7 +215,6 @@ class BeamDecodeGraph:
             raise
         finally:
             self.capturing = False
-            set_cudagraph_capturing_enabled(False)
 
     def replay(self) -> torch.Tensor:
         binding = self._bindings.get(self.signature)

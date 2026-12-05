@@ -67,7 +67,21 @@ def ascend_platform_plugin() -> str | None:
     return None
 
 
-BUILTIN_PROBES = {"cuda": cuda_platform_plugin, "ascend": ascend_platform_plugin}
+def npu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "npu" and any(
+        qualified_class_name(cls) == "vllm_gr.platforms.npu.platform.AscendPlatform"
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.npu.gr_platform.AscendGRPlatform"
+    return None
+
+
+BUILTIN_PROBES = {
+    "cuda": cuda_platform_plugin,
+    "ascend": npu_platform_plugin,
+}
 
 
 def _origin(entry: metadata.EntryPoint) -> str:

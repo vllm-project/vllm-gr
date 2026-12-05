@@ -9,8 +9,15 @@
 !pyproject.toml
 !setup.py
 !tools/packaging/git_version.py
+!tools/packaging/apply_gr_cli_patch.py
+!docs/cli/patches/vllm-0.34.0-gr-cli.patch
 !requirements/
 !vllm_gr/
 !benchmarks/open_one_rec/
+!docker/ascend/
 **/__pycache__/
+**/*.pyc
+**/*.egg-info/
+**/build/
+**/dist/
 vllm_gr/_version.py

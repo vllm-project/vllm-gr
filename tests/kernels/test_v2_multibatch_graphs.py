@@ -37,7 +37,10 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
 )
 from vllm_gr.v1.worker.model_runner_patch import make_load_model_with_constraint_backend
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+pytestmark = [
+    pytest.mark.cuda_merge,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+]
 
 
 @torch.inference_mode()

@@ -11,13 +11,16 @@ repository="${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-
 image="${repository}:vllm-gr-${BUILDKITE_COMMIT}"
 dockerfile="docker/Dockerfile.ci"
 builder="vllm-gr-builder"
-platform_args=()
+npu_build_files=()
 case "${1:-cuda}" in
   cuda) ;;
   npu)
     image="${repository}:vllm-gr-npu-${BUILDKITE_COMMIT}-a2"
     dockerfile="docker/Dockerfile.npu.ci"
-    platform_args=(--platform linux/arm64)
+    npu_build_files=(docker/npu-ci.hcl docker/ascend/runtime-constraints.txt docker/ascend/build_xllm_ops.sh
+      docker/ascend/setup_xllm_binding.py docker/ascend/xllm-ops-info.patch
+      docker/ascend/verify_runtime.py tools/packaging/apply_gr_cli_patch.py
+      docs/cli/patches/vllm-0.34.0-gr-cli.patch)
     ;;
   *) echo "Usage: $0 [cuda|npu]" >&2; exit 2 ;;
 esac
@@ -28,14 +31,19 @@ if [[ "$repository" == public.ecr.aws/* ]]; then
 fi
 
 cache_key="$(sha256sum "$dockerfile" "${dockerfile}.dockerignore" pyproject.toml setup.py \
-  tools/packaging/git_version.py requirements/*.txt | sha256sum | cut -c1-16)"
+  tools/packaging/git_version.py requirements/*.txt "${npu_build_files[@]}" | sha256sum | cut -c1-16)"
 cache_ref="${repository}:vllm-gr-deps-cache-${cache_key}"
 echo "Building ${image} with cache ${cache_ref}"
 
 docker buildx inspect "$builder" >/dev/null 2>&1 \
   || docker buildx create --name "$builder" --driver docker-container
+if [[ "${1:-cuda}" == npu ]]; then
+  exec docker buildx bake --builder "$builder" --file docker/npu-ci.hcl --push \
+    --progress=plain --set "npu.tags=$image" \
+    --set "npu.cache-from=type=registry,ref=${cache_ref}" \
+    --set "npu.cache-to=type=registry,ref=${cache_ref},mode=max,compression=zstd" npu
+fi
 docker buildx build --builder "$builder" --push --progress=plain \
-  "${platform_args[@]}" \
   --cache-from "type=registry,ref=${cache_ref}" \
   --cache-to "type=registry,ref=${cache_ref},mode=max,compression=zstd" \
   --file "$dockerfile" \

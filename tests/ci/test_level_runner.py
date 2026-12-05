@@ -154,6 +154,10 @@ class TestLevelRunner(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = calls[0].splitlines()
+                if device == "npu":
+                    self.assertIn("arg=tests/ascend", args)
+                    self.assertIn("arg=tests/ascend/pytest.ini", args)
+                    self.assertNotIn("arg=tests", args)
                 marker_index = max(i for i, arg in enumerate(args) if arg == "arg=-m")
                 expression = args[marker_index + 1].removeprefix("arg=")
                 env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}

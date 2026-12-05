@@ -45,6 +45,8 @@ assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
+assert "vllm_gr.v1.worker.npu.v2.ops.cascade" not in sys.modules
+assert "vllm_gr.v1.worker.npu.v2.ops.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -129,8 +131,8 @@ def test_platform_dispatch_selects_exactly_one_execution_module(
         native.device_type = "npu"
     monkeypatch.setattr(vllm.platforms, "current_platform", native)
     modules = {
-        name: ModuleType(f"vllm_gr.v1.attention.backends.beam_attn_{name}")
-        for name in ("gpu", "npu")
+        "gpu": ModuleType("vllm_gr.v1.attention.backends.beam_attn_gpu"),
+        "npu": ModuleType("vllm_gr.v1.worker.npu.v2.ops.cascade"),
     }
     for module in modules.values():
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -149,8 +151,8 @@ def test_platform_dispatch_selects_exactly_one_execution_module(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("mode", "expected_module_name"),
     [
-        ("cascade", "vllm_gr.v1.attention.backends.beam_attn_npu"),
-        ("xllm", "vllm_gr.v1.attention.backends.beam_attn_npu_xllm"),
+        ("cascade", "vllm_gr.v1.worker.npu.v2.ops.cascade"),
+        ("xllm", "vllm_gr.v1.worker.npu.v2.ops.xattention"),
     ],
 )
 def test_npu_dispatch_selects_execution_mode_module(

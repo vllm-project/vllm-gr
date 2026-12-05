@@ -15,14 +15,18 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 
-class BeamAttentionExecution(Protocol):
-    """Execution methods shared by runners and Beam routing.
+class AttentionExecution(Protocol):
+    """Check whether a runner's attention executor is available."""
+
+    def is_available(self) -> bool: ...
+
+
+class BeamAttentionExecution(AttentionExecution, Protocol):
+    """Execution methods shared by the paged Beam backends.
 
     Attention kernel signatures belong to the concrete Impl, which adapts
     its own executor. They are deliberately outside this common protocol.
     """
-
-    def is_available(self) -> bool: ...
 
     def supports_sinks(self) -> bool: ...
 
@@ -82,6 +86,7 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    supports_online_trie_reload = False
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
@@ -90,6 +95,10 @@ class GRPlatform(Platform):
         from .compat import check_vllm_runtime
 
         return check_vllm_runtime()
+
+    def check_cli_environment(self) -> dict[str, str]:
+        """Run explicit diagnostics outside plugin initialization."""
+        return self.check_environment()
 
     def prepare_gr_engine(self) -> int:
         return 0
@@ -107,7 +116,12 @@ class GRPlatform(Platform):
             max_decode_rows=None,
             retain_candidate_widths=False,
             constraint_backend=self.canonical_constraint_backend,
-            runner_generation="v2" if getattr(config, "use_v2_model_runner", False) else "v1",
+            runner_generation=(
+                "v2"
+                if self.device_type in ("cuda", "npu")
+                or getattr(config, "use_v2_model_runner", False)
+                else "v1"
+            ),
             local_kv_heads=None,
             head_size=None,
             supports_unconstrained=self.supports_unconstrained,
@@ -136,9 +150,7 @@ class GRPlatform(Platform):
         the duration of model construction. The GR Worker writes the CUSTOM
         field from the engine's GR settings right before building its runner.
         The shared ``AttentionBackendEnum.CUSTOM`` registry slot is never
-        claimed, and the resolved class (not an ``AscendAttentionBackend``
-        subclass) also keeps vllm-ascend's graph manager on the plain replay
-        path.
+        claimed. Each platform supplies the backend compatible with its runner.
         """
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -150,7 +162,7 @@ class GRPlatform(Platform):
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )
 
-    def get_attention_execution(self) -> BeamAttentionExecution:
+    def get_attention_execution(self) -> AttentionExecution:
         raise NotImplementedError(f"{self.backend_id} has no Beam attention implementation")
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):

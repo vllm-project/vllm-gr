@@ -10,8 +10,8 @@ VLLM_GR_TARGET_DEVICE=cuda python -m pip install -e ".[grpc]"
 ## Check the gRPC installation
 
 Run the smoke test to exercise the local gRPC server and client on CUDA. It
-creates a local test checkpoint, so you can run it before downloading OneRec
-or preparing a catalog.
+creates a tiny random Llama locally and uses ModelRunner V2. You can run it
+before downloading OneRec or preparing a catalog.
 
 ```bash
 python examples/online_serving/grpc/run_smoke.py --output results/grpc-smoke
@@ -45,8 +45,7 @@ The values below apply to that configuration. Library defaults can differ.
 
 ### Start the server
 
-CUDA uses automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
+CUDA on vLLM 0.34.0 uses ModelRunner V2.
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec

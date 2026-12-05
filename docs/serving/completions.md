@@ -87,10 +87,10 @@ results per prompt.
 ```
 
 The prompt count must be in the configured `gr.beam_batch_sizes`.
-The list must fit `max_num_seqs` and the engine token budget, including
-the begin token appended to each prompt. Every prompt must have the same
-effective generation budget. The engine still validates KV capacity when it
-admits the session.
+The list must fit the active sequence limit (`max_num_active_seqs` when set,
+`max_num_seqs` otherwise) and the engine token budget, including the begin token
+appended to each prompt. Every prompt must have the same effective generation
+budget. The engine still validates KV capacity when it admits the session.
 
 Prompt lists that fail the batching conditions use independent Beam sessions.
 Look for `Beam batch declined` in the server log when diagnosing this path.

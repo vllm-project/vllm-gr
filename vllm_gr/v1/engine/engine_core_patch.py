@@ -9,8 +9,8 @@ import time
 from functools import wraps
 
 from vllm.logger import init_logger
+from vllm.utils.watch_dog import get_watch_dog
 
-from vllm_gr.v1.core.kv_cache_utils import apply_kv_hash_memo_patch
 from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
@@ -59,6 +59,7 @@ def make_patched_process_engine_step(original_step):
 
     @wraps(original_step)
     def patched_process_engine_step(self):
+        get_watch_dog().feed()
         progress_before = getattr(self.scheduler, "_gr_progress", 0)
         outputs, model_executed = self.step_fn()
         for output in outputs.items() if outputs else ():
@@ -167,13 +168,6 @@ def apply_engine_core_request_patches() -> None:
     logger.info("[vllm-gr] apply_engine_core_child_patches called.")
 
     register_engine_core_request_types()
-    from vllm_gr.v1.token_buffer import (
-        install_numpy_request_factory,
-        install_numpy_scheduler_data,
-    )
-
-    install_numpy_request_factory()
-    install_numpy_scheduler_data()
 
     EngineCore.__init__ = make_patched_engine_init(EngineCore.__init__)
 
@@ -217,7 +211,6 @@ def apply_engine_core_child_patches() -> None:
     """
 
     apply_engine_core_request_patches()
-    apply_kv_hash_memo_patch()
     apply_scheduler_patch()
 
 

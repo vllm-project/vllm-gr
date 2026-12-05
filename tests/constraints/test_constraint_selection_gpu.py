@@ -236,7 +236,10 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
-    from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
+    from vllm_gr.v1.worker.sliced_logits_patch import (
+        apply_sliced_logits_patch,
+        gr_vocab_slice,
+    )
 
     apply_sliced_logits_patch()
 
@@ -267,7 +270,8 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
                 "process_weights_after_loading": lambda self, layer: None,
             },
         )()
-        sliced_logits = runner.model[0]._get_logits(hidden, head, None)
+        with gr_vocab_slice():
+            sliced_logits = runner.model[0]._get_logits(hidden, head, None)
         assert sliced_logits.shape == (2, slice_size)
         torch.testing.assert_close(
             sliced_logits, full_logits[:, offset : offset + slice_size], atol=2e-3, rtol=2e-3

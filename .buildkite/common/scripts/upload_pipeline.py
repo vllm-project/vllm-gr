@@ -30,6 +30,7 @@ PATCH_INVENTORY_PATHS = {
 def is_documentation(path: bytes) -> bool:
     return (
         path not in PATCH_INVENTORY_PATHS
+        and not path.startswith(b"docs/cli/patches/")
         and (path.startswith(b"docs/") or path.endswith(b".md") or path == b"mkdocs.yml")
         and b"\\" not in path
         and not any(byte < 32 or byte == 127 for byte in path)

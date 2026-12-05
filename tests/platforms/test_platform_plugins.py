@@ -394,6 +394,9 @@ def test_external_canonical_table_load_and_reload(
         from vllm_gr.platforms.interface import GRPlatform
         from vllm_gr.v1.worker.model_runner_patch import make_load_model_with_constraint_backend
 
+        # Import-time CUTLASS capability detection uses the real native platform.
+        import vllm.model_executor.layers.vocab_parallel_embedding
+
         vllm.platforms.current_platform = native_platform(os.environ["ENUM"], os.environ["DEVICE"])
         path = Path(os.environ["ARTIFACT"])
         artifact = make_table()

@@ -47,9 +47,7 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
         install_gr_platform_on_worker,
     )
     from vllm_gr.platforms.ascend.environment import check_ascend_environment
-    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-        AscendBeamAttentionBackend as BeamAttentionBackend,
-    )
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
 
     check_ascend_environment(require_npu_platform=True)
 
@@ -151,7 +149,7 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
         vllm_platforms.current_platform = saved_platform
         selector_mod._cached_get_attn_backend.cache_clear()
 
-    assert backend is not BeamAttentionBackend
+    assert backend is not AscendBeamAttentionBackend
     assert backend.__module__.startswith("vllm_ascend.")
     assert config.cache_config.block_size in backend.get_supported_kernel_block_sizes()
-    assert beam_backend is BeamAttentionBackend
+    assert beam_backend is AscendBeamAttentionBackend

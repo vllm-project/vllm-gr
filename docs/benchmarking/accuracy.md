@@ -131,7 +131,7 @@ An evaluation report has the following form.
 
 ## CUDA Recall runner
 
-Run the calibrated CUDA Recall workload with ModelRunner V1.
+Run the calibrated CUDA Recall workload with ModelRunner V2.
 It requires batch size 4. Select exactly one of `--task-type` and
 `--task-types`; multiple task names are separate arguments, such as
 `--task-types video ad`. Video, ad, label_cond, and interactive share the
@@ -139,7 +139,7 @@ SID-to-PID catalog. Run product separately with its SID-to-IID catalog.
 Each invocation compiles one constraint artifact for that group.
 
 ```bash
-VLLM_USE_V2_MODEL_RUNNER=0 vllm bench beam-recall --gr \
+vllm bench beam-recall --gr \
   --model /models/OneRec --dataset-path /data/onerec \
   --catalog-path /data/triples.json --task-type video \
   --result-dir /results/recall --num-prompts 100 --batch-size 4 --n 128

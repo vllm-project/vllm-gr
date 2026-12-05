@@ -29,6 +29,14 @@
         "Copyright 2023-2024 SGLang Team"
       ],
       "source": "https://github.com/lightseekorg/smg"
+    },
+    "vllm_gr/platforms/npu/ops/qkv_kernel.py": {
+      "license": "Apache-2.0",
+      "copyrights": [
+        "Copyright contributors to the vLLM-GR project",
+        "Copyright (c) 2025 Huawei Technologies Co., Ltd."
+      ],
+      "source": "https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py"
     }
   }
 }

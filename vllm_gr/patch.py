@@ -36,7 +36,6 @@ CORE_PATCH_IDS = (
     "GR-PATCH-009",
     "GR-PATCH-010",
     "GR-PATCH-015",
-    "GR-PATCH-022",
 )
 
 
@@ -186,12 +185,6 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
             "vllm_gr.v1.engine.engine_core_patch",
             "apply_engine_core_request_patches",
             "validate_engine_core_request_group",
-        ),
-        _module_patch(
-            "kv_hash_memo",
-            "vllm_gr.v1.core.kv_cache_utils",
-            "apply_kv_hash_memo_patch",
-            "validate_kv_hash_memo_patch",
         ),
         _module_patch(
             "scheduler",

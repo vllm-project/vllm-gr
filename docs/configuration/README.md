@@ -142,25 +142,9 @@ integration's worker-decision default before that validation.
 
 ## ModelRunner selection
 
-The vLLM ModelRunner executes model work on the device. With
-`VLLM_USE_V2_MODEL_RUNNER` unset, vLLM chooses **ModelRunner V2 on CUDA**
-when the configuration supports it and falls back to **V1** otherwise.
-GR defaults to **ModelRunner V1 on Ascend NPU**. To override the default,
-set the variable before importing vLLM or starting the CLI.
-
-| Runner | Environment setting | Beam deployment |
-| --- | --- | --- |
-| [ModelRunner V2](../design/module/model_runner_v2.md) | `VLLM_USE_V2_MODEL_RUNNER=1` | Explicit selection on CUDA. Unsupported configurations fail startup. |
-| ModelRunner V1 | `VLLM_USE_V2_MODEL_RUNNER=0` | Required on Ascend NPU and available on CUDA |
-
-GR normalizes explicit boolean spellings before native parsing.
-An explicitly empty value is equivalent to `0`. Restart the process after
-changing the selection.
-
-Some logs and tests call the GR execution path "Beam Search V1". That path
-can use either ModelRunner on CUDA within the supported scope. The names
-`constraint_table_v1` and `constraint_table_v2` refer to the
-[catalog artifact layout](constraint_tables.md#build).
+The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
+on CUDA and the vendor ModelRunner V2 on Ascend with vLLM-Ascend 0.34.0rc1.
+Remove the legacy `VLLM_USE_V2_MODEL_RUNNER` override from launch scripts.
 
 ## Beam settings
 
@@ -221,7 +205,10 @@ and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size is 1 through 8.
+one. The logical Beam batch size is 1 through 8, subject to
+`max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
+keys its automatic KV budget by the effective Beam batch limit and the GR
+memory budget version. Changing that limit triggers new profiling.
 
 ### Full-vocabulary generation
 
@@ -255,7 +242,7 @@ gr:
 ```
 
 Use the checkpoint's SID prompt, including its SID-begin marker when required.
-This option is disabled by default and requires Ascend ModelRunner V1,
+This option is disabled by default and requires the Ascend GR runner,
 worker decisions, `gr.constraint_mode: none`, and `gr.max_decode_steps <= 3`.
 The tokenizer must define
 the `<s_a_N>`, `<s_b_N>`, and `<s_c_N>` token families.

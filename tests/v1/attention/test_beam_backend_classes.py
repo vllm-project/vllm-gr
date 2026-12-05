@@ -16,8 +16,8 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import BeamAttentionExecution, GRPlatform
@@ -150,7 +150,6 @@ def test_contiguous_kv_policy_recognizes_real_ascend_implementation() -> None:
 
 def _metadata_config() -> Any:
     return SimpleNamespace(
-        use_v2_model_runner=False,
         model_config=SimpleNamespace(
             get_num_attention_heads=lambda _: 2,
             get_num_kv_heads=lambda _: 1,
@@ -340,8 +339,20 @@ def test_combination_respects_native_block_size_declaration(
 
     class PluginBackend(BeamAttentionBackend):  # type: ignore[misc]
         @staticmethod
-        def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+        def get_supported_kernel_block_sizes(
+            kv_cache_spec: KVCacheSpec | None = None,
+        ) -> list[int | MultipleOf]:
             return [MultipleOf(8)]
+
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    assert (
+        select_common_block_size(
+            16,
+            [PluginBackend, CudaBeamAttentionBackend],
+            [spec, spec],
+        )
+        == 16
+    )
 
     for backend in (PluginBackend, CudaBeamAttentionBackend, AscendBeamAttentionBackend):
         reason = backend.supports_combination(
@@ -363,8 +374,8 @@ def test_combination_respects_native_block_size_declaration(
 def test_cuda_executor_accepts_shared_protocol_arguments() -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    for name, method in vars(BeamAttentionExecution).items():
-        if name.startswith("_") or not callable(method):
+    for name, method in inspect.getmembers(BeamAttentionExecution, callable):
+        if name.startswith("_"):
             continue
         kwargs = {name: object() for name in inspect.signature(method).parameters if name != "self"}
         inspect.signature(getattr(beam_attn_gpu, name)).bind(**kwargs)

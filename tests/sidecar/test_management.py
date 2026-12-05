@@ -159,6 +159,29 @@ def test_versioned_table_reload_switches_without_prepare_or_publish() -> None:
 
 
 @pytest.mark.l1
+def test_reload_prepares_before_publication_and_retires_after_lease() -> None:
+    old, rejected, new = _backend(), _backend(), _backend()
+    prepare = Mock(side_effect=[MemoryError("prewarm"), None])
+    table = VersionedConstraintTable(
+        old, loader=Mock(side_effect=[rejected, new]), retention_seconds=0, before_publish=prepare
+    )
+    version, pinned = table.acquire()
+    assert pinned is old
+    with pytest.raises(MemoryError, match="prewarm"):
+        table.reload("next", "v2")
+    rejected.close.assert_called_once()
+    assert table.version == version
+    assert table.current is old
+    assert table.reload("next", "v2") is new
+    assert table.get(version) is old
+    old.close.assert_not_called()
+    table.release(version)
+    old.close.assert_called_once()
+    assert table.get() is new
+    table.close()
+
+
+@pytest.mark.l1
 def test_production_routes_forward_arguments_and_map_errors() -> None:
     calls: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -573,13 +596,19 @@ def test_running_service_cannot_reload_checkpoint() -> None:
 
 
 @pytest.mark.l1
-def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdrawal() -> None:
+def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdrawal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from pathlib import Path
 
     import torch
     from pydantic import TypeAdapter
-    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm import envs
+    from vllm.model_executor.model_loader.reload import (
+        lifecycle,
+        record_metadata_for_reloading,
+    )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_gr.sidecar import (
         Instance,
@@ -588,6 +617,9 @@ def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdra
         UpdateContext,
         UpdateError,
     )
+
+    monkeypatch.setattr(envs, "VLLM_RELOAD_MODE", "layerwise")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
 
     class Model(torch.nn.Module):
         def __init__(self) -> None:
@@ -608,8 +640,12 @@ def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdra
         record_metadata_for_reloading(model)
         runner = SimpleNamespace(
             get_model=lambda: model,
-            lora_config=None,
-            model_config=SimpleNamespace(dtype=torch.float32, quantization=None),
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(dtype=torch.float32, quantization=None),
+                load_config=SimpleNamespace(device=None),
+                device_config=SimpleNamespace(device=torch.device("cpu")),
+                lora_config=None,
+            ),
         )
         core = Core()
         native_calls: list[str] = []

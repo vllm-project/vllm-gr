@@ -148,7 +148,7 @@ show how to compare outputs on an Ascend device and check graph replay.
 
 ## Validation
 
-The experimental full-vocabulary path has five- and six-token model validation
+The 0.30 experimental full-vocabulary path has five- and six-token model validation
 for Qwen3-0.6B-OneRecVocab BF16, B=1/W=128, eight KV heads, head dimension 128,
 ModelRunner V1, and eager and FULL Decode Graph execution. This does not
 establish support for other model geometries or arbitrary generation horizons.

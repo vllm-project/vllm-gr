@@ -8,7 +8,7 @@ steps:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
 
-  - label: "Build NPU CI image"
+  - label: "Build Native NPU CI image"
     key: npu-image-build
     if: >-
       (build.branch == "main" && build.pull_request.id == null) ||

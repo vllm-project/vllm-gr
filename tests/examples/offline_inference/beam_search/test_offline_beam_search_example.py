@@ -290,19 +290,16 @@ def test_npu_graph_example_requires_replay_only_for_decode(
         ("cuda", None, None),
         ("cuda", "", ""),
         ("cuda", "0", "0"),
-        ("cuda", "1", "1"),
-        ("npu", None, "0"),
-        ("npu", "1", "0"),
+        ("npu", None, None),
+        ("npu", "1", "1"),
     ],
 )
-@pytest.mark.parametrize("mode", ["beam", "thinking", "cot"])  # type: ignore[misc]
 def test_offline_example_selects_model_runner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     backend: str,
     override: str | None,
     expected: str | None,
-    mode: str,
 ) -> None:
     key = "VLLM_USE_V2_MODEL_RUNNER"
     monkeypatch.setenv(key, "0")
@@ -310,15 +307,6 @@ def test_offline_example_selects_model_runner(
         monkeypatch.delenv(key)
     else:
         monkeypatch.setenv(key, override)
-    prompt = tmp_path / "prompt.txt"
-    prompt.write_text("Recommend an item.")
-    catalog = tmp_path / "catalog.json"
-    catalog.write_text("[]")
-    options = {
-        "beam": [],
-        "thinking": ["--enable-thinking"],
-        "cot": ["--cot", "--catalog", str(catalog)],
-    }[mode]
     monkeypatch.setattr(
         sys,
         "argv",
@@ -328,13 +316,9 @@ def test_offline_example_selects_model_runner(
             str(tmp_path),
             "--constraint-backend",
             backend,
-            "--prompt",
-            str(prompt),
-            *options,
         ],
     )
-    monkeypatch.setattr(example, "run", lambda *args: None)
-    monkeypatch.setattr(example, "run_thinking", lambda args: None)
+    monkeypatch.setattr(example, "run", lambda args: None)
 
     example.main()
 

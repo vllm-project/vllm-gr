@@ -93,7 +93,7 @@ steps:
           pytest
           --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and gpu_test'
           --basetemp=results/modelrunner-v2-stage-parity
-          tests/e2e/test_modelrunner_v2_stage_parity_st.py
+          tests/e2e/test_modelrunner_stage_parity_gpu.py
         artifact_paths: "results/modelrunner-v2-stage-parity/**/*.json"
 
       - label: "OneRec Video-100 Perf and Acc Test"

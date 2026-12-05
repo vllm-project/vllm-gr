@@ -12,15 +12,15 @@ and vendor runtime you will use.
 
 ## Runtime compatibility
 
-The built-in CUDA and Ascend NPU platforms require **vLLM 0.30.0**. The
+The built-in CUDA and Ascend platforms require **vLLM 0.34.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
 uses vLLM and its companion packages from the vendor image.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
-| `vllm-ascend` | `0.30.0rc2` |
-| `triton-ascend` | `3.6.0` |
+| `vllm-ascend` | `0.34.0rc1` |
+| `triton-ascend` | `3.6.0.post2` |
 
 The executable pins live in [platform compatibility checks](../../vllm_gr/platforms/compat.py)
 and the [CUDA requirements](../../requirements/cuda.txt). See the

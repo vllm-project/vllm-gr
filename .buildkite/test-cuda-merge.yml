@@ -19,7 +19,7 @@ steps:
     mirror_hardwares: l4_1
     command: >-
       pytest
-      --durations=10 -sv -m 'l3 and gpu_test'
+      --durations=10 -sv -m 'gpu_test and (l3 or cuda_merge)'
       tests/kernels
 
   - group: "E2E Test"

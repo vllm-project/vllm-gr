@@ -57,7 +57,7 @@ def get_gpu_prefill_buckets(runner: Any) -> list[int]:
         compilation = getattr(
             getattr(runner, "cudagraph_manager", None), "compilation_config", None
         )
-    sizes = getattr(compilation, "cudagraph_capture_sizes", None)
+    sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
     return list(sizes) if sizes is not None else get_default_buckets(host)
 
 
@@ -173,6 +173,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
 
     def __init__(self, runner: Any, plan: PrefillCapturePlan) -> None:
         native = runner.cudagraph_manager
+        self._native_manager = native
         self.plan = plan
         self.runner = runner
         self._require_fresh = deployment_for(runner.vllm_config).dense_prefill != "off"
@@ -185,7 +186,13 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE)
         }
         super().__init__(
-            native.vllm_config, native.device, native.cudagraph_mode, native.decode_query_len
+            native.vllm_config,
+            native.device,
+            native.cudagraph_mode,
+            native.decode_max_reqs,
+            lora_capture_cases=native.lora_capture_cases,
+            varlen_decode=native.varlen_decode,
+            ubatch_runner=native.ubatch_runner,
         )
 
     def _init_candidates(self) -> None:
@@ -326,9 +333,7 @@ def uninstall_prefill_graph_manager_v2(runner: Any) -> None:
     manager.clear()
     # Keep native capture usable if the next model does not enable GR Prefill.
     # Otherwise installation will build a fresh plan from the reloaded runner.
-    runner.cudagraph_manager = ModelCudaGraphManager(
-        manager.vllm_config, manager.device, manager.cudagraph_mode, manager.decode_query_len
-    )
+    runner.cudagraph_manager = manager._native_manager
 
 
 def install_prefill_graph_manager_v2(runner: Any) -> None:

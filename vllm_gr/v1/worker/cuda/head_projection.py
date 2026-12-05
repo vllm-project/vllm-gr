@@ -8,13 +8,16 @@ from typing import Any, cast
 import torch
 
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE
+from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
 
 SLICE_AUTO = -1
 HEAD_SLICE_MIN_COLS = 16384
 HEAD_SLICE_MAX_COLS = 32768
 
 
-def eligible_head(worker: Any) -> tuple[torch.Tensor, Any] | None:
+def eligible_head(
+    worker: Any, *, allow_fp32_output: bool = False
+) -> tuple[torch.Tensor, Any] | None:
     """Return a plain local weight only when direct GEMM preserves native semantics."""
     from vllm import envs
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -47,13 +50,17 @@ def eligible_head(worker: Any) -> tuple[torch.Tensor, Any] | None:
     ):
         return None
     weight = head.weight
+    supports_output_dtype = processor.head_dtype in (None, weight.dtype) or (
+        allow_fp32_output
+        and processor.head_dtype == torch.float32
+        and uses_direct_qwen_logits(model)
+    )
     if (
         not weight.is_cuda
         or not weight.is_contiguous()
         or weight.ndim != 2
         or weight.dtype not in (torch.bfloat16, torch.float16)
-        # Direct GEMM writes in the weight dtype, not the configured override.
-        or processor.head_dtype not in (None, weight.dtype)
+        or not supports_output_dtype
         or weight.shape[0] < processor.org_vocab_size
     ):
         return None
@@ -113,7 +120,13 @@ def project_slices(
     for start in range(0, vocab_size, cols):
         width = min(cols, vocab_size - start)
         target = tile.view(-1)[: rows * width].view(rows, width)
-        torch.mm(hidden, weight_t[:, start : start + width], out=target)
+        weight_tile = weight_t[:, start : start + width]
+        if target.dtype == hidden.dtype:
+            torch.mm(hidden, weight_tile, out=target)
+        else:
+            # Match vLLM's CUDA head_dtype override without rounding through
+            # the activation dtype or allocating a second output tile.
+            torch.mm(hidden, weight_tile, out_dtype=target.dtype, out=target)
         yield start, target
 
 

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 from vllm_ascend.platform import NPUPlatform
 
-from ..interface import BeamAttentionExecution, GRPlatform
+from ..interface import AttentionExecution, GRPlatform
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
@@ -21,10 +21,9 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     backend_id = "ascend"
     vendor_distribution = "vllm-ascend"
     beam_attention_backend_cls = (
-        "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend"
+        "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend"
     )
     canonical_constraint_backend = "npu"
-    default_use_v2_model_runner = False
     default_worker_decision = True
     supports_unconstrained = True
     supports_dynamic_width = True
@@ -37,6 +36,11 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from .environment import check_ascend_environment
 
         return check_ascend_environment(require_npu_platform=True)
+
+    def check_cli_environment(self) -> dict[str, str]:
+        from .environment import check_fla_runtime
+
+        return {**self.check_environment(), **check_fla_runtime()}
 
     def prepare_gr_engine(self) -> int:
         from .spawn_patch import apply_npu_spawn_patch
@@ -63,8 +67,6 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
         gr = GRConfig.from_vllm_config(config)
         if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
-            if getattr(config, "use_v2_model_runner", False):
-                raise ValueError("NPU GR requires ModelRunner V1; set VLLM_USE_V2_MODEL_RUNNER=0")
             self.validate_gr_request(config, None)
         # Native plugin initialization can replace the process entrypoint again.
         from vllm.v1.engine.core import EngineCoreProc
@@ -101,19 +103,14 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
             beam_limits(config, platform=self), GRConfig.from_vllm_config(config), request
         )
 
-    def get_attention_execution(self) -> BeamAttentionExecution:
+    def get_attention_execution(self) -> AttentionExecution:
         from vllm.config import get_current_vllm_config_or_none
 
         from .decode import engine_mode
 
-        return self._attention_module(engine_mode(get_current_vllm_config_or_none()))
-
-    @staticmethod
-    def _attention_module(mode: str) -> BeamAttentionExecution:
-        path = "vllm_gr.v1.attention.backends.beam_attn_npu"
-        if mode == "xllm":
-            path += "_xllm"
-        return cast(BeamAttentionExecution, import_module(path))
+        mode = engine_mode(get_current_vllm_config_or_none())
+        module = "xattention" if mode == "xllm" else "cascade"
+        return cast(AttentionExecution, import_module(f"vllm_gr.v1.worker.npu.v2.ops.{module}"))
 
     def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner

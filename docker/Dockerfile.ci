@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-FROM vllm/vllm-openai:v0.30.0
+FROM vllm/vllm-openai:v0.34.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -19,6 +19,10 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
-RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]'
+# The base image bundles optional connectors and telemetry packages with
+# pins that conflict with GR's gRPC tests. These CI lanes use the GR stack.
+RUN python3 -m pip uninstall -y lmcache opentelemetry-exporter-prometheus grpcio-observability grpcio-status \
+    && VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]' \
+    && python3 -m pip check
 
 ENTRYPOINT []

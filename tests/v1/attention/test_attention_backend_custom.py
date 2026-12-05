@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -32,17 +31,6 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
         from vllm_gr.engine.arg_utils_gr import patch_create_engine_config
 
         patch_create_engine_config()
-        # These tests verify marker reconciliation mechanics, not a platform
-        # runner-generation policy. Force ModelRunner V1 so the Ascend
-        # platform's own "NPU GR requires ModelRunner V1" admission rule (a
-        # real product rule, tested in the platform suites) cannot reject the
-        # marker-only configs these fixtures build.
-        cls._v2_env = mock.patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "0"})
-        cls._v2_env.start()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._v2_env.stop()
 
     def _make_fake_config(self, backend=None, marker=None):
         """Build a lightweight VllmConfig-like object for mocking."""
@@ -293,7 +281,7 @@ class TestNpuDefaultBlockSize(unittest.TestCase):
 
 
 class TestBeamAttentionVllmApiContract(unittest.TestCase):
-    """Pin the vLLM 0.30 attention APIs used only on accelerator paths."""
+    """Pin the native attention APIs used on accelerator paths."""
 
     def test_backend_accepts_native_configuration_validation(self):
         import torch
@@ -364,6 +352,21 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
                     AttentionBackendEnum.CUSTOM, object()
                 ) == ("vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend")
                 assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
+
+    @pytest.mark.l1
+    def test_backend_accepts_native_kv_specs(self):
+        import torch
+        from vllm.v1.attention.backend import MultipleOf
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        for block_size in (16, 64):
+            spec = FullAttentionSpec(
+                block_size=block_size, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+            )
+            assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes(spec) == [
+                MultipleOf(16)
+            ]
+        assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes() == [MultipleOf(16)]
 
     def test_backend_pins_ascend_kv_cache_shape(self):
         """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""

@@ -17,8 +17,8 @@ from typing import Any
 
 MODULE_NAME = "vllm_gr_xattention_out_ext"
 RECEIPT_NAME = f"{MODULE_NAME}.receipt.json"
-RUNTIME_BASE_VERSIONS = {"torch": "2.10.0", "vllm": "0.30.0"}
-RUNTIME_EXACT_VERSIONS = {"torch-npu": "2.10.0.post7", "vllm-ascend": "0.30.0rc2"}
+RUNTIME_BASE_VERSIONS = {"torch": "2.10.0", "vllm": "0.34.0"}
+RUNTIME_EXACT_VERSIONS = {"torch-npu": "2.10.0.post7", "vllm-ascend": "0.34.0rc1"}
 
 
 def sha256(path: Path) -> str:

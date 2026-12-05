@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
 from tests.helpers.npu import require_npu
 from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
 from tests.helpers.onerec_npu import BEGIN_TOKEN as _BEGIN_TOKEN
@@ -35,13 +36,10 @@ from tests.helpers.paths import REPO_ROOT
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.ops.npu import beam_ops  # noqa: E402
+from vllm_gr.v1.worker.npu.v2.ops import xattention  # noqa: E402
 
-if not beam_ops.is_available():
-    pytest.skip(
-        f"xllm Beam operators are unavailable: {beam_ops.unavailable_reason()}",
-        allow_module_level=True,
-    )
+if not xattention.is_available():
+    pytest.skip("NPU XAttention operators are unavailable", allow_module_level=True)
 
 
 pytestmark = pytest.mark.npu_test
@@ -56,41 +54,13 @@ class SessionTraceWorkerExtension:
     """Record how many items each NPU stage execution serves."""
 
     model_runner: Any
+    _session_trace: NPUV2BeamTrace
 
     def session_trace_start(self) -> None:
-        runner = self.model_runner
-        original = runner._model_forward
-        self._session_original = original
-        self._session_had_override = "_model_forward" in vars(runner)
-        self._session_events: list[dict[str, Any]] = []
-
-        def observe(*args: Any, **kwargs: Any) -> Any:
-            plan = getattr(runner, "_gr_npu_stage_plan", None)
-            if plan is not None:
-                execution = plan.execution
-                request = getattr(self.model_runner, "_gr_npu_stage_runner", None)
-                request = getattr(request, "session_request", None)
-                self._session_events.append(
-                    {
-                        "stage": execution.stage_index,
-                        "batch_size": execution.batch_size,
-                        "request_ids": list(execution.request_ids),
-                        "batch_id": getattr(request, "batch_id", None),
-                        "items": None
-                        if request is None
-                        else [item.request.request_id for item in request.items],
-                    }
-                )
-            return original(*args, **kwargs)
-
-        runner._model_forward = observe
+        self._session_trace = NPUV2BeamTrace(self.model_runner)
 
     def session_trace_stop(self) -> list[dict[str, Any]]:
-        if self._session_had_override:
-            self.model_runner._model_forward = self._session_original
-        else:
-            del self.model_runner._model_forward
-        return self._session_events
+        return self._session_trace.finish()
 
     def session_backend(self) -> str | None:
         backend = getattr(self.model_runner, "constraint_backend", None)
@@ -171,16 +141,16 @@ def _run_session_case(
             vocab_size,
         )
 
-    # One session serves every item: exactly one execution per stage, and the
-    # same multi-item request is retained from Prefill through terminal Decode.
+    # The original Prefill session items must be consumed in order by every stage.
     count = len(prompts)
     assert [event["stage"] for event in events] == list(range(_STEPS)), events
-    assert all(event["batch_size"] == count for event in events), events
-    assert all(event["items"] == events[0]["items"] for event in events), events
-    assert events[0]["batch_id"] and len({event["batch_id"] for event in events}) == 1, events
+    first = events[0]
+    assert first["session_id"] and len(set(first["session_items"])) == count, events
     for event in events:
-        assert sorted(event["items"]) == sorted(event["request_ids"]), events
-        assert len(set(event["items"])) == count, events
+        assert event["session_id"] == first["session_id"], events
+        assert event["owner_generation"] == first["owner_generation"], events
+        assert event["request_ids"] == first["session_items"], events
+    assert all("session_items" not in event for event in events[1:]), events
     assert not llm.llm_engine.has_unfinished_requests()
     assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(f"NPU session: items={count}, stages={events}, passed", flush=True)
@@ -201,6 +171,7 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         "beam_width": [_BEAM_WIDTH] * _STEPS,
         "max_decode_steps": _STEPS,
         "candidate_width": [_BEAM_WIDTH] * _STEPS,
+        "npu_decode_execution": "xllm",
     }
     if constrained:
         tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
@@ -264,7 +235,6 @@ def _run_subprocess(tmp_path: Path, *, constrained: bool, in_process: bool) -> N
     env = dict(os.environ)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="0" if in_process else "1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )

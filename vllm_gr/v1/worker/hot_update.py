@@ -8,7 +8,7 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -21,13 +21,17 @@ from vllm_gr.constraints.versioned_table import (
 
 def _sync(runner: Any) -> None:
     device = getattr(runner, "device", None)
-    if device is not None and torch.device(device).type != "cpu":
+    if device is None or torch.device(device).type == "cpu":
+        return
+    synchronize = getattr(runner, "synchronize", None)
+    if callable(synchronize):
+        synchronize()
+    else:
         torch.accelerator.synchronize(device)
 
 
-def _load_trie(runner: Any, path: str) -> Any:
+def _load_trie(runner: Any, path: str, load_backend: Callable[..., Any]) -> Any:
     from vllm_gr.config import GRConfig
-    from vllm_gr.constraints.loader import load_constraint_backend
 
     config = runtime_constraint_table(GRConfig.from_vllm_config(runner.vllm_config))
     digest = hashlib.sha256()
@@ -36,7 +40,7 @@ def _load_trie(runner: Any, path: str) -> Any:
             digest.update(chunk)
     assert config is not None
     config = replace(config, path=path, artifact_digest="sha256:" + digest.hexdigest())
-    backend = load_constraint_backend(
+    backend = load_backend(
         config,
         device=torch.device(runner.device),
         vocab_size=runner.model_config.get_vocab_size(),
@@ -51,13 +55,19 @@ def versioned_constraint_table(
     backend: Any,
     *,
     prepare_backend: Callable[[Any, Any], None] | None = None,
+    load_backend: Callable[..., Any] | None = None,
 ) -> VersionedConstraintTable:
     """Finish runner-specific preparation before initial or replacement publication."""
+    from vllm_gr.constraints.loader import load_constraint_backend
+
+    loader = (
+        cast(Callable[..., Any], load_constraint_backend) if load_backend is None else load_backend
+    )
     if prepare_backend is not None:
         prepare_backend(runner, backend)
 
     def load(path: str) -> Any:
-        candidate = _load_trie(runner, path)
+        candidate = _load_trie(runner, path, loader)
         try:
             if prepare_backend is not None:
                 prepare_backend(runner, candidate)

@@ -58,7 +58,7 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
         {"padded_tokens": 384},
         {"gr_prefill_replay_delta": {}},
         {"gr_prefill_replay_delta": {"384": 1}},
-        {"skip_compiled": True},
+        {"runtime_mode": "NONE"},
     ],
 )
 def test_exact_prefill_requires_real_replay(
@@ -71,8 +71,7 @@ def test_exact_prefill_requires_real_replay(
         positions_shape=[256],
         attention=dict(query_start_loc=[0, 128, 256], seq_lens=[128, 128]),
         enforce_eager=False,
-        compilation_mode="VLLM_COMPILE",
-        skip_compiled=False,
+        runtime_mode="FULL",
         gr_prefill_replay_delta={"256": 1},
     )
     check = prefill_case_helpers["_assert_exact_prefill"]
@@ -82,7 +81,7 @@ def test_exact_prefill_requires_real_replay(
     else:
         check(prefill, "compiled exact bucket")
         check(
-            dict(prefill, enforce_eager=True, compilation_mode="NONE", gr_prefill_replay_delta={}),
+            dict(prefill, enforce_eager=True, runtime_mode="NONE", gr_prefill_replay_delta={}),
             "eager exact input",
         )
 

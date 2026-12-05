@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import (
+    SUPPORTED_BEAM_BATCH_SIZES,
     ConstraintMode,
     configured_constraint_mode,
     runtime_constraint_table,
@@ -63,6 +64,19 @@ def engine_request_validator(config: Any) -> Callable[[BeamBatchRequest], None] 
 
 def validate_decode_token_budget(request: BeamBatchRequest, config: Any) -> None:
     validate_beam_batch(request, beam_limits(config))
+
+
+def active_sequence_limit(scheduler_config: Any, *, default: int) -> int:
+    """Resolve the native Scheduler admission limit from its configuration."""
+    active = getattr(scheduler_config, "max_num_active_seqs", None)
+    if active is not None:
+        return active
+    return getattr(scheduler_config, "max_num_seqs", default)
+
+
+def beam_execution_batch_limit(scheduler_config: Any) -> int:
+    protocol_limit = max(SUPPORTED_BEAM_BATCH_SIZES)
+    return min(protocol_limit, active_sequence_limit(scheduler_config, default=protocol_limit))
 
 
 def decode_batch_capacity(config: Any, beam_width: int) -> int | None:

@@ -2,7 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Native platform objects for host-only GR integration tests."""
 
+from importlib.util import find_spec
+
+import pytest
 from vllm.platforms.interface import Platform, PlatformEnum
+
+requires_native_v1_runner = pytest.mark.skipif(
+    find_spec("vllm.v1.cudagraph_dispatcher") is None,
+    reason="requires the native ModelRunner V1 contract used by Ascend",
+)
 
 
 class VendorNative(Platform):  # type: ignore[misc]
@@ -16,9 +24,9 @@ def native_platform(enum: str, device: str) -> Platform:
 
         return CudaGRPlatform.native_platform_type()
     if enum == "OOT" and device == "npu":
-        from tests.helpers.ascend_platform import AscendGRPlatform
+        from vllm_gr.platforms.npu.platform import AscendPlatform
 
-        return AscendGRPlatform.native_platform_type()
+        return AscendPlatform()
     native = VendorNative()
     native._enum = PlatformEnum[enum]
     native.device_type = device
