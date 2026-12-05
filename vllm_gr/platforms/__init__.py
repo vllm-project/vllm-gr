@@ -67,7 +67,19 @@ def ascend_platform_plugin() -> str | None:
     return None
 
 
-BUILTIN_PROBES = {"cuda": cuda_platform_plugin, "ascend": ascend_platform_plugin}
+def xpu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu() and current_platform.device_type == "xpu":
+        return "vllm_gr.platforms.xpu.platform.XPUGRPlatform"
+    return None
+
+
+BUILTIN_PROBES = {
+    "cuda": cuda_platform_plugin,
+    "ascend": ascend_platform_plugin,
+    "xpu": xpu_platform_plugin,
+}
 
 
 def _origin(entry: metadata.EntryPoint) -> str:
