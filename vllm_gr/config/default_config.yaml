@@ -106,3 +106,6 @@ gr:
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
   npu_decode_execution: null               # null: xllm when xllm-ops is available, else cascade; explicit xllm/cascade allowed.
   npu_stage_lm_head: true                  # Allow stage-specific SID LM heads on NPU.
+
+  # MLU: single-pass paged Beam Decode
+  mlu_paged_decode: false                  # Opt in for the BF16 Qwen3 Beam profile with W=K=4.
