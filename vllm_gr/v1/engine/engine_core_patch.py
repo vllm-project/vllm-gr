@@ -40,7 +40,10 @@ def make_patched_engine_init(original):
         verify_engine_backend_readiness(self)
 
         config = GRConfig.from_vllm_config(self.vllm_config)
-        if config.beam_max_width and self.vllm_config.device_config.device_type == "musa":
+        if (
+            config.beam_max_width
+            and getattr(self.vllm_config.device_config, "device_type", None) == "musa"
+        ):
             # Consume the pending execute state before submitting another Beam stage.
             self.step_fn = self.step
             self.batch_queue = None
