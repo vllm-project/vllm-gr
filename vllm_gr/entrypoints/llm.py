@@ -218,9 +218,12 @@ class GRLLM(LLM):
 
         from vllm_gr.entrypoints.common.lifecycle import shutdown_sync_engine
 
+        engine = getattr(self, "llm_engine", None)
+        config = getattr(engine, "vllm_config", None)
+        device_config = getattr(config, "device_config", None)
         try:
-            if hasattr(self, "llm_engine") and self.llm_engine is not None:
-                shutdown_sync_engine(self.llm_engine)
+            if engine is not None:
+                shutdown_sync_engine(engine)
                 self.llm_engine = None
         finally:
             if getattr(self, "_frontend_gc_registered", False):
@@ -232,7 +235,7 @@ class GRLLM(LLM):
                 release_frontend_startup_heap()
 
         gc.collect()
-        release_accelerator_memory()
+        release_accelerator_memory(device_type=getattr(device_config, "device_type", None))
         logger.info("GRLLM shutdown complete")
 
     def __enter__(self):

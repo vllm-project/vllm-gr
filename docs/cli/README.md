@@ -23,6 +23,7 @@ surface only.
 
 Apply the [CLI dispatch patch](patches/vllm-0.30.0-gr-cli.patch) to the
 [supported vLLM installation](../getting_started/installation.md#runtime-compatibility).
+The patch also applies to the [qualified Cambricon vLLM build](../getting_started/installation/mlu.md).
 Activate the target environment and set `gr_checkout` to the absolute path of
 your vLLM-GR checkout. Use `python -m pip show vllm` to locate the installed
 package.

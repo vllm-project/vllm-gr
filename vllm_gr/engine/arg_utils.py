@@ -132,6 +132,8 @@ def create_engine_config(self, usage_context=None, headless=False):
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
     service = get_current_gr_platform()
+    if effective_gr_config.deployment.mlu_paged_decode and service.backend_id != "mlu":
+        raise ValueError("gr.mlu_paged_decode requires the MLU backend")
     needs_worker = (
         effective_gr_config.beam_max_width is not None
         or effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
