@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 
+from tests.helpers.paths import REPO_ROOT
+
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
-ROOT = Path(__file__).resolve().parents[2]
 SCENARIO = "bw128-in1024"
 Summary = dict[str, Any]
 
@@ -27,7 +28,7 @@ def compare_summaries(
     report_json = directory / "report.json"
     command = [
         sys.executable,
-        str(ROOT / "tools/AB_Tests/compare_ab.py"),
+        str(REPO_ROOT / "tools/AB_Tests/compare_ab.py"),
         "--output",
         str(markdown),
         "--json-output",
