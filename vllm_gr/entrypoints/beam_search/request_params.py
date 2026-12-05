@@ -59,9 +59,8 @@ def resolve_request_widths(
             updates[name] = list(default[:steps])
         else:
             updates[name] = default
-    if "per_parent_beam_widths" in updates and limits.uses_retained_widths(config):
-        widths = updates.get("dynamic_beam_widths", values.get("dynamic_beam_widths"))
-        if updates["per_parent_beam_widths"] == widths:
+    if "per_parent_beam_widths" in updates and retained == expanded:
+        if "dynamic_beam_widths" not in updates or limits.uses_retained_widths(config):
             del updates["per_parent_beam_widths"]
     # Construction validates result_width against this request's final retained
     # width, and validates explicit schedules too. msgspec.replace skips that.
