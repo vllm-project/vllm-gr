@@ -157,6 +157,12 @@ GR normalizes explicit boolean spellings before native parsing.
 An explicitly empty value is equivalent to `0`. Restart the process after
 changing the selection.
 
+The HTTP Beam quickstart also accepts `--model-runner {v1,v2}`. An explicit
+flag or environment value takes precedence; leave both unset for automatic
+CUDA selection. When `--constraint-backend npu` is selected, the HTTP example
+requires ModelRunner V1 and exits when V2 is forced. See the
+[example defaults](../../examples/README.md#choose-a-modelrunner).
+
 Some logs and tests call the GR execution path "Beam Search V1". That path
 can use either ModelRunner on CUDA within the supported scope. The names
 `constraint_table_v1` and `constraint_table_v2` refer to the

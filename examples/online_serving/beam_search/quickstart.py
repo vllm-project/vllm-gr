@@ -170,6 +170,17 @@ def prepare_config(args: argparse.Namespace, workdir: Path, catalog: Path) -> Pa
     return config
 
 
+def _normalize_model_runner(value: str) -> str:
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return "1"
+    if normalized in ("", "0", "false", "no", "off"):
+        return "0"
+    raise SystemExit(
+        f"invalid VLLM_USE_V2_MODEL_RUNNER={value!r}; use 1/0, true/false, yes/no, or on/off"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Local OneRec model snapshot")
@@ -177,6 +188,11 @@ def main() -> None:
         "--prompt", type=Path, help='UTF-8 prompt file (default: "Recommend the next video.")'
     )
     parser.add_argument("--constraint-backend", choices=("cuda", "npu"), default="cuda")
+    parser.add_argument(
+        "--model-runner",
+        choices=("v1", "v2"),
+        help="ModelRunner implementation; CUDA defaults to automatic selection, NPU to V1",
+    )
     parser.add_argument(
         "--catalog",
         type=Path,
@@ -214,6 +230,18 @@ def main() -> None:
     for executable in ("vllm", "bash", "curl"):
         if not shutil.which(executable):
             parser.error(f"Required command not found on PATH: {executable}")
+    value = {"v1": "0", "v2": "1"}.get(args.model_runner)
+    if value is None and "VLLM_USE_V2_MODEL_RUNNER" in os.environ:
+        value = _normalize_model_runner(os.environ["VLLM_USE_V2_MODEL_RUNNER"])
+    if value is None and args.constraint_backend == "npu":
+        value = "0"
+    if args.constraint_backend == "npu" and value == "1":
+        raise SystemExit(
+            "NPU Beam examples require ModelRunner V1; "
+            "unset VLLM_USE_V2_MODEL_RUNNER or pass --model-runner v1"
+        )
+    runner = "auto" if value is None else ("V2" if value == "1" else "V1")
+    print(f"model_runner={runner}", flush=True)
     if args.workdir:
         args.workdir.mkdir(parents=True, exist_ok=True)
     workdir = Path(tempfile.mkdtemp(dir=args.workdir, prefix="onerec-http-")).resolve()
@@ -227,8 +255,8 @@ def main() -> None:
         "ONEREC_BASE_URL": f"http://127.0.0.1:{port}",
         "ONEREC_SERVED_MODEL_NAME": workdir.name,
     }
-    if args.constraint_backend == "npu":
-        env["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    if value is not None:
+        env["VLLM_USE_V2_MODEL_RUNNER"] = value
     command = [
         "vllm",
         "serve",

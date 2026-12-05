@@ -186,20 +186,68 @@ def test_http_quickstart_verifies_results(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("backend", "override", "runner"),
-    [("cuda", None, "unset"), ("cuda", "0", "0"), ("cuda", "1", "1"), ("npu", "1", "0")],
+    ("backend", "override", "flag", "runner"),
+    [
+        ("cuda", None, None, "unset"),
+        ("cuda", "", None, "0"),
+        ("cuda", "0", None, "0"),
+        ("cuda", "false", None, "0"),
+        ("cuda", "true", None, "1"),
+        ("cuda", "1", None, "1"),
+        ("cuda", None, "v1", "0"),
+        ("cuda", None, "v2", "1"),
+        ("cuda", "0", "v2", "1"),
+        ("cuda", "1", "v1", "0"),
+        ("npu", None, None, "0"),
+        ("npu", "", None, "0"),
+        ("npu", "0", None, "0"),
+        ("npu", None, "v1", "0"),
+    ],
 )
 def test_http_quickstart_selects_runner(
-    backend: str, override: str | None, runner: str, workdir: Path, monkeypatch: pytest.MonkeyPatch
+    backend: str,
+    override: str | None,
+    flag: str | None,
+    runner: str,
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if override is None:
         monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
     else:
         monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", override)
     sys.argv.extend(["--constraint-backend", backend])
+    if flag is not None:
+        sys.argv.extend(["--model-runner", flag])
     quickstart.main()
     (run_dir,) = workdir.iterdir()
     assert f"runner={runner}" in (run_dir / "server.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "override,flag", [("1", None), ("true", None), (None, "v2"), ("0", "v2")]
+)
+def test_http_quickstart_rejects_v2_on_npu(
+    override: str | None, flag: str | None, workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if override is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", override)
+    sys.argv.extend(["--constraint-backend", "npu"])
+    if flag is not None:
+        sys.argv.extend(["--model-runner", flag])
+    with pytest.raises(SystemExit, match="NPU Beam examples require ModelRunner V1"):
+        quickstart.main()
+
+
+@pytest.mark.parametrize("override", ["maybe", "2"])  # type: ignore[misc]
+def test_http_quickstart_rejects_invalid_model_runner_env(
+    override: str, workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", override)
+    with pytest.raises(SystemExit, match="invalid VLLM_USE_V2_MODEL_RUNNER"):
+        quickstart.main()
 
 
 @pytest.mark.parametrize("scenario", ["empty", "bad-sid"])  # type: ignore[misc]

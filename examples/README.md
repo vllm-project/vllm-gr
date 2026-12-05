@@ -56,10 +56,12 @@ with Bash and curl 7.76 or later, run:
 python examples/online_serving/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, append `--constraint-backend npu`. The command starts a local
-server, sends one prompt, prints the returned SIDs, verifies them against the
-two-entry sample catalog, and stops the server. If both SIDs are returned, the
-last verification line reads `SUCCESS: All 2 generated SIDs exist in the catalog.`
+On Ascend, append `--constraint-backend npu`. Pass `--model-runner {v1,v2}` to
+override automatic CUDA selection; on Ascend, ModelRunner V1 is required and V2
+exits. The command starts a local server, sends one prompt, prints the returned
+SIDs, verifies them against the two-entry sample catalog, and stops the server.
+If both SIDs are returned, the last verification line reads
+`SUCCESS: All 2 generated SIDs exist in the catalog.`
 
 Both quickstarts accept `--prompt FILE` for a natural-length UTF-8 prompt
 and `--catalog FILE` for constraint triples. The offline default searches the
@@ -93,8 +95,11 @@ Set `VLLM_USE_V2_MODEL_RUNNER=0` before startup to run a CUDA example with V1.
 export VLLM_USE_V2_MODEL_RUNNER=0
 ```
 
-Restart the process after changing the setting. Ascend Beam examples
-explicitly select V1. See
+The HTTP Beam quickstart also accepts `--model-runner {v1,v2}`. An explicit
+flag or environment value takes precedence over the unset default; an empty
+value means V1. On CUDA, leave both unset for automatic selection. On Ascend,
+the HTTP example requires V1 and exits when V2 is forced. Restart the process
+after changing the setting. See
 [ModelRunner configuration](../docs/configuration/README.md#modelrunner-selection)
 for library and CLI use.
 

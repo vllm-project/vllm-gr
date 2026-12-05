@@ -20,10 +20,12 @@ Check the installed runtime with `vllm check-env --gr` on CUDA or
 python examples/online_serving/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, append `--constraint-backend npu`. The quickstart builds a
-Constraint Table from the [two-SID sample](../catalog/sample_catalog.json),
-starts `vllm serve` on a loopback port, and sends `Recommend the next video.`
-at its natural length. It requests width 128 with three SID components.
+On Ascend, append `--constraint-backend npu`. Pass `--model-runner {v1,v2}` to
+override automatic CUDA selection. On Ascend, ModelRunner V1 is required and
+V2 exits. The quickstart builds a Constraint Table from the
+[two-SID sample](../catalog/sample_catalog.json), starts `vllm serve` on a
+loopback port, and sends `Recommend the next video.` at its natural length. It
+requests width 128 with three SID components.
 
 ### Expected output
 
