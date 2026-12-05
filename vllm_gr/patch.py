@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from vllm_gr.v1.worker import sliced_logits_patch
-
 if TYPE_CHECKING:
     from vllm_gr.platforms.interface import GRPlatform
 
@@ -256,7 +254,7 @@ def initialize_engine_core_beam_patches() -> BeamPatchReport:
     return _initialize_beam_patch_plan(_engine_core_beam_patches())
 
 
-def _apply_gr_beam_patches() -> int:
+def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
     """Apply Beam patches through the single production initialization path.
 
     These patches are independent from the GR core type replacement patches
@@ -264,8 +262,10 @@ def _apply_gr_beam_patches() -> int:
     """
     patch_count = initialize_required_beam_patches().applied_count
 
-    if sliced_logits_patch.apply_sliced_logits_patch():
-        patch_count += 1
+    if integration.enable_sliced_logits_patch:
+        from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
+
+        patch_count += int(apply_sliced_logits_patch())
 
     if patch_count > 0:
         logger.info(
@@ -293,7 +293,7 @@ def _apply_patches(force: bool = False, *, integration: "GRPlatform | None" = No
     from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
 
     install_async_output_guard()
-    beam_count = _apply_gr_beam_patches()
+    beam_count = _apply_gr_beam_patches(integration)
     return backend_count + beam_count
 
 

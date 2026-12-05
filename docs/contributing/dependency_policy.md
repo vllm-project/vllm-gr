@@ -25,8 +25,10 @@ the [built-in runtime pins](../../vllm_gr/platforms/compat.py), the
 [installation compatibility reference](../getting_started/installation.md#runtime-compatibility),
 and the tests for the affected runtime paths together. Verify and update the
 [version-specific CLI dispatch patch](../cli/README.md#enable-gr-dispatch).
-The built-in checks and CI compare the exact public version and allow a local
-build suffix.
+The CUDA and Ascend checks and CI compare the exact public vLLM version and
+allow a local build suffix. MLU validates the exact Cambricon distribution
+build versions because the vendor builds are paired with a specific PyTorch
+ABI.
 
 The installed package metadata and `vllm_gr.__version__` must agree. A wheel
 built from a source distribution must retain that distribution's version.
@@ -45,7 +47,7 @@ python -m pytest --confcutdir=tests/packaging -q tests/packaging/test_install_me
 ### Wheel smoke test
 
 Check the built wheel's dependency metadata and import it outside the
-checkout using the target you changed (`cpu`, `cuda` or `npu`).
+checkout using the target you changed (`cpu`, `cuda`, `npu`, or `mlu`).
 
 Run the wheel smoke test in a clean checkout because it replaces existing
 build artifacts.
