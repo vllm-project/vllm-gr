@@ -10,9 +10,11 @@ from vllm.platforms.interface import Platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.platforms.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
 class BeamAttentionExecution(Protocol):
@@ -159,6 +161,14 @@ class GRPlatform(Platform):
 
     def get_prefill_graph_runner_class(self) -> type:
         raise NotImplementedError(f"{self.backend_id} has no GR prefill graph runner")
+
+    def validate_user_kv_startup(self, config: VllmConfig) -> None:
+        """Validate opt-in User KV settings before starting Workers."""
+        raise ValueError("gr.user_kv is not supported on this platform")
+
+    def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
+        """Read the graph policy after Worker startup and native KV validation."""
+        raise NotImplementedError(f"{self.backend_id} has no User KV graph policy")
 
 
 class UnspecifiedGRPlatform(GRPlatform):

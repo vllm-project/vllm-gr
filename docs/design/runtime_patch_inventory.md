@@ -122,6 +122,9 @@ GR finalization publishes the selected platform's Beam limits. Remote admission
 uses that snapshot; local admission before publication queries the selected
 platform. Device names do not select capabilities or default to CUDA.
 
+For opt-in User KV, EngineArgs validates platform support, graph mode, and
+rank count before starting Workers.
+
 Risk: `high`; process roles: `main`, `api_server`
 
 GR serve and `GRLLM` pass a validated snapshot through native
@@ -165,6 +168,12 @@ Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot
 
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
+With `gr.user_kv.enabled`, the constructor also checks static requirements
+before native startup, including for direct EngineCore callers. After Worker
+readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
+binds the directory with the Ascend policy for exact TND Prefill and xllm
+Beam Decode FULL captures at B=1.
+
 Risk: `critical`; process roles: `engine_core`
 
 EngineCore admits grouped submissions and routes their terminal results and
@@ -178,6 +187,15 @@ Scope: `core`; backend ID: `null`
 Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
 
 Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
+
+The Scheduler hook delegates User KV work to the Beam scheduler lifecycle.
+During native scheduling, it supplies computed blocks and retries allocation
+after reclaiming idle history. If an idle hit pins unused pages and blocks
+the first Prefill allocation, the scheduler may reclaim the hit and try one
+cold Prefill on the next schedule. An unserviceable request finishes through
+the User KV admission failure path. The lifecycle publishes staged history
+only after the Worker has retired and the session has succeeded. A busy reset is rejected,
+and a failed native reset restores the directory pins.
 
 Risk: `critical`; process roles: `engine_core`
 

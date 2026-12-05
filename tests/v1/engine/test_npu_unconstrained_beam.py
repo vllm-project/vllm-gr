@@ -253,6 +253,7 @@ def _prefill_runner(batch_size: int, constrained: bool) -> NPUEagerBeamStageRunn
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.arange(batch_size * 7, dtype=torch.float32).view(batch_size, 7) / 10
     stage.attention_batch = None
     return stage
