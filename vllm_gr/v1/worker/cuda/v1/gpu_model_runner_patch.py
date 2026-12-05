@@ -9,9 +9,7 @@ from functools import wraps
 import torch
 from vllm.logger import init_logger
 
-from vllm_gr.v1.attention.backends.cuda.context import (
-    create_beam_context as _create_beam_context,
-)
+from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
@@ -48,15 +46,20 @@ def make_patched_prepare_inputs_gpu(_orig_prepare_inputs):
         return _orig_prepare_inputs
 
     @wraps(_orig_prepare_inputs)
-    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens, **kwargs):
         # Publish the scheduler output so the _model_forward prefill-graph
         # interception can classify the batch and extract token counts.
         self._current_scheduler_output = scheduler_output
 
-        logits_indices = try_prepare_gr_prefill_inputs(self, scheduler_output, num_scheduled_tokens)
+        logits_indices = None
+        # Vendor-specific options must be handled by the native input preparation.
+        if not kwargs:
+            logits_indices = try_prepare_gr_prefill_inputs(
+                self, scheduler_output, num_scheduled_tokens
+            )
         if logits_indices is None:
             logits_indices, spec_decode_metadata, max_num_sampled_tokens = _orig_prepare_inputs(
-                self, scheduler_output, num_scheduled_tokens
+                self, scheduler_output, num_scheduled_tokens, **kwargs
             )
         else:
             spec_decode_metadata = None
@@ -246,7 +249,7 @@ def _capture_create_dummy_context(
 
     from vllm_gr.v1.beam.session import BeamSearchSession
 
-    context = _create_beam_context(runner, gr_cfg, max_batch=1)
+    context = get_current_gr_platform().create_beam_context(runner, gr_cfg, max_batch=1)
     slot = context.registry.allocate(_BEAM_DUMMY_REQ_ID, beam_width=width, prefix_len=prefix_len)
     session = BeamSearchSession(session_id=_BEAM_DUMMY_REQ_ID, slot=slot, context=context)
     session.begin_session(width, prefix_len)
@@ -401,9 +404,7 @@ def capture_beam_decode_graph(runner) -> bool:
     Returns True if a graph was captured.
     """
     from vllm_gr.v1.worker.cuda.beam_decode_graph import get_beam_decode_graph
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
     width = gr_cfg.beam_max_width
