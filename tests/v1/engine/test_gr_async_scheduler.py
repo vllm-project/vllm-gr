@@ -6,6 +6,7 @@ import asyncio
 from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -50,6 +51,7 @@ from vllm_gr.v1.core.sched.scheduler_patch import (
     _patch_scheduler_update_from_output,
     _sync_gr_sessions_after_native_finish,
     apply_scheduler_patch,
+    wrap_gr_schedule,
 )
 from vllm_gr.v1.engine.beam_session_client import (
     SyncGRSessionHandle,
@@ -180,6 +182,36 @@ def test_scheduler_patch_processes_subclass_super_chain_once(
     assert not hasattr(scheduler, "_vllm_gr_schedule_patch_depth")
     assert scheduler.kv_cache_manager.get_computed_blocks is original_get_computed_blocks
     assert scheduler.kv_cache_manager.coordinator.cache_blocks is original_cache_blocks
+
+
+def test_schedule_wrapper_processes_vendor_schedule_without_super(monkeypatch) -> None:
+    from vllm_gr.v1.core.sched import beam_async_scheduler as gr_async_scheduler
+
+    session = object()
+    metadata = object()
+    stage = Mock(return_value=metadata)
+    retire = Mock()
+    monkeypatch.setattr(gr_async_scheduler, "gr_admission", lambda _scheduler: nullcontext())
+    monkeypatch.setattr(gr_async_scheduler, "attach_gr_retirement", retire)
+    original_cache = Mock()
+    coordinator = SimpleNamespace(cache_blocks=original_cache)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(coordinator=coordinator),
+        _gr_v1_sessions={"batch": session},
+        _gr_v1_request_sessions={"session-0": "batch"},
+        attach_gr_stage_metadata=stage,
+    )
+    native_output = _scheduler_output()
+    native_schedule = Mock(return_value=native_output)
+
+    output = wrap_gr_schedule(native_schedule)(scheduler, throttle_prefills=True)
+
+    native_schedule.assert_called_once_with(scheduler, throttle_prefills=True)
+    stage.assert_called_once_with(native_output, session)
+    retire.assert_called_once_with(scheduler, native_output)
+    assert output is native_output
+    assert output.gr_stage_metadata == {"batch": metadata}
+    assert coordinator.cache_blocks is original_cache
 
 
 def test_caller_formed_batch_is_one_ordered_scheduler_session() -> None:
