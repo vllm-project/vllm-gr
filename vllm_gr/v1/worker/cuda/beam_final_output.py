@@ -236,10 +236,15 @@ class GPUBeamFinalOutput:
         if self._done_recorded:
             return
         stream = torch.cuda.current_stream(owner.beam.state.device)
-        stream.wait_event(owner.last_work)
-        if self._enqueued:
+        waited = False
+        if not owner.last_work.query():
+            stream.wait_event(owner.last_work)
+            waited = True
+        if self._enqueued and not self.ready.query():
             stream.wait_event(self.ready)
-        self.done.record(stream)
+            waited = True
+        if waited or not stream.query():
+            self.done.record(stream)
         self._done_recorded = True
 
     def _enqueue(

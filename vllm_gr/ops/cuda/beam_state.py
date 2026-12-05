@@ -447,3 +447,395 @@ def _pack_final_beams_kernel(
         history_offset = (position - 1) * WIDTH + parent
         token = tl.load(history_tokens + history_offset, mask=previous, other=0)
         parent = tl.load(history_parents + history_offset, mask=previous, other=0)
+
+
+@triton.jit
+def _commit_prefill_beams_kernel(
+    selected_tokens,
+    selected_parents,
+    selected_scores,
+    selected_flat,
+    sequence,
+    scores,
+    input_ids,
+    parent_ids,
+    active_mask,
+    lengths,
+    history_tokens,
+    history_parents,
+    execute,
+    WIDTH: tl.constexpr,
+    SEQUENCE_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused prefill stage+commit: step 0 reads no prior sequence."""
+    child = tl.program_id(0)
+    column = tl.arange(0, BLOCK)
+    run = tl.load(execute)
+    live = tl.load(selected_flat + child) >= 0
+    parent = tl.where(live, tl.load(selected_parents + child), 0)
+    token = tl.where(live, tl.load(selected_tokens + child), 0)
+    score = tl.where(live, tl.load(selected_scores + child), -float("inf"))
+    value = tl.where(live & (column == 0), token, 0)
+    tl.store(
+        sequence + child * SEQUENCE_STRIDE + column,
+        value,
+        mask=run & (column < SEQUENCE_STRIDE),
+    )
+    tl.store(scores + child, score, mask=run)
+    tl.store(input_ids + child, token, mask=run)
+    tl.store(parent_ids + child, parent, mask=run)
+    tl.store(active_mask + child, live, mask=run)
+    tl.store(lengths + child, tl.where(live, 1, 0), mask=run)
+    tl.store(history_tokens + child, token, mask=run)
+    tl.store(history_parents + child, parent, mask=run)
+
+
+@triton.jit
+def _prepare_candidates_batched_kernel(
+    tokens,
+    logprobs,
+    valid_mask,
+    beam_scores,
+    active_mask,
+    generated,
+    max_tokens,
+    stops,
+    num_stops,
+    ignore_stops,
+    parent_scores,
+    selection_mask,
+    terminal_ranks,
+    finish_reasons,
+    cumulative_scores,
+    row_counts,
+    row_errors,
+    row_valid_counts,
+    beam_scores_batch_stride,
+    stop_batch_stride,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CANDIDATE_WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PREFILL: tl.constexpr,
+):
+    """Batched candidate preparation across all B requests in one launch."""
+    req = tl.program_id(0)
+    parent = tl.program_id(1)
+    rank = tl.arange(0, BLOCK)
+    lane = rank < CANDIDATE_WIDTH
+    if PREFILL:
+        base = 0.0
+        live = True
+        step = 0
+    else:
+        base = tl.load(beam_scores + req * beam_scores_batch_stride + parent)
+        live = tl.load(active_mask + req * WIDTH + parent)
+        step = tl.load(generated + req)
+    row_index = req * ROWS + parent
+    offset = row_index * CANDIDATE_WIDTH + rank
+    valid = lane & live & tl.load(valid_mask + offset, mask=lane, other=False)
+    token = tl.load(tokens + offset, mask=valid, other=0)
+    local = tl.load(logprobs + offset, mask=valid, other=0.0)
+    total = base + local
+    bad = valid & (
+        (token < 0)
+        | (tl.abs(local) == float("inf"))
+        | (local != local)
+        | (tl.abs(total) == float("inf"))
+        | (total != total)
+    )
+    stop = tl.full((BLOCK,), False, tl.int1)
+    if not tl.load(ignore_stops + req):
+        stop_base = stops + req * stop_batch_stride
+        for index in range(tl.load(num_stops + req)):
+            stop = stop | (token == tl.load(stop_base + index))
+    last = step + 1 >= tl.load(max_tokens + req)
+    terminal = valid & (stop | last)
+    reason = tl.where(terminal, tl.where(stop, _FINISH_STOP, _FINISH_LENGTH), 0)
+    tl.store(parent_scores + row_index, base)
+    tl.store(selection_mask + offset, valid & ~terminal, mask=lane)
+    tl.store(terminal_ranks + offset, tl.cumsum(terminal.to(tl.int32)) - 1, mask=lane)
+    tl.store(finish_reasons + offset, reason, mask=lane)
+    tl.store(cumulative_scores + offset, total, mask=lane)
+    tl.store(row_counts + row_index, tl.sum(terminal.to(tl.int32)))
+    tl.store(row_errors + row_index, tl.sum(bad.to(tl.int32)))
+    tl.store(row_valid_counts + row_index, tl.sum(valid.to(tl.int32)))
+
+
+@triton.jit
+def _validate_step_batched_kernel(
+    initialized,
+    finished,
+    error,
+    generated,
+    decode_steps,
+    max_tokens,
+    completed,
+    row_counts,
+    row_errors,
+    row_valid_counts,
+    row_offsets,
+    execute,
+    reorder,
+    next_completed,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    KV_CAPACITY: tl.constexpr,
+    PREFILL: tl.constexpr,
+):
+    """Batched step validation across all B requests in one launch."""
+    req = tl.program_id(0)
+    row = tl.arange(0, BLOCK)
+    row_base = req * ROWS + row
+    counts = tl.load(row_counts + row_base, mask=row < ROWS, other=0)
+    offsets = tl.cumsum(counts) - counts
+    previous = tl.load(completed + req)
+    next_count = previous + tl.sum(counts)
+    valid_count = tl.sum(tl.load(row_valid_counts + row_base, mask=row < ROWS, other=0))
+    bad = tl.sum(tl.load(row_errors + row_base, mask=row < ROWS, other=0)) > 0
+    old_error = tl.load(error + req)
+    init = tl.load(initialized + req)
+    done = tl.load(finished + req)
+    step = tl.load(generated + req)
+    code = tl.full((), 0, tl.int32)
+    if PREFILL:
+        code = tl.where(init, _ERROR_ALREADY_INITIALIZED, code)
+        enabled = (old_error == 0) & (~done | init)
+    else:
+        code = tl.where(~init, _ERROR_NOT_INITIALIZED, code)
+        enabled = (old_error == 0) & ~done
+    capacity_bad = next_count > CAPACITY
+    if not PREFILL:
+        capacity_bad = capacity_bad | (step < 1) | (step >= tl.load(max_tokens + req))
+        capacity_bad = capacity_bad | (tl.load(decode_steps + req) != step - 1)
+        capacity_bad = capacity_bad | (tl.load(decode_steps + req) >= KV_CAPACITY)
+    code = tl.where((code == 0) & capacity_bad, _ERROR_CAPACITY, code)
+    code = tl.where((code == 0) & bad, _ERROR_INVALID_CANDIDATE, code)
+    code = tl.where((code == 0) & (valid_count == 0) & (previous == 0), _ERROR_NO_CANDIDATES, code)
+    run = enabled & (code == 0)
+    tl.store(error + req, code, mask=enabled & (code != 0))
+    tl.store(execute + req, run)
+    tl.store(reorder + req, run & ~PREFILL & (valid_count > tl.sum(counts)))
+    tl.store(next_completed + req, next_count)
+    tl.store(row_offsets + row_base, previous + offsets, mask=row < ROWS)
+
+
+@triton.jit
+def _append_completed_batched_kernel(
+    tokens,
+    terminal_ranks,
+    finish_reasons,
+    cumulative_scores,
+    row_offsets,
+    generated,
+    execute,
+    completed_tokens,
+    completed_scores,
+    completed_parents,
+    completed_lengths,
+    completed_reasons,
+    completed_ties,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PREFILL: tl.constexpr,
+):
+    """Batched completion append across all B requests in one launch."""
+    req = tl.program_id(0)
+    parent = tl.program_id(1)
+    rank = tl.arange(0, BLOCK)
+    row_index = req * ROWS + parent
+    global_offset = row_index * WIDTH + rank
+    local_offset = parent * WIDTH + rank
+    reason = tl.load(finish_reasons + global_offset, mask=rank < WIDTH, other=0)
+    valid = (rank < WIDTH) & (reason != 0) & tl.load(execute + req)
+    dest = (
+        req * CAPACITY
+        + tl.load(row_offsets + row_index)
+        + tl.load(terminal_ranks + global_offset, mask=rank < WIDTH, other=0)
+    )
+    length = 1 if PREFILL else tl.load(generated + req) + 1
+    token = tl.load(tokens + global_offset, mask=valid, other=0)
+    score = tl.load(cumulative_scores + global_offset, mask=valid, other=0.0)
+    tl.store(completed_tokens + dest, token, mask=valid)
+    tl.store(completed_scores + dest, score, mask=valid)
+    tl.store(completed_parents + dest, parent, mask=valid)
+    tl.store(completed_lengths + dest, length, mask=valid)
+    tl.store(completed_reasons + dest, reason, mask=valid)
+    tl.store(completed_ties + dest, local_offset, mask=valid)
+
+
+@triton.jit
+def _stage_sequence_batched_kernel(
+    sequence,
+    selected_tokens,
+    selected_parents,
+    selected_flat,
+    next_sequence,
+    generated,
+    execute,
+    seq_batch_stride,
+    WIDTH: tl.constexpr,
+    SEQUENCE_STRIDE: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Batched decode sequence staging across all B requests in one launch."""
+    req = tl.program_id(0)
+    child = tl.program_id(1)
+    column = tl.arange(0, BLOCK)
+    beam_offset = req * WIDTH + child
+    step = tl.load(generated + req)
+    live = tl.load(selected_flat + beam_offset) >= 0
+    parent = tl.where(live, tl.load(selected_parents + beam_offset), 0)
+    token = tl.load(selected_tokens + beam_offset)
+    old = tl.load(
+        sequence + req * seq_batch_stride + parent * SEQUENCE_STRIDE + column,
+        mask=live & (column < step) & (column < SEQUENCE_STRIDE),
+        other=0,
+    )
+    value = tl.where(column < step, old, tl.where(live & (column == step), token, 0))
+    tl.store(
+        next_sequence + beam_offset * OUT_STRIDE + column,
+        value,
+        mask=(column < SEQUENCE_STRIDE) & tl.load(execute + req),
+    )
+
+
+@triton.jit
+def _commit_beams_batched_kernel(
+    selected_tokens,
+    selected_parents,
+    selected_scores,
+    selected_flat,
+    next_sequence,
+    sequence,
+    scores,
+    input_ids,
+    parent_ids,
+    active_mask,
+    lengths,
+    history_tokens,
+    history_parents,
+    generated,
+    execute,
+    seq_batch_stride,
+    scores_batch_stride,
+    history_batch_stride,
+    WIDTH: tl.constexpr,
+    SEQUENCE_STRIDE: tl.constexpr,
+    NEXT_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Batched decode beam commit across all B requests in one launch."""
+    req = tl.program_id(0)
+    child = tl.program_id(1)
+    column = tl.arange(0, BLOCK)
+    beam_offset = req * WIDTH + child
+    run = tl.load(execute + req)
+    live = tl.load(selected_flat + beam_offset) >= 0
+    parent = tl.where(live, tl.load(selected_parents + beam_offset), 0)
+    token = tl.where(live, tl.load(selected_tokens + beam_offset), 0)
+    score = tl.where(live, tl.load(selected_scores + beam_offset), -float("inf"))
+    step = tl.load(generated + req)
+    value = tl.load(
+        next_sequence + beam_offset * NEXT_STRIDE + column,
+        mask=column < SEQUENCE_STRIDE,
+        other=0,
+    )
+    tl.store(
+        sequence + req * seq_batch_stride + child * SEQUENCE_STRIDE + column,
+        value,
+        mask=run & (column < SEQUENCE_STRIDE),
+    )
+    tl.store(scores + req * scores_batch_stride + child, score, mask=run)
+    tl.store(input_ids + beam_offset, token, mask=run)
+    tl.store(parent_ids + beam_offset, parent, mask=run)
+    tl.store(active_mask + beam_offset, live, mask=run)
+    tl.store(lengths + beam_offset, tl.where(live, step + 1, 0), mask=run)
+    history_offset = req * history_batch_stride + step * WIDTH + child
+    tl.store(history_tokens + history_offset, token, mask=run)
+    tl.store(history_parents + history_offset, parent, mask=run)
+
+
+@triton.jit
+def _commit_prefill_beams_batched_kernel(
+    selected_tokens,
+    selected_parents,
+    selected_scores,
+    selected_flat,
+    sequence,
+    scores,
+    input_ids,
+    parent_ids,
+    active_mask,
+    lengths,
+    history_tokens,
+    history_parents,
+    execute,
+    seq_batch_stride,
+    scores_batch_stride,
+    history_batch_stride,
+    WIDTH: tl.constexpr,
+    SEQUENCE_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused batched prefill stage+commit across all B requests in one launch."""
+    req = tl.program_id(0)
+    child = tl.program_id(1)
+    column = tl.arange(0, BLOCK)
+    beam_offset = req * WIDTH + child
+    run = tl.load(execute + req)
+    live = tl.load(selected_flat + beam_offset) >= 0
+    parent = tl.where(live, tl.load(selected_parents + beam_offset), 0)
+    token = tl.where(live, tl.load(selected_tokens + beam_offset), 0)
+    score = tl.where(live, tl.load(selected_scores + beam_offset), -float("inf"))
+    value = tl.where(live & (column == 0), token, 0)
+    tl.store(
+        sequence + req * seq_batch_stride + child * SEQUENCE_STRIDE + column,
+        value,
+        mask=run & (column < SEQUENCE_STRIDE),
+    )
+    tl.store(scores + req * scores_batch_stride + child, score, mask=run)
+    tl.store(input_ids + beam_offset, token, mask=run)
+    tl.store(parent_ids + beam_offset, parent, mask=run)
+    tl.store(active_mask + beam_offset, live, mask=run)
+    tl.store(lengths + beam_offset, tl.where(live, 1, 0), mask=run)
+    history_offset = req * history_batch_stride + child
+    tl.store(history_tokens + history_offset, token, mask=run)
+    tl.store(history_parents + history_offset, parent, mask=run)
+
+
+@triton.jit
+def _commit_step_batched_kernel(
+    active_mask,
+    generated,
+    decode_steps,
+    num_active,
+    completed,
+    initialized,
+    finished,
+    next_completed,
+    execute,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PREFILL: tl.constexpr,
+):
+    """Batched step-counter commit across all B requests in one launch."""
+    req = tl.program_id(0)
+    rank = tl.arange(0, BLOCK)
+    count = tl.sum(
+        tl.load(active_mask + req * WIDTH + rank, mask=rank < WIDTH, other=False).to(tl.int32)
+    )
+    run = tl.load(execute + req)
+    step = 1 if PREFILL else tl.load(generated + req) + 1
+    decode = 0 if PREFILL else tl.load(decode_steps + req) + 1
+    tl.store(generated + req, step, mask=run)
+    tl.store(decode_steps + req, decode, mask=run)
+    tl.store(num_active + req, count, mask=run)
+    tl.store(completed + req, tl.load(next_completed + req), mask=run)
+    tl.store(initialized + req, True, mask=run)
+    tl.store(finished + req, count == 0, mask=run)
