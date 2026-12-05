@@ -919,3 +919,145 @@ def test_prefill_all_eos_and_layout_validation():
     assert runner.state.num_generated_tokens.cpu().item() == 1
     assert runner.state.num_decode_steps.cpu().item() == 0
     assert len(_completed(runner.state)) == 4
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_batched_beam_runner_matches_per_request_oracle_and_kv_reorder(dtype):
+    """Batched BeamBatchSearchRunner must match per-request BeamSearchRunner bit-for-bit."""
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+    from vllm_gr.v1.worker.cuda.beam_search_runner import (
+        BeamBatchSearchRunner,
+        BeamCandidateBatch,
+    )
+    from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
+
+    batch, width, steps, head_dim = 4, 4, 4, 128
+    # Allocate pool width wider than beam_width to exercise non-contiguous
+    # sequence/beam_scores batch strides.
+    pool_width = 6
+    context = BeamAttentionContext(
+        batch, pool_width, 2, steps + 2, head_dim, 2, torch.device("cuda"), dtype
+    )
+    state = BeamSearchState(
+        context.decision,
+        beam_width=width,
+        max_new_tokens=steps,
+        stop_token_ids=(99,),
+    )
+    workspace = BeamPostprocessWorkspace.allocate(
+        max_batch=batch,
+        beam_width=width,
+        top_k=width,
+        max_decode_steps=steps + 2,
+        device="cuda",
+        logits_dtype=dtype,
+    )
+    runners = []
+    for idx in range(batch):
+        slot = context.registry.allocate(f"req-{idx}", width, 0)
+        session = BeamSearchSession(f"req-{idx}", slot, context)
+        session.begin_session(width, 0, decision_index=idx)
+        state.reset(idx)
+        runners.append(
+            BeamSearchRunner(session, state, workspace, state_index=idx, workspace_index=idx)
+        )
+    req_ids = tuple(f"req-{i}" for i in range(batch))
+    prefill_layout = BeamBatchExecutionView(
+        session_id="batch-session",
+        dispatch_id=0,
+        stage_index=0,
+        kind="prefill",
+        decode_step=None,
+        owner_generation=0,
+        request_ids=req_ids,
+        num_prompt_tokens_by_request=(8,) * batch,
+        beam_width=width,
+        produces_output=True,
+    )
+    decode_layout = BeamBatchExecutionView(
+        session_id="batch-session",
+        dispatch_id=1,
+        stage_index=1,
+        kind="decode",
+        decode_step=0,
+        owner_generation=0,
+        request_ids=req_ids,
+        num_prompt_tokens_by_request=(8,) * batch,
+        beam_width=width,
+        produces_output=True,
+    )
+    batch_runner = BeamBatchSearchRunner(tuple(runners), prefill_layout)
+
+    # Independent per-request reference runners.
+    refs = [
+        _runtime(width=width, steps=steps, dtype=dtype, stops=(99,), physical_steps=steps + 2)
+        for _ in range(batch)
+    ]
+
+    rng = np.random.default_rng(2026)
+    init_toks = rng.integers(10, 50, size=(batch, width), dtype=np.int32)
+    init_toks[1, 1] = 99  # exercise stop completion on request 1
+    init_scores = rng.integers(-10, 0, size=(batch, width)).astype(np.float32) / 8.0
+    init_mask = np.ones((batch, width), dtype=bool)
+    init_mask[2, 3] = False
+
+    t_tok, t_sc, t_mk = _gpu(init_toks, init_scores, init_mask)
+    batch_runner.initialize_from_prefill(BeamCandidateBatch(prefill_layout, t_tok, t_sc, t_mk))
+    for idx, ref in enumerate(refs):
+        ref.initialize_from_prefill(t_tok[idx : idx + 1], t_sc[idx : idx + 1], t_mk[idx : idx + 1])
+
+    for step in range(2):
+        dec_toks = rng.integers(50, 95, size=(batch * width, width), dtype=np.int32)
+        dec_toks[width + 2, 0] = 99
+        dec_scores = rng.integers(-12, 0, size=(batch * width, width)).astype(np.float32) / 8.0
+        dec_mask = np.ones((batch * width, width), dtype=bool)
+        dec_mask[3 * width + 1, 2:] = False
+        dt, ds, dm = _gpu(dec_toks, dec_scores, dec_mask)
+
+        # Write deterministic KV values to both batched and reference pools before reorder.
+        for layer in range(2):
+            for idx in range(batch):
+                vals = torch.arange(width * 2 * head_dim, device="cuda", dtype=dtype).reshape(
+                    width, 2, head_dim
+                ) + (layer * 1000 + step * 100 + idx * 10)
+                context.pools[layer].unshared_key[idx, :width, :, step, :].copy_(vals)
+                context.pools[layer].unshared_value[idx, :width, :, step, :].copy_(-vals)
+                refs[idx].session.pools[layer].unshared_key[0, :width, :, step, :].copy_(
+                    vals[:, :1, :8]
+                )
+                refs[idx].session.pools[layer].unshared_value[0, :width, :, step, :].copy_(
+                    -vals[:, :1, :8]
+                )
+
+        batch_runner.advance(BeamCandidateBatch(decode_layout, dt, ds, dm))
+        for idx, ref in enumerate(refs):
+            sl = slice(idx * width, (idx + 1) * width)
+            ref.advance(dt[sl], ds[sl], dm[sl])
+
+    for idx, ref in enumerate(refs):
+        assert state.error_code[idx].item() == ref.state.error_code[0].item() == 0
+        assert state.num_generated_tokens[idx].item() == ref.state.num_generated_tokens[0].item()
+        assert state.num_decode_steps[idx].item() == ref.state.num_decode_steps[0].item()
+        assert state.num_active_beams[idx].item() == ref.state.num_active_beams[0].item()
+        assert state.is_finished[idx].item() == ref.state.is_finished[0].item()
+        torch.testing.assert_close(state.active_mask[idx], ref.state.active_mask[0], rtol=0, atol=0)
+        torch.testing.assert_close(state.sequence[idx], ref.state.sequence[0], rtol=0, atol=0)
+        torch.testing.assert_close(state.beam_scores[idx], ref.state.beam_scores[0], rtol=0, atol=0)
+        torch.testing.assert_close(state.parent_ids[idx], ref.state.parent_ids[0], rtol=0, atol=0)
+        assert _completed(state, idx) == _completed(ref.state, 0)
+        for layer in range(2):
+            torch.testing.assert_close(
+                context.pools[layer].unshared_key[idx, :width, :1, :2, :8],
+                refs[idx].session.pools[layer].unshared_key[0, :width, :1, :2, :8],
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                context.pools[layer].unshared_value[idx, :width, :1, :2, :8],
+                refs[idx].session.pools[layer].unshared_value[0, :width, :1, :2, :8],
+                rtol=0,
+                atol=0,
+            )
