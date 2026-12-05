@@ -70,8 +70,14 @@ def _gr_main(argv: list[str]) -> None:
     from vllm_gr.engine.startup import configure_model_runner_default
 
     configure_model_runner_default()
-    from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+    from vllm import logger as native_logger
+    from vllm.entrypoints.serve.utils import api_utils
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    # vLLM 0.33 moved the CLI startup utilities out of api_utils.
+    cli_env_setup = getattr(api_utils, "cli_env_setup", None)
+    if cli_env_setup is None:
+        from vllm.entrypoints.common.startup import cli_env_setup
 
     cli_env_setup()
     command = argv[0] if argv and argv[0] in COMMANDS else None
@@ -107,6 +113,10 @@ def _gr_main(argv: list[str]) -> None:
         else parser.parse_args(argv)
     )
     if args.subparser in commands:
+        if command == "serve":
+            configure_logging = getattr(native_logger, "configure_logging_from_args", None)
+            if configure_logging is not None:
+                configure_logging(args)
         commands[args.subparser].validate(args)
     if hasattr(args, "dispatch_function"):
         args.dispatch_function(args)

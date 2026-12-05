@@ -3,10 +3,10 @@
 vLLM owns the native hardware platform. GR discovers a separate
 `current_gr_platform`, following vLLM-Omni's combination of platform inheritance
 and independent discovery. GR Worker processes run with the selected platform
-as `vllm.platforms.current_platform`; the main and EngineCore processes keep the
-vendor platform. The selected platform supplies configuration and implementation
-choices; concrete Worker and ModelRunner subclasses own the engine's runtime
-resources.
+as `vllm.platforms.current_platform`. The frontend retains the native platform.
+With an in-process executor, the Worker and EngineCore share the platform slot.
+The selected platform supplies configuration and implementation choices;
+concrete Worker and ModelRunner subclasses own the engine's runtime resources.
 
 ## Discovery
 
@@ -18,7 +18,7 @@ native vLLM platform without importing its GR kernels or Worker.
 
 | External matches | Built-in matches | Result |
 | --- | --- | --- |
-| One | Any | Select the external implementation, including on CUDA and Ascend. |
+| One | Any | Select the external implementation. |
 | More than one | Any | Fail with the matching plugin origins. |
 | None | One | Select the built-in implementation. |
 | None | More than one | Fail with an ambiguity. |
@@ -35,8 +35,11 @@ outside token execution.
 [GRPlatform](../../../vllm_gr/platforms/interface.py) extends vLLM's `Platform`.
 [CudaGRPlatform](../../../vllm_gr/platforms/cuda/platform.py) also inherits the
 concrete native `CudaPlatform`; [AscendGRPlatform](../../../vllm_gr/platforms/ascend/platform.py)
-also inherits `vllm_ascend.platform.NPUPlatform`. This reuses native hardware
-methods while keeping GR-specific methods on the independent GR object.
+inherits `vllm_ascend.platform.NPUPlatform`; and
+[MLUGRPlatform](../../../vllm_gr/platforms/mlu/platform.py) inherits
+`vllm_mlu.platforms.mlu.MLUPlatform`. This reuses native hardware methods while
+keeping GR-specific methods on the independent GR object. The MLU probe checks
+the selected native device and class lineage before resolving the MLU class.
 
 | Platform method | Responsibility |
 | --- | --- |
@@ -51,8 +54,8 @@ methods while keeping GR-specific methods on the independent GR object.
 | `get_prefill_graph_runner_class()` | Supply the graph runner when the implementation supports GR Prefill capture. |
 
 CUDA and Ascend reuse the canonical constraint loader and select its existing
-`cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
-the `platform` operator. Algorithm selection follows platform selection.
+`cuda` or `npu` implementation. MLU uses the canonical loader with its
+`platform` operator. Algorithm selection follows platform selection.
 
 ## Configuration and ownership
 
@@ -92,6 +95,11 @@ and reuse existing Beam execution helpers. Ascend selects
 `AscendGRModelRunner`, preserving native NPU initialization before Runner
 construction. Ascend GR requires V1. Shared scheduling, protocol, EngineCore,
 constraint formats and CUDA Beam algorithms remain shared.
+
+MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
+through Cambricon's ModelRunner V2 factory. The MLU build installs the
+vendor runtime separately from `vllm-gr` as described in the
+[MLU installation guide](../../getting_started/installation/mlu.md).
 
 vLLM 0.30's CUDA `Worker.init_device()` hard-codes its Runner constructors, so
 `CudaGRWorker.init_device()` adapts that pinned method with native distributed,

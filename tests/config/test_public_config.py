@@ -81,6 +81,20 @@ def test_default_document_declares_every_public_option() -> None:
     assert gr_config_to_mapping(config)["gr"] == settings
 
 
+def test_mlu_paged_decode_uses_public_settings_and_worker_snapshot(tmp_path: Path) -> None:
+    assert not load_gr_config().deployment.mlu_paged_decode
+    path = tmp_path / "mlu.yaml"
+    path.write_text("gr:\n  mlu_paged_decode: true\n", encoding="utf-8")
+    driver = SimpleNamespace(additional_config={})
+    load_gr_config(path).write_to_vllm_config(driver)
+    wire = json.loads(json.dumps(driver.additional_config))
+    assert wire["vllm_gr"]["gr"]["mlu_paged_decode"] is True
+    worker = GRConfig.from_vllm_config(SimpleNamespace(additional_config=wire))
+    assert worker.deployment.mlu_paged_decode
+    overridden = load_gr_config(path, overrides={"mlu_paged_decode": False})
+    assert not overridden.deployment.mlu_paged_decode
+
+
 def test_performance_gate_emits_server_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -208,6 +222,7 @@ def test_resolved_widths_survive_worker_transport(config: GRConfig) -> None:
         ({"beam_width": (8, 4)}, "candidate_width"),
         ({"prefill_token_buckets": (256, 128)}, "strictly increasing"),
         ({"prefix_calibration_path": "relative.yaml"}, "absolute"),
+        ({"mlu_paged_decode": 1}, "mlu_paged_decode requires a boolean"),
     ],
 )
 def test_python_deployment_rejects_invalid_settings(
@@ -462,6 +477,23 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
     assert json.loads(info.call_args.args[1]) == gr_config_to_mapping(
         GRConfig.from_vllm_config(host)
     )
+
+
+@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
+def test_mlu_paged_decode_rejected_before_non_mlu_native_setup(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.engine import arg_utils_gr
+
+    monkeypatch.setattr(
+        arg_utils_gr, "get_current_gr_platform", lambda: SimpleNamespace(backend_id=backend)
+    )
+    monkeypatch.setattr(
+        arg_utils_gr, "origin_create_engine_config", lambda *a: pytest.fail("native setup ran")
+    )
+    args = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"mlu_paged_decode": True}}})
+    with pytest.raises(ValueError, match="gr.mlu_paged_decode requires the MLU backend"):
+        arg_utils_gr.create_engine_config(args)
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:

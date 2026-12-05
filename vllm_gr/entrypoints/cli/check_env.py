@@ -34,10 +34,7 @@ class CheckEnvSubcommand(CLISubcommand):
         parser = subparsers.add_parser(
             self.name,
             help="Validate vLLM-GR runtime dependencies.",
-            description=(
-                "Validate vLLM/vLLM-Ascend versions, the selected platform, "
-                "and the active Triton-Ascend backend."
-            ),
+            description="Validate vLLM and the runtime dependencies of the selected GR platform.",
             usage="%(prog)s --gr [--npu]",
         )
         parser.add_argument(

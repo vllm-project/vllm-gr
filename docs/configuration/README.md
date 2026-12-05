@@ -172,6 +172,7 @@ can use either ModelRunner on CUDA within the supported scope. The names
 | `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
+| `gr.mlu_paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for the BF16 Qwen3 profile with `W=K=4`. Defaults to `false`. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 

@@ -30,6 +30,7 @@ def beam_search_dispatch(
     trace_headers: Mapping[str, str] | None = None,
     session_id: str | None = None,
     *,
+    priority: int | None = None,
     trie_ids: list[int] | tuple[int, ...] | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Route upstream OpenAI Beam calls exclusively to GR V1.
@@ -56,6 +57,7 @@ def beam_search_dispatch(
         lora_request=lora_request,
         trace_headers=trace_headers,
         session_id=session_id,
+        priority=priority,
         **trie_kwargs,
     )
 

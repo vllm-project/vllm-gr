@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
+from inspect import signature
 
 import msgspec
 import numpy as np
@@ -34,6 +35,10 @@ _KV_HASH_MEMO_LIMIT = 65536
 # caller ever observed the flag, bypassing the memo is semantically
 # transparent (it only memoizes a pure function).
 _CHAIN_FALLBACK_ACTIVE = False
+
+
+def _native_hash_lookahead(factory) -> bool:
+    return "num_hash_lookahead_tokens" in signature(factory).parameters
 
 
 def _token_bytes(tokens) -> memoryview:
@@ -102,6 +107,10 @@ def apply_kv_hash_memo_patch() -> None:
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.engine import core
 
+    # The memo implements the two-argument factory contract. A native factory
+    # that also hashes lookahead tokens owns the entire block hash chain.
+    if _native_hash_lookahead(kv_cache_utils.get_request_block_hasher):
+        return
     _apply_block_hash_memo_patch(kv_cache_utils)
     _apply_block_hash_chain_memo_patch(kv_cache_utils)
     # EngineCore keeps its own from-import binding to the factory.
@@ -269,9 +278,11 @@ def validate_kv_hash_memo_patch() -> str | None:
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.engine import core
 
+    factory = kv_cache_utils.get_request_block_hasher
+    if _native_hash_lookahead(factory):
+        return None
     if not getattr(kv_cache_utils.hash_block_tokens, "_gr_hash_memo", False):
         return "hash_block_tokens memo wrapper not installed"
-    factory = kv_cache_utils.get_request_block_hasher
     if not getattr(factory, "_gr_chain_memo", False):
         return "get_request_block_hasher chain memo wrapper not installed"
     if core.get_request_block_hasher is not factory:
