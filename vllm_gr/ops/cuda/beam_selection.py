@@ -537,6 +537,8 @@ def _validate_beam_inputs(
     sequence: torch.Tensor,
     current_step: int,
     candidate_valid_mask: torch.Tensor | None,
+    *,
+    allow_compact_bootstrap: bool = True,
 ) -> tuple[int, int, int, int]:
     if isinstance(current_step, bool) or not isinstance(current_step, int):
         raise TypeError("current_step must be an int")
@@ -546,7 +548,8 @@ def _validate_beam_inputs(
     if cumulative_logprobs.dtype != torch.float32:
         raise TypeError("cumulative_logprobs must use torch.float32")
     if cumulative_logprobs.ndim != 2 or cumulative_logprobs.shape[1] != 1:
-        raise ValueError("cumulative_logprobs must have shape [B, 1] or [B*W, 1]")
+        expected_shape = "[B, 1] or [B*W, 1]" if allow_compact_bootstrap else "[B*W, 1]"
+        raise ValueError(f"cumulative_logprobs must have shape {expected_shape}")
     if not cumulative_logprobs.is_contiguous():
         raise ValueError("cumulative_logprobs must be contiguous")
     if sequence.dtype != torch.int32 or sequence.ndim != 3 or not sequence.is_contiguous():
@@ -560,12 +563,16 @@ def _validate_beam_inputs(
         raise ValueError(f"beam width must be in [1, {MAX_BEAM_WIDTH}]")
     if current_step < 0 or current_step >= max_steps:
         raise ValueError("current_step is outside the fixed sequence extent")
-    compact_bootstrap = current_step == 0 and cumulative_logprobs.shape[0] == batch_size
+    compact_bootstrap = (
+        allow_compact_bootstrap and current_step == 0 and cumulative_logprobs.shape[0] == batch_size
+    )
     expected_rows = batch_size if compact_bootstrap else batch_size * beam_width
     if cumulative_logprobs.shape[0] != expected_rows:
-        raise ValueError(
-            "cumulative_logprobs rows must equal B for compact step-0 bootstrap or B*W otherwise"
-        )
+        if allow_compact_bootstrap:
+            raise ValueError(
+                "cumulative_logprobs rows must equal B for compact step-0 bootstrap or B*W otherwise"
+            )
+        raise ValueError("cumulative_logprobs rows must equal B*W")
     if top_tokens.dtype != torch.int32 or top_tokens.ndim != 2:
         raise TypeError("top_tokens must be a 2-D torch.int32 tensor")
     if top_logprobs.dtype != torch.float32 or top_logprobs.ndim != 2:
@@ -578,9 +585,11 @@ def _validate_beam_inputs(
         raise ValueError("top_tokens and top_logprobs must have equal shapes")
     candidate_width = top_tokens.shape[1]
     if top_tokens.shape[0] != expected_rows:
-        raise ValueError(
-            "candidate rows must equal B for compact step-0 bootstrap or B*W otherwise"
-        )
+        if allow_compact_bootstrap:
+            raise ValueError(
+                "candidate rows must equal B for compact step-0 bootstrap or B*W otherwise"
+            )
+        raise ValueError("candidate rows must equal B*W")
     if not 1 <= candidate_width <= MAX_CANDIDATE_WIDTH:
         raise ValueError(f"candidate width must be in [1, {MAX_CANDIDATE_WIDTH}]")
     if candidate_valid_mask is not None:
@@ -1012,6 +1021,7 @@ def beam_search_rec_final_select_cuda_out(
         sequence,
         current_step,
         candidate_valid_mask,
+        allow_compact_bootstrap=False,
     )
     if current_step not in (0, 1, 2):
         raise ValueError("CUDA FinalSelect supports current_step 0, 1, or 2")
@@ -1106,6 +1116,7 @@ def beam_search_rec_final_select_cuda(
         sequence,
         current_step,
         candidate_valid_mask,
+        allow_compact_bootstrap=False,
     )
     if current_step not in (0, 1, 2):
         raise ValueError("CUDA FinalSelect supports current_step 0, 1, or 2")

@@ -63,6 +63,7 @@ def _inputs(
     "beam_width,candidate_width,result_width,current_step",
     [
         (1, 1, 1, 0),
+        (4, 4, 2, 0),
         (2, 4, 1, 1),
         (4, 2, 2, 2),
         (8, 32, 8, 1),
@@ -212,3 +213,63 @@ def test_final_select_cuda_fail_fast_result_width_and_dtype() -> None:
     long_sequence_inputs = _inputs(1, 4, 8, 3, max_steps=4)
     with pytest.raises(ValueError, match="current_step"):
         beam_search_rec_final_select_cuda(*long_sequence_inputs, 3, 4)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_final_select_cuda_rejects_compact_step_zero_inputs() -> None:
+    """FinalSelect requires B*W rows at step 0; compact [B, K] inputs must fail fast."""
+    batch_size, beam_width, candidate_width, result_width = 2, 4, 4, 4
+    cumulative, top_tokens, top_logprobs, sequence = _inputs(
+        batch_size, beam_width, candidate_width, 0
+    )
+    compact_cumulative = cumulative.reshape(batch_size, beam_width, 1)[:, 0].contiguous()
+    compact_tokens = top_tokens.reshape(batch_size, beam_width, candidate_width)[:, 0].contiguous()
+    compact_logprobs = top_logprobs.reshape(batch_size, beam_width, candidate_width)[
+        :, 0
+    ].contiguous()
+
+    with pytest.raises(ValueError, match="row"):
+        _beam_search_rec_final_select_torch(
+            compact_cumulative, compact_tokens, compact_logprobs, sequence, 0, result_width
+        )
+    with pytest.raises(ValueError, match="B\\*W"):
+        beam_search_rec_final_select_cuda(
+            compact_cumulative, compact_tokens, compact_logprobs, sequence, 0, result_width
+        )
+    with pytest.raises(ValueError, match="B\\*W"):
+        beam_search_rec_final_select(
+            compact_cumulative, compact_tokens, compact_logprobs, sequence, 0, result_width
+        )
+    with pytest.raises(ValueError, match="B\\*W"):
+        torch.ops.vllm_gr.beam_search_rec_final_select(
+            compact_cumulative, compact_tokens, compact_logprobs, sequence, 0, result_width
+        )
+    with pytest.raises(ValueError, match="B\\*W"):
+        beam_search_rec_final_select_cuda(
+            cumulative, compact_tokens, compact_logprobs, sequence, 0, result_width
+        )
+
+    scratch = allocate_beam_selection_scratch(
+        batch_size, beam_width, candidate_width, result_width, torch.device("cuda")
+    )
+    outputs = (
+        torch.empty((batch_size * result_width, 1), dtype=torch.int32, device="cuda"),
+        torch.empty((batch_size * result_width, 1), dtype=torch.int32, device="cuda"),
+        torch.empty((batch_size * result_width, 1), dtype=torch.float32, device="cuda"),
+        torch.empty((batch_size, result_width, 3), dtype=torch.int32, device="cuda"),
+    )
+    with pytest.raises(ValueError, match="B\\*W"):
+        beam_search_rec_final_select_cuda_out(
+            compact_cumulative,
+            compact_tokens,
+            compact_logprobs,
+            sequence,
+            0,
+            result_width,
+            *outputs,
+            scratch.local_scores,
+            scratch.local_flat_indices,
+            scratch.merge_scores,
+            scratch.merge_flat_indices,
+        )
