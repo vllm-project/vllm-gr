@@ -288,6 +288,23 @@ patches:
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-023
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/platforms/npu/runtime.py
+  installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
+  activation: Ascend GR runtime initialization and Ascend Worker device initialization
+  validator_or_test:
+  - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: torch.accelerator.empty_cache on the selected NPU allocator
+  risk: medium
+  contract: native-ascend-allocator-cleanup
+  removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
 retired_patches:
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__

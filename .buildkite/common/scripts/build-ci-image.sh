@@ -17,15 +17,10 @@ case "${1:-cuda}" in
   npu)
     image="${repository}:vllm-gr-npu-${BUILDKITE_COMMIT}-a2"
     dockerfile="docker/Dockerfile.npu.ci"
-    npu_build_files=(docker/npu-ci.hcl tools/npu/build_xllm_binding.py
-      tools/packaging/apply_gr_cli_patch.py docs/cli/patches/vllm-0.34.0-gr-cli.patch)
-    # Use a tag for setuptools-scm in the vendor's source build. Check its
-    # immutable revision before building, and again inside the GR layer.
-    ascend_ref=$(git ls-remote --exit-code https://github.com/vllm-project/vllm-ascend.git refs/tags/v0.34.0rc1)
-    if [[ ${ascend_ref%%[[:space:]]*} != f76408ca5744871adfe43a15a31a458d973b45fd ]]; then
-      echo "Unexpected commit for the vLLM-Ascend v0.34.0rc1 tag" >&2
-      exit 1
-    fi
+    npu_build_files=(docker/npu-ci.hcl docker/ascend/runtime-constraints.txt docker/ascend/build_xllm_ops.sh
+      docker/ascend/setup_xllm_binding.py docker/ascend/xllm-ops-info.patch
+      docker/ascend/verify_runtime.py tools/packaging/apply_gr_cli_patch.py
+      docs/cli/patches/vllm-0.34.0-gr-cli.patch)
     ;;
   *) echo "Usage: $0 [cuda|npu]" >&2; exit 2 ;;
 esac

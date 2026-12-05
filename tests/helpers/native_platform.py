@@ -24,9 +24,9 @@ def native_platform(enum: str, device: str) -> Platform:
 
         return CudaGRPlatform.native_platform_type()
     if enum == "OOT" and device == "npu":
-        from tests.helpers.ascend_platform import AscendGRPlatform
+        from vllm_gr.platforms.npu.platform import AscendPlatform
 
-        return AscendGRPlatform.native_platform_type()
+        return AscendPlatform()
     native = VendorNative()
     native._enum = PlatformEnum[enum]
     native.device_type = device

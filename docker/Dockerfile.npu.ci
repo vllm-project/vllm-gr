@@ -1,68 +1,132 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-# The ascend-rc-base context is built from the official A2 release source
-# by docker/npu-ci.hcl. Its editable installations include both source trees.
-FROM ascend-rc-base
+# CANN 9.3.0 / Ascend 910B / Python 3.12, pinned to the verified arm64 image.
+# This is a CANN development image, not a vLLM-Ascend distribution.
+ARG CANN_BASE_IMAGE=swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:0c0f6ecdadeb4477e4da0fb06426863dc4bbebbadd20b835be904ed54515fb0e
+ARG NATIVE_VLLM_IMAGE=native-vllm
+ARG PYPI_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple
 
-RUN test "$(git -C /vllm-workspace/vllm-ascend rev-parse HEAD)" = f76408ca5744871adfe43a15a31a458d973b45fd \
-    && test "$(git -C /vllm-workspace/vllm rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-
-ENV VLLM_GR_TARGET_DEVICE=npu
+FROM ${CANN_BASE_IMAGE} AS native-vllm
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+ENV VLLM_TARGET_DEVICE=empty
+ARG PYPI_INDEX_URL
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git cmake g++ make ninja-build \
+    && apt-get install -y --no-install-recommends \
+        git ca-certificates build-essential libnuma-dev protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt/vllm-gr
-COPY tools/npu/build_xllm_binding.py /opt/vllm-gr-build/build_xllm_binding.py
-# Keep GR source changes from invalidating the expensive operator build.
-# Pin before the optional ops-info dependency regression in xllm-ops #113.
-RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
-    && cd /tmp/xllm-ops \
-    && git checkout --detach d5694d2248e24902b5a6331aa909b283a38f5bd6 \
-    && git submodule init \
-    && git submodule update \
+# Keep Python inference packages separate from the image's CANN tool packages.
+RUN python3 -m venv /opt/venv
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH \
+    PYTHONNOUSERSITE=1
+
+COPY docker/ascend/runtime-constraints.txt /opt/vllm-native-constraints.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH python3 -m pip install \
+        --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu' \
+    && env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+        -c /opt/vllm-native-constraints.txt \
+        'torch-npu==2.10.0.post7' 'torchvision==0.25.0' 'protobuf>=5.29.6' \
+        'cmake>=3.26.1' ninja 'packaging>=24.2' 'setuptools>=77.0.3,<81' \
+        'setuptools-scm>=8' 'setuptools-rust>=1.9' wheel jinja2
+
+RUN git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git /opt/vllm-src \
+    && test "$(git -C /opt/vllm-src rev-parse HEAD)" = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
+        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+        -c /opt/vllm-native-constraints.txt /opt/vllm-src
+
+# Keep the pinned source retrieval separate from the expensive compilation.
+# A matching local source snapshot may override this stage via --build-context.
+FROM ${NATIVE_VLLM_IMAGE} AS xllm-source
+
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+RUN git init /xllm-source \
+    && git -C /xllm-source remote add origin https://github.com/xLLM-AI/xllm-ops.git \
+    && git -C /xllm-source fetch --depth 1 origin 6bda7623e4b07374e936d91a5b2dde9242c656f8 \
+    && git -C /xllm-source checkout --detach FETCH_HEAD \
+    && git -C /xllm-source submodule update --init third_party/catlass third_party/pto-isa \
+    && git -C /xllm-source rev-parse HEAD > /xllm-source/.vllm-gr-source-revision
+
+FROM ${NATIVE_VLLM_IMAGE} AS npu-ci
+
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+ENV VLLM_TARGET_DEVICE=empty \
+    VLLM_GR_TARGET_DEVICE=cpu \
+    VLLM_PLUGINS=vllm_gr_ascend,vllm_gr
+
+COPY docker/ascend/runtime-constraints.txt /opt/vllm-native-constraints.txt
+RUN python3 -c "from importlib.metadata import version; \
+    assert version('vllm') == '0.34.0+empty'; \
+    assert version('torch') == '2.10.0+cpu'; \
+    assert version('torch-npu') == '2.10.0.post7'"
+
+# The CANN te/opc_tool compiler uses the active Python environment. Install
+# its declared runtime requirements before building custom operators.
+ARG PYPI_INDEX_URL
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+        -c /opt/vllm-native-constraints.txt \
+        'attrs==24.2.0' 'decorator==5.1.1' 'psutil==6.0.0' 'scipy==1.13.1' \
     && source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
-    && bash build.sh -c ascend910b \
-       -n 'beam_search_group;cache_unshared_kv;select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k' \
-       --no-build-transformer --no-build-flash \
-    && source "${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math/bin/set_env.bash" \
-    && cd /tmp/xllm-ops/test/python_test \
-    && TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /opt/vllm-gr-build/build_xllm_binding.py bdist_wheel \
-    && cd /opt && python3 -m pip install --force-reinstall --no-deps /tmp/xllm-ops/test/python_test/dist/custom_ops-*.whl \
-    && cd /opt/vllm-gr \
-    && ln -s "${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME}}/opp/vendors/custom_xllm_math" /opt/xllm-opp \
-    && test -d /opt/xllm-opp/op_api/lib \
-    && printf '%s\n' /opt/xllm-opp/op_api/lib > /etc/ld.so.conf.d/xllm-ops.conf \
-    && ldconfig \
-    && rm -rf /tmp/xllm-ops
+    && TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 \
+        "${ASCEND_TOOLKIT_HOME}/python/site-packages/opc_tool/opc.py" --help >/dev/null
 
-# Keep the custom OPP visible to pytest launched by the Buildkite command shell.
-ARG ASCEND_CUSTOM_OPP_PATH
-ENV ASCEND_CUSTOM_OPP_PATH="/opt/xllm-opp${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
+# Keep the selected custom operators cached independently of GR source edits.
+# Explicit SOC selection avoids querying physical devices during image builds.
+COPY docker/ascend/build_xllm_ops.sh docker/ascend/setup_xllm_binding.py docker/ascend/xllm-ops-info.patch /opt/ascend-build/
+RUN --mount=type=bind,from=xllm-source,source=/xllm-source,target=/opt/xllm-source \
+    bash /opt/ascend-build/build_xllm_ops.sh
+RUN env -u PYTHONPATH python3 -m pip install --no-cache-dir --no-deps --force-reinstall /opt/ascend-build/custom_ops-*.whl \
+    && python3 -c "from importlib.util import find_spec; assert find_spec('custom_ops_lib') is not None"
+ENV ASCEND_CUSTOM_OPP_PATH=/opt/xllm-opp
 
+# The preceding target is only used while preparing xLLM operators, before
+# GR is installed. Install the actual in-tree NPU package with the NPU target.
+ENV VLLM_GR_TARGET_DEVICE=npu
+WORKDIR /opt/vllm-gr
 COPY LICENSE NOTICE README.md MANIFEST.in pyproject.toml setup.py ./
 COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
-RUN source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
-    && python3 -m pip install --no-cache-dir --no-build-isolation -e '.[dev,grpc]'
+ARG PYPI_INDEX_URL
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
+        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+        -c /opt/vllm-native-constraints.txt -e .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
+        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+        -c /opt/vllm-native-constraints.txt -e '.[dev]'
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
+        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+        -c /opt/vllm-native-constraints.txt -e '.[grpc]'
+
+# Keep the upgraded vLLM 0.34 CLI contract used by both backends.
 COPY docs/cli/patches/vllm-0.34.0-gr-cli.patch docs/cli/patches/
 COPY tools/packaging/apply_gr_cli_patch.py tools/packaging/
-RUN python3 tools/packaging/apply_gr_cli_patch.py
-# Inspect wheel metadata without requiring a host driver during the image build.
-RUN python3 -c "from importlib.metadata import version; \
-    pins = {'vllm':'0.34.0', 'vllm-ascend':'0.34.0rc1', 'triton-ascend':'3.6.0.post2', \
-            'torch':'2.10.0', 'torch-npu':'2.10.0.post7', 'numpy':'2.2.6', \
-            'flash-linear-attention-npu-a2':'26.11.0.dev20261126'}; \
-    actual = {name:version(name).partition('+')[0] for name in pins}; \
-    assert actual == pins, (actual, pins); import numpy, cv2"
-# Loading torch_npu requires the host driver supplied to runtime containers.
-RUN python3 -c "from importlib.util import find_spec; \
-    assert all(find_spec(name) is not None for name in \
-    ('torch', 'torch_npu', 'fla_npu', 'custom_ops_lib'))"
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/packaging/apply_gr_cli_patch.py
+
+# Triton-Ascend is an overlay of upstream Triton. Install its compatible
+# dependencies before the overlay, retaining GR's NumPy 2 ABI: the vendor
+# wheel's NumPy 1.26.4 pin conflicts with vLLM 0.34's OpenCV requirement.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+        -c /opt/vllm-native-constraints.txt 'triton==3.6.0' pybind11 'pyelftools>=0.29' \
+        'pytest>=8.3.2,<9' 'pytest-xdist==3.6.1'
+RUN --mount=type=cache,target=/root/.cache/pip \
+    env -u PYTHONPATH python3 -m pip install --no-deps \
+        --index-url https://triton-ascend.osinfra.cn/pypi/simple 'triton-ascend==3.6.0.post2'
+
+# Build-time smoke tests do not initialize an NPU or require a host driver.
+COPY docker/ascend/verify_runtime.py /opt/ascend-build/
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /opt/ascend-build/verify_runtime.py
 
 ENTRYPOINT []

@@ -68,6 +68,16 @@ class TestNPUGateRuntime(unittest.TestCase):
                 "tools/pre_commit/run_tests.sh": (
                     '#!/bin/bash\necho "pytest:$VLLM_GR_TARGET_DEVICE" >> "$GATE_TRACE"\n'
                 ),
+                "tools/ci/run_native_npu_tests.sh": (
+                    "#!/bin/bash\n"
+                    '[[ "$VLLM_GR_TARGET_DEVICE" == npu && '
+                    '"$VLLM_PLUGINS" == vllm_gr,vllm_gr_ascend ]] || exit 1\n'
+                    'echo "native:$1:${ASCEND_RT_VISIBLE_DEVICES:-}" >> "$GATE_TRACE"\n'
+                    'if [[ "$RUNTIME_STATUS" != 0 ]]; then\n'
+                    '    echo "matching native environment required" >&2\n'
+                    '    exit "$RUNTIME_STATUS"\n'
+                    "fi\n"
+                ),
                 "tools/packaging/run_wheel_smoke_test.sh": (
                     "#!/bin/bash\n"
                     'if [[ "$VLLM_GR_TARGET_DEVICE" == npu ]]; then\n'
@@ -93,6 +103,8 @@ class TestNPUGateRuntime(unittest.TestCase):
             env = os.environ.copy()
             env.pop("CONDA_PREFIX", None)
             env.pop("VLLM_GR_TARGET_DEVICE", None)
+            env.pop("VLLM_PLUGINS", None)
+            env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
             env.pop("LD_LIBRARY_PATH", None)
             env.pop("ASCEND_HOME_PATH", None)
             env.update(
@@ -115,22 +127,17 @@ class TestNPUGateRuntime(unittest.TestCase):
     def test_wrong_npu_runtime_stops_before_resources_and_pytest(self) -> None:
         code, error, events = self.run_gate(npu=True, runtime_status=1)
         self.assertNotEqual(code, 0)
-        self.assertIn("matching vendor environment", error)
-        self.assertEqual(len(events), 1)
-        self.assertTrue(events[0].startswith("runtime:"))
-        self.assertIn("resolve --device npu --output", events[0])
+        self.assertIn("matching native environment", error)
+        self.assertEqual(events, ["native:ready:"])
 
     def test_matching_npu_runtime_reaches_tests_with_explicit_target(self) -> None:
         code, error, events = self.run_gate(npu=True)
         self.assertEqual(code, 0, error)
-        self.assertTrue(events[0].startswith("runtime:"))
-        self.assertEqual(
-            events[1:], ["indices", "resources", "device", "operators", "vendor:bin", "pytest:npu"]
-        )
+        self.assertEqual(events, ["native:ready:"])
 
     @pytest.mark.l1  # type: ignore[misc]
     def test_vendor_env_layout_selection(self) -> None:
-        for layouts, expected in (
+        for layouts, _expected in (
             (("new layout",), "vendor:new layout"),
             (("bin", "legacy"), "vendor:bin"),
             (("one", "two"), None),
@@ -140,12 +147,9 @@ class TestNPUGateRuntime(unittest.TestCase):
                 code, error, events = self.run_gate(
                     npu=True, vendor_layouts=layouts, extra_args=["--device-id", "3"]
                 )
-                if expected:
-                    self.assertEqual(code, 0, error)
-                    self.assertIn(expected, events)
-                else:
-                    self.assertNotEqual(code, 0)
-                    self.assertNotIn("pytest:npu", events)
+                # A legacy vendor layout must no longer affect the active gate.
+                self.assertEqual(code, 0, error)
+                self.assertEqual(events, ["native:ready:3"])
 
     def test_cuda_gate_does_not_require_an_ascend_runtime(self) -> None:
         code, error, events = self.run_gate(npu=False, runtime_status=1)
@@ -166,7 +170,10 @@ class TestNPUGateRuntime(unittest.TestCase):
                     npu=npu, extra_args=["--device-id", "3", "--wheel"]
                 )
                 self.assertEqual(code, 0, error)
-                self.assertEqual(events[-2:], [gate, f"wheel:{target}:3:--python python3"])
+                if npu:
+                    self.assertEqual(events, ["native:merge:3"])
+                else:
+                    self.assertEqual(events[-2:], [gate, f"wheel:{target}:3:--python python3"])
 
     def test_empty_device_id_is_rejected(self) -> None:
         for args in (["--device-id="], ["--device-id", ""]):

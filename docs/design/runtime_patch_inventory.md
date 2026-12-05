@@ -291,6 +291,21 @@ The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
 
+### GR-PATCH-023 — Ascend Allocator Cleanup Compatibility
+
+Scope: `backend`; backend ID: `ascend`
+
+Owner: `vllm_gr/platforms/npu/runtime.py`
+
+Installer: `vllm_gr.platforms.npu.runtime.install_npu_allocator_compat`
+
+The independent Ascend integration routes native Torch accelerator cache
+cleanup to `torch.npu.empty_cache()` for the NPU allocator only. Other devices
+retain the original behavior. Remove this compatibility hook when TorchNPU
+implements the native DeviceAllocator contract.
+
+Risk: `medium`; process roles: `main`, `engine_core`, `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 **
-!tools/npu/build_xllm_binding.py
 !LICENSE
 !NOTICE
 !README.md
@@ -15,5 +14,10 @@
 !requirements/
 !vllm_gr/
 !benchmarks/open_one_rec/
+!docker/ascend/
 **/__pycache__/
+**/*.pyc
+**/*.egg-info/
+**/build/
+**/dist/
 vllm_gr/_version.py
