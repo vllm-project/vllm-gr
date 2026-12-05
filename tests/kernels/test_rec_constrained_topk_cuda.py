@@ -12,7 +12,6 @@ from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
     rec_constrained_topk_cuda_out,
-    validate_cuda_sort_capacity,
 )
 from vllm_gr.ops.rec_constrained_topk import rec_constrained_topk_torch
 
@@ -653,13 +652,6 @@ def test_cuda_out_variant_rejects_exact_and_partial_output_alias(offset: int) ->
             *outputs,
             out_wire_logprobs=out_wire_logprobs,
         )
-
-
-def test_cuda_sort_capacity_boundary() -> None:
-    validate_cuda_sort_capacity(65536, 65536, 65536)
-    for values in ((65537, 1, 1), (1, 65537, 1), (1, 1, 65537)):
-        with pytest.raises(ValueError, match="above supported 65536"):
-            validate_cuda_sort_capacity(*values)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

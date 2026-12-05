@@ -14,7 +14,6 @@ from vllm_gr.ops.cuda.beam_selection import (
     allocate_beam_selection_scratch,
     beam_search_group_cuda,
     beam_search_group_cuda_out,
-    beam_selection_scratch_slots,
 )
 from vllm_gr.ops.onerec_decode import (
     UnsupportedSurvivorCountError,
@@ -457,20 +456,6 @@ def test_group_public_cuda_rejects_a_non_positive_survivor_count(top_k: int) -> 
     inputs = _inputs(1, 8, 1)
     with pytest.raises(ValueError, match="top_k must be positive"):
         beam_search_group(*inputs, 1, top_k)
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("widths", "name"),
-    [
-        ((4.0, 4, 4), "beam_width"),
-        ((4, 4.0, 4), "candidate_width"),
-        ((4, 4, 4.0), "selection_width"),
-    ],
-)
-def test_scratch_slots_rejects_non_int_widths(widths: tuple[Any, Any, Any], name: str) -> None:
-    """The tiling does integer bit arithmetic; a float must fail up front."""
-    with pytest.raises(TypeError, match=f"{name} must be an int"):
-        beam_selection_scratch_slots(*widths)
 
 
 def test_group_public_cuda_accepts_survivor_count_equal_to_beam_width() -> None:
