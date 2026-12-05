@@ -24,6 +24,7 @@ def test_every_operation_is_abstract() -> None:
     """Each declared operation must be abstract, or omission stops failing."""
     assert {
         "persistent_graph_install",
+        "uses_shared_worker_inputs",
         "supports_transposed_head",
         "specialize_constraint_steps",
         "required_constraint_rows",
@@ -34,6 +35,7 @@ def test_every_operation_is_abstract() -> None:
         "consume_native_state",
         "decode_block_ids",
         "initialize_inputs",
+        "activate_dynamic_width",
         "prepare_new_adapter",
         "decode_graph",
         "decode_logits",
@@ -47,6 +49,7 @@ def test_incomplete_implementation_cannot_be_instantiated() -> None:
     # The test mypy group skips production imports, so it sees this base as Any.
     class Incomplete(CudaStageHooks):  # type: ignore[misc]
         persistent_graph_install = False
+        uses_shared_worker_inputs = False
         supports_transposed_head = False
         specialize_constraint_steps = False
 
@@ -61,6 +64,7 @@ def test_incomplete_implementation_cannot_be_instantiated() -> None:
         def consume_native_state(self, scheduler_output: Any) -> None: ...
         # decode_block_ids deliberately omitted
         def initialize_inputs(self, owner: Any, rows: int) -> None: ...
+        def activate_dynamic_width(self, owner: Any, width: int) -> None: ...
         def prepare_new_adapter(self, view: Any) -> None: ...
         def decode_graph(self, batch_size: int, beam_width: int) -> Any: ...
         def decode_logits(self, owner: Any) -> Any: ...
@@ -76,6 +80,7 @@ def test_validate_rejects_a_different_hooks_class() -> None:
     # Keep the real runtime ABC despite the test group's skipped-import typing.
     class First(CudaStageHooks):  # type: ignore[misc]
         persistent_graph_install = False
+        uses_shared_worker_inputs = False
         supports_transposed_head = False
         specialize_constraint_steps = False
 
@@ -92,6 +97,7 @@ def test_validate_rejects_a_different_hooks_class() -> None:
             return []
 
         def initialize_inputs(self, owner: Any, rows: int) -> None: ...
+        def activate_dynamic_width(self, owner: Any, width: int) -> None: ...
         def prepare_new_adapter(self, view: Any) -> None: ...
         def decode_graph(self, batch_size: int, beam_width: int) -> Any: ...
         def decode_logits(self, owner: Any) -> Any: ...

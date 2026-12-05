@@ -40,6 +40,14 @@ class GPUDynamicBeam:
 
     def activate(self, width: int) -> None:
         owner = self.owner
+        hooks = getattr(owner, "hooks", None)
+        if hooks is not None:
+            hooks.activate_dynamic_width(owner, width)
+            return
+        self.activate_stage_buffers(width)
+
+    def activate_stage_buffers(self, width: int) -> None:
+        owner = self.owner
         if width not in self.buffers:
             worker, state = owner.worker, owner.beam.state
             batch = len(owner.bindings)

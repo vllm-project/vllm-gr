@@ -43,6 +43,11 @@ class CudaStageHooks(ABC):
 
     @property
     @abstractmethod
+    def uses_shared_worker_inputs(self) -> bool:
+        """Whether all batch sizes and dynamic widths share worker-owned inputs."""
+
+    @property
+    @abstractmethod
     def supports_transposed_head(self) -> bool:
         """Whether sliced sampling can use the transposed LM head."""
 
@@ -126,6 +131,15 @@ class CudaStageHooks(ABC):
         """
 
     @abstractmethod
+    def activate_dynamic_width(self, owner: GPUBeamStageRunner, width: int) -> None:
+        """Bind forward and constraint input views for one dynamic Decode width.
+
+        V1 binds stage-local per-width buffers; V2 slices worker-owned fixed
+        storage so captured graphs remain reusable across batch and schedule
+        changes.
+        """
+
+    @abstractmethod
     def prepare_new_adapter(self, view: BeamBatchExecutionView) -> None:
         """Invalidate graphs whose storage will be replaced by a new owner."""
 
@@ -160,6 +174,7 @@ class CudaStageHooksType(Protocol):
     """
 
     persistent_graph_install: bool
+    uses_shared_worker_inputs: bool
 
     def __call__(self, worker: Any) -> CudaStageHooks: ...
 

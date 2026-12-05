@@ -13,6 +13,7 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
+    _active_decode_width,
     _hidden_logits,
     should_replay_decode_graph,
 )
@@ -23,6 +24,7 @@ class CudaStageHooksV1(CudaStageHooks):
     """V1 native operations and graph policy for the shared CUDA stage core."""
 
     persistent_graph_install: ClassVar[bool] = True
+    uses_shared_worker_inputs: ClassVar[bool] = False
     supports_transposed_head: ClassVar[bool] = True
     specialize_constraint_steps: ClassVar[bool] = False
 
@@ -99,6 +101,11 @@ class CudaStageHooksV1(CudaStageHooks):
         owner.slots = torch.full_like(owner.positions, -1)
         owner.execution_mask = torch.empty_like(owner.input_ids, dtype=torch.bool)
 
+    def activate_dynamic_width(self, owner: GPUBeamStageRunner, width: int) -> None:
+        """Bind V1 stage-local per-width buffers."""
+        assert owner.dynamic is not None
+        owner.dynamic.activate_stage_buffers(width)
+
     @staticmethod
     def required_constraint_rows(batch_size: int, beam_width: int) -> int:
         return beam_width
@@ -134,10 +141,11 @@ class CudaStageHooksV1(CudaStageHooks):
             and not getattr(worker, "_gr_async_decode_graph_capture_failed", False)
         )
         if graph_enabled:
-            graph = self.decode_graph(len(owner.bindings), owner.inputs.width)
+            width = _active_decode_width(owner)
+            graph = self.decode_graph(len(owner.bindings), width)
             bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
             if bucket:
-                graph.select(len(owner.bindings), owner.inputs.width, bucket)
+                graph.select(len(owner.bindings), width, bucket)
             if not graph.ready:
                 graph.capture(
                     owner._forward_hidden,

@@ -39,6 +39,7 @@ from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupporte
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
+    _active_decode_width,
     _hidden_logits,
     should_replay_decode_graph,
 )
@@ -52,11 +53,12 @@ class CudaStageHooksV2(CudaStageHooks):
     """V2 native operations and graph policy for the shared CUDA stage core."""
 
     persistent_graph_install: ClassVar[bool] = False
+    uses_shared_worker_inputs: ClassVar[bool] = True
     # Both runners allocate and use the transposed head only when slicing is requested.
     supports_transposed_head: ClassVar[bool] = True
     specialize_constraint_steps: ClassVar[bool] = True
 
-    def initialize_inputs(self, owner: GPUBeamStageRunner, rows: int) -> None:
+    def _ensure_shared_inputs(self, owner: GPUBeamStageRunner) -> Any:
         from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
             V2InputBuffers,
         )
@@ -81,11 +83,28 @@ class CudaStageHooksV2(CudaStageHooks):
             or inputs.block_size != block_size
         ):
             raise RuntimeError("GR fixed input capacity changed during the worker lifetime")
+        return inputs
+
+    def _bind_shared_inputs(self, owner: GPUBeamStageRunner, inputs: Any, rows: int) -> None:
         owner.inputs = inputs
         owner.input_ids = inputs.input_ids[:rows]
         owner.positions = inputs.positions[:rows]
         owner.slots = inputs.slots[:rows]
         owner.execution_mask = inputs.execution_mask[:rows]
+
+    def initialize_inputs(self, owner: GPUBeamStageRunner, rows: int) -> None:
+        inputs = self._ensure_shared_inputs(owner)
+        self._bind_shared_inputs(owner, inputs, rows)
+
+    def activate_dynamic_width(self, owner: GPUBeamStageRunner, width: int) -> None:
+        inputs = self._ensure_shared_inputs(owner)
+        if not 1 <= width <= inputs.width:
+            raise ValueError("dynamic Decode width exceeds V2 shared input buffer capacity")
+        batch_size = len(owner.bindings)
+        rows = batch_size * width
+        self._bind_shared_inputs(owner, inputs, rows)
+        prefixes = owner.beam.workspace.prefix_token_ids[:batch_size]
+        owner.prefixes = prefixes.reshape(-1, prefixes.shape[-1])[:rows]
 
     @staticmethod
     def required_constraint_rows(batch_size: int, beam_width: int) -> int:
@@ -110,6 +129,7 @@ class CudaStageHooksV2(CudaStageHooks):
 
     def decode_logits(self, owner: GPUBeamStageRunner) -> torch.Tensor | None:
         assert owner.inputs is not None
+        from vllm_gr.config.models import MAX_NPU_BEAM_GRAPH_WIDTHS
         from vllm_gr.v1.worker.gr_context import (
             _get_gr_config,
         )
@@ -117,31 +137,41 @@ class CudaStageHooksV2(CudaStageHooks):
         worker = self.worker
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
+        width = _active_decode_width(owner)
         cfg = _get_gr_config(worker)
         bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
-        geometry = (
-            (batch_size, owner.inputs.width, bucket) if bucket else (batch_size, owner.inputs.width)
-        )
+        geometry = (batch_size, width, bucket) if bucket else (batch_size, width)
         if geometry in runtime.runtime_failures:
             owner.graph = None
             return owner._forward()
+        startup_failed = (
+            batch_size in (runtime.startup_failures or {})
+            and (cfg.beam_max_width is None or width == cfg.beam_max_width)
+        ) or (batch_size, width) in runtime.startup_shape_failures
         enabled = (
             not worker.model_config.enforce_eager
             and cfg.beam_graph_enabled
             and batch_size in cfg.deployment.beam_batch_sizes
             and not runtime.capture_failed
-            and batch_size not in (runtime.startup_failures or {})
+            and not startup_failed
         )
-        owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
+        owner.graph = self.decode_graph(batch_size, width) if enabled else None
         if owner.graph is not None and bucket:
-            owner.graph.select(batch_size, owner.inputs.width, bucket)
-        # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
-        # changes, including the first fixed-width session following them.
+            owner.graph.select(batch_size, width, bucket)
+        # Dynamic widths, prefix buckets, and explicitly discarded shapes
+        # capture lazily against V2's worker-owned shared input buffers.
         if (
             owner.graph is not None
             and not owner.graph.ready
             and (bucket or owner.dynamic is not None or runtime.graphs_discarded)
         ):
+            bindings = getattr(owner.graph, "_bindings", None)
+            captured_widths = (
+                {sig.beam_width for sig in bindings} if isinstance(bindings, dict) else set()
+            )
+            if width not in captured_widths and len(captured_widths) >= MAX_NPU_BEAM_GRAPH_WIDTHS:
+                owner.graph = None
+                return owner._forward()
             try:
                 owner.graph.capture(owner._forward_hidden, persistent_install=False)
             except BeamDecodeCaptureUnsupported as error:
@@ -156,11 +186,13 @@ class CudaStageHooksV2(CudaStageHooks):
                 logger.warning(
                     "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
                     batch_size,
-                    owner.inputs.width,
+                    width,
                     error,
                 )
                 return owner._forward()
-        if should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
+        if should_replay_decode_graph_v2(
+            worker, owner.graph, batch_size=batch_size, beam_width=width
+        ):
             return _hidden_logits(owner, owner.graph.replay())
         return owner._forward()
 
@@ -310,7 +342,9 @@ class CudaStageHooksV2(CudaStageHooks):
         )
 
 
-def should_replay_decode_graph_v2(worker: Any, graph: Any, *, batch_size: int) -> bool:
+def should_replay_decode_graph_v2(
+    worker: Any, graph: Any, *, batch_size: int, beam_width: int | None = None
+) -> bool:
     """Unselected/refused shapes fall back; missing selected graphs remain fatal."""
     from vllm_gr.v1.worker.gr_context import (
         _get_gr_config,
@@ -323,7 +357,11 @@ def should_replay_decode_graph_v2(worker: Any, graph: Any, *, batch_size: int) -
             raise RuntimeError("Unconfigured Decode shape has a published graph")
         return False
     runtime = get_v2_runtime(worker)
-    if requested and batch_size in (runtime.startup_failures or {}):
+    startup_failed = (
+        batch_size in (runtime.startup_failures or {})
+        and (beam_width is None or cfg.beam_max_width is None or beam_width == cfg.beam_max_width)
+    ) or (beam_width is not None and (batch_size, beam_width) in runtime.startup_shape_failures)
+    if requested and startup_failed:
         if graph is not None:
             raise RuntimeError("Decode capture failed but a graph is still published")
         return False

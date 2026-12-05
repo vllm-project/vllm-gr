@@ -437,6 +437,45 @@ def _hidden_logits(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Ten
     return owner._decode_logits(hidden)
 
 
+def _active_decode_width(owner: Any) -> int:
+    """Return the logical Decode input width for the current prepared step."""
+    prepared = getattr(owner, "prepared", None)
+    view = getattr(prepared, "batch_view", None)
+    if view is not None:
+        return int(view.input_width)
+    inputs = getattr(owner, "inputs", None)
+    if inputs is not None:
+        return int(inputs.width)
+    return int(owner.beam.state.beam_width)
+
+
+def _prune_shared_stage_pools(
+    worker: Any,
+    context: Any,
+    cfg: Any,
+    view: BeamBatchExecutionView,
+) -> tuple[int, ...]:
+    """Release uncaptured dynamic stage pools between idle V2 sessions.
+
+    Retains every width referenced by a live captured graph, every configured
+    startup graph width, and the upcoming session's Decode input widths.
+    """
+    from vllm_gr.v1.beam.dynamic_width import prune_stage_pools
+
+    keep_widths: set[int] = set()
+    graph = getattr(worker, "_beam_decode_graph", None)
+    bindings = getattr(graph, "_bindings", None)
+    if isinstance(bindings, dict):
+        keep_widths.update(int(sig.beam_width) for sig in bindings)
+    for width in getattr(cfg, "beam_graph_widths", None) or ():
+        keep_widths.add(int(width))
+    if view.dynamic_beam_widths is not None:
+        keep_widths.update(int(width) for width in view.dynamic_beam_widths[:-1])
+    else:
+        keep_widths.add(int(view.beam_width))
+    return cast(tuple[int, ...], prune_stage_pools(context, keep_widths))
+
+
 class GPUBeamStageRunner:
     """One exclusive execution owner, using the existing session/state/workspace."""
 
@@ -748,14 +787,11 @@ class GPUBeamStageRunner:
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
-        graph = self.hooks.decode_graph(
-            len(self.bindings),
-            self.inputs.width if self.inputs is not None else self.beam.state.beam_width,
-        )
+        width = _active_decode_width(self)
+        graph = self.hooks.decode_graph(len(self.bindings), width)
         bucket = getattr(getattr(self, "metadata", None), "prefix_length_bucket", 0)
         if bucket:
-            assert self.inputs is not None
-            graph.select(len(self.bindings), self.inputs.width, bucket)
+            graph.select(len(self.bindings), width, bucket)
         graph.capture(self._forward_hidden, persistent_install=self.hooks.persistent_graph_install)
         return graph
 
@@ -1450,7 +1486,10 @@ def get_stage_runner(
         cache_matches and cache.get(view.batch_size) is existing and not reuse_adapter
     ):
         # A cached owner still has to pass every original compatibility check.
-        discard_dynamic_graphs(worker, context)
+        # V2 shares worker-owned fixed inputs across all (B, W) shapes, so
+        # replacing the adapter cache does not invalidate captured graphs.
+        if not hooks_type.uses_shared_worker_inputs:
+            discard_dynamic_graphs(worker, context)
         cache.clear()
         cache_cleared = True
     reuse_beam = (
@@ -1478,7 +1517,9 @@ def get_stage_runner(
             # width, which would undersize a schedule that widens later.
             candidate_width=candidate_width,
         )
-    if (
+    if hooks_type.uses_shared_worker_inputs:
+        _prune_shared_stage_pools(worker, context, cfg, view)
+    elif (
         not reuse_adapter
         and not cache_matches
         and not cache_cleared
@@ -1601,4 +1642,15 @@ def _stage_graph_status(worker: Any) -> dict[str, Any]:
     return {
         "captured": graph.captured_shapes() if graph is not None else [],
         "fallback": {str(batch): "capture_unsupported" for batch in (failures or {})},
+    }
+
+
+def cuda_graph_runtime_stats(worker: Any) -> dict[str, Any]:
+    """Return CUDA Beam Decode captured (batch_size, beam_width) pairs."""
+    graph = getattr(worker, "_beam_decode_graph", None)
+    bindings = getattr(graph, "_bindings", None)
+    if not isinstance(bindings, dict):
+        return {}
+    return {
+        "captured_shapes": sorted({(int(sig.batch_size), int(sig.beam_width)) for sig in bindings})
     }

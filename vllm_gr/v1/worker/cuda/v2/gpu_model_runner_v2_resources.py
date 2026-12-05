@@ -43,6 +43,7 @@ class V2RuntimeState:
 
     inputs: V2InputBuffers | None = None
     startup_failures: dict[int, str] | None = None
+    startup_shape_failures: dict[tuple[int, int], str] = field(default_factory=dict)
     runtime_failures: dict[tuple[int, ...], str] = field(default_factory=dict)
     capture_failed: bool = False
     capture_error: str | None = None
@@ -169,7 +170,7 @@ def capture_multibatch_forward(
 ) -> bool:
     """Publish configured V2 Decode shapes, with shape-local fallback."""
     from vllm_gr.v1.worker.cuda.gpu_stage_hooks import validate_stage_hooks_type
-    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batches
+    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batch_shapes
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
     from vllm_gr.v1.worker.gr_context import _get_gr_config
     from vllm_gr.v1.worker.gr_startup import _capture_enabled
@@ -182,6 +183,13 @@ def capture_multibatch_forward(
         batches = tuple(b for b in cfg.deployment.beam_batch_sizes if b <= max_reqs)
         if not batches:
             return False
+        max_width = cfg.beam_max_width
+        assert max_width is not None
+        extra_widths = tuple(
+            w for w in sorted(set(cfg.beam_graph_widths or ()), reverse=True) if w != max_width
+        )
+        capture_widths = (max_width, *extra_widths)
+        total_shapes = len(batches) * len(capture_widths)
         runtime = get_v2_runtime(worker)
         if runtime.startup_failures is not None:
             owner = getattr(worker, "_gr_gpu_stage_runner", None)
@@ -191,24 +199,34 @@ def capture_multibatch_forward(
                 )
             validate_stage_hooks_type(owner.hooks, CudaStageHooksV2)
             graph = getattr(worker, "_beam_decode_graph", None)
-            for batch in batches:
-                if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, cfg.beam_max_width).ready
-                ):
-                    raise RuntimeError("Published Decode graph is not ready")
-            return len(runtime.startup_failures) < len(batches)
+            failed_count = 0
+            for width in capture_widths:
+                for batch in batches:
+                    failed = (
+                        batch in runtime.startup_failures
+                        if width == max_width
+                        else (batch, width) in runtime.startup_shape_failures
+                    )
+                    if failed:
+                        failed_count += 1
+                    elif graph is None or not graph.select(batch, width).ready:
+                        raise RuntimeError("Published Decode graph is not ready")
+            return failed_count < total_shapes
         if getattr(worker, "_gr_gpu_stage_runner", None) is not None:
             raise RuntimeError(
                 "Asynchronous scheduling startup encountered an incomplete capture state"
             )
-        failures = _capture_batches(
+        failures, shape_failures = _capture_batch_shapes(
             worker,
             batches,
+            capture_widths,
+            max_width=max_width,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
             log_radix_summary=not profile_only,
         )
         runtime.startup_failures = failures
-        runtime.capture_failed = len(failures) == len(batches)
-        runtime.capture_error = next(iter(failures.values()), None)
-        return len(failures) < len(batches)
+        runtime.startup_shape_failures = shape_failures
+        runtime.capture_failed = len(shape_failures) == total_shapes
+        runtime.capture_error = next(iter(shape_failures.values()), None)
+        return len(shape_failures) < total_shapes

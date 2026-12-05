@@ -95,9 +95,10 @@ class GRInputBuffers:
         slot: int,
     ) -> PreparedGRInputs:
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
-        if view.kind != "decode" or view.input_width != self.width:
+        if view.kind != "decode" or not 1 <= view.input_width <= self.width:
             raise ValueError(
-                "Asynchronous scheduling input preparation requires fixed-width Decode metadata"
+                "Asynchronous scheduling input preparation requires Decode metadata "
+                "within input buffer width"
             )
         if (
             view.batch_size > self.max_batch
@@ -134,7 +135,7 @@ class GRInputBuffers:
                 raise ValueError("Asynchronous scheduling request is missing prompt KV block IDs")
             prompt_blocks.append(list(block_ids[0][:required]))
         layout = build_async_batch_layout(
-            width=self.width,
+            width=view.input_width,
             prompt_lengths=list(view.num_prompt_tokens_by_request),
             decode_step=step,
             block_ids_by_request=prompt_blocks,

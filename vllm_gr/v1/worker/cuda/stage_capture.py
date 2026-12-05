@@ -43,8 +43,8 @@ def capture_cuda_v1_forward(
         cfg = _get_gr_config(worker)
         if getattr(cfg, "beam_graph_widths", None) is not None:
             logger.warning(
-                "beam.graph_widths is NPU-only startup pre-capture; CUDA captures "
-                "dynamic Decode (batch, width) shapes lazily on first use."
+                "beam.graph_widths is not pre-captured by CUDA ModelRunner V1; "
+                "V1 captures dynamic Decode (batch, width) shapes lazily on first use."
             )
 
         max_reqs = worker.vllm_config.scheduler_config.max_num_seqs
@@ -115,12 +115,65 @@ def _capture_batches(
     return failures
 
 
+def _capture_batch_shapes(
+    worker: Any,
+    batches: tuple[int, ...],
+    widths: tuple[int, ...],
+    *,
+    max_width: int,
+    hooks_type: CudaStageHooksType,
+    allow_eager_fallback: bool,
+    log_radix_summary: bool = True,
+) -> tuple[dict[int, str], dict[tuple[int, int], str]]:
+    from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
+        ensure_prefix_calibration,
+    )
+
+    # Measure or load the device-local prefix cost model before Beam capture.
+    # The probe needs the GPU to itself and degrades to no calibration on failure.
+    ensure_prefix_calibration(worker)
+    failures: dict[int, str] = {}
+    shape_failures: dict[tuple[int, int], str] = {}
+    radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
+    for width in widths:
+        for batch in batches:
+            if width == max_width:
+                error = _capture_batch(
+                    worker,
+                    batch,
+                    hooks_type=hooks_type,
+                    allow_eager_fallback=allow_eager_fallback,
+                    radix_capture_rows=radix_capture_rows,
+                )
+            else:
+                error = _capture_batch(
+                    worker,
+                    batch,
+                    hooks_type=hooks_type,
+                    allow_eager_fallback=allow_eager_fallback,
+                    width=width,
+                )
+            if error is not None:
+                shape_failures[(batch, width)] = error
+                if width == max_width:
+                    failures[batch] = error
+    if radix_capture_rows:
+        captured = sum(radix_capture_rows.values())
+        logger.info(
+            "Radix selection startup capture: captured_rows=%d, eager_rows=%d",
+            captured,
+            len(radix_capture_rows) - captured,
+        )
+    return failures, shape_failures
+
+
 def _capture_batch(
     worker: Any,
     batch_size: int,
     *,
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
+    width: int | None = None,
     radix_capture_rows: dict[tuple[int, int], bool] | None = None,
 ) -> str | None:
     """Capture the explicit batch selected by the V1 or V2 entry point."""
@@ -133,8 +186,11 @@ def _capture_batch(
     )
 
     cfg = _get_gr_config(worker)
-    width = cfg.beam_max_width
-    GRExecutionCapacity(width)
+    max_width = cfg.beam_max_width
+    capture_width = max_width if width is None else width
+    if max_width is None or capture_width is None or not 1 <= capture_width <= max_width:
+        raise ValueError("Decode startup capture width must be within beam_max_width")
+    GRExecutionCapacity(max_width)
     sessions = getattr(worker, "_beam_sessions", {})
     if sessions:
         raise RuntimeError("Asynchronous scheduling startup capture requires drained Beam sessions")
@@ -142,6 +198,13 @@ def _capture_batch(
     name = "__async_scheduling_startup_capture__"
     request_ids = (
         (name,) if batch_size == 1 else tuple(f"{name}_{index}" for index in range(batch_size))
+    )
+    beam_params = (
+        BeamBatchParams(max_width, 2, 0.0, (), True)
+        if capture_width == max_width
+        else BeamBatchParams(
+            max_width, 2, 0.0, (), True, dynamic_beam_widths=(capture_width, capture_width)
+        )
     )
     m = GRStageMetadata(
         session_id=name,
@@ -153,8 +216,8 @@ def _capture_batch(
         input_device_state=None,
         output_device_state=GRDeviceStateRef(name, 0),
         # The capture includes Decode step 0 after the first Prefill token.
-        beam_params=BeamBatchParams(width, 2, 0.0, (), True),
-        output_options=BeamOutputOptions(width, True, True, True),
+        beam_params=beam_params,
+        output_options=BeamOutputOptions(capture_width, True, True, True),
         num_prompt_tokens=batch_size,
         request_ids=request_ids,
         num_prompt_tokens_by_request=(1,) * batch_size,
@@ -209,7 +272,7 @@ def _capture_batch(
                 torch.accelerator.synchronize(worker.device)
                 fallback_error = error
             workspace = owner.beam.workspace
-            if workspace.radix_scratch is not None:
+            if capture_width == max_width and workspace.radix_scratch is not None:
                 for runner in owner.beam.runners:
                     if graph is not None and graph.ready:
                         runner.capture_radix_selection()
@@ -235,8 +298,9 @@ def _capture_batch(
     if fallback_error is not None:
         logger.warning(
             "GR Decode capture unsupported; cleanup and device checks succeeded. "
-            "Using eager Decode for B=%d: %s",
+            "Using eager Decode for B=%d W=%d: %s",
             batch_size,
+            capture_width,
             fallback_error,
         )
         return str(fallback_error)

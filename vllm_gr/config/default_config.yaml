@@ -101,7 +101,7 @@ gr:
   # NPU: Ascend graphs and execution backend
   sid_stage_vocab: false                   # Stage-specific SID vocabulary without tables; worker decision and at most 3 steps.
   decode_graph_batch_size: 1               # Exact Decode request count, 1..128, also bounded by platform capacity.
-  decode_graph_widths: null                # Extra Decode widths to warm up; null: engine width only; at most 8 widths in total.
+  decode_graph_widths: null                # Extra Decode widths to warm up on NPU and CUDA V2; null: engine width only; at most 8 widths in total.
   npu_bsnd_capture_specs: ""               # Empty: TND only. Example "256,2;512,4": total tokens and request count per shape.
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
   npu_decode_execution: null               # null: xllm when xllm-ops is available, else cascade; explicit xllm/cascade allowed.

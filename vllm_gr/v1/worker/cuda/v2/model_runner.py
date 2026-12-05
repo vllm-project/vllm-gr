@@ -10,6 +10,7 @@ from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     _stage_graph_status,
     cancel_finished_stage,
+    cuda_graph_runtime_stats,
     execute_cuda_stage,
     execute_gr_retirement,
 )
@@ -51,6 +52,7 @@ class CudaGRModelRunnerV2(GPUModelRunner):
     retire_gr_stage = execute_gr_retirement
     cancel_finished_gr = cancel_finished_stage
     gr_graph_status = _stage_graph_status
+    gr_graph_runtime_stats = cuda_graph_runtime_stats
 
     def sample_gr_stage(self, grammar_output=None):
         return self._gr_gpu_stage_runner.sample(grammar_output)
