@@ -86,13 +86,14 @@ def validate_select_inputs(
     info: ConstraintBackendInfo,
     *,
     expected_logits_vocab_size: int | None = None,
+    check_trie_id_range: bool = True,
 ) -> None:
     """Validate the common ABI and explicit root ID ranges.
 
     In particular, the caller must have already established that temperature
     values are finite and non-negative as documented by
     :class:`ConstraintMetadata`. Root range validation may synchronize a device;
-    the prevalidated Worker sampling path does not call this function.
+    a Worker may skip the range check for IDs already validated at admission.
     """
 
     if not isinstance(metadata, ConstraintMetadata):
@@ -114,7 +115,9 @@ def validate_select_inputs(
             or not roots.is_contiguous()
         ):
             raise ValueError("trie_ids must be contiguous int32 [rows] on logits.device")
-        if bool(((roots < 0) | (roots >= info.table_metadata.trie_count)).any()):
+        if check_trie_id_range and bool(
+            ((roots < 0) | (roots >= info.table_metadata.trie_count)).any()
+        ):
             raise ValueError("trie_id is outside the constraint table")
     elif info.table_metadata.trie_count > 1:
         raise ValueError("multi-trie selection requires trie_ids")

@@ -91,7 +91,16 @@ def _reload_trie(core: Any, path: str, version: str) -> dict[str, Any]:
     if table is None or not table.enabled:
         raise ValueError("Online Trie reload requires an enabled canonical constraint table")
     if table.backend.value != "cuda":
-        raise ValueError("Online Trie reload currently requires the CUDA GR execution path")
+        from vllm_gr.platforms import get_current_gr_platform
+
+        platform = get_current_gr_platform(required=False)
+        if table.backend.value != "platform" or platform.backend_id != "mlu":
+            raise ValueError("Online Trie reload requires CUDA or the MLU platform table backend")
+        if not core.is_scheduler_paused():
+            raise ValueError("Pause and drain the MLU service before reloading its Trie")
+        parallel = getattr(core.vllm_config, "parallel_config", None)
+        if getattr(parallel, "tensor_parallel_size", 1) != 1:
+            raise ValueError("Online MLU Trie reload requires TP=1")
     if not core.vllm_config.scheduler_config.async_scheduling:
         raise ValueError("Online Trie reload requires asynchronous GR scheduling")
     resources = _resources(core)
