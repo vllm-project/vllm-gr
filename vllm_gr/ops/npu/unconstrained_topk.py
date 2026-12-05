@@ -73,13 +73,16 @@ def select_unconstrained_candidates(
     selected_ids = selected_ids[:, :count]
     valid = torch.isfinite(selected_scores)
     logprobs = (selected_scores - normalizer).masked_fill(~valid, -float("inf"))
+    ids = torch.where(valid, selected_ids, 0).to(torch.int32)
+    if count == top_k:
+        return ConstraintOutput(ids, logprobs, valid)
 
     token_ids = torch.zeros((rows, top_k), dtype=torch.int32, device=logits.device)
     output_scores = torch.full(
         (rows, top_k), -float("inf"), dtype=torch.float32, device=logits.device
     )
     valid_mask = torch.zeros((rows, top_k), dtype=torch.bool, device=logits.device)
-    token_ids[:, :count].copy_(torch.where(valid, selected_ids, 0).to(torch.int32))
+    token_ids[:, :count].copy_(ids)
     output_scores[:, :count].copy_(logprobs)
     valid_mask[:, :count].copy_(valid)
     return ConstraintOutput(token_ids, output_scores, valid_mask)
