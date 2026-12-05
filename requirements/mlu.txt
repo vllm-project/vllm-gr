@@ -1,0 +1,9 @@
+# The prepared Cambricon environment supplies vLLM, vLLM-MLU, PyTorch,
+# torch-mlu, Triton, and torch_mlu_ops.
+# vllm_gr.platforms.compat checks the paired vendor builds during startup.
+-r common.txt
+
+# Keep the Python dependency versions required by the paired Cambricon wheels.
+numpy==2.2.6
+opencv-python-headless==4.14.0.94
+pandas==2.3.3
