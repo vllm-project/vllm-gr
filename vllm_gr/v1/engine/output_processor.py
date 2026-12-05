@@ -134,6 +134,9 @@ def make_patched_process_outputs(original_process_outputs):
     @wraps(original_process_outputs)
     def patched_process_outputs(self, engine_core_outputs, *args, **kwargs):
         note_admission_rejections(self, engine_core_outputs)
+        from vllm_gr.v1.metrics.prometheus import consume_outputs
+
+        consume_outputs(self, engine_core_outputs)
         return original_process_outputs(self, engine_core_outputs, *args, **kwargs)
 
     setattr(patched_process_outputs, _PROCESS_OUTPUTS_PATCH_MARKER, True)

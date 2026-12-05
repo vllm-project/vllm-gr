@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Small measurement records carried by existing native output messages."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+from vllm_gr.v1.metrics.throughput import observe_total_prompt_samples
+from vllm_gr.v1.metrics.timer import WallTimer
+
+TELEMETRY_KEY = "gr_metrics"
+
+
+@dataclass(frozen=True)
+class MetricsConfig:
+    enabled: bool = True
+    sample_every: int = 1
+    prefix: str = "vllm_gr"
+    queue_size: int = 256
+    prometheus_port: int | None = None
+    prometheus_addr: str = "127.0.0.1"
+
+
+@lru_cache(maxsize=1)
+def metrics_config() -> MetricsConfig:
+    enabled = os.getenv("VLLM_GR_METRICS_ENABLED", "1")
+    every = int(os.getenv("VLLM_GR_METRICS_SAMPLE_EVERY", "1"))
+    size = int(os.getenv("VLLM_GR_METRICS_QUEUE_SIZE", "256"))
+    prefix = os.getenv("VLLM_GR_METRICS_PREFIX", "vllm_gr").rstrip(".")
+    raw_port = os.getenv("VLLM_GR_METRICS_PORT")
+    port = int(raw_port) if raw_port is not None else None
+    address = os.getenv("VLLM_GR_METRICS_ADDR", "127.0.0.1")
+    if enabled not in ("0", "1") or every < 1 or not 1 <= size <= 4096 or not prefix:
+        raise ValueError("invalid GR metrics enable, sampling, queue or prefix setting")
+    if not address or (port is not None and not 0 <= port <= 65535):
+        raise ValueError("invalid GR metrics exporter address or port")
+    return MetricsConfig(enabled == "1", every, prefix, size, port, address)
+
+
+def metric_model_name(scheduler: Any) -> str:
+    config = getattr(getattr(scheduler, "vllm_config", None), "model_config", None)
+    name = getattr(config, "served_model_name", None) or "gr"
+    return str(name[0]) if isinstance(name, (list, tuple)) else str(name)
+
+
+def stage_started(session: Any, metadata: Any, scheduled: Any, *, scheduler: Any) -> None:
+    if not metrics_config().enabled:
+        return
+    session._metrics_dispatch_timers[metadata.dispatch_id] = WallTimer().start()
+    if metadata.stage_index == 0:
+        session._metrics_started = True
+        prompts = metadata.num_prompt_tokens_by_request
+        work = tuple(int(scheduled.num_scheduled_tokens[r]) for r in session.request_ids)
+        if all(0 <= n <= p for p, n in zip(prompts, work, strict=True)):
+            session._metrics_prompt_work = tuple(zip(prompts, work, strict=True))
+            total = observe_total_prompt_samples(len(prompts), metric_model_name(scheduler))
+            session._metrics_prompt_total_window_samples = total
+            session._metrics_prompt_aggregation_error = total is None
+
+
+def stage_finished(session: Any, metadata: Any, result: Any, *, error: bool) -> dict:
+    timer = session._metrics_dispatch_timers.pop(metadata.dispatch_id, None)
+    if timer is None:
+        return {}
+    elapsed = timer.stop()
+    terminal = getattr(result, "terminal_result", None)
+    successful = (
+        not error
+        and result is not None
+        and getattr(result, "produced_token_count", 0) == 1
+        and (terminal is None or terminal.failure is None)
+    )
+    if successful:
+        if metadata.stage_index == 0:
+            session._metrics_prefill_seconds = elapsed
+            session._metrics_decode_timer = WallTimer().start()
+        if metadata.stage_index == session.total_stages - 1:
+            if session._metrics_decode_timer is not None:
+                seconds = session._metrics_decode_timer.stop()
+                session._metrics_decode_seconds = 0.0 if session.total_stages == 1 else seconds
+    value = {
+        "version": 1,
+        "generation": session.owner_generation,
+        "dispatch_id": metadata.dispatch_id,
+        "sid_level": metadata.stage_index + 1,
+        "batch_size": session.batch_size,
+        "stage_seconds": elapsed,
+    }
+    if metadata.stage_index == 0:
+        value["prompt_work"] = session._metrics_prompt_work
+        total = session._metrics_prompt_total_window_samples
+        if total is not None:
+            value["prompt_samples_total_window_100ms"] = total
+        if session._metrics_prompt_aggregation_error:
+            value["prompt_samples_aggregation_error"] = True
+        if successful:
+            value["prefill_seconds"] = elapsed
+    if not error and result is not None:
+        from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+
+        view = BeamBatchExecutionView.from_stage_metadata(metadata)
+        device = getattr(result, "metrics", None)
+        candidate_width = (device or {}).get("candidate_width")
+        value["widths"] = (
+            view.input_width,
+            view.output_width,
+            candidate_width if type(candidate_width) is int else view.candidate_top_k,
+        )
+        if isinstance(device, dict):
+            value["device"] = device
+    return value
+
+
+def terminal_metrics(session: Any, result: Any) -> dict:
+    if not metrics_config().enabled or not session._metrics_started:
+        return {}
+    value = {
+        "version": 1,
+        "generation": session.owner_generation,
+        "terminal": True,
+        "result_counts": [0] * session.batch_size,
+        "invalid_counts": {},
+    }
+    if result.failure is not None:
+        value["failure"] = result.failure.code
+        return value
+    # Columnar results expose their count without decoding IDs, scores or parents.
+    items = getattr(result.output, "items", ())
+    seen = set()
+    for item in items:
+        index = getattr(item, "item_index", None)
+        sequences = getattr(item, "sequences", ())
+        count = (
+            len(sequences)
+            if isinstance(sequences, (tuple, list))
+            else getattr(sequences, "count", 0)
+        )
+        if type(index) is int and 0 <= index < session.batch_size and index not in seen:
+            seen.add(index)
+            if type(count) is int and count >= 0:
+                value["result_counts"][index] = count
+        else:
+            value["invalid_counts"]["malformed_result"] = (
+                value["invalid_counts"].get("malformed_result", 0) + 1
+            )
+    if session._metrics_decode_seconds is not None:
+        value["decode_seconds"] = session._metrics_decode_seconds
+        if session._metrics_prefill_seconds is not None:
+            value["prefill_decode_seconds"] = (
+                session._metrics_prefill_seconds + session._metrics_decode_seconds
+            )
+    return value

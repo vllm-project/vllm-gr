@@ -3,6 +3,7 @@
 """Native result lifetime at the CUDA stage's asynchronous output boundary."""
 
 from contextlib import nullcontext
+from threading import Condition
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -10,12 +11,58 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRDeviceStateRef, GRWorkerResult
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+from vllm_gr.v1.metrics.gpu import GPUStageMetrics
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+def test_metric_harvest_preserves_receipt_and_control_slot_order() -> None:
+    receipt = GRWorkerResult(
+        session_id="session",
+        dispatch_id=0,
+        stage_index=0,
+        produced_token_count=1,
+        device_state=GRDeviceStateRef("session", 0),
+        finished=False,
+    )
+    output = stages.ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+    setattr(output, GR_WORKER_RESULT_ATTR, {"session": receipt})
+    owner = SimpleNamespace(
+        copy_done=[Mock()],
+        host_control=torch.tensor([[[1, 0, 0]]]),
+        control_drained=Condition(),
+        control_busy=[True],
+        release_terminal_if_drained=Mock(return_value=False),
+    )
+
+    def harvest(slot: int) -> dict[str, Any]:
+        assert slot == 0 and owner.control_busy[slot]
+        owner.copy_done[slot].synchronize.assert_called_once()
+        return {"sampled": True, "timings": {"forward": 0.004}, "effective_widths": [4]}
+
+    owner.metrics = SimpleNamespace(
+        enabled=True, slots=[{"sampled": True}], consume=Mock(side_effect=harvest)
+    )
+    execution = SimpleNamespace(
+        entries=(SimpleNamespace(metadata=SimpleNamespace(is_last_stage=False)),)
+    )
+    pending = stages.AsyncGPUBeamOutput(owner, execution, 0, False)
+    pending._convert = Mock(return_value=output)
+    assert pending.get_output() is output
+    measured = getattr(output, GR_WORKER_RESULT_ATTR)["session"]
+    assert measured.device_state == receipt.device_state
+    assert measured.terminal_result is receipt.terminal_result
+    assert measured.produced_token_count == receipt.produced_token_count
+    assert measured.metrics["timings"]["forward"] == 0.004
+    assert output.sampled_token_ids == []
+    assert not owner.control_busy[0]
+    assert pending.get_output() is output
+    owner.metrics.consume.assert_called_once_with(0)
 
 
 @pytest.mark.parametrize("hooks_type", [CudaStageHooksV1, CudaStageHooksV2])  # type: ignore[misc]
@@ -93,6 +140,7 @@ def sample_owner(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
         copy_stream=Mock(),
         copy_done=[Mock()],
     )
+    owner.metrics = GPUStageMetrics(owner, 1)
     monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=object()))
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
     monkeypatch.setattr(
