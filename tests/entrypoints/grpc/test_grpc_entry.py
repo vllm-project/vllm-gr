@@ -270,6 +270,33 @@ def test_grpc_beam_deployment_defaults(override_schedule: bool, override_result:
     assert batch.output_options.num_return_sequences == (2 if override_result else 1)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_npu_per_parent_widths() -> None:
+    from tests.entrypoints.beam_search.test_beam_search_input_processor import (
+        _canonical_gr_config,
+    )
+
+    config = _canonical_gr_config(backend="npu")
+    runtime = engine()
+    runtime.vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": config}, device_config=SimpleNamespace(device="npu")
+    )
+    servicer = BeamVllmEngineServicer(runtime, 0.0)
+    first, second = message(0), message(1)
+    for request in (first, second):
+        request.beam_search.per_parent_beam_widths.extend([2, 1, 1])
+    decoded = pb.GenerateRequest.FromString(first.SerializeToString())
+    batch, _ = servicer.build_batch([decoded, second])
+    assert batch.beam_params.per_parent_beam_widths == (2, 1, 1)
+
+    second.beam_search.per_parent_beam_widths[1] = 2
+    with pytest.raises(ValueError, match="identical beam/output options"):
+        servicer.build_batch([decoded, second])
+    second.beam_search.per_parent_beam_widths[1] = 5
+    with pytest.raises(ValueError, match="max_top_k"):
+        servicer.build_batch([second])
+
+
 @pytest.mark.parametrize("result_width", [None, 1, 2])  # type: ignore[misc]
 def test_beam_options_map_to_execution_and_output_contracts(result_width: int | None) -> None:
     servicer = BeamVllmEngineServicer(engine(), 0.0)

@@ -115,6 +115,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                     beam_width=width,
                     max_tokens=source.max_tokens,
                     dynamic_beam_widths=list(options.dynamic_beam_widths) or None,
+                    per_parent_beam_widths=list(options.per_parent_beam_widths) or None,
                     result_width=options.result_width if options.HasField("result_width") else None,
                 ),
             )
