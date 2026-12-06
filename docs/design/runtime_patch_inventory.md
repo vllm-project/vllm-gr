@@ -318,6 +318,10 @@ This guard follows the Ascend backend selected through the native platform seam.
 Retired IDs stay in the YAML inventory for traceability. They have no active
 installer and no entry in the checked list above.
 
+`GR-PATCH-023` is retired: `XPUGRWorker` constructs `XPUGRModelRunnerV2`
+directly. XPU stage dispatch, sampling and model resources are subclass-owned;
+native Worker and ModelRunner classes are not patched.
+
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |

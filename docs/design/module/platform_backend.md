@@ -8,6 +8,11 @@ vendor platform. The selected platform supplies configuration and implementation
 choices; concrete Worker and ModelRunner subclasses own the engine's runtime
 resources.
 
+The built-in XPU integration inherits native `XPUPlatform` and selects
+`XPUGRWorker` / `XPUGRModelRunnerV2` for eager, single-device Beam on vLLM 0.30.
+See the [XPU guide](../../getting_started/installation/xpu.md) for its narrower
+contract.
+
 ## Discovery
 
 Discovery and the built-in probe table live in

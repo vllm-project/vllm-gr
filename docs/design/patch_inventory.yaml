@@ -11,6 +11,8 @@ current_runtime:
   npu:
     vllm: 0.30.0
     vllm_ascend: 0.30.0rc2
+  xpu:
+    vllm: 0.30.0
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -319,6 +321,12 @@ patches:
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
 retired_patches:
+- id: GR-PATCH-023
+  historical_target: XPUModelRunnerV2 execute_model, sample_tokens, load_model, shutdown, and prepare_inputs
+  reason: XPUGRWorker constructs XPUGRModelRunnerV2 directly without mutating native Worker or ModelRunner classes.
+  replacement_coverage:
+  - tests/platforms/test_xpu_backend.py
+  - examples/offline_inference/beam_search/xpu_beam_search.py
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__
   reason: Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker
