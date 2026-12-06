@@ -919,3 +919,175 @@ def test_prefill_all_eos_and_layout_validation():
     assert runner.state.num_generated_tokens.cpu().item() == 1
     assert runner.state.num_decode_steps.cpu().item() == 0
     assert len(_completed(runner.state)) == 4
+
+
+def test_last_stage_skips_kv_reorder_kernel_launches(monkeypatch):
+    from vllm_gr.v1.worker.cuda import beam_search_runner as runner_mod
+
+    runner = _runtime(steps=3)
+    runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0.0, -0.1, -0.2, -0.3]]))
+    for layer, pool in enumerate(runner.session.pools):
+        pool.unshared_key.fill_(layer + 1)
+        pool.unshared_value.fill_(-(layer + 1))
+
+    launches = []
+
+    class _CountingKernel:
+        def __init__(self, name, kernel):
+            self._name = name
+            self._kernel = kernel
+
+        def __getitem__(self, grid):
+            launched = self._kernel[grid]
+
+            def _call(*args, **kwargs):
+                launches.append(self._name)
+                return launched(*args, **kwargs)
+
+            return _call
+
+    monkeypatch.setattr(
+        runner_mod,
+        "_select_kv_gather_kernel",
+        _CountingKernel("gather", runner_mod._select_kv_gather_kernel),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_select_kv_scatter_kernel",
+        _CountingKernel("scatter", runner_mod._select_kv_scatter_kernel),
+    )
+
+    decode = _gpu([[10, 11, 12, 13]] * 4, [[0.0, -0.1, -0.2, -0.3]] * 4)
+    runner.advance(*decode, is_last=False)
+    assert launches == ["gather", "scatter"]
+
+    before_kv = [
+        (pool.unshared_key.clone(), pool.unshared_value.clone()) for pool in runner.session.pools
+    ]
+    launches.clear()
+    runner.advance(*decode, is_last=True)
+    assert launches == []
+    assert runner.state.is_finished.cpu().item()
+    assert runner.state.num_generated_tokens.cpu().item() == 3
+    assert runner.state.num_decode_steps.cpu().item() == 2
+    assert len(_completed(runner.state)) == 16
+    for pool, (key, value) in zip(runner.session.pools, before_kv):
+        torch.testing.assert_close(pool.unshared_key, key, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value, value, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("capture_graph", [False, True], ids=["eager", "graph"])
+def test_identity_parent_mapping_skips_kv_reorder_copy(capture_graph):
+    runner = _runtime(steps=6, stops=(99,))
+    runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0.0, -0.1, -0.2, -0.3]]))
+    for layer, pool in enumerate(runner.session.pools):
+        base = (
+            torch.arange(pool.unshared_key.numel(), dtype=pool.unshared_key.dtype, device="cpu")
+            .reshape(pool.unshared_key.shape)
+            .cuda()
+            + layer * 100
+        )
+        pool.unshared_key.copy_(base)
+        pool.unshared_value.copy_(-base)
+
+    # One candidate per parent row keeps parent_ids == [0, 1, 2, 3].
+    identity_decode = _gpu(
+        [[10, 99, 99, 99], [20, 99, 99, 99], [30, 99, 99, 99], [40, 99, 99, 99]],
+        [[0.0, -5.0, -5.0, -5.0]] * 4,
+        [[True, False, False, False]] * 4,
+    )
+    # Beam 1 dominates all four beams -> non-identity [1, 1, 1, 1].
+    skewed_decode = _gpu(
+        [[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34], [41, 42, 43, 44]],
+        [
+            [-10.0, -10.0, -10.0, -10.0],
+            [0.0, -0.1, -0.2, -0.3],
+            [-10.0, -10.0, -10.0, -10.0],
+            [-10.0, -10.0, -10.0, -10.0],
+        ],
+    )
+
+    buf_tokens = identity_decode[0].clone()
+    buf_scores = identity_decode[1].clone()
+    buf_valid = identity_decode[2].clone()
+    if capture_graph:
+        runner.advance(buf_tokens, buf_scores, buf_valid)
+        runner.reset()
+        runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0.0, -0.1, -0.2, -0.3]]))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            runner.advance(buf_tokens, buf_scores, buf_valid)
+        step_fn = graph.replay
+    else:
+
+        def step_fn():
+            runner.advance(buf_tokens, buf_scores, buf_valid)
+
+    # Step 1: identity parents -> reorder is cleared and aux buffers stay untouched.
+    runner.session.context.aux_key_buf.fill_(-1)
+    runner.session.context.aux_value_buf.fill_(-1)
+    step_fn()
+    assert not runner._scratch["reorder"].cpu().item()
+    assert runner.state.parent_ids.cpu().tolist() == [[0, 1, 2, 3]]
+    assert (runner.session.context.aux_key_buf == -1).all()
+    assert (runner.session.context.aux_value_buf == -1).all()
+
+    # Step 2 (same captured graph): non-identity parents -> reorder runs and copies KV.
+    buf_tokens.copy_(skewed_decode[0])
+    buf_scores.copy_(skewed_decode[1])
+    buf_valid.copy_(skewed_decode[2])
+    before_non_id = [
+        (pool.unshared_key.clone(), pool.unshared_value.clone()) for pool in runner.session.pools
+    ]
+    step_fn()
+    assert runner._scratch["reorder"].cpu().item()
+    assert runner.state.parent_ids.cpu().tolist() == [[1, 1, 1, 1]]
+    for pool, (src_k, src_v) in zip(runner.session.pools, before_non_id):
+        expected_k = src_k.clone()
+        expected_k[0, :, :, :2] = src_k[0, [1, 1, 1, 1], :, :2]
+        expected_v = src_v.clone()
+        expected_v[0, :, :, :2] = src_v[0, [1, 1, 1, 1], :, :2]
+        torch.testing.assert_close(pool.unshared_key, expected_k, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value, expected_v, rtol=0, atol=0)
+
+
+def test_partial_survival_identity_vs_shifted_parents():
+    # Surviving prefix [0, 1] with dead [2, 3] is identity; surviving [1, 2] shifts to [0, 1].
+    runner = _runtime(steps=4, stops=(99,))
+    runner.initialize_from_prefill(*_gpu([[1, 2, 3, 4]], [[0.0, -0.1, -0.2, -0.3]]))
+    runner.session.context.aux_key_buf.fill_(-1)
+    runner.advance(
+        *_gpu(
+            [[10, 99, 99, 99], [20, 99, 99, 99], [99, 99, 99, 99], [99, 99, 99, 99]],
+            [[0.0, -1.0, -1.0, -1.0]] * 4,
+            [
+                [True, False, False, False],
+                [True, False, False, False],
+                [True, False, False, False],
+                [True, False, False, False],
+            ],
+        )
+    )
+    assert not runner._scratch["reorder"].cpu().item()
+    assert runner.state.active_mask.cpu().tolist() == [[True, True, False, False]]
+    assert runner.state.parent_ids.cpu().tolist() == [[0, 1, 0, 0]]
+    assert (runner.session.context.aux_key_buf == -1).all()
+
+    # Now slot 0 stops (EOS=99) and only slot 1 continues -> packed to slot 0 with parent 1.
+    runner.session.pools[0].unshared_key[0, 1, :, :2].fill_(77)
+    runner.advance(
+        *_gpu(
+            [[99, 99, 99, 99], [21, 99, 99, 99], [99, 99, 99, 99], [99, 99, 99, 99]],
+            [[0.0, -1.0, -1.0, -1.0]] * 4,
+            [[True, False, False, False], [True, False, False, False], [False] * 4, [False] * 4],
+        )
+    )
+    assert runner._scratch["reorder"].cpu().item()
+    assert runner.state.active_mask.cpu().tolist() == [[True, False, False, False]]
+    assert runner.state.parent_ids.cpu().tolist() == [[1, 0, 0, 0]]
+    torch.testing.assert_close(
+        runner.session.pools[0].unshared_key[0, 0, :, :2],
+        torch.full_like(runner.session.pools[0].unshared_key[0, 0, :, :2], 77),
+        rtol=0,
+        atol=0,
+    )

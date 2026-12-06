@@ -181,6 +181,8 @@ def _group_beam_outputs_kernel(
     scratch_stride,
     WRITE_FLAT_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
+    reorder_ptr=None,
+    CLEAR_IDENTITY_REORDER: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     rank = tl.arange(0, BLOCK)
@@ -228,6 +230,9 @@ def _group_beam_outputs_kernel(
             grouped_flat,
             mask=rank < beam_width,
         )
+    if CLEAR_IDENTITY_REORDER:
+        non_identity = tl.sum((grouped_valid & (grouped_parent != rank)).to(tl.int32)) > 0
+        tl.store(reorder_ptr, False, mask=~non_identity)
 
 
 @triton.jit(do_not_specialize=["beam_width", "candidate_width"])

@@ -261,10 +261,14 @@ class BeamSearchRunner:
                 workspace.radix_graphs[row] = graph
 
     def advance(
-        self, token_ids: torch.Tensor, logprobs: torch.Tensor, valid_mask: torch.Tensor
+        self,
+        token_ids: torch.Tensor,
+        logprobs: torch.Tensor,
+        valid_mask: torch.Tensor,
+        is_last: bool = False,
     ) -> None:
         """Advance one Decode round; all runtime decisions are device-side."""
-        self._advance(token_ids, logprobs, valid_mask, prefill=False)
+        self._advance(token_ids, logprobs, valid_mask, prefill=False, is_last=is_last)
 
     def reset(self) -> None:
         """Reuse this row after the caller has ordered all prior consumers.
@@ -455,6 +459,7 @@ class BeamSearchRunner:
         valid_mask: torch.Tensor,
         *,
         prefill: bool,
+        is_last: bool = False,
     ) -> None:
         if self._closed:
             raise RuntimeError("Beam runner's session has been released")
@@ -594,6 +599,8 @@ class BeamSearchRunner:
                 stride,
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
+                reorder_ptr=w["reorder"] if (not prefill and not is_last) else None,
+                CLEAR_IDENTITY_REORDER=not prefill and not is_last,
             )
         ops._append_completed_kernel[(rows,)](
             token_ids,
@@ -652,7 +659,7 @@ class BeamSearchRunner:
             BLOCK=triton.next_power_of_2(extent),
             PREFILL=prefill,
         )
-        if not prefill:
+        if not prefill and not is_last:
             _select_kv_gather_kernel[self._kv_grid](
                 *self._kv_args, s["parent_ids"], **self._kv_kwargs
             )
@@ -769,7 +776,7 @@ class BeamBatchSearchRunner:
                 candidates.valid_mask[row],
             )
 
-    def advance(self, candidates: BeamCandidateBatch) -> None:
+    def advance(self, candidates: BeamCandidateBatch, is_last: bool = False) -> None:
         candidates.validate(
             prefill=False,
             device=self.state.device,
@@ -783,6 +790,7 @@ class BeamBatchSearchRunner:
                 candidates.token_ids[rows],
                 candidates.logprobs[rows],
                 candidates.valid_mask[rows],
+                is_last=is_last,
             )
 
     def end_session(self, consumer_done: torch.Event | None = None) -> None:
