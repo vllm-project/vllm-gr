@@ -60,7 +60,8 @@ def _fused_beam_decode_kernel(
     accumulator = tl.full((BM, BD), 0, tl.float32)
     length = tl.load(Lengths + request * length_stride)
     page_table = Table + request.to(tl.int64) * table_stride[0]
-    for first in range(0, length, BN):
+    for tile_index in range(tl.cdiv(length, BN)):
+        first = (tl.cdiv(length, BN) - 1 - tile_index) * BN
         token = first + tl.arange(0, BN)
         valid_token = token < length
         if PAGE % BN == 0:
