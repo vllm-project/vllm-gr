@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,12 +20,49 @@ from vllm_gr.config import (
     GRConfig,
 )
 from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.platforms.interface import GRPlatform
+
+
+def test_platform(device: str | None) -> GRPlatform:
+    """Supply native defaults for the platform simulated by an EngineArgs test."""
+    from tests.helpers.ascend_platform import AscendGRPlatform
+    from tests.helpers.cuda_platform import CudaGRPlatform
+
+    if device == "cuda":
+        return CudaGRPlatform()
+    if device == "npu":
+        return AscendGRPlatform()
+
+    class GenericPlatform(GRPlatform):  # type: ignore[misc]
+        device_type = "cpu"
+
+        def get_gr_worker_cls(self) -> Any:
+            return "tests.fixtures.GenericWorker"
+
+    return GenericPlatform()
+
+
+setattr(test_platform, "__test__", False)
+
+
+def publish_test_limits(config: Any, device: str) -> None:
+    """Publish the simulated engine's platform capabilities for frontend tests."""
+    if not hasattr(config, "additional_config"):
+        config.additional_config = {}
+    device = device.split(":", 1)[0]
+    limits = test_platform(device).get_beam_limits(config)
+    if device not in ("cuda", "npu"):
+        limits = replace(limits, constraint_backend=None)
+    config.additional_config["vllm_gr_limits"] = asdict(limits)
 
 
 def config_host(additional_config: object | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         additional_config={} if additional_config is None else additional_config,
-        scheduler_config=SimpleNamespace(async_scheduling=True),
+        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
+        model_config=SimpleNamespace(is_hybrid=False),
+        use_v2_model_runner=False,
     )
 
 
@@ -187,7 +224,7 @@ def npu_dynamic_engine_args(
         max_num_seqs=64,
         max_logprobs=beam_width,
         gpu_memory_utilization=0.5,
-        worker_extension_cls="tests.e2e.test_npu_dynamic_beam_st.DynamicBeamTestWorkerExtension",
+        worker_extension_cls="tests.e2e.test_dynamic_beam_npu.DynamicBeamTestWorkerExtension",
     )
     config["beam_graph_enabled"] = graph
     if not explicit_widths:

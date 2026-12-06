@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm
-# ruff: noqa: E402
 
 
 import os
@@ -23,13 +22,19 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_gr.v1.attention.backends.beam_attn import (
-    BeamAttentionBackend,
-    BeamAttentionImpl,
-)
 from vllm_gr.v1.attention.backends.beam_attn_gpu import reshape_and_cache
-from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.beam_attn import (
+    CudaBeamAttentionBackend as BeamAttentionBackend,
+)
+from vllm_gr.v1.attention.backends.cuda.beam_attn import (
+    CudaBeamAttentionImpl as BeamAttentionImpl,
+)
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata as BeamAttentionMetadata,
+)
 from vllm_gr.v1.beam.session import BeamSearchSession
 
 try:
@@ -433,24 +438,41 @@ def test_incremental_forward_append_reorder_matches_dense(
     fa_version: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cache writes and repeated-parent reorder agree with independent dense history."""
-    from types import SimpleNamespace
+    """Configured dispatch, cache writes and reorder agree with independent dense history."""
     from unittest.mock import Mock
 
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
+    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 
     if not is_fa_version_supported(fa_version):
         pytest.skip(f"CUDA FlashAttention {fa_version} is required")
-    if mode == "full":
-        from vllm_gr.v1.attention.backends import beam_fused_decode
+    if mode == "full" and torch.cuda.get_device_capability() not in {(8, 0), (9, 0), (12, 0)}:
+        pytest.skip("fused Beam decode is not enabled for this architecture")
 
-        if torch.cuda.get_device_capability() not in {(8, 0), (9, 0), (12, 0)}:
-            pytest.skip("fused Beam decode is not enabled for this architecture")
-        fused_launch = Mock(wraps=beam_fused_decode.fused_beam_decode_attention_)
-        monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", fused_launch)
+    fused_launch = Mock(wraps=beam_fused_decode.fused_beam_decode_attention_)
+    native_prefix = Mock(wraps=beam_attn_gpu.prefix_attention)
+    monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", fused_launch)
+    monkeypatch.setattr(beam_attn_gpu, "prefix_attention", native_prefix)
     torch.manual_seed(81)
     width, heads, kv_heads, dim, steps = 4, 8, 2, 128, 3
+    config = GRConfig(
+        beam_max_width=width,
+        beam_max_decode_steps=steps,
+        enable_short_suffix_attention=mode != "packed",
+        enable_fused_beam_decode=mode == "full",
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cuda"),
+        model_config=SimpleNamespace(
+            get_num_kv_heads=lambda parallel: kv_heads,
+            get_head_size=lambda: dim,
+            get_num_layers=lambda parallel: 1,
+            dtype=dtype,
+        ),
+        parallel_config=SimpleNamespace(),
+    )
     inputs = prepare_inputs(
         1,
         width,
@@ -464,10 +486,9 @@ def test_incremental_forward_append_reorder_matches_dense(
         suffix_kv_len=steps,
         device="cuda",
         fa_version=fa_version,
+        context=create_beam_context(runner, config),
     )
     session = inputs.session
-    session.context.enable_short_suffix_attention = mode != "packed"
-    session.context.enable_fused_beam_decode = mode == "full"
     session._state.decode_step = 0
     session.context.decode_step_buf.zero_()
     pool = session.pools[0]
@@ -527,9 +548,13 @@ def test_incremental_forward_append_reorder_matches_dense(
         expected = torch.einsum("whl,wlhd->whd", weights.softmax(-1), dense_v)
         tolerance = 4e-3 if dtype == torch.bfloat16 else 5e-4
         torch.testing.assert_close(output.float(), expected, atol=tolerance, rtol=tolerance)
+        if step == 0:
+            # Eager calls once; graph mode runs two warm-ups and one capture.
+            # Replaying the graph executes GPU work without re-entering Python.
+            calls = 3 if graph_replay else 1
+            assert fused_launch.call_count == (calls if mode == "full" else 0)
+            assert native_prefix.call_count == (0 if mode == "full" else calls)
         if mode == "full":
-            # A numerically correct fallback would also pass the dense comparison.
-            assert fused_launch.called
             # Compare the same layer inputs, pool and resolved FA with the existing
             # optimized prefix + short-suffix path. The append writes identical KV.
             baseline = torch.empty_like(output)
