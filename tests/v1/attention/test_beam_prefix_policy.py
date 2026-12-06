@@ -1,6 +1,7 @@
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,15 @@ from tests.helpers.gr_config import engine_config, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.attention.backends import beam_prefix_policy as policy
+from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import (
+    FUSED_CONFIG,
+    resolve_beam_decode_plan,
+)
+from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
+    BeamDecodeCalibration,
+    load_decode_calibration,
+    store_decode_calibration,
+)
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 
 
@@ -36,39 +46,47 @@ def test_length_buckets_cover_live_lengths_and_respect_capacity():
 
 
 def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_them():
-    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode
-
     graph = object.__new__(BeamDecodeGraph)
     graph.wrapper = SimpleNamespace(concrete_cudagraph_entries={})
     graph._registries = {}
     graph._bindings = {}
+    graph._startup_signatures = {}
     graph.worker = SimpleNamespace()
     variants = [
         (),
         (1024,),
         (16384,),
-        (0, A100BeamDecodeMode.WIDE),
-        (0, A100BeamDecodeMode.DEFERRED),
+        (0, *FUSED_CONFIG.graph_key),
+        (0, 16, 64, 4, 1),
     ]
+    startup_variant = variants[-1]
     for variant in variants:
         graph.select(1, 128, *variant)
         assert not graph.wrapper.concrete_cudagraph_entries
-        graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = variant
+        graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = SimpleNamespace(
+            cudagraph=variant
+        )
         graph._bindings[graph.signature] = (None, None, None)
+        if variant == startup_variant:
+            assert not graph.startup_ready(1, 128)
+            graph.mark_startup_ready()
     for variant in reversed(variants):
         graph.select(1, 128, *variant)
-        assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == variant
+        assert graph.startup_ready(1, 128)
+        assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor].cudagraph == variant
+    graph.select(1, 128, *startup_variant).discard_selected()
+    assert not graph.startup_ready(1, 128)
+    assert graph.select(1, 128).ready
     graph.discard_geometry(1, 128)
     assert not graph._bindings
     assert all(not entries for entries in graph._registries.values())
 
 
 @pytest.mark.parametrize("v2", [False, True])
-@pytest.mark.parametrize("variant", [(1024,), (0, 1), (0, 2)])
+@pytest.mark.parametrize("variant", [(1024,), (0, *FUSED_CONFIG.graph_key)])
 def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v2, variant):
     from unittest.mock import Mock
 
-    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode
     from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
@@ -89,7 +107,7 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
         dynamic=None,
         metadata=SimpleNamespace(
             prefix_length_bucket=variant[0],
-            a100_beam_decode_mode=A100BeamDecodeMode(variant[-1]) if len(variant) == 2 else None,
+            beam_decode_config=SimpleNamespace(graph_key=variant[1:]) if not variant[0] else None,
         ),
         # Vocabulary slicing is opt-in; a stage without a request keeps the
         # monolithic LM head.
@@ -107,74 +125,177 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
     owner._forward.assert_not_called()
 
 
-@pytest.mark.l1
-def test_a100_decode_policy_matches_measured_shapes():
-    from itertools import product
-
-    from vllm_gr.v1.attention.backends.cuda.metadata import (
-        A100BeamDecodeMode,
-        a100_beam_decode_mode,
+@pytest.fixture
+def decode_calibration():
+    return BeamDecodeCalibration(
+        fingerprint={
+            "name": "calibration fixture",
+            "capability": [8, 0],
+            "sm_count": 80,
+            "torch": "torch-version",
+            "cuda": "cuda-version",
+            "vllm": "vllm-version",
+        },
+        fa_version=2,
+        geometry=("torch.bfloat16", 16, 8, 128, 16),
+        context=(16384, 3, "HND"),
+        timings={
+            (1, 128, 1): {
+                128: (85, 120),
+                256: (100, 135),
+                512: (148, 80),
+            },
+            (1, 128, 2): {256: (100, 95)},
+            (2, 128, 1): {128: (100, 90)},
+            (4, 256, 2): {128: (100, 96)},
+            (1, 64, 1): {128: (100, 135), 256: None, 512: (148, 80)},
+        },
     )
-
-    deferred = {(1, 128, length, step) for length in (512, 1024) for step in (1, 2)}
-    deferred.update({(1, 128, 256, 1), (1, 128, 2048, 1)})
-    wide = {
-        (1, 128, 128, 1),
-        (1, 128, 128, 2),
-        (1, 128, 256, 2),
-        (1, 256, 128, 1),
-        (2, 128, 128, 1),
-    }
-    for shape in product((1, 2, 4), (128, 256), (128, 256, 512, 1024, 2048, 4096), (1, 2)):
-        batch, width, length, step = shape
-        expected = A100BeamDecodeMode.NATIVE
-        if shape in deferred:
-            expected = A100BeamDecodeMode.DEFERRED
-        elif shape in wide:
-            expected = A100BeamDecodeMode.WIDE
-        assert a100_beam_decode_mode(batch, width, [length] * batch, step) == expected, shape
-    assert a100_beam_decode_mode(1, 128, [513], 1) == A100BeamDecodeMode.NATIVE
-    assert a100_beam_decode_mode(1, 128, [512], 3) == A100BeamDecodeMode.NATIVE
-    assert a100_beam_decode_mode(2, 128, [128, 256], 1) == A100BeamDecodeMode.NATIVE
 
 
 @pytest.mark.l1
-def test_a100_decode_shape_requires_the_measured_device_and_geometry(monkeypatch):
-    import torch
-
-    from vllm_gr.v1.attention.backends.cuda import metadata
-
-    # Bypass the production cache while device properties are mocked.
-    monkeypatch.setattr(metadata, "_is_a100_pcie_40gb", metadata._is_a100_pcie_40gb.__wrapped__)
-    props = SimpleNamespace(
-        major=8, minor=0, multi_processor_count=108, name="NVIDIA A100-PCIE-40GB"
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "length,expected",
+    [
+        (127, None),
+        (128, None),
+        (256, None),
+        # Interpolated fused latency meets the speedup threshold between these lengths.
+        (352, None),
+        (380, FUSED_CONFIG),
+        (512, FUSED_CONFIG),
+        (513, None),
+    ],
+)
+def test_auto_decode_uses_timing_curves_within_the_measured_interval(
+    decode_calibration, length, expected
+):
+    shape = policy.PrefixShape(1, 128, length, 16, 8, 128, "torch.bfloat16", 16)
+    assert (
+        resolve_beam_decode_plan(
+            shape,
+            prefix_lengths=[length],
+            suffix_length=1,
+            fa_version=2,
+            fingerprint=decode_calibration.fingerprint,
+            calibration=decode_calibration,
+            context=decode_calibration.context,
+        )
+        == expected
     )
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
-    cuda = torch.device("cuda:0")
-    shape = (1, 128, 16, 8, 128, 16)
-    assert metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
-    assert not metadata.is_a100_beam_decode_shape(cuda, torch.float16, *shape)
-    assert not metadata.is_a100_beam_decode_shape(torch.device("cpu"), torch.bfloat16, *shape)
-    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, 1, 128, 16, 4, 128, 16)
-    props.multi_processor_count = 14
-    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
-    props.multi_processor_count = 108
-    props.name = "NVIDIA A100-SXM4-80GB"
-    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
 
 
-def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_decode_calibration_cache_checks_identity_and_schema(decode_calibration, tmp_path):
+    import json
+
+    profile = decode_calibration
+    device, geom = profile.fingerprint, profile.geometry
+    store_decode_calibration(profile, cache_dir=tmp_path)
+
+    def load(device=device, version=2, geometry=geom, context=profile.context):
+        return load_decode_calibration(
+            device, version, geometry, context=context, cache_dir=tmp_path
+        )
+
+    loaded = load()
+    assert loaded is not None and loaded.timings == profile.timings
+    assert load(device=device | {"cuda": "other"}) is None
+    assert load(version=3) is None
+    assert load(geometry=(*geom[:-1], 32)) is None
+    assert load(context=(4096, 3, "HND")) is None
+    (path,) = tmp_path.glob("*.json")
+    document = json.loads(path.read_text())
+    # Version 1 recorded three timings per measurement.
+    path.write_text(json.dumps(document | {"schema": 1}))
+    assert load() is None
+    path.write_text("{")
+    assert load() is None
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_forced_decode_bypasses_timings_but_keeps_kernel_requirements(decode_calibration):
+    measured_device = decode_calibration.fingerprint
+    shape = policy.PrefixShape(2, 128, 128, 16, 8, 128, "torch.bfloat16", 16)
+
+    def resolve(shape=shape, **overrides):
+        args = dict(
+            prefix_lengths=[128, 128],
+            suffix_length=1,
+            fa_version=2,
+            fingerprint=measured_device,
+            calibration=decode_calibration,
+            context=decode_calibration.context,
+        )
+        return resolve_beam_decode_plan(shape, **(args | overrides))
+
+    assert resolve() == FUSED_CONFIG
+    assert resolve(calibration=None) is None
+    assert resolve(context=(16384, 4, "HND")) is None
+    # The failed intermediate measurement blocks interpolation on either side.
+    for length in (200, 256, 384):
+        assert (
+            resolve(replace(shape, batch=1, width=64, length=length), prefix_lengths=[length])
+            is None
+        )
+    # Reducing latency from 100 to 96 does not meet the 1.05x speedup threshold.
+    assert (
+        resolve(replace(shape, batch=4, width=256), prefix_lengths=[128] * 4, suffix_length=2)
+        is None
+    )
+    assert resolve(replace(shape, width=256)) is None
+    assert resolve(prefix_lengths=[127, 128]) is None
+    assert resolve(suffix_length=3) is None
+    assert resolve(replace(shape, dtype="torch.float16")) is None
+    assert resolve(replace(shape, kv_heads=4)) is None
+    for field, other in (
+        ("sm_count", 14),
+        ("name", "other device"),
+        ("torch", "other"),
+        ("cuda", "other"),
+        ("vllm", "other"),
+    ):
+        assert resolve(fingerprint=measured_device | {field: other}) is None
+
+    hopper = {"name": "NVIDIA H800", "capability": [9, 0]}
+    assert resolve(fingerprint=hopper, fa_version=3) is None
+    # With its own timings, FA3 can keep native for a shape that fuses under FA2.
+    hopper_calibration = replace(
+        decode_calibration,
+        fingerprint=hopper,
+        fa_version=3,
+        timings={(2, 128, 1): {128: (100, 110)}},
+    )
+    assert resolve(fingerprint=hopper, fa_version=3, calibration=hopper_calibration) is None
+    mode = "force_fused"
+    assert resolve(mode=mode, fingerprint=hopper, fa_version=3, calibration=None) == FUSED_CONFIG
+    assert resolve(mode=mode, prefix_lengths=[127, 128]) == FUSED_CONFIG
+    for invalid_shape in (replace(shape, heads=15), replace(shape, dim=256)):
+        with pytest.raises(ValueError, match=mode):
+            resolve(invalid_shape, mode=mode)
+    with pytest.raises(ValueError, match=mode):
+        resolve(mode=mode, fa_version=3)
+    with pytest.raises(ValueError, match=mode):
+        resolve(mode=mode, fingerprint={"capability": [7, 0]})
+    with pytest.raises(ValueError, match="Unknown fused Beam decode mode"):
+        resolve(mode="fastest")
+
+
+def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch, decode_calibration):
     import torch
 
     from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
         build_async_batch_layout,
     )
-    from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
-    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode, build_async
+    from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
+    measured_device = decode_calibration.fingerprint
     monkeypatch.setattr(policy, "available_prefix_versions", lambda device: (2,))
-    monkeypatch.setattr(policy, "device_fingerprint", lambda device: {"capability": [8, 9]})
-    monkeypatch.setattr(policy, "multi_processor_count", lambda device: 92)
+    monkeypatch.setattr(policy, "device_fingerprint", lambda device: measured_device)
+    monkeypatch.setattr(policy, "multi_processor_count", lambda device: measured_device["sm_count"])
     context = SimpleNamespace(
         max_decode_steps=3,
         dtype=torch.bfloat16,
@@ -182,7 +303,6 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
         enable_fused_beam_decode=True,
         enable_short_suffix_attention=True,
     )
-    monkeypatch.setattr(cuda_metadata, "is_a100_beam_decode_shape", lambda *args: True)
 
     def build(length, plan, *, step=0, fa_version=2):
         monkeypatch.setattr(policy, "resolve_prefix_plan", lambda shape, **kwargs: plan)
@@ -196,6 +316,7 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
         views = {name: torch.tensor(values, dtype=torch.int32) for name, values in layout.items()}
         return build_async(
             prefix_policy="auto",
+            beam_decode_calibration=decode_calibration,
             layout=layout,
             views=views,
             session=SimpleNamespace(is_active=True, context=context),
@@ -219,18 +340,37 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     native = build(1025, None)
     assert native.prefix_length_bucket == 0 and native.prefix_max_seq_len == 16384
 
-    assert build(512, segmented).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
-    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.DEFERRED
-    assert build(256, None, step=1).a100_beam_decode_mode == A100BeamDecodeMode.WIDE
-    assert build(512, None, fa_version=3).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    assert build(512, segmented).beam_decode_config is None
+    fused = build(512, None)
+    assert fused.beam_decode_config == FUSED_CONFIG
+    assert fused.beam_decode_fa_version == 2
+    assert build(256, None, step=1).beam_decode_config == FUSED_CONFIG
+    assert build(512, None, fa_version=3).beam_decode_config is None
+    assert build(512, None, fa_version=None).beam_decode_config == FUSED_CONFIG
+    with monkeypatch.context() as multi:
+        from vllm.v1.attention.backends import fa_utils
+
+        multi.setattr(policy, "available_prefix_versions", lambda device: (2, 3))
+        multi.setattr(fa_utils, "get_flash_attn_version", lambda *, head_size: 3)
+        implicit = build(512, None, fa_version=None)
+        assert implicit.beam_decode_fa_version == 3 and implicit.beam_decode_config is None
     context.enable_fused_beam_decode = False
-    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    assert build(512, None).beam_decode_config is None
     context.enable_fused_beam_decode = True
     context.enable_short_suffix_attention = False
-    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    assert build(512, None).beam_decode_config is None
     context.enable_short_suffix_attention = True
-    monkeypatch.setattr(cuda_metadata, "is_a100_beam_decode_shape", lambda *args: False)
-    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    monkeypatch.setattr(
+        policy, "device_fingerprint", lambda device: measured_device | {"cuda": "x"}
+    )
+    assert build(512, None).beam_decode_config is None
+
+    # A forced comparison must select the requested kernel even when a split
+    # or the existing Beam implementation would win in automatic dispatch.
+    context.beam_decode_policy = "force_fused"
+    forced = build(4096, segmented)
+    assert forced.beam_decode_config == FUSED_CONFIG
+    assert forced.prefix_length_bucket == 0
 
 
 def test_bucket_ladder_is_1024_aligned_and_splittable():

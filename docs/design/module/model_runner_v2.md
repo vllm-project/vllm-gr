@@ -44,11 +44,13 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
-V2 Decode replay checks the captured model, context and input storage; V1
-replay checks the context and the exact batch, width and prefix-bucket
-signature. Reload and shutdown require dispatch and output-consumer drain
-before they invalidate the Prefill and Decode bindings; a live borrower is
-rejected. A subsequent capture uses fresh output storage.
+V2 Decode replay checks the captured model, context and input storage. Both
+runners select a graph by batch size, beam width and attention variant. A
+segmented prefix adds its length bucket to the key. A fused decode adds the
+launch configuration selected by the CUDA backend. Reload and shutdown
+require dispatch and output-consumer drain before they invalidate the Prefill
+and Decode bindings; a live borrower is rejected. A subsequent capture uses
+fresh output storage.
 `profile_cudagraph_memory` re-runs the GR capture plan and closes the V2
 runtime in its `finally`, which deletes the runtime and the Decode graph.
 
@@ -60,9 +62,8 @@ The V2 runner also has these limits:
   `max_num_seqs`; a larger configured size never captures.
 - Capture is disabled entirely when `beam_max_decode_steps <= 1`, because a
   one-token session completes in Prefill and never replays a Decode graph.
-- A runtime capture refusal is recorded per `(batch_size, width,
-  prefix_length_bucket)` geometry for the runtime generation; replay of a
-  refused geometry stays eager for the rest of that generation.
+- A runtime capture refusal is recorded per batch, width and attention
+  variant. A refused variant stays eager for the rest of that generation.
 
 <a id="v1-compatibility-boundary"></a>
 

@@ -132,10 +132,10 @@ def launch(
     [
         pytest.param(1, 128, 16, 8, 128, 32, 1025, False, id="onerec"),
         pytest.param(2, 7, 8, 2, 64, 16, 33, True, id="graph"),
-        # A token tile straddles physical pages on the second 32-token tile.
+        # A 128-token tile spans multiple 48-token pages.
         pytest.param(2, 1, 4, 4, 64, 48, 97, False, id="mha"),
         # A single GQA group spans two or more query tiles.
-        pytest.param(1, 3, 32, 1, 64, 16, 33, False, id="mqa"),
+        pytest.param(1, 3, 64, 1, 64, 16, 33, False, id="mqa"),
     ],
 )
 @torch.inference_mode()
@@ -159,17 +159,15 @@ def test_fused_beam_decode_against_dense(
 @pytest.mark.parametrize("batch", [1, 2, 4], ids=["b1", "b2", "b4"])
 @torch.inference_mode()
 def test_fused_beam_decode_onerec_page16(batch: int) -> None:
-    # The A100 B2 graph replays lengths across boundaries of its 128-token KV tile.
+    # The two-request graph replays lengths on both sides of a 128-token tile boundary.
     _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, batch == 2, torch.bfloat16)
 
 
 @pytest.mark.l2
 @torch.inference_mode()
-def test_deferred_beam_decode_replays_changing_prefix_and_suffix() -> None:
+def test_fused_beam_decode_replays_changing_prefix_and_suffix() -> None:
     # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
-    if torch.cuda.get_device_capability() != (8, 0):
-        pytest.skip("the delayed reduction is tuned for SM80")
-    _check_fused_beam_decode(1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16, defer=True)
+    _check_fused_beam_decode(1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16)
 
 
 def _check_fused_beam_decode(
@@ -182,11 +180,10 @@ def _check_fused_beam_decode(
     max_prefix: int,
     graph_replay: bool,
     dtype: torch.dtype,
-    *,
-    defer: bool = False,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import FUSED_CONFIG
 
     capacity = 3
     rows = batch * width
@@ -223,7 +220,7 @@ def _check_fused_beam_decode(
             active_mask=mask,
             beam_width=width,
             scale=scale,
-            defer_denominator=defer,
+            config=FUSED_CONFIG,
         )
 
     graph = None

@@ -152,6 +152,7 @@ def capture_graph(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock, Mock]:
     graph.signature = shared.BeamDecodeGraphSignature(1, 4, 4)
     graph._bindings = {}
     graph._registries = {}
+    graph._startup_signatures = {}
     graph.capture_inputs = None
     graph.capture_attention = None
     graph.descriptor = object()

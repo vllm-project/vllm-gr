@@ -111,12 +111,26 @@ def test_config_roundtrip(enabled: bool, capacity: int) -> None:
 @pytest.mark.l1
 def test_full_beam_decode_is_an_independent_opt_in() -> None:
     defaults = GRConfig(beam_max_width=128)
+    assert defaults.beam_decode_policy == "auto"
     assert defaults.enable_fused_beam_decode is False
     assert defaults.enable_short_suffix_attention is True
     opt_in = GRConfig(
         beam_max_width=128, enable_fused_beam_decode=True, enable_short_suffix_attention=False
     )
     assert gr_config_from_mapping(gr_config_to_mapping(opt_in)) == opt_in
+    options = {
+        "enable_fused_beam_decode": True,
+        "enable_short_suffix_attention": True,
+        "beam_decode_policy": "force_fused",
+    }
+    resolved = gr_config_from_mapping({"gr": options})
+    worker = SimpleNamespace(additional_config={"vllm_gr": gr_config_to_mapping(resolved)})
+    assert GRConfig.from_vllm_config(worker).beam_decode_policy == "force_fused"
+    for gate in ("enable_fused_beam_decode", "enable_short_suffix_attention"):
+        with pytest.raises(ValueError, match="requires"):
+            gr_config_from_mapping({"gr": {**options, gate: False}})
+    with pytest.raises(ValueError, match="gr.beam_decode_policy"):
+        gr_config_from_mapping({"gr": {"beam_decode_policy": "sometimes"}})
 
 
 @pytest.mark.parametrize("value", [None, "1", 1])

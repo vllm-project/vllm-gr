@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """One-launch attention over a shared paged prefix and per-beam decode histories."""
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
+
+from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import BeamDecodeConfig
 
 
 @triton.jit(do_not_specialize=["SLOT"])
@@ -42,7 +42,6 @@ def _fused_beam_decode_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BD: tl.constexpr,
-    DEFER_DENOMINATOR: tl.constexpr,
 ):
     tile, kv_head, request = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     row = tile * BM + tl.arange(0, BM)
@@ -57,10 +56,7 @@ def _fused_beam_decode_kernel(
     q = tl.load(Q + q_offset[:, None] + d[None, :] * q_stride[2], row_mask, other=0)
 
     maximum = tl.full((BM,), -float("inf"), tl.float32)
-    if DEFER_DENOMINATOR:
-        partial_sums = tl.full((BM, 16), 0, tl.float32)
-    else:
-        denominator = tl.full((BM,), 0, tl.float32)
+    partial_sums = tl.full((BM, 16), 0, tl.float32)
     accumulator = tl.full((BM, BD), 0, tl.float32)
     length = tl.load(Lengths + request * length_stride)
     page_table = Table + request.to(tl.int64) * table_stride[0]
@@ -83,19 +79,14 @@ def _fused_beam_decode_kernel(
         next_max = tl.maximum(maximum, tl.max(scores, axis=1))
         old = tl.exp(maximum - next_max)
         weights = tl.exp(scores - next_max[:, None])
-        if DEFER_DENOMINATOR:
-            # Adjacent column pairs share an MMA lane. Carry one local sum
-            # per contributing lane across the four token-axis warps.
-            paired = tl.reshape(weights, (BM, BN // 32, 16, 2))
-            tile_sums = tl.sum(tl.sum(paired, axis=3), axis=1)
-            partial_sums = old[:, None] * partial_sums + tile_sums
-        else:
-            denominator = old * denominator + tl.sum(weights, axis=1)
+        # Carry sixteen local sums across prefix tiles and combine them before the suffix.
+        paired = tl.reshape(weights, (BM, BN // 32, 16, 2))
+        tile_sums = tl.sum(tl.sum(paired, axis=3), axis=1)
+        partial_sums = old[:, None] * partial_sums + tile_sums
         accumulator = tl.dot(weights.to(v.dtype), v, acc=old[:, None] * accumulator)
         maximum = next_max
 
-    if DEFER_DENOMINATOR:
-        denominator = tl.sum(partial_sums, axis=1)
+    denominator = tl.sum(partial_sums, axis=1)
 
     # The batch view flattens requests into beam rows at slot zero. Single
     # sessions use the same row indexing relative to their own pool slot.
@@ -137,43 +128,6 @@ def _fused_beam_decode_kernel(
     )
 
 
-@lru_cache(maxsize=128)
-def _launch_config(
-    device: torch.device,
-    dtype: torch.dtype,
-    batch: int,
-    width: int,
-    heads: int,
-    kv_heads: int,
-    dim: int,
-    page_size: int,
-) -> tuple[int, int, int]:
-    # On a full A100, widen the prefix tile and overlap successive KV loads.
-    if (batch, width, heads, kv_heads, dim, page_size) == (
-        2,
-        128,
-        16,
-        8,
-        128,
-        16,
-    ) and dtype == torch.bfloat16:
-        props = torch.cuda.get_device_properties(device)
-        if (props.major, props.minor, props.multi_processor_count) == (8, 0, 108):
-            return 32, 128, 2
-
-    # RTX 5090 graph sweeps at 128- and 1024-token prefixes favor wider
-    # token tiles. The four-request, D=128 case also benefits from more rows.
-    if (
-        (width, heads, kv_heads, page_size) == (128, 16, 8, 16)
-        and dtype == torch.bfloat16
-        and batch in (1, 4)
-        and dim in (64, 128)
-        and torch.cuda.get_device_capability(device) == (12, 0)
-    ):
-        return (32, 64, 1) if batch == 4 and dim == 128 else (16, 128, 1)
-    return 16, 16 if page_size <= 16 else 32, 1
-
-
 def fused_beam_decode_attention_(
     *,
     output: torch.Tensor,
@@ -190,8 +144,7 @@ def fused_beam_decode_attention_(
     active_mask: torch.Tensor | None,
     beam_width: int,
     scale: float,
-    wide_tile: bool = False,
-    defer_denominator: bool = False,
+    config: BeamDecodeConfig,
 ) -> None:
     """Write one decode query per beam using the validated CUDA dispatch layout.
 
@@ -204,13 +157,7 @@ def fused_beam_decode_attention_(
     _, page_size, kv_heads, _ = prefix_key.shape
     group = heads // kv_heads
     batch = prefix_lengths.shape[0]
-    if wide_tile or defer_denominator:
-        block_m, block_n, num_stages = 32, 128, 2
-    else:
-        block_m, block_n, num_stages = _launch_config(
-            query.device, query.dtype, batch, beam_width, heads, kv_heads, dim, page_size
-        )
-    grid = (triton.cdiv(beam_width * group, block_m), kv_heads, batch)
+    grid = (triton.cdiv(beam_width * group, config.block_m), kv_heads, batch)
     _fused_beam_decode_kernel[grid](
         query,
         prefix_key,
@@ -240,10 +187,9 @@ def fused_beam_decode_attention_(
         suffix_key.shape[3],
         scale,
         active_mask is not None,
-        block_m,
-        block_n,
+        config.block_m,
+        config.block_n,
         max(16, triton.next_power_of_2(dim)),
-        defer_denominator,
-        num_warps=4,
-        num_stages=num_stages,
+        num_warps=config.num_warps,
+        num_stages=config.num_stages,
     )

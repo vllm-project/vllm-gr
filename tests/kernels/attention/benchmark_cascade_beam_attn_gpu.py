@@ -3,8 +3,9 @@
 """Standalone latency benchmark for the cascade beam-attention GPU backend.
 
 The default mode times the packed cascade. Use --compare-fused to compare
-the optimized short-suffix baseline with the opt-in dispatcher on the same
-inputs. It reports CUDA kernel names and verifies the selected path.
+the optimized short-suffix baseline with production auto dispatch (default) or
+a required fused kernel (--beam-decode-policy force_fused).
+Each result records the requested policy and verifies the actual CUDA kernels.
 
 Run directly, e.g.:
     python -m tests.kernels.attention.benchmark_cascade_beam_attn_gpu
@@ -20,7 +21,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, get_args
 
 import torch
 from vllm.utils.torch_utils import set_random_seed
@@ -32,6 +33,7 @@ from tests.kernels.attention.cascade_beam_attn_utils import (
     prepare_inputs,
     run_cascade_beam_attention,
 )
+from vllm_gr.config.models import BeamDecodePolicy
 
 try:
     from vllm.vllm_flash_attn import (
@@ -105,32 +107,56 @@ def _compare_fused(
     iterations: int,
     warmup: int,
     modes: Sequence[str],
+    policy: BeamDecodePolicy,
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
-    from vllm_gr.v1.attention.backends.cuda.metadata import (
-        A100BeamDecodeMode,
-        a100_beam_decode_mode,
-        is_a100_beam_decode_shape,
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, device_fingerprint
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import resolve_beam_decode_plan
+
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
+        beam_decode_kv_layout,
+        load_decode_calibration,
     )
 
     metadata.explicit_fa_version = inputs.fa_version
-    # Each benchmark graph is dedicated to a single input shape, like a keyed stage graph.
-    if inputs.fa_version == 2 and is_a100_beam_decode_shape(
-        inputs.query.device,
-        inputs.query.dtype,
-        inputs.batch_size,
-        inputs.beam_width,
+    fingerprint = device_fingerprint(inputs.query.device.index)
+    geometry = (
+        str(inputs.query.dtype),
         inputs.query.shape[1],
         inputs.num_kv_heads,
         inputs.head_size,
         inputs.block_size,
-    ):
-        metadata.a100_beam_decode_mode = a100_beam_decode_mode(
-            inputs.batch_size,
-            inputs.beam_width,
-            metadata.prefix_seqlens_kv_cpu,
-            metadata.incremental_suffix_kv_len,
-        )
+    )
+    execution = (
+        metadata.prefix_max_seq_len,
+        inputs.session.pools[0].unshared_key.shape[3],
+        beam_decode_kv_layout(inputs.key_cache, inputs.value_cache),
+    )
+    calibration = (
+        load_decode_calibration(fingerprint, inputs.fa_version, geometry, context=execution)
+        if policy == "auto"
+        else None
+    )
+    # Each benchmark graph captures a single shape and the same plan as a keyed stage graph.
+    config = resolve_beam_decode_plan(
+        PrefixShape(
+            batch=inputs.batch_size,
+            width=inputs.beam_width,
+            length=inputs.shared_tokens_len,
+            heads=inputs.query.shape[1],
+            kv_heads=inputs.num_kv_heads,
+            dim=inputs.head_size,
+            dtype=str(inputs.query.dtype),
+            block_size=inputs.block_size,
+        ),
+        prefix_lengths=metadata.prefix_seqlens_kv_cpu,
+        suffix_length=metadata.incremental_suffix_kv_len,
+        fa_version=inputs.fa_version,
+        fingerprint=fingerprint,
+        mode=policy,
+        calibration=calibration,
+        context=execution,
+    )
     context = inputs.session.context
     context.enable_short_suffix_attention = True
     shape = {
@@ -151,6 +177,10 @@ def _compare_fused(
     outputs = []
     for fused in (False, True):
         context.enable_fused_beam_decode = fused
+        context.beam_decode_policy = policy if fused else "auto"
+        metadata.beam_decode_config = config if fused else None
+        metadata.beam_decode_calibration = calibration if fused else None
+        metadata.beam_decode_fa_version = inputs.fa_version
         output = torch.empty_like(inputs.query)
         outputs.append(output)
         launch = partial(
@@ -169,7 +199,7 @@ def _compare_fused(
         for _ in range(max(1, warmup)):
             launch()
         torch.cuda.synchronize()
-        expected_fused = fused and metadata.a100_beam_decode_mode != A100BeamDecodeMode.NATIVE
+        expected_fused = fused and (policy != "auto" or config is not None)
         kernels, kernel_us = _profile_dispatch(launch, expected_fused)
         for mode in modes:
             latency = _latency_ms(launch, iterations, graph=mode == "graph")
@@ -181,6 +211,7 @@ def _compare_fused(
                         **shape,
                         "path": "fused" if expected_fused else "optimized",
                         "fused_opt_in": fused,
+                        "beam_decode_policy_requested": policy if fused else "native",
                         "mode": mode,
                         "eager_profile_kernels": kernels,
                         "eager_profile_kernel_sum_us": kernel_us,
@@ -210,10 +241,16 @@ def benchmark_one(
     warmup_iters: int,
     *,
     compare_fused: bool = False,
+    beam_decode_policy: BeamDecodePolicy = "auto",
     execution_modes: Sequence[str] = ("eager", "graph"),
 ) -> float | None:
     if not is_fa_version_supported(fa_version):
-        print(f"Skipping fa_version={fa_version}: {fa_version_unsupported_reason(fa_version)}")
+        reason = fa_version_unsupported_reason(fa_version)
+        if compare_fused and beam_decode_policy != "auto":
+            raise RuntimeError(
+                f"Cannot compare required {beam_decode_policy} against FA{fa_version}: {reason}"
+            )
+        print(f"Skipping fa_version={fa_version}: {reason}")
         return None
 
     device = torch.device("cuda")
@@ -241,7 +278,9 @@ def benchmark_one(
     metadata = build_beam_attn_metadata(inputs, device)
     if compare_fused:
         with torch.inference_mode():
-            _compare_fused(inputs, metadata, iter_num, warmup_iters, execution_modes)
+            _compare_fused(
+                inputs, metadata, iter_num, warmup_iters, execution_modes, beam_decode_policy
+            )
         return None
 
     def run_once() -> torch.Tensor:
@@ -305,6 +344,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-iters", type=int, default=5)
     parser.add_argument("--compare-fused", action="store_true")
     parser.add_argument(
+        "--beam-decode-policy",
+        choices=get_args(BeamDecodePolicy),
+        default="auto",
+        help="Policy to compare with native in --compare-fused (default: production auto dispatch).",
+    )
+    parser.add_argument(
         "--execution-modes",
         nargs="+",
         choices=["eager", "graph"],
@@ -312,6 +357,8 @@ def parse_args() -> argparse.Namespace:
         help="Execution modes for --compare-fused (default: both).",
     )
     args = parser.parse_args()
+    if not args.compare_fused and args.beam_decode_policy != "auto":
+        parser.error("--beam-decode-policy requires --compare-fused")
     if args.head_sizes is None:
         args.head_sizes = [64, 128] if args.compare_fused else [128, 256]
     if args.soft_caps is None:
@@ -365,6 +412,7 @@ def main() -> None:
             iter_num=args.iter_num,
             warmup_iters=args.warmup_iters,
             compare_fused=args.compare_fused,
+            beam_decode_policy=args.beam_decode_policy,
             execution_modes=args.execution_modes,
         )
 

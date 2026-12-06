@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import cast
+from typing import cast, get_args
 
 import regex as re
 
@@ -13,6 +13,7 @@ from vllm_gr.config.models import (
     MAX_BEAM_WIDTH,
     MAX_CANDIDATE_WIDTH,
     MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
+    BeamDecodePolicy,
     ConstraintBackendKind,
     ConstraintConfig,
     ConstraintMode,
@@ -217,6 +218,12 @@ def validate_enable_fused_beam_decode(value: object) -> bool:
     if not isinstance(value, bool):
         raise TypeError("gr.enable_fused_beam_decode must be a boolean")
     return value
+
+
+def validate_beam_decode_policy(value: object) -> BeamDecodePolicy:
+    if value not in get_args(BeamDecodePolicy):
+        raise ValueError("gr.beam_decode_policy must be auto or force_fused")
+    return cast(BeamDecodePolicy, value)
 
 
 def validate_beam_sid_stage_vocab(value: object) -> bool:

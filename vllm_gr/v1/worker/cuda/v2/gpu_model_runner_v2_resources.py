@@ -193,7 +193,7 @@ def capture_multibatch_forward(
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, cfg.beam_max_width).ready
+                    graph is None or not graph.startup_ready(batch, cfg.beam_max_width)
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(runtime.startup_failures) < len(batches)
@@ -207,6 +207,7 @@ def capture_multibatch_forward(
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
             log_radix_summary=not profile_only,
+            profile_only=profile_only,
         )
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)

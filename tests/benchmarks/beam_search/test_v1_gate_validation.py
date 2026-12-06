@@ -163,7 +163,8 @@ def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("policy", ["native", "auto", "force_fused"])
+def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path, policy: str) -> None:
     from vllm_gr.config import gr_config_from_mapping
     from vllm_gr.v1.worker.cuda.v1.prefill_capture_plan import plan_prefill_capture
     from vllm_gr.v1.worker.prefill_graph_common import (
@@ -185,8 +186,11 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
         artifact=artifact,
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
+        beam_decode_policy=policy,
     )
     config = gr_config_from_mapping({"gr": options, "attention-config": {"backend": "CUSTOM"}})
+    assert config.enable_fused_beam_decode is (policy != "native")
+    assert config.beam_decode_policy == ("auto" if policy == "native" else policy)
     assert config.deployment.candidate_width == config.deployment.beam_width == (128, 128, 128)
     assert str(config.deployment.prefill_kv_bound) == profile["prefill_kv_bound"]
     assert config.constraint_config.table is not None

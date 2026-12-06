@@ -61,7 +61,7 @@ def capture_cuda_v1_forward(
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in worker._gr_decode_capture_failures and (
-                    graph is None or not graph.select(batch, cfg.beam_max_width).ready
+                    graph is None or not graph.startup_ready(batch, cfg.beam_max_width)
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(worker._gr_decode_capture_failures) < len(batches)
@@ -85,14 +85,21 @@ def _capture_batches(
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
     log_radix_summary: bool = True,
+    profile_only: bool = False,
 ) -> dict[int, str]:
     from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
         ensure_prefix_calibration,
     )
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_calibrate import (
+        ensure_beam_decode_calibration,
+    )
 
-    # Measure or load the device-local prefix cost model before Beam capture.
+    # Load or measure each cost model before any serving graph is captured.
     # The probe needs the GPU to itself and degrades to no calibration on failure.
     ensure_prefix_calibration(worker)
+    if not profile_only:
+        # V2 profiles graph memory with temporary KV bindings. Calibrate the serving layout.
+        ensure_beam_decode_calibration(worker)
     failures = {}
     radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
     for batch in batches:
@@ -244,5 +251,6 @@ def _capture_batch(
         raise RuntimeError("Decode capture completed without a graph candidate")
     # Publishing is the final step: no serving path can see this graph before
     # the startup owner has been released and its GPU work has completed.
+    graph.mark_startup_ready()
     owner.graph = graph
     return None

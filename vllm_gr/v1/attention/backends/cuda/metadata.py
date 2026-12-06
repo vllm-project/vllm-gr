@@ -4,10 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from enum import IntEnum
-from functools import lru_cache
 from typing import Any
 
 import torch
@@ -20,67 +18,12 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     BeamAttentionMetadataBuilder,
 )
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import (
+    BeamDecodeConfig,
+    resolve_beam_decode_plan,
+)
+from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import BeamDecodeCalibration
 from vllm_gr.v1.beam import BEAM_DATA_VAR
-
-
-class A100BeamDecodeMode(IntEnum):
-    NATIVE = 0
-    WIDE = 1
-    DEFERRED = 2
-
-
-@lru_cache(maxsize=16)
-def _is_a100_pcie_40gb(device_index: int) -> bool:
-    props = torch.cuda.get_device_properties(device_index)
-    return (props.major, props.minor, props.multi_processor_count) == (
-        8,
-        0,
-        108,
-    ) and props.name == "NVIDIA A100-PCIE-40GB"
-
-
-def is_a100_beam_decode_shape(
-    device: torch.device,
-    dtype: torch.dtype,
-    batch: int,
-    width: int,
-    heads: int,
-    kv_heads: int,
-    dim: int,
-    page_size: int,
-) -> bool:
-    """The device and static geometry covered by the A100 FA2 comparison."""
-    return (
-        device.type == "cuda"
-        and dtype == torch.bfloat16
-        and batch in (1, 2, 4)
-        and width in (128, 256)
-        and (heads, kv_heads, dim, page_size) == (16, 8, 128, 16)
-        and _is_a100_pcie_40gb(
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
-    )
-
-
-def a100_beam_decode_mode(
-    batch: int, width: int, prefix_lengths: Sequence[int], suffix_length: int
-) -> A100BeamDecodeMode:
-    """Select from the paired A100 runs using host request lengths and a one-based suffix length."""
-    if batch < 1 or len(prefix_lengths) != batch or suffix_length not in (1, 2):
-        return A100BeamDecodeMode.NATIVE
-    if batch == 1 and width == 128:
-        length = prefix_lengths[0]
-        if length in (512, 1024) or (length in (256, 2048) and suffix_length == 1):
-            return A100BeamDecodeMode.DEFERRED
-        if length == 128 or (length == 256 and suffix_length == 2):
-            return A100BeamDecodeMode.WIDE
-    if (
-        (batch, width) in ((1, 256), (2, 128))
-        and suffix_length == 1
-        and all(length == 128 for length in prefix_lengths)
-    ):
-        return A100BeamDecodeMode.WIDE
-    return A100BeamDecodeMode.NATIVE
 
 
 @dataclass
@@ -93,8 +36,10 @@ class CudaBeamAttentionMetadata(BeamAttentionMetadata):
     prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us
     prefix_calibrations: dict | None = None
     explicit_fa_version: int | None = None
-    # Async Beam graphs key this mode. Other builders leave capture decisions to their owner.
-    a100_beam_decode_mode: A100BeamDecodeMode | None = None
+    # Only stage graphs key the resolved plan. Generic builders leave the version unset.
+    beam_decode_fa_version: int | None = None
+    beam_decode_config: BeamDecodeConfig | None = None
+    beam_decode_calibration: BeamDecodeCalibration | None = None
 
 
 def _get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
@@ -168,6 +113,7 @@ def build_async(
     prefix_policy: str = DEFAULT_DEPLOYMENT.prefix_policy,
     prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us,
     prefix_calibrations: dict | None = None,
+    beam_decode_calibration: BeamDecodeCalibration | None = None,
     explicit_fa_version: int | None = None,
 ) -> CudaBeamAttentionMetadata:
     """Build a fresh metadata description over stable device storage each step.
@@ -190,8 +136,11 @@ def build_async(
         resolve_prefix_plan,
     )
 
+    context = session.context
+    mode = getattr(context, "beam_decode_policy", "auto")
+    model_bound = -(-max_model_len // block_size) * block_size
     bucket = 0
-    if not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
+    if mode == "auto" and not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
         candidate = prefix_bucket(max(layout["prefix_lengths"]), block_size, max_model_len)
         versions = available_prefix_versions(blocks.device.index)
         explicit = explicit_fa_version
@@ -225,35 +174,56 @@ def build_async(
             chunk = max(1, (pages + plan.segments - 1) // plan.segments)
             if chunk * plan.segments <= blocks.shape[1]:
                 bucket = candidate
-    mode = A100BeamDecodeMode.NATIVE
+    config = None
+    decode_version = None
     if (
         not bucket
-        and getattr(session.context, "enable_fused_beam_decode", False)
-        and session.context.enable_short_suffix_attention
+        and getattr(context, "enable_fused_beam_decode", False)
+        and context.enable_short_suffix_attention
         and not envs.VLLM_BATCH_INVARIANT
-        and explicit_fa_version in (None, 2)
-        and is_a100_beam_decode_shape(
-            blocks.device,
-            session.context.dtype,
-            batch,
-            width,
-            num_heads,
-            num_kv_heads,
-            session.context.pools[0].unshared_key.shape[-1],
-            block_size,
-        )
     ):
-        # CPU preparation uses one decode step for the entire batch. Re-evaluate
-        # on every dispatch before graph selection, without reading device values.
-        mode = a100_beam_decode_mode(
-            batch, width, layout["prefix_lengths"], layout["suffix_lengths"][0]
-        )
+        from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+
+        dim = context.pools[0].unshared_key.shape[-1]
+        versions = available_prefix_versions(blocks.device.index)
+        decode_version = explicit_fa_version
+        if decode_version is None and versions:
+            decode_version = (
+                versions[0] if len(versions) == 1 else get_flash_attn_version(head_size=dim)
+            )
+        if decode_version is not None and decode_version in versions:
+            lengths = layout["prefix_lengths"]
+            config = resolve_beam_decode_plan(
+                PrefixShape(
+                    batch=batch,
+                    width=width,
+                    length=max(lengths),
+                    heads=num_heads,
+                    kv_heads=num_kv_heads,
+                    dim=dim,
+                    dtype=str(context.dtype),
+                    block_size=block_size,
+                ),
+                prefix_lengths=lengths,
+                suffix_length=layout["suffix_lengths"][0],
+                fa_version=decode_version,
+                fingerprint=device_fingerprint(blocks.device.index),
+                mode=mode,
+                calibration=beam_decode_calibration,
+                context=(
+                    (model_bound, context.max_decode_steps, beam_decode_calibration.context[2])
+                    if beam_decode_calibration is not None and beam_decode_calibration.context
+                    else None
+                ),
+            )
     return CudaBeamAttentionMetadata(
         num_actual_tokens=rows,
         prefix_policy=prefix_policy,
         prefix_min_chain_us=prefix_min_chain_us,
         explicit_fa_version=explicit_fa_version,
-        a100_beam_decode_mode=mode,
+        beam_decode_fa_version=decode_version,
+        beam_decode_config=config,
+        beam_decode_calibration=beam_decode_calibration,
         prefix_calibrations=prefix_calibrations,
         num_reqs=batch,
         max_query_len=width,
@@ -272,7 +242,7 @@ def build_async(
         prefix_cu_seqlens_q_device=views["query"],
         prefix_seqlens_kv_device=views["prefix_lengths"],
         prefix_max_q_len=width,
-        prefix_max_seq_len=bucket or ((max_model_len + block_size - 1) // block_size) * block_size,
+        prefix_max_seq_len=bucket or model_bound,
         prefix_length_bucket=bucket,
         prefix_block_table=blocks,
         prefix_seqlens_q_cpu=[width] * batch,
@@ -390,5 +360,8 @@ class CudaBeamAttentionMetadataBuilder(BeamAttentionMetadataBuilder):
                 prefix_policy=deployment.prefix_policy,
                 prefix_min_chain_us=deployment.prefix_min_chain_us,
                 prefix_calibrations=getattr(self.vllm_config, "_gr_prefix_calibrations", None),
+                beam_decode_calibration=getattr(
+                    self.vllm_config, "_gr_beam_decode_calibration", None
+                ),
             )
         return super()._make_metadata(**kwargs)

@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from vllm_gr.config.models import BeamDecodePolicy
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 
 
@@ -23,6 +24,7 @@ class CudaBeamAttentionContext(BeamAttentionContext):
         *,
         enable_short_suffix_attention: bool = False,
         enable_fused_beam_decode: bool = False,
+        beam_decode_policy: BeamDecodePolicy = "auto",
     ):
         if enable_short_suffix_attention:
             if device.type != "cuda":
@@ -54,6 +56,7 @@ class CudaBeamAttentionContext(BeamAttentionContext):
         )
         self.enable_short_suffix_attention = enable_short_suffix_attention
         self.enable_fused_beam_decode = enable_fused_beam_decode
+        self.beam_decode_policy = beam_decode_policy
         # Construct once, before capture, for the fused all-layer KV reorder.
         self.pool_key_ptrs = torch.tensor(
             [pool.unshared_key.data_ptr() for pool in self.pools], dtype=torch.int64, device=device
@@ -75,4 +78,5 @@ def create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> BeamAtt
         context_cls=CudaBeamAttentionContext,
         enable_short_suffix_attention=gr_cfg.enable_short_suffix_attention,
         enable_fused_beam_decode=gr_cfg.enable_fused_beam_decode,
+        beam_decode_policy=gr_cfg.beam_decode_policy,
     )

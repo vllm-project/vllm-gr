@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from vllm_gr.config.schema import ConfigFieldSpec
 
@@ -33,6 +34,8 @@ MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
 SUPPORTED_BEAM_BATCH_SIZES = tuple(range(1, 9))
 
+
+BeamDecodePolicy = Literal["auto", "force_fused"]
 
 DEFAULT_BEAM_BATCH_SIZES = (1, 2, 4)
 DEFAULT_PREFILL_TOKEN_BUCKETS = tuple(range(128, 8193, 128))
@@ -506,11 +509,28 @@ class GRConfig:
     )
     """Opt in to single-kernel paged-prefix and per-beam suffix CUDA attention."""
 
+    beam_decode_policy: BeamDecodePolicy = field(
+        default="auto",
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_beam_decode_policy", canonical_path=("gr", "beam_decode_policy")
+            )
+        },
+    )
+    """Use production dispatch by default or require the fused kernel for validation."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
         self._resolve_beam_widths()
+        if self.beam_decode_policy != "auto" and not (
+            self.enable_fused_beam_decode and self.enable_short_suffix_attention
+        ):
+            raise ValueError(
+                f"gr.beam_decode_policy={self.beam_decode_policy} requires "
+                "gr.enable_fused_beam_decode and gr.enable_short_suffix_attention"
+            )
         if self.beam_graph_widths is not None and (
             self.beam_max_width is None or max(self.beam_graph_widths) > self.beam_max_width
         ):

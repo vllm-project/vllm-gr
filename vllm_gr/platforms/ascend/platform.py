@@ -61,6 +61,8 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from vllm_gr.config import GRAttentionBackend, GRConfig
 
         gr = GRConfig.from_vllm_config(config)
+        if gr.beam_decode_policy != "auto":
+            raise ValueError("Forced fused Beam decode requires CUDA")
         if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
             if getattr(config, "use_v2_model_runner", False):
                 raise ValueError("NPU GR requires ModelRunner V1; set VLLM_USE_V2_MODEL_RUNNER=0")

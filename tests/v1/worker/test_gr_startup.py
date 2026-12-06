@@ -72,7 +72,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
         _gr_async_decode_graph_capture_failed=False,
         _gr_async_decode_graph_capture_error=None,
     )
-    graph = SimpleNamespace(ready=True, clear=Mock())
+    graph = SimpleNamespace(ready=True, clear=Mock(), mark_startup_ready=Mock())
     owner = SimpleNamespace(
         graph=None,
         closed=False,
@@ -388,11 +388,14 @@ def test_prefix_calibration_precedes_decode_capture(
     capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, v2: bool
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_prefix_calibrate as calibrate
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_calibrate
 
     events: list[str] = []
-    initialize = Mock(side_effect=lambda worker: events.append("calibration"))
+    initialize = Mock(side_effect=lambda worker: events.append("prefix"))
+    decode = Mock(side_effect=lambda worker: events.append("decode"))
     capture = Mock(side_effect=lambda *args, **kwargs: events.append("capture"))
     monkeypatch.setattr(calibrate, "ensure_prefix_calibration", initialize)
+    monkeypatch.setattr(beam_decode_calibrate, "ensure_beam_decode_calibration", decode)
     monkeypatch.setattr(startup, "_capture_batch", capture)
     worker = capture_runtime[0]
     entry = (
@@ -403,7 +406,9 @@ def test_prefix_calibration_precedes_decode_capture(
 
     assert entry(worker)
     initialize.assert_called_once_with(worker)
-    assert events == ["calibration", "capture"]
+    decode.assert_called_once_with(worker)
+    assert sorted(events[:-1]) == ["decode", "prefix"]
+    assert events[-1] == "capture"
 
 
 @pytest.mark.parametrize("raw", ["0", "9", "-1", "1.5", "invalid", ""])  # type: ignore[misc]
@@ -544,7 +549,7 @@ def test_repeated_startup_accepts_only_completed_capture(
     else:
         worker._gr_decode_capture_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock(return_value=ready)
     owner.hooks = CudaStageHooksV2(worker) if use_v2 else CudaStageHooksV1(worker)
     owner.graph = graph
     owner.closed = ready
@@ -572,7 +577,7 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
     else:
         worker._gr_decode_capture_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock()
     hooks = CudaStageHooksV1(worker) if use_v2 else CudaStageHooksV2(worker)
     owner.hooks = hooks
     owner.graph = graph
@@ -589,7 +594,7 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
         assert get_v2_runtime(worker).startup_failures == {}
     else:
         assert worker._gr_decode_capture_failures == {}
-    graph.select.assert_not_called()
+    graph.startup_ready.assert_not_called()
     owner.capture_forward.assert_not_called()
     cast(Mock, stages.get_stage_runner).assert_not_called()
 

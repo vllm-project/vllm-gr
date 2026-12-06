@@ -58,8 +58,25 @@ def recall_gr_config(
     artifact: Path,
     artifact_digest: str,
     tokenizer_digest: str,
+    beam_decode_policy: str = "native",
 ) -> dict[str, object]:
+    from vllm_gr.config import GRConfig
+
+    # The same driver can measure a native checkout that predates the fused option.
+    attention = {}
+    if beam_decode_policy != "native":
+        attention.update(
+            enable_fused_beam_decode=True,
+            enable_short_suffix_attention=True,
+            beam_decode_policy=beam_decode_policy,
+        )
+    else:
+        if hasattr(GRConfig, "enable_short_suffix_attention"):
+            attention["enable_short_suffix_attention"] = True
+        if hasattr(GRConfig, "enable_fused_beam_decode"):
+            attention["enable_fused_beam_decode"] = False
     return {
+        **attention,
         "beam_width": [beam_width] * 3,
         "candidate_width": [beam_width] * 3,
         "max_decode_steps": 3,
@@ -244,6 +261,12 @@ def parse_args():
     parser.add_argument("--num-prompts", type=int, help="Omit to run the full test Parquet")
     parser.add_argument("--batch-size", type=int, choices=(4,), default=4)
     parser.add_argument("--n", type=int, default=128, help="Beam width")
+    parser.add_argument(
+        "--beam-decode-policy",
+        choices=("native", "auto", "force_fused"),
+        default="native",
+        help="CUDA Beam decode: baseline, production auto dispatch, or a required fused kernel.",
+    )
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument(
@@ -452,6 +475,7 @@ def main():
             artifact=artifact,
             artifact_digest=artifact_digest,
             tokenizer_digest=tokenizer_digest,
+            beam_decode_policy=args.beam_decode_policy,
         )
         engine_config["gpu_memory_utilization"] = resolve_memory_utilization(
             args.gpu_memory_utilization
@@ -535,6 +559,7 @@ def main():
                     interactive_tailcut_count=item["tailcut_count"],
                     batch_counts=item["histogram"],
                     api="GRLLM.beam_search",
+                    beam_decode_policy_requested=args.beam_decode_policy,
                     commit=subprocess.check_output(
                         ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
                     ).strip(),

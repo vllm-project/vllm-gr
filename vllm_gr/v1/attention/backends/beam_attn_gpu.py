@@ -27,12 +27,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     require_beam_decode_session,
     resolve_beam_pool,
 )
-from vllm_gr.v1.attention.backends.cuda.metadata import (
-    A100BeamDecodeMode,
-    CudaBeamAttentionMetadata,
-    a100_beam_decode_mode,
-    is_a100_beam_decode_shape,
-)
+from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
 from vllm_gr.v1.beam.attention_pool import write_eager_step
 from vllm_gr.v1.forward_context import in_fresh_prefill_capture
 
@@ -481,15 +476,6 @@ def _is_pure_beam_decode(attn_metadata: CudaBeamAttentionMetadata, beam_width: i
     )
 
 
-@functools.lru_cache(maxsize=16)
-def _fused_beam_device_versions(device_index: int | None) -> tuple[int, ...]:
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import available_prefix_versions
-
-    capability = torch.cuda.get_device_capability(device_index)
-    versions = {(8, 0): (2,), (9, 0): (2, 3), (12, 0): (2,)}.get(capability, ())
-    return tuple(v for v in versions if v in available_prefix_versions(device_index))
-
-
 def _try_fused_beam_decode(
     output: torch.Tensor,
     query: torch.Tensor,
@@ -507,10 +493,27 @@ def _try_fused_beam_decode(
     sinks: torch.Tensor | None,
 ) -> bool:
     """Dispatch the opt-in single launch using capture-stable shape information."""
+    context = session.context
+    mode = getattr(context, "beam_decode_policy", "auto")
+    config = metadata.beam_decode_config
+    if metadata.beam_decode_fa_version is not None:
+        # A keyed stage graph must launch exactly the plan used for lookup.
+        if (
+            config is None
+            or metadata.beam_decode_fa_version != fa_version
+            or query.shape[1] != metadata.num_heads
+            or key_cache.shape[1:3] != (metadata.block_size, metadata.num_kv_heads)
+        ):
+            return False
+    elif mode == "auto" and query.is_cuda and torch.cuda.is_current_stream_capturing():
+        # Generic graphs can replay different lengths and steps under the same key.
+        return False
+
     # A nonzero length bucket selects a calibrated, potentially different FA
     # prefix plan. Preserve that plan and its graph instead of replacing it.
     if (
         not _is_pure_beam_decode(metadata, session.beam_width)
+        or not getattr(context, "enable_short_suffix_attention", False)
         or not query.is_cuda
         or query.dtype not in (torch.float16, torch.bfloat16)
         or fa_version not in (2, 3)
@@ -571,37 +574,56 @@ def _try_fused_beam_decode(
         mask.device != query.device or mask.dtype != torch.bool or mask.shape != (rows,)
     ):
         return False
-    if fa_version not in _fused_beam_device_versions(query.device.index):
-        return False
+    calibration = metadata.beam_decode_calibration
+    execution = None
+    if mode == "auto":
+        from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import beam_decode_kv_layout
 
-    wide_tile = defer_denominator = False
-    if (
-        fa_version == 2
-        and getattr(session.context, "enable_short_suffix_attention", False)
-        and is_a100_beam_decode_shape(
-            query.device,
-            query.dtype,
-            batch,
-            width,
-            heads,
-            key_cache.shape[2],
-            dim,
-            key_cache.shape[1],
-        )
-    ):
-        mode = metadata.a100_beam_decode_mode
-        if mode is None:
-            # Generic graphs can replay other lengths and steps under the same key.
-            # Only the stage runner's keyed graphs can specialize this choice.
-            if metadata.prefix_seqlens_kv_cpu is None or torch.cuda.is_current_stream_capturing():
-                return False
-            mode = a100_beam_decode_mode(
-                batch, width, metadata.prefix_seqlens_kv_cpu, metadata.incremental_suffix_kv_len
-            )
-        if mode == A100BeamDecodeMode.NATIVE:
+        if (
+            calibration is None
+            or metadata.prefix_scheduler_metadata is not None
+            or metadata.max_num_splits
+        ):
             return False
-        wide_tile = True
-        defer_denominator = mode == A100BeamDecodeMode.DEFERRED
+        execution = (
+            metadata.prefix_max_seq_len,
+            suffix_k.shape[3],
+            beam_decode_kv_layout(key_cache, value_cache),
+        )
+        if calibration.context != execution:
+            return False
+    if metadata.beam_decode_fa_version is None:
+        from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+            PrefixShape,
+            available_prefix_versions,
+            device_fingerprint,
+        )
+        from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import resolve_beam_decode_plan
+
+        if fa_version not in available_prefix_versions(query.device.index):
+            return False
+        host_lengths = metadata.prefix_seqlens_kv_cpu or []
+        config = resolve_beam_decode_plan(
+            PrefixShape(
+                batch=batch,
+                width=width,
+                length=max(host_lengths, default=0),
+                heads=heads,
+                kv_heads=key_cache.shape[2],
+                dim=dim,
+                dtype=str(query.dtype),
+                block_size=key_cache.shape[1],
+            ),
+            prefix_lengths=host_lengths,
+            suffix_length=metadata.incremental_suffix_kv_len,
+            fa_version=fa_version,
+            fingerprint=device_fingerprint(query.device.index),
+            mode=mode,
+            calibration=calibration,
+            context=execution,
+        )
+    if config is None:
+        return False
 
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
 
@@ -620,8 +642,7 @@ def _try_fused_beam_decode(
         active_mask=mask,
         beam_width=width,
         scale=scale,
-        wide_tile=wide_tile,
-        defer_denominator=defer_denominator,
+        config=config,
     )
     return True
 
@@ -835,24 +856,31 @@ def cascade_attention(
         else:
             beam_query = query[attn_metadata.prefix_indices]
 
-        if getattr(
-            beam_session.context, "enable_fused_beam_decode", False
-        ) and _try_fused_beam_decode(
-            output[: attn_metadata.num_prefix_indices],
-            beam_query,
-            key_cache,
-            value_cache,
-            attn_metadata,
-            beam_session,
-            pool,
-            scale=scale,
-            fa_version=vllm_flash_attn_version,
-            sliding_window=sliding_window_size,
-            softcap=logits_soft_cap,
-            alibi_slopes=alibi_slopes,
-            sinks=s_aux,
-        ):
-            return
+        if getattr(beam_session.context, "enable_fused_beam_decode", False):
+            if _try_fused_beam_decode(
+                output[: attn_metadata.num_prefix_indices],
+                beam_query,
+                key_cache,
+                value_cache,
+                attn_metadata,
+                beam_session,
+                pool,
+                scale=scale,
+                fa_version=vllm_flash_attn_version,
+                sliding_window=sliding_window_size,
+                softcap=logits_soft_cap,
+                alibi_slopes=alibi_slopes,
+                sinks=s_aux,
+            ):
+                return
+            mode = getattr(beam_session.context, "beam_decode_policy", "auto")
+            if mode != "auto":
+                raise RuntimeError(
+                    f"Beam decode policy {mode!r} requires the fused kernel; "
+                    f"unsupported decode dispatch (FA{vllm_flash_attn_version}, "
+                    f"query={tuple(beam_query.shape)}, dtype={beam_query.dtype}, "
+                    f"device={beam_query.device})"
+                )
 
         prefix_out, prefix_lse = prefix_attention(
             beam_query,
