@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import FUSED_CONFIG, BeamDecodeConfig
+
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -170,6 +172,40 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix() -> None:
     _check_fused_beam_decode(1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16)
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("graph_replay", [False, True], ids=["eager", "graph"])
+@torch.inference_mode()
+def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
+    from itertools import product
+
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import static_fused_config
+
+    capability = torch.cuda.get_device_capability()
+    checked = set()
+    # One real launch configuration per distinct winner, even if dozens of shapes select it.
+    for length, batch, width, suffix in product(
+        (128, 256, 512, 1024, 2048, 4096), (1, 2, 4), (128, 256), (1, 2)
+    ):
+        shape = PrefixShape(batch, width, length, 16, 8, 128, "torch.bfloat16", 16)
+        config = static_fused_config(shape, suffix, capability)
+        if config not in checked:
+            _check_fused_beam_decode(
+                batch,
+                width,
+                16,
+                8,
+                128,
+                16,
+                length,
+                graph_replay,
+                torch.bfloat16,
+                config=config,
+                suffix_length=suffix,
+            )
+            checked.add(config)
+
+
 def _check_fused_beam_decode(
     batch: int,
     width: int,
@@ -180,10 +216,12 @@ def _check_fused_beam_decode(
     max_prefix: int,
     graph_replay: bool,
     dtype: torch.dtype,
+    *,
+    config: BeamDecodeConfig = FUSED_CONFIG,
+    suffix_length: int | None = None,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import FUSED_CONFIG
 
     capacity = 3
     rows = batch * width
@@ -220,7 +258,7 @@ def _check_fused_beam_decode(
             active_mask=mask,
             beam_width=width,
             scale=scale,
-            config=FUSED_CONFIG,
+            config=config,
         )
 
     graph = None
@@ -241,6 +279,8 @@ def _check_fused_beam_decode(
     ]
     if mask is not None:
         cases.append((-1, [page * 2 - 1, 0]))
+    if suffix_length is not None:
+        cases = [(suffix_length - 1, [max_prefix] * batch)]
     for step, host_lengths in cases:
         lengths.copy_(torch.tensor(host_lengths[:batch], device="cuda", dtype=torch.int32))
         # Change physical pages, masks, inputs and histories after capture.

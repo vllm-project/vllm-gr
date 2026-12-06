@@ -10,12 +10,14 @@ from tests.helpers.gr_config import engine_config, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.attention.backends import beam_prefix_policy as policy
+from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
 from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import (
     FUSED_CONFIG,
     resolve_beam_decode_plan,
 )
 from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
     BeamDecodeCalibration,
+    DecodeTimes,
     load_decode_calibration,
     store_decode_calibration,
 )
@@ -126,7 +128,8 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
 
 
 @pytest.fixture
-def decode_calibration():
+def decode_calibration(monkeypatch):
+    monkeypatch.setattr(beam_decode_tiles, "static_fused_config", lambda *args: FUSED_CONFIG)
     return BeamDecodeCalibration(
         fingerprint={
             "name": "calibration fixture",
@@ -141,14 +144,18 @@ def decode_calibration():
         context=(16384, 3, "HND"),
         timings={
             (1, 128, 1): {
-                128: (85, 120),
-                256: (100, 135),
-                512: (148, 80),
+                128: DecodeTimes(85, 120, FUSED_CONFIG),
+                256: DecodeTimes(100, 135, FUSED_CONFIG),
+                512: DecodeTimes(148, 80, FUSED_CONFIG),
             },
-            (1, 128, 2): {256: (100, 95)},
-            (2, 128, 1): {128: (100, 90)},
-            (4, 256, 2): {128: (100, 96)},
-            (1, 64, 1): {128: (100, 135), 256: None, 512: (148, 80)},
+            (1, 128, 2): {256: DecodeTimes(100, 95, FUSED_CONFIG)},
+            (2, 128, 1): {128: DecodeTimes(100, 90, FUSED_CONFIG)},
+            (4, 256, 2): {128: DecodeTimes(100, 96, FUSED_CONFIG)},
+            (1, 64, 1): {
+                128: DecodeTimes(100, 135, FUSED_CONFIG),
+                256: None,
+                512: DecodeTimes(148, 80, FUSED_CONFIG),
+            },
         },
     )
 
@@ -188,6 +195,137 @@ def test_auto_decode_uses_timing_curves_within_the_measured_interval(
 
 @pytest.mark.l1
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "changes,suffix,capability,expected",
+    [
+        ({"batch": 1, "length": 16}, 2, (8, 0), (16, 128, 4, 2)),
+        ({"batch": 1, "length": 256}, 2, (8, 0), (16, 128, 4, 2)),
+        ({}, 2, (8, 0), (16, 64, 4, 1)),
+        ({"batch": 1, "width": 256}, 2, (8, 0), (16, 64, 4, 1)),
+        ({"batch": 4}, 2, (8, 0), (32, 128, 8, 2)),
+        ({"batch": 2, "width": 256}, 2, (8, 0), (32, 128, 8, 2)),
+        ({"batch": 1, "length": 15}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({"batch": 1, "length": 257}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({"length": 129}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({"width": 64}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({"heads": 8}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({"dtype": "torch.float16"}, 2, (8, 0), FUSED_CONFIG.graph_key),
+        ({}, 1, (8, 0), FUSED_CONFIG.graph_key),
+        ({}, 2, (9, 0), FUSED_CONFIG.graph_key),
+        ({}, 2, (), FUSED_CONFIG.graph_key),
+    ],
+)
+def test_static_fused_tile_for_onerec_and_unmeasured_shapes(changes, suffix, capability, expected):
+    shape = policy.PrefixShape(2, 128, 128, 16, 8, 128, "torch.bfloat16", 16)
+    tile = beam_decode_tiles.static_fused_config(replace(shape, **changes), suffix, capability)
+    assert tile.graph_key == expected
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_auto_and_force_use_the_candidate_that_was_measured(decode_calibration, monkeypatch):
+    short_tile = replace(FUSED_CONFIG, block_n=64)
+    shape = policy.PrefixShape(2, 128, 128, 16, 8, 128, "torch.bfloat16", 16)
+
+    def static_config(shape, suffix_length, capability):
+        assert suffix_length == 1 and capability == (8, 0)
+        return short_tile if shape.length in (128, 192, 320) else FUSED_CONFIG
+
+    monkeypatch.setattr(beam_decode_tiles, "static_fused_config", static_config)
+    points = {
+        128: DecodeTimes(100, 75, short_tile),
+        256: DecodeTimes(100, 75, FUSED_CONFIG),
+        512: DecodeTimes(100, 75, FUSED_CONFIG),
+    }
+    calibrated = replace(decode_calibration, timings={(2, 128, 1): points})
+
+    def resolve(length, mode="auto", *, lengths=None, profile=calibrated):
+        return resolve_beam_decode_plan(
+            replace(shape, length=length),
+            prefix_lengths=[length] * shape.batch if lengths is None else lengths,
+            suffix_length=1,
+            fa_version=2,
+            fingerprint=calibrated.fingerprint,
+            calibration=profile,
+            context=calibrated.context,
+            mode=mode,
+        )
+
+    for length, selected in ((128, short_tile), (512, FUSED_CONFIG)):
+        assert resolve(length) == selected
+        assert resolve(length, "force_fused", profile=None) == selected
+    assert resolve(192) is None  # The two measured endpoints used different tiles.
+    assert resolve(320) is None  # The requested tile differs from both measured endpoints.
+    assert resolve(384) == FUSED_CONFIG
+    stale = replace(calibrated, timings={(2, 128, 1): {128: DecodeTimes(100, 75, FUSED_CONFIG)}})
+    assert resolve(128, profile=stale) is None
+    for lengths in ([127, 128], []):
+        assert resolve(128, lengths=lengths) is None
+        assert resolve(128, "force_fused", lengths=lengths) == FUSED_CONFIG
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_calibrate_probes_only_the_selected_tile_at_each_anchor(monkeypatch, decode_calibration):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_calibrate as calibrate
+
+    short_tile = replace(FUSED_CONFIG, block_n=64)
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)),
+        model_config=SimpleNamespace(max_model_len=1024),
+    )
+    config = SimpleNamespace(
+        enable_fused_beam_decode=True,
+        enable_short_suffix_attention=True,
+        beam_decode_policy="auto",
+        beam_max_width=128,
+        beam_max_decode_steps=2,
+        deployment=SimpleNamespace(beam_width=(128, 128), beam_batch_sizes=(1,)),
+    )
+    device = SimpleNamespace(index=0)
+    template = ((decode_calibration.geometry, 2, "HND"), SimpleNamespace(device=device))
+    monkeypatch.setattr(calibrate.GRConfig, "from_vllm_config", lambda vllm_config: config)
+    monkeypatch.setattr(calibrate.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(calibrate, "_layer_template", lambda worker: template)
+    monkeypatch.setattr(calibrate, "_PREFIX_ANCHORS", (128, 256, 512))
+    monkeypatch.setattr(
+        calibrate, "device_fingerprint", lambda index: decode_calibration.fingerprint
+    )
+    monkeypatch.setattr(calibrate, "available_prefix_versions", lambda index: (2,))
+    monkeypatch.setattr(calibrate, "load_decode_calibration", lambda *args, **kwargs: None)
+    monkeypatch.setattr(calibrate.torch.cuda, "device", lambda *args: nullcontext())
+    monkeypatch.setattr(calibrate.torch.cuda, "Stream", lambda **kwargs: None)
+    monkeypatch.setattr(calibrate.torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        beam_decode_tiles,
+        "static_fused_config",
+        lambda shape, suffix, capability: short_tile if 128 <= shape.length < 512 else FUSED_CONFIG,
+    )
+    measured = DecodeTimes(100, 75, short_tile)
+
+    def probe(cache, shape, suffix, context, fa_version, lengths, tile):
+        if tile == FUSED_CONFIG:
+            raise RuntimeError("anchor probe unavailable")
+        return {128: measured}  # Allocation budget excluded the other anchor.
+
+    probe_mock = Mock(side_effect=probe)
+    store = Mock()
+    monkeypatch.setattr(calibrate, "_probe_curve", probe_mock)
+    monkeypatch.setattr(calibrate, "store_decode_calibration", store)
+    profile = calibrate._initialize(worker)
+    assert [(call.args[-1], call.args[-2]) for call in probe_mock.call_args_list] == [
+        (short_tile, [128, 256]),
+        (FUSED_CONFIG, [512]),
+    ]
+    assert profile.timings == {(1, 128, 1): {128: measured, 256: None, 512: None}}
+    store.assert_called_once_with(profile)
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
 def test_decode_calibration_cache_checks_identity_and_schema(decode_calibration, tmp_path):
     import json
 
@@ -208,8 +346,8 @@ def test_decode_calibration_cache_checks_identity_and_schema(decode_calibration,
     assert load(context=(4096, 3, "HND")) is None
     (path,) = tmp_path.glob("*.json")
     document = json.loads(path.read_text())
-    # Version 1 recorded three timings per measurement.
-    path.write_text(json.dumps(document | {"schema": 1}))
+    # Version 2 recorded two timings without identifying the measured tile.
+    path.write_text(json.dumps(document | {"schema": 2}))
     assert load() is None
     path.write_text("{")
     assert load() is None
@@ -267,7 +405,7 @@ def test_forced_decode_bypasses_timings_but_keeps_kernel_requirements(decode_cal
         decode_calibration,
         fingerprint=hopper,
         fa_version=3,
-        timings={(2, 128, 1): {128: (100, 110)}},
+        timings={(2, 128, 1): {128: DecodeTimes(100, 110, FUSED_CONFIG)}},
     )
     assert resolve(fingerprint=hopper, fa_version=3, calibration=hopper_calibration) is None
     mode = "force_fused"

@@ -1,0 +1,266 @@
+{
+  "video": {
+    "ordinary": [
+      {
+        "task": "video",
+        "index": 334,
+        "slot": 2,
+        "rank": 42,
+        "score": -6.576251983642578,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 485,
+        "slot": 1,
+        "rank": 31,
+        "score": -6.446075439453125,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 824,
+        "slot": 0,
+        "rank": 24,
+        "score": -6.084972381591797,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 828,
+        "slot": 0,
+        "rank": 33,
+        "score": -6.8789520263671875,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      }
+    ],
+    "deferred": [
+      {
+        "task": "video",
+        "index": 334,
+        "slot": 2,
+        "rank": 40,
+        "score": -6.550197601318359,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 485,
+        "slot": 1,
+        "rank": 35,
+        "score": -6.502719879150391,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 824,
+        "slot": 0,
+        "rank": 34,
+        "score": -6.2734375,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "video",
+        "index": 828,
+        "slot": 0,
+        "rank": 33,
+        "score": -6.8789520263671875,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      },
+      {
+        "task": "interactive",
+        "index": 373,
+        "slot": 1,
+        "rank": 35,
+        "score": -6.8907623291015625,
+        "archived_batch_matches": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "attention": [
+          56,
+          0
+        ]
+      }
+    ]
+  },
+  "interactive_stages": [
+    {
+      "stage": 0,
+      "aligned_parents": 1,
+      "native_parent_count": 1,
+      "fused_parent_count": 1,
+      "vocab_columns": 24576,
+      "compared_logits": 24576,
+      "changed_logits": 0,
+      "max_abs_logit_delta": 0.0,
+      "mean_abs_logit_delta": 0.0,
+      "target_parent_raw_logits_changed": 0,
+      "target_parent_raw_logits_max_abs": 0.0,
+      "native": {
+        "normalization_residual_range": 0.0,
+        "raw_target_logit": 23.625,
+        "target_local_logprob": -5.790241241455078,
+        "incoming_score": 0.0,
+        "target_cumulative": -5.790241241455078,
+        "parent_rank": 1,
+        "target_selected_rank": 8
+      },
+      "fused": {
+        "normalization_residual_range": 0.0,
+        "raw_target_logit": 23.625,
+        "target_local_logprob": -5.790241241455078,
+        "incoming_score": 0.0,
+        "target_cumulative": -5.790241241455078,
+        "parent_rank": 1,
+        "target_selected_rank": 8
+      }
+    },
+    {
+      "stage": 1,
+      "aligned_parents": 128,
+      "native_parent_count": 128,
+      "fused_parent_count": 128,
+      "vocab_columns": 24576,
+      "compared_logits": 3145728,
+      "changed_logits": 2141670,
+      "max_abs_logit_delta": 0.296875,
+      "mean_abs_logit_delta": 0.02596515230834484,
+      "changed_parent_scores": 0,
+      "max_abs_parent_score_delta": 0.0,
+      "target_parent_raw_logits_changed": 18234,
+      "target_parent_raw_logits_max_abs": 0.140625,
+      "native": {
+        "normalization_residual_range": 0.0,
+        "raw_target_logit": 26.0,
+        "target_local_logprob": -0.019939422607421875,
+        "incoming_score": -5.790241241455078,
+        "target_cumulative": -5.8101806640625,
+        "parent_rank": 8,
+        "target_selected_rank": 112
+      },
+      "fused": {
+        "normalization_residual_range": 3.814697265625e-06,
+        "raw_target_logit": 26.0,
+        "target_local_logprob": -0.0195465087890625,
+        "incoming_score": -5.790241241455078,
+        "target_cumulative": -5.809787750244141,
+        "parent_rank": 8,
+        "target_selected_rank": 111
+      }
+    },
+    {
+      "stage": 2,
+      "aligned_parents": 118,
+      "native_parent_count": 128,
+      "fused_parent_count": 128,
+      "vocab_columns": 24576,
+      "compared_logits": 2899968,
+      "changed_logits": 2586534,
+      "max_abs_logit_delta": 0.9375,
+      "mean_abs_logit_delta": 0.05157557502388954,
+      "changed_parent_scores": 118,
+      "max_abs_parent_score_delta": 0.20819854736328125,
+      "target_parent_raw_logits_changed": 23643,
+      "target_parent_raw_logits_max_abs": 0.5625,
+      "native": {
+        "normalization_residual_range": 0.0,
+        "raw_target_logit": 24.375,
+        "target_local_logprob": -0.9553909301757812,
+        "incoming_score": -5.8101806640625,
+        "target_cumulative": -6.765571594238281,
+        "parent_rank": 112,
+        "target_selected_rank": null,
+        "verified_final_rank": 32,
+        "cutoff_score": -6.765571594238281,
+        "margin_to_rank32": 0.0
+      },
+      "fused": {
+        "normalization_residual_range": 0.0,
+        "raw_target_logit": 24.5,
+        "target_local_logprob": -1.0809745788574219,
+        "incoming_score": -5.809787750244141,
+        "target_cumulative": -6.8907623291015625,
+        "parent_rank": 111,
+        "target_selected_rank": null,
+        "verified_final_rank": 35,
+        "cutoff_score": -6.753669738769531,
+        "margin_to_rank32": -0.13709259033203125
+      }
+    }
+  ]
+}

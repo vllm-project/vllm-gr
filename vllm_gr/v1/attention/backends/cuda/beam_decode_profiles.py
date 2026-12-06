@@ -34,10 +34,18 @@ class BeamDecodeConfig:
 FUSED_CONFIG = BeamDecodeConfig(block_m=32, block_n=128, num_warps=4, num_stages=2)
 
 # Bump when the probed call, candidate configuration or measurement protocol changes.
-_SCHEMA = 2
+_SCHEMA = 3
 DecodeGeometry = tuple[str, int, int, int, int]  # dtype, Q heads, KV heads, head dim, page size
 DecodeContext = tuple[int, int, str]  # native prefix bound, suffix capacity, KV layout
-DecodeTimes = tuple[float, float]  # native, fused (microseconds)
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeTimes:
+    native_us: float
+    fused_us: float
+    config: BeamDecodeConfig
+
+
 DecodeTimings = dict[tuple[int, int, int], dict[int, DecodeTimes | None]]
 
 
@@ -57,7 +65,12 @@ class BeamDecodeCalibration:
     context: DecodeContext | None = None
 
     def best(
-        self, batch: int, width: int, prefix_length: int, suffix_length: int
+        self,
+        batch: int,
+        width: int,
+        prefix_length: int,
+        suffix_length: int,
+        config: BeamDecodeConfig,
     ) -> BeamDecodeConfig | None:
         points = self.timings.get((batch, width, suffix_length))
         if not points:
@@ -69,18 +82,20 @@ class BeamDecodeCalibration:
             if lo is None or hi is None or hi > 2 * lo:
                 return None
             lower, upper = points[lo], points[hi]
-            if lower is None or upper is None:  # A failed probe breaks this interval.
+            if lower is None or upper is None or lower.config != config or upper.config != config:
+                # An unmeasured endpoint or a change of kernel tile breaks this interval.
                 return None
             ratio = (prefix_length - lo) / (hi - lo)
-            native, fused = (left + (right - left) * ratio for left, right in zip(lower, upper))
+            native = lower.native_us + (upper.native_us - lower.native_us) * ratio
+            fused = lower.fused_us + (upper.fused_us - lower.fused_us) * ratio
         else:
             times = points[prefix_length]
-            if times is None:
+            if times is None or times.config != config:
                 return None
-            native, fused = times
+            native, fused = times.native_us, times.fused_us
         if any(not math.isfinite(t) or t <= 0 for t in (native, fused)):
             return None
-        return FUSED_CONFIG if native / fused >= MIN_SPEEDUP else None
+        return config if native / fused >= MIN_SPEEDUP else None
 
 
 def _cache_identity(
@@ -131,7 +146,14 @@ def _read_timings(path: Path, identity: dict) -> DecodeTimings:
                 or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in raw)
             ):
                 return {}
-            group[length] = (raw[0], raw[1])
+            tile = row["config"]
+            if (
+                not isinstance(tile, list)
+                or len(tile) != 4
+                or any(type(n) is not int or n <= 0 for n in tile)
+            ):
+                return {}
+            group[length] = DecodeTimes(raw[0], raw[1], BeamDecodeConfig(*tile))
         return timings
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         return {}
@@ -172,7 +194,14 @@ def store_decode_calibration(
         for key, points in calibration.timings.items():
             timings.setdefault(key, {}).update(points)
         samples = [
-            dict(batch=batch, width=width, suffix=suffix, prefix=length, us=costs)
+            dict(
+                batch=batch,
+                width=width,
+                suffix=suffix,
+                prefix=length,
+                us=[costs.native_us, costs.fused_us] if costs is not None else None,
+                config=costs.config.graph_key if costs is not None else None,
+            )
             for (batch, width, suffix), points in sorted(timings.items())
             for length, costs in sorted(points.items())
         ]

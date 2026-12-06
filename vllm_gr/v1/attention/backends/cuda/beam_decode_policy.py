@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
 from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
     FUSED_CONFIG,
     BeamDecodeCalibration,
@@ -56,8 +57,15 @@ def resolve_beam_decode_plan(
                 f"on {fingerprint.get('name', 'unknown device')}"
             )
         return None
-    if mode != "auto":
-        return FUSED_CONFIG
+    if (
+        suffix_length < 1
+        or len(prefix_lengths) != shape.batch
+        or any(n != shape.length or n < 0 for n in prefix_lengths)
+    ):
+        return FUSED_CONFIG if mode == "force_fused" else None
+    config = beam_decode_tiles.static_fused_config(shape, suffix_length, capability)
+    if mode == "force_fused":
+        return config
     geometry = (shape.dtype, shape.heads, shape.kv_heads, shape.dim, shape.block_size)
     if (
         calibration is None
@@ -65,9 +73,7 @@ def resolve_beam_decode_plan(
         or calibration.fa_version != fa_version
         or calibration.geometry != geometry
         or calibration.context != context
-        or len(prefix_lengths) != shape.batch
-        or any(n != shape.length for n in prefix_lengths)
     ):
         return None
 
-    return calibration.best(shape.batch, shape.width, shape.length, suffix_length)
+    return calibration.best(shape.batch, shape.width, shape.length, suffix_length, config)

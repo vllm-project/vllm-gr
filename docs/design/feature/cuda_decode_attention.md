@@ -97,21 +97,24 @@ versioned cache under `$XDG_CACHE_HOME/vllm_gr/beam_decode` (by default
 runtime fingerprint, FA version, head and page geometry, native prefix bound,
 suffix capacity and KV layout.
 
-For the current batch size, beam width and suffix step, the resolver compares
-the measured costs. Between adjacent successful prefix lengths at most a
-factor of two apart, it linearly interpolates each candidate's time. It
-selects fused decode when native time divided by fused time is at least 1.05.
-Mixed prefix lengths, missing calibration, failed anchors and out-of-range
-lengths retain native attention. Serving decisions use a worker-local snapshot.
+The CUDA backend first selects a fused launch configuration using host shape
+metadata. Offline measurements of the same kernel determine the query rows,
+prefix columns, warp count and pipeline depth for supported geometries.
+Other geometries use the general configuration. All tiles carry sixteen FP32
+partial denominator sums across prefix tiles and reduce them before the suffix.
 
-The fused kernel uses 32 query rows, 128 prefix tokens, four warps and
-two pipeline stages. It carries 16 FP32 denominator sums per row across
-prefix tiles and reduces them once before consuming the private suffix.
-The stage runners select the route from host metadata before graph lookup.
-Graphs for native and fused attention have distinct keys, so
-requests using the same route can reuse a graph across lengths and steps.
-Generic graphs without a plan in their key use native attention in `auto`.
-A forced mode uses one fixed launch configuration across lengths and steps.
+For each calibration anchor, the worker times the selected tile against the
+native path. It enables fusion when the native-to-fused time ratio is at least
+1.05. It interpolates timings between adjacent successful anchors within a
+factor of two only when both anchors and the requested length use the same
+configuration. Mixed prefix lengths, missing calibration, failed anchors and
+out-of-range lengths retain native attention in `auto`.
+
+Stage graphs are keyed by the complete launch configuration. The same tile can
+reuse a graph across lengths and steps. On an eligible uniform request,
+`force_fused` uses the same static tile and bypasses the speed threshold.
+A generic graph without a tile in its key uses native attention in `auto` and
+the general fused configuration in forced validation.
 
 `attention_config.flash_attn_version` affects segmentation; the
 `gr.prefill_flash_attn_version` option is resolved for Prefill only. An

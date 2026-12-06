@@ -496,6 +496,7 @@ def _try_fused_beam_decode(
     context = session.context
     mode = getattr(context, "beam_decode_policy", "auto")
     config = metadata.beam_decode_config
+    generic_capture = False
     if metadata.beam_decode_fa_version is not None:
         # A keyed stage graph must launch exactly the plan used for lookup.
         if (
@@ -505,9 +506,11 @@ def _try_fused_beam_decode(
             or key_cache.shape[1:3] != (metadata.block_size, metadata.num_kv_heads)
         ):
             return False
-    elif mode == "auto" and query.is_cuda and torch.cuda.is_current_stream_capturing():
-        # Generic graphs can replay different lengths and steps under the same key.
-        return False
+    elif query.is_cuda:
+        generic_capture = torch.cuda.is_current_stream_capturing()
+        if generic_capture and mode == "auto":
+            # Generic graphs can replay different lengths and steps under the same key.
+            return False
 
     # A nonzero length bucket selects a calibrated, potentially different FA
     # prefix plan. Preserve that plan and its graph instead of replacing it.
@@ -602,7 +605,9 @@ def _try_fused_beam_decode(
 
         if fa_version not in available_prefix_versions(query.device.index):
             return False
-        host_lengths = metadata.prefix_seqlens_kv_cpu or []
+        # A generic forced graph has no tile in its key. Use the universal tile
+        # regardless of the first request's host lengths.
+        host_lengths = [] if generic_capture else (metadata.prefix_seqlens_kv_cpu or [])
         config = resolve_beam_decode_plan(
             PrefixShape(
                 batch=batch,

@@ -444,6 +444,8 @@ def test_incremental_forward_append_reorder_matches_dense(
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import FUSED_CONFIG
     from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 
     if not is_fa_version_supported(fa_version):
@@ -517,8 +519,17 @@ def test_incremental_forward_append_reorder_matches_dense(
         with torch.cuda.stream(capture_stream):
             for _ in range(2):
                 forward()
-            with torch.cuda.graph(graph, stream=capture_stream):
-                forward()
+            # An unkeyed graph must keep one tile for future replays with new metadata.
+            with monkeypatch.context() as capture:
+                capture.setattr(
+                    beam_decode_tiles,
+                    "static_fused_config",
+                    lambda *args: pytest.fail(
+                        "generic capture selected a tile from transient host lengths"
+                    ),
+                )
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    forward()
         torch.cuda.current_stream().wait_stream(capture_stream)
 
     prefix_k = inputs.key_cache[inputs.block_tables[0].long()].flatten(0, 1)[:19]
@@ -554,6 +565,8 @@ def test_incremental_forward_append_reorder_matches_dense(
             # Replaying the graph executes GPU work without re-entering Python.
             calls = 3 if graph_replay else 1
             assert fused_launch.call_count == (calls if mode == "full" else 0)
+            if graph_replay and mode == "full":
+                assert fused_launch.call_args.kwargs["config"] == FUSED_CONFIG
             assert native_prefix.call_count == (0 if mode == "full" else calls)
         if mode == "full":
             # Compare the same layer inputs, pool and resolved FA with the existing
@@ -641,9 +654,11 @@ def test_calibrated_unkeyed_cascade_dispatch(
 
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
     from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode, beam_prefix_policy
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
     from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import FUSED_CONFIG
     from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
         BeamDecodeCalibration,
+        DecodeTimes,
         beam_decode_kv_layout,
     )
 
@@ -655,6 +670,7 @@ def test_calibrated_unkeyed_cascade_dispatch(
         1, width, 16, 8, 128, 1, prefix_len + 1, 16, torch.bfloat16, suffix_kv_len=1, fa_version=2
     )
     metadata = build_beam_attn_metadata(inputs, "cuda")
+    monkeypatch.setattr(beam_decode_tiles, "static_fused_config", lambda *args: FUSED_CONFIG)
     metadata.beam_decode_calibration = BeamDecodeCalibration(
         fingerprint=beam_prefix_policy.device_fingerprint(inputs.query.device.index),
         fa_version=2,
@@ -664,7 +680,12 @@ def test_calibrated_unkeyed_cascade_dispatch(
             inputs.session.pools[0].unshared_key.shape[3],
             beam_decode_kv_layout(inputs.key_cache, inputs.value_cache),
         ),
-        timings={(1, 128, 1): {128: (100, 115), 512: (150, 110)}},
+        timings={
+            (1, 128, 1): {
+                128: DecodeTimes(100, 115, FUSED_CONFIG),
+                512: DecodeTimes(150, 110, FUSED_CONFIG),
+            }
+        },
     )
     assert metadata.beam_decode_fa_version is None
     assert metadata.prefix_seqlens_kv_cpu == [prefix_len]

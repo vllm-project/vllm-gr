@@ -18,6 +18,7 @@ from vllm_gr.v1.attention.backends.beam_prefix_policy import (
     available_prefix_versions,
     device_fingerprint,
 )
+from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
 from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import resolve_beam_decode_plan
 from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
     FUSED_CONFIG,
@@ -34,6 +35,32 @@ from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
 logger = init_logger(__name__)
 _PREFIX_ANCHORS = (128, 256, 512, 1024, 2048, 4096)
 _MAX_INPUT_BYTES = 128 * 1024**2
+
+
+def _anchor_configs(
+    shape: PrefixShape, suffix: int, capability: tuple[int, ...], limit: int
+) -> dict[int, BeamDecodeConfig]:
+    """Add local anchors for short non-default tiles and both sides of a tile switch."""
+    if limit < 1:
+        return {}
+
+    def tile(length: int) -> BeamDecodeConfig:
+        return beam_decode_tiles.static_fused_config(
+            replace(shape, length=length), suffix, capability
+        )
+
+    points = {length: tile(length) for length in {min(n, limit) for n in _PREFIX_ANCHORS}}
+    for length in (16, 32, 64):
+        if length <= limit:
+            config = tile(length)
+            if config != FUSED_CONFIG:
+                points[length] = config
+    for boundary in (128, 256):
+        if boundary < limit and boundary in points:
+            next_tile = tile(boundary + 1)
+            if next_tile != points[boundary]:
+                points[boundary + 1] = next_tile
+    return dict(sorted(points.items()))
 
 
 def _layer_template(
@@ -88,6 +115,7 @@ def _probe_curve(
     context: DecodeContext,
     fa_version: int,
     lengths: list[int],
+    config: BeamDecodeConfig,
 ) -> dict[int, DecodeTimes]:
     from vllm_gr.v1.attention.backends.beam_attn_gpu import prefix_attention
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
@@ -195,13 +223,13 @@ def _probe_curve(
     # Each graph has the same persistent addresses across anchors. Replaying
     # several calls per event pair amortizes graph submission and timer overhead.
     calls_per_graph = 4
-    for config in (None, FUSED_CONFIG):
-        call(config)
+    for variant_config in (None, config):
+        call(variant_config)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             for _ in range(calls_per_graph):
-                call(config)
+                call(variant_config)
         graphs.append(graph)
 
     costs: dict[int, DecodeTimes] = {}
@@ -219,7 +247,7 @@ def _probe_curve(
                 end.record()
                 end.synchronize()
                 samples[variant].append(start.elapsed_time(end) * 1000 / calls_per_graph)
-        costs[length] = (median(samples[0]), median(samples[1]))
+        costs[length] = DecodeTimes(median(samples[0]), median(samples[1]), config)
     return costs
 
 
@@ -240,6 +268,7 @@ def _initialize(worker: Any) -> BeamDecodeCalibration | None:
     (geometry, fa_version, layout), cache = template
     dtype, heads, kv_heads, dim, block = geometry
     fingerprint = device_fingerprint(cache.device.index)
+    capability = tuple(fingerprint["capability"])
     if fa_version not in available_prefix_versions(cache.device.index):
         return None
     base = PrefixShape(1, cfg.beam_max_width, 1, heads, kv_heads, dim, dtype, block)
@@ -267,27 +296,32 @@ def _initialize(worker: Any) -> BeamDecodeCalibration | None:
             for suffix in range(1, min(3, capacity, len(schedule) if schedule else capacity)):
                 width = schedule[suffix - 1] if schedule else cfg.beam_max_width
                 limit = max_length - suffix
-                anchors = sorted({min(n, limit) for n in _PREFIX_ANCHORS if limit > 0})
                 for batch in batches:
                     if batch > worker.vllm_config.scheduler_config.max_num_seqs:
                         continue
                     key = (batch, width, suffix)
-                    missing = [n for n in anchors if n not in timings.get(key, {})]
-                    if missing:
+                    shape = replace(base, batch=batch, width=width)
+                    points = timings.setdefault(key, {})
+                    missing: dict[BeamDecodeConfig, list[int]] = {}
+                    for length, config in _anchor_configs(shape, suffix, capability, limit).items():
+                        previous = points.get(length)
+                        if previous is not None and previous.config == config:
+                            continue
+                        missing.setdefault(config, []).append(length)
+                        if previous is not None or length not in points:
+                            # Failed or over-budget anchors must also break interpolation.
+                            points[length] = None
+                            changed = True
+                    for config, lengths in missing.items():
                         try:
                             costs = _probe_curve(
-                                cache,
-                                replace(base, batch=batch, width=width),
-                                suffix,
-                                context,
-                                fa_version,
-                                missing,
+                                cache, shape, suffix, context, fa_version, lengths, config
                             )
-                        except Exception as error:  # noqa: BLE001 - retain a previous valid snapshot.
+                        except Exception as error:  # noqa: BLE001 - native remains available.
                             logger.warning("Fused Beam decode probe skipped at %s (%s)", key, error)
-                            return cached
+                            continue
                         if costs:
-                            timings.setdefault(key, {}).update(costs)
+                            points.update(costs)
                             changed = True
     if not changed:
         return cached
