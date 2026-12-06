@@ -39,12 +39,14 @@ def _select_kv_gather_kernel(
     rem = pid % per_layer
     i = rem // H
     h = rem % H
+    if DEVICE_STEPS:
+        enabled = tl.load(execute) & tl.load(active_mask + i)
+        if not enabled:
+            return
+        steps = tl.load(steps) + 1
     j = tl.load(beam_index_ptr + i)
     d = tl.arange(0, BLOCK_D)
     mask = d < D
-    if DEVICE_STEPS:
-        enabled = tl.load(execute) & tl.load(active_mask + i)
-        steps = tl.where(enabled, tl.load(steps) + 1, 0)
     # int64 byte addresses → uint16 pointers: element offsets map 1:1 for
     # any 2-byte dtype, so the copy is bit-exact without a dtype anchor
     # (a typed aux pointer would silently CONVERT uint16→bf16 values).
@@ -57,6 +59,58 @@ def _select_kv_gather_kernel(
     for s in range(steps):
         src = src_off + s * stride_ps + d
         dst = dst_off + s * stride_as + d
+        tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
+        tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
+
+
+@triton.jit
+def _select_kv_gather_vec4_kernel(
+    pool_k_ptrs,
+    pool_v_ptrs,
+    aux_k_addr,
+    aux_v_addr,
+    pool_slot_offset,
+    n,
+    steps,
+    beam_index_ptr,
+    H: tl.constexpr,
+    BLOCK_D_VEC: tl.constexpr,
+    D_VEC,
+    stride_pw_vec,
+    stride_ph_vec,
+    stride_ps_vec,
+    stride_al_vec,
+    stride_aw_vec,
+    stride_ah_vec,
+    stride_as_vec,
+    active_mask=None,
+    execute=None,
+    DEVICE_STEPS: tl.constexpr = False,
+):
+    """64-bit coalesced all-layer KV gather (4x uint16 per lane, bit-exact)."""
+    pid = tl.program_id(0)
+    per_layer = n * H
+    layer = pid // per_layer
+    rem = pid % per_layer
+    i = rem // H
+    h = rem % H
+    if DEVICE_STEPS:
+        enabled = tl.load(execute) & tl.load(active_mask + i)
+        if not enabled:
+            return
+        steps = tl.load(steps) + 1
+    j = tl.load(beam_index_ptr + i)
+    d = tl.arange(0, BLOCK_D_VEC)
+    mask = d < D_VEC
+    k_src = (tl.load(pool_k_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint64))
+    v_src = (tl.load(pool_v_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint64))
+    k_dst = aux_k_addr.to(tl.pointer_type(tl.uint64))
+    v_dst = aux_v_addr.to(tl.pointer_type(tl.uint64))
+    src_off = j * stride_pw_vec + h * stride_ph_vec
+    dst_off = layer * stride_al_vec + i * stride_aw_vec + h * stride_ah_vec
+    for s in range(steps):
+        src = src_off + s * stride_ps_vec + d
+        dst = dst_off + s * stride_as_vec + d
         tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
         tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
 
@@ -90,11 +144,13 @@ def _select_kv_scatter_kernel(
     rem = pid % per_layer
     i = rem // H
     h = rem % H
-    d = tl.arange(0, BLOCK_D)
-    mask = d < D
     if DEVICE_STEPS:
         enabled = tl.load(execute) & tl.load(active_mask + i)
-        steps = tl.where(enabled, tl.load(steps) + 1, 0)
+        if not enabled:
+            return
+        steps = tl.load(steps) + 1
+    d = tl.arange(0, BLOCK_D)
+    mask = d < D
     k_dst = (tl.load(pool_k_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint16))
     v_dst = (tl.load(pool_v_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint16))
     k_src = aux_k_addr.to(tl.pointer_type(tl.uint16))
@@ -106,6 +162,86 @@ def _select_kv_scatter_kernel(
         dst = dst_off + s * stride_ps + d
         tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
         tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
+
+
+@triton.jit
+def _select_kv_scatter_vec4_kernel(
+    pool_k_ptrs,
+    pool_v_ptrs,
+    aux_k_addr,
+    aux_v_addr,
+    pool_slot_offset,
+    n,
+    steps,
+    H: tl.constexpr,
+    BLOCK_D_VEC: tl.constexpr,
+    D_VEC,
+    stride_pw_vec,
+    stride_ph_vec,
+    stride_ps_vec,
+    stride_al_vec,
+    stride_aw_vec,
+    stride_ah_vec,
+    stride_as_vec,
+    active_mask=None,
+    execute=None,
+    DEVICE_STEPS: tl.constexpr = False,
+):
+    """64-bit coalesced all-layer KV scatter (4x uint16 per lane, bit-exact)."""
+    pid = tl.program_id(0)
+    per_layer = n * H
+    layer = pid // per_layer
+    rem = pid % per_layer
+    i = rem // H
+    h = rem % H
+    if DEVICE_STEPS:
+        enabled = tl.load(execute) & tl.load(active_mask + i)
+        if not enabled:
+            return
+        steps = tl.load(steps) + 1
+    d = tl.arange(0, BLOCK_D_VEC)
+    mask = d < D_VEC
+    k_dst = (tl.load(pool_k_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint64))
+    v_dst = (tl.load(pool_v_ptrs + layer) + pool_slot_offset).to(tl.pointer_type(tl.uint64))
+    k_src = aux_k_addr.to(tl.pointer_type(tl.uint64))
+    v_src = aux_v_addr.to(tl.pointer_type(tl.uint64))
+    src_off = layer * stride_al_vec + i * stride_aw_vec + h * stride_ah_vec
+    dst_off = i * stride_pw_vec + h * stride_ph_vec
+    for s in range(steps):
+        src = src_off + s * stride_as_vec + d
+        dst = dst_off + s * stride_ps_vec + d
+        tl.store(k_dst + dst, tl.load(k_src + src, mask=mask), mask=mask)
+        tl.store(v_dst + dst, tl.load(v_src + src, mask=mask), mask=mask)
+
+
+def can_use_vec4_kv_reorder(
+    D: int,
+    slot_off: int,
+    pool_strides: tuple[int, ...],
+    aux_strides: tuple[int, ...],
+    aux_k_addr: int,
+    aux_v_addr: int,
+    pool_addrs: tuple[int, ...] = (),
+) -> bool:
+    """Return True when 64-bit (4x uint16) vectorized KV reorder is alignment-safe."""
+    if D <= 0 or D % 4 != 0:
+        return False
+    if slot_off % 8 != 0 or aux_k_addr % 8 != 0 or aux_v_addr % 8 != 0:
+        return False
+    if any(addr % 8 != 0 for addr in pool_addrs):
+        return False
+    return all(
+        s % 4 == 0
+        for s in (
+            pool_strides[1],
+            pool_strides[2],
+            pool_strides[3],
+            aux_strides[0],
+            aux_strides[1],
+            aux_strides[2],
+            aux_strides[3],
+        )
+    )
 
 
 def select_unshared_kv_fused(
@@ -179,15 +315,39 @@ def select_unshared_kv_fused(
     # passing a stride_pb argument into the kernels.
     slot_off = slot * ref_strides[0] * first.element_size()
     grid = (len(unshared_key_caches) * n * H,)
+    aux_k_addr = aux_key.data_ptr()
+    aux_v_addr = aux_value.data_ptr()
     base_args = (
         k_ptrs,
         v_ptrs,
-        aux_key.data_ptr(),
-        aux_value.data_ptr(),
+        aux_k_addr,
+        aux_v_addr,
         slot_off,
         n,
         steps,
     )
+    pool_addrs = tuple(t.data_ptr() for t in (*unshared_key_caches, *unshared_value_caches))
+    if can_use_vec4_kv_reorder(
+        D, slot_off, ref_strides, aux_key.stride(), aux_k_addr, aux_v_addr, pool_addrs
+    ):
+        d_vec = D // 4
+        block_d_vec = triton.next_power_of_2(d_vec)
+        vec_kwargs = {
+            "H": H,
+            "BLOCK_D_VEC": block_d_vec,
+            "D_VEC": d_vec,
+            "stride_pw_vec": ref_strides[1] // 4,
+            "stride_ph_vec": ref_strides[2] // 4,
+            "stride_ps_vec": ref_strides[3] // 4,
+            "stride_al_vec": aux_key.stride(0) // 4,
+            "stride_aw_vec": aux_key.stride(1) // 4,
+            "stride_ah_vec": aux_key.stride(2) // 4,
+            "stride_as_vec": aux_key.stride(3) // 4,
+            "num_warps": 1 if block_d_vec <= 32 else (2 if block_d_vec <= 64 else 4),
+        }
+        _select_kv_gather_vec4_kernel[grid](*base_args, beam_index, **vec_kwargs)
+        _select_kv_scatter_vec4_kernel[grid](*base_args, **vec_kwargs)
+        return True
     kernel_kwargs = {
         "H": H,
         "BLOCK_D": triton.next_power_of_2(D),

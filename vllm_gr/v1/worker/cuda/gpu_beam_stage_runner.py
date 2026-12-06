@@ -15,6 +15,8 @@ from threading import Condition, Lock
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+import triton
+import triton.language as tl
 from torch.cuda.streams import Event as CUDAEvent
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -109,6 +111,31 @@ SUPPORTED_BATCH_SIZES = SUPPORTED_BEAM_BATCH_SIZES
 def _batch_finished(is_finished: torch.Tensor, error_code: torch.Tensor) -> torch.Tensor:
     """Finish a logical batch only when all members finish or any member errors."""
     return is_finished.all() | (error_code != 0).any()
+
+
+@triton.jit  # type: ignore[misc]
+def _write_stage_control_kernel(  # type: ignore[no-untyped-def]
+    num_generated_ptr,
+    is_finished_ptr,
+    error_code_ptr,
+    control_ptr,
+    batch_size,
+    BATCH_BLOCK: tl.constexpr,
+):
+    """Fuse the three per-stage control snapshot scalars into one launch."""
+    offs = tl.arange(0, BATCH_BLOCK)
+    valid = offs < batch_size
+    gen = tl.load(num_generated_ptr + offs, mask=valid, other=-2147483648)
+    fin = tl.load(is_finished_ptr + offs, mask=valid, other=1) != 0
+    err = tl.load(error_code_ptr + offs, mask=valid, other=-2147483648)
+    max_gen = tl.max(gen, axis=0)
+    prev_gen = tl.load(control_ptr)
+    all_fin = tl.sum((valid & fin).to(tl.int32), axis=0) == batch_size
+    any_err = tl.sum((valid & (err != 0)).to(tl.int32), axis=0) > 0
+    max_err = tl.max(err, axis=0)
+    tl.store(control_ptr, max_gen - prev_gen)
+    tl.store(control_ptr + 1, (all_fin | any_err).to(tl.int32))
+    tl.store(control_ptr + 2, max_err)
 
 
 @dataclass(frozen=True)
@@ -661,7 +688,8 @@ class GPUBeamStageRunner:
         execution = BeamDispatchExecution(tuple(entries), offset)
         self.pending = execution, slot
         self.previous = stages[0]
-        torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
+        if not self.last_work.query():
+            torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.device_control[slot, 0, :1].copy_(
             self.beam.state.num_generated_tokens[: len(self.bindings)].amax().reshape(1)
         )
@@ -1021,18 +1049,31 @@ class GPUBeamStageRunner:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
-            state_rows = slice(0, len(self.bindings))
+            batch_size = len(self.bindings)
             control = self.device_control[slot, 0]
-            control[:1].copy_(
-                self.beam.state.num_generated_tokens[state_rows].amax().reshape(1) - control[:1]
-            )
-            control[1:2].copy_(
-                _batch_finished(
-                    self.beam.state.is_finished[state_rows],
-                    self.beam.state.error_code[state_rows],
-                ).reshape(1)
-            )
-            control[2:3].copy_(self.beam.state.error_code[state_rows].amax().reshape(1))
+            if batch_size <= 64 and self.beam.state.device.type == "cuda":
+                _write_stage_control_kernel[(1,)](
+                    self.beam.state.num_generated_tokens,
+                    self.beam.state.is_finished,
+                    self.beam.state.error_code,
+                    control,
+                    batch_size,
+                    BATCH_BLOCK=triton.next_power_of_2(batch_size),
+                    num_warps=1,
+                )
+            else:
+                state_rows = slice(0, batch_size)
+                control[:1].copy_(
+                    self.beam.state.num_generated_tokens[state_rows].amax().reshape(1)
+                    - control[:1]
+                )
+                control[1:2].copy_(
+                    _batch_finished(
+                        self.beam.state.is_finished[state_rows],
+                        self.beam.state.error_code[state_rows],
+                    ).reshape(1)
+                )
+                control[2:3].copy_(self.beam.state.error_code[state_rows].amax().reshape(1))
             # The fixed-length terminal stage returns one packed payload whose
             # header replaces the separate per-stage control D2H.
             if m.is_last_stage:
@@ -1142,7 +1183,8 @@ class GPUBeamStageRunner:
         with self.control_lock:
             if self.pending is not None or any(self.control_busy):
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
-        torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
+        if not self.last_work.query():
+            torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True

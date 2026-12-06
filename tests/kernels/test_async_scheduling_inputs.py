@@ -379,3 +379,38 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
             assert sequence.cumulative_logprob is not None
         assert owner.closed
         assert worker._beam_decode_graph is graph
+
+
+def test_async_h2d_double_buffering_preserves_fixed_compute_address():
+    buffers = GRInputBuffers(128, 128, 16, "cuda", max_batch=4)
+    assert buffers.staging_device is not None
+    assert buffers.staging_device.shape == (2, buffers.device.numel())
+    assert buffers.h2d_stream is not None
+    bindings = tuple(
+        SimpleNamespace(session_id="session-0", native_request_id=f"session-0:{i}" if i else "session-0")
+        for i in range(4)
+    )
+    base_ptrs = None
+    for step in range(4):
+        prompt_lens = (17 + step, 19 + step, 21 + step, 23 + step)
+        m = replace(
+            metadata(step + 1, n=6),
+            num_prompt_tokens=sum(prompt_lens),
+            request_ids=tuple(b.native_request_id for b in bindings),
+            num_prompt_tokens_by_request=prompt_lens,
+            beam_params=msgspec.structs.replace(metadata(n=6).beam_params, beam_width=128),
+        )
+        blocks = tuple([[1 + step + i, 2 + step + i]] for i in range(4))
+        prepared = buffers.prepare_cpu_batch(
+            m, bindings, block_ids_by_request=blocks, slot=step % 2
+        )
+        views = buffers.upload(prepared)
+        ptrs = {name: tensor.data_ptr() for name, tensor in views.items()}
+        if base_ptrs is None:
+            base_ptrs = ptrs
+        else:
+            assert ptrs == base_ptrs
+        expected_positions = [
+            pos for p in (17 + step, 19 + step, 21 + step, 23 + step) for pos in [p + step] * 128
+        ]
+        assert views["positions"].tolist() == expected_positions
