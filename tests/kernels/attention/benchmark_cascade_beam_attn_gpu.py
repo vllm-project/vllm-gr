@@ -3,8 +3,8 @@
 """Standalone latency benchmark for the cascade beam-attention GPU backend.
 
 The default mode times the packed cascade. Use --compare-fused to compare
-the optimized short-suffix baseline with the single-launch implementation on
-the same inputs. It reports CUDA kernel names and fails if dispatch falls back.
+the optimized short-suffix baseline with the opt-in dispatcher on the same
+inputs. It reports CUDA kernel names and verifies the selected path.
 
 Run directly, e.g.:
     python -m tests.kernels.attention.benchmark_cascade_beam_attn_gpu
@@ -107,8 +107,30 @@ def _compare_fused(
     modes: Sequence[str],
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
+    from vllm_gr.v1.attention.backends.cuda.metadata import (
+        A100BeamDecodeMode,
+        a100_beam_decode_mode,
+        is_a100_beam_decode_shape,
+    )
 
     metadata.explicit_fa_version = inputs.fa_version
+    # Each benchmark graph is dedicated to a single input shape, like a keyed stage graph.
+    if inputs.fa_version == 2 and is_a100_beam_decode_shape(
+        inputs.query.device,
+        inputs.query.dtype,
+        inputs.batch_size,
+        inputs.beam_width,
+        inputs.query.shape[1],
+        inputs.num_kv_heads,
+        inputs.head_size,
+        inputs.block_size,
+    ):
+        metadata.a100_beam_decode_mode = a100_beam_decode_mode(
+            inputs.batch_size,
+            inputs.beam_width,
+            metadata.prefix_seqlens_kv_cpu,
+            metadata.incremental_suffix_kv_len,
+        )
     context = inputs.session.context
     context.enable_short_suffix_attention = True
     shape = {
@@ -147,7 +169,8 @@ def _compare_fused(
         for _ in range(max(1, warmup)):
             launch()
         torch.cuda.synchronize()
-        kernels, kernel_us = _profile_dispatch(launch, fused)
+        expected_fused = fused and metadata.a100_beam_decode_mode != A100BeamDecodeMode.NATIVE
+        kernels, kernel_us = _profile_dispatch(launch, expected_fused)
         for mode in modes:
             latency = _latency_ms(launch, iterations, graph=mode == "graph")
             if not fused:
@@ -156,7 +179,8 @@ def _compare_fused(
                 json.dumps(
                     {
                         **shape,
-                        "path": "fused" if fused else "optimized",
+                        "path": "fused" if expected_fused else "optimized",
+                        "fused_opt_in": fused,
                         "mode": mode,
                         "eager_profile_kernels": kernels,
                         "eager_profile_kernel_sum_us": kernel_us,

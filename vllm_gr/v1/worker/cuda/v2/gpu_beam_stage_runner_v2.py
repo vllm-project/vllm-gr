@@ -35,7 +35,10 @@ from vllm.logger import init_logger
 
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
-from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
+from vllm_gr.v1.worker.cuda.beam_decode_graph import (
+    BeamDecodeCaptureUnsupported,
+    attention_graph_variant,
+)
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
@@ -118,10 +121,8 @@ class CudaStageHooksV2(CudaStageHooks):
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
-        bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
-        geometry = (
-            (batch_size, owner.inputs.width, bucket) if bucket else (batch_size, owner.inputs.width)
-        )
+        variant = attention_graph_variant(getattr(owner, "metadata", None))
+        geometry = (batch_size, owner.inputs.width, *variant)
         if geometry in runtime.runtime_failures:
             owner.graph = None
             return owner._forward()
@@ -133,14 +134,14 @@ class CudaStageHooksV2(CudaStageHooks):
             and batch_size not in (runtime.startup_failures or {})
         )
         owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
-        if owner.graph is not None and bucket:
-            owner.graph.select(batch_size, owner.inputs.width, bucket)
+        if owner.graph is not None and variant:
+            owner.graph.select(batch_size, owner.inputs.width, *variant)
         # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
         # changes, including the first fixed-width session following them.
         if (
             owner.graph is not None
             and not owner.graph.ready
-            and (bucket or owner.dynamic is not None or runtime.graphs_discarded)
+            and (variant or owner.dynamic is not None or runtime.graphs_discarded)
         ):
             try:
                 owner.graph.capture(owner._forward_hidden, persistent_install=False)

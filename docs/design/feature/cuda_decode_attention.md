@@ -64,8 +64,8 @@ ALiBi, softcap or sinks. Invalid static configurations fail at initialization.
 For eligible segmented shapes, the async metadata builder derives a prefix
 bucket from host metadata. The bucket is a value on the 1024-token ladder,
 block-size aligned only for lengths up to 1024; the generic builder leaves the
-bucket at zero. The graph key includes batch size, beam width and prefix
-bucket.
+bucket at zero. The graph key includes batch size, beam width, prefix
+bucket and the selected A100 attention variant when applicable.
 
 Replay updates lengths, page IDs and active rows at stable addresses. The
 startup graph is captured at model capacity with the bucket reset to zero, and
@@ -83,6 +83,26 @@ buffers during replay.
 | `prefix_calibration_path`, `prefix_min_chain_us` | Select the calibration profile and the minimum predicted unsplit chain time for segmentation. |
 | `enable_short_suffix_attention` | Defaults to `true` on eligible CUDA CUSTOM engines. Set to `false` under `gr` at startup to use the packed path. |
 | `enable_fused_beam_decode` | Defaults to `false`. Opt in with `--gr-config '{"enable_fused_beam_decode":true}'` to evaluate single-kernel prefix and suffix attention for pure CUDA Beam decode. The existing dispatcher handles other cases, including calibrated segmented-prefix buckets. |
+
+With fused Beam decode and short-suffix attention enabled on an A100-PCIE-40GB using FA2, the
+dispatcher has a measured policy for BF16, 16 query heads, 8 KV heads, head
+size 128 and 16-token pages. For batches of 1, 2 or 4 requests with beam width
+128 or 256, it uses the optimized native path except at the shapes below.
+`L` is each request's prefix length and `S` includes the current suffix token.
+
+| Requests | Beam width | Prefix and suffix lengths | Prefix reduction |
+| --- | --- | --- | --- |
+| 1 | 128 | L=512 or 1024 at either step, or L=256 or 2048 at S=1 | Deferred |
+| 1 | 128 | L=128 at either step, or L=256 at S=2 | Ordinary |
+| 1 | 256 | L=128, S=1 | Ordinary |
+| 2 | 128 | Both L=128, S=1 | Ordinary |
+
+Both fused variants use 32 query rows, 128 prefix tokens, four warps and
+two pipeline stages. The deferred variant carries 16 FP32 sums per row across
+prefix tiles and reduces them once before consuming the private suffix.
+The stage runners select the route from host metadata before graph lookup.
+Graphs for native, ordinary and deferred attention have distinct keys, so
+requests using the same route can reuse a graph across lengths and steps.
 
 `attention_config.flash_attn_version` affects segmentation; the
 `gr.prefill_flash_attn_version` option is resolved for Prefill only. An

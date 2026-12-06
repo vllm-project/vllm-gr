@@ -35,28 +35,41 @@ def test_length_buckets_cover_live_lengths_and_respect_capacity():
     assert policy.prefix_bucket(1024, 16, 12000) != policy.prefix_bucket(1025, 16, 12000)
 
 
-def test_length_graphs_do_not_alias_and_new_storage_invalidates_all_buckets():
+def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_them():
+    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode
+
     graph = object.__new__(BeamDecodeGraph)
     graph.wrapper = SimpleNamespace(concrete_cudagraph_entries={})
     graph._registries = {}
     graph._bindings = {}
     graph.worker = SimpleNamespace()
-    for bucket in (1024, 16384):
-        graph.select(4, 128, bucket)
-        graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = bucket
+    variants = [
+        (),
+        (1024,),
+        (16384,),
+        (0, A100BeamDecodeMode.WIDE),
+        (0, A100BeamDecodeMode.DEFERRED),
+    ]
+    for variant in variants:
+        graph.select(1, 128, *variant)
+        assert not graph.wrapper.concrete_cudagraph_entries
+        graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = variant
         graph._bindings[graph.signature] = (None, None, None)
-    graph.select(4, 128, 1024)
-    assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == 1024
-    graph.select(4, 128, 16384)
-    assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == 16384
-    graph.discard_geometry(4, 128)
+    for variant in reversed(variants):
+        graph.select(1, 128, *variant)
+        assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor] == variant
+    graph.discard_geometry(1, 128)
     assert not graph._bindings
     assert all(not entries for entries in graph._registries.values())
 
 
-def test_fixed_width_v2_captures_a_new_length_bucket(monkeypatch):
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("variant", [(1024,), (0, 1), (0, 2)])
+def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v2, variant):
     from unittest.mock import Mock
 
+    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode
+    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
     worker = SimpleNamespace(
@@ -68,13 +81,16 @@ def test_fixed_width_v2_captures_a_new_length_bucket(monkeypatch):
     )
     graph = Mock(ready=False)
     graph.capture.side_effect = lambda *args, **kwargs: setattr(graph, "ready", True)
-    hooks = CudaStageHooksV2(worker)
+    hooks = (CudaStageHooksV2 if v2 else CudaStageHooksV1)(worker)
     monkeypatch.setattr(hooks, "decode_graph", Mock(return_value=graph))
     owner = SimpleNamespace(
         bindings=(None,),
         inputs=SimpleNamespace(width=128),
         dynamic=None,
-        metadata=SimpleNamespace(prefix_length_bucket=1024),
+        metadata=SimpleNamespace(
+            prefix_length_bucket=variant[0],
+            a100_beam_decode_mode=A100BeamDecodeMode(variant[-1]) if len(variant) == 2 else None,
+        ),
         # Vocabulary slicing is opt-in; a stage without a request keeps the
         # monolithic LM head.
         _head_slice_request=0,
@@ -85,10 +101,66 @@ def test_fixed_width_v2_captures_a_new_length_bucket(monkeypatch):
     )
     assert hooks.decode_logits(owner) == "logits"
     assert hooks.decode_logits(owner) == "logits"
-    graph.select.assert_called_with(1, 128, 1024)
-    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=False)
+    graph.select.assert_called_with(1, 128, *variant)
+    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=not v2)
     assert graph.replay.call_count == 2
     owner._forward.assert_not_called()
+
+
+@pytest.mark.l1
+def test_a100_decode_policy_matches_measured_shapes():
+    from itertools import product
+
+    from vllm_gr.v1.attention.backends.cuda.metadata import (
+        A100BeamDecodeMode,
+        a100_beam_decode_mode,
+    )
+
+    deferred = {(1, 128, length, step) for length in (512, 1024) for step in (1, 2)}
+    deferred.update({(1, 128, 256, 1), (1, 128, 2048, 1)})
+    wide = {
+        (1, 128, 128, 1),
+        (1, 128, 128, 2),
+        (1, 128, 256, 2),
+        (1, 256, 128, 1),
+        (2, 128, 128, 1),
+    }
+    for shape in product((1, 2, 4), (128, 256), (128, 256, 512, 1024, 2048, 4096), (1, 2)):
+        batch, width, length, step = shape
+        expected = A100BeamDecodeMode.NATIVE
+        if shape in deferred:
+            expected = A100BeamDecodeMode.DEFERRED
+        elif shape in wide:
+            expected = A100BeamDecodeMode.WIDE
+        assert a100_beam_decode_mode(batch, width, [length] * batch, step) == expected, shape
+    assert a100_beam_decode_mode(1, 128, [513], 1) == A100BeamDecodeMode.NATIVE
+    assert a100_beam_decode_mode(1, 128, [512], 3) == A100BeamDecodeMode.NATIVE
+    assert a100_beam_decode_mode(2, 128, [128, 256], 1) == A100BeamDecodeMode.NATIVE
+
+
+@pytest.mark.l1
+def test_a100_decode_shape_requires_the_measured_device_and_geometry(monkeypatch):
+    import torch
+
+    from vllm_gr.v1.attention.backends.cuda import metadata
+
+    # Bypass the production cache while device properties are mocked.
+    monkeypatch.setattr(metadata, "_is_a100_pcie_40gb", metadata._is_a100_pcie_40gb.__wrapped__)
+    props = SimpleNamespace(
+        major=8, minor=0, multi_processor_count=108, name="NVIDIA A100-PCIE-40GB"
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: props)
+    cuda = torch.device("cuda:0")
+    shape = (1, 128, 16, 8, 128, 16)
+    assert metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
+    assert not metadata.is_a100_beam_decode_shape(cuda, torch.float16, *shape)
+    assert not metadata.is_a100_beam_decode_shape(torch.device("cpu"), torch.bfloat16, *shape)
+    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, 1, 128, 16, 4, 128, 16)
+    props.multi_processor_count = 14
+    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
+    props.multi_processor_count = 108
+    props.name = "NVIDIA A100-SXM4-80GB"
+    assert not metadata.is_a100_beam_decode_shape(cuda, torch.bfloat16, *shape)
 
 
 def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
@@ -97,7 +169,8 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
         build_async_batch_layout,
     )
-    from vllm_gr.v1.attention.backends.cuda.metadata import build_async
+    from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
+    from vllm_gr.v1.attention.backends.cuda.metadata import A100BeamDecodeMode, build_async
 
     monkeypatch.setattr(policy, "available_prefix_versions", lambda device: (2,))
     monkeypatch.setattr(policy, "device_fingerprint", lambda device: {"capability": [8, 9]})
@@ -105,15 +178,18 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     context = SimpleNamespace(
         max_decode_steps=3,
         dtype=torch.bfloat16,
-        pools=[SimpleNamespace(unshared_key=torch.empty(1, 2, 2, 3, 64))],
+        pools=[SimpleNamespace(unshared_key=torch.empty(1, 128, 8, 3, 128))],
+        enable_fused_beam_decode=True,
+        enable_short_suffix_attention=True,
     )
+    monkeypatch.setattr(cuda_metadata, "is_a100_beam_decode_shape", lambda *args: True)
 
-    def build(length, plan):
+    def build(length, plan, *, step=0, fa_version=2):
         monkeypatch.setattr(policy, "resolve_prefix_plan", lambda shape, **kwargs: plan)
         layout = build_async_batch_layout(
-            width=2,
+            width=128,
             prompt_lengths=[length],
-            decode_step=0,
+            decode_step=step,
             block_ids_by_request=[list(range((length + 15) // 16))],
             max_blocks=1024,
         )
@@ -123,12 +199,13 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
             layout=layout,
             views=views,
             session=SimpleNamespace(is_active=True, context=context),
-            mask=torch.ones(2, dtype=torch.bool),
-            slots=torch.full((2,), -1),
+            mask=torch.ones(128, dtype=torch.bool),
+            slots=torch.full((128,), -1),
             block_size=16,
             max_model_len=16384,
-            num_heads=4,
-            num_kv_heads=2,
+            num_heads=16,
+            num_kv_heads=8,
+            explicit_fa_version=fa_version,
         )
 
     # Tensor.item is forbidden: all bucket dispatch must use existing host mirrors.
@@ -141,6 +218,19 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     # No plan -> native single graph at model capacity.
     native = build(1025, None)
     assert native.prefix_length_bucket == 0 and native.prefix_max_seq_len == 16384
+
+    assert build(512, segmented).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.DEFERRED
+    assert build(256, None, step=1).a100_beam_decode_mode == A100BeamDecodeMode.WIDE
+    assert build(512, None, fa_version=3).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    context.enable_fused_beam_decode = False
+    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    context.enable_fused_beam_decode = True
+    context.enable_short_suffix_attention = False
+    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
+    context.enable_short_suffix_attention = True
+    monkeypatch.setattr(cuda_metadata, "is_a100_beam_decode_shape", lambda *args: False)
+    assert build(512, None).a100_beam_decode_mode == A100BeamDecodeMode.NATIVE
 
 
 def test_bucket_ladder_is_1024_aligned_and_splittable():

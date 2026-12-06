@@ -27,7 +27,12 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     require_beam_decode_session,
     resolve_beam_pool,
 )
-from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    A100BeamDecodeMode,
+    CudaBeamAttentionMetadata,
+    a100_beam_decode_mode,
+    is_a100_beam_decode_shape,
+)
 from vllm_gr.v1.beam.attention_pool import write_eager_step
 from vllm_gr.v1.forward_context import in_fresh_prefill_capture
 
@@ -569,6 +574,35 @@ def _try_fused_beam_decode(
     if fa_version not in _fused_beam_device_versions(query.device.index):
         return False
 
+    wide_tile = defer_denominator = False
+    if (
+        fa_version == 2
+        and getattr(session.context, "enable_short_suffix_attention", False)
+        and is_a100_beam_decode_shape(
+            query.device,
+            query.dtype,
+            batch,
+            width,
+            heads,
+            key_cache.shape[2],
+            dim,
+            key_cache.shape[1],
+        )
+    ):
+        mode = metadata.a100_beam_decode_mode
+        if mode is None:
+            # Generic graphs can replay other lengths and steps under the same key.
+            # Only the stage runner's keyed graphs can specialize this choice.
+            if metadata.prefix_seqlens_kv_cpu is None or torch.cuda.is_current_stream_capturing():
+                return False
+            mode = a100_beam_decode_mode(
+                batch, width, metadata.prefix_seqlens_kv_cpu, metadata.incremental_suffix_kv_len
+            )
+        if mode == A100BeamDecodeMode.NATIVE:
+            return False
+        wide_tile = True
+        defer_denominator = mode == A100BeamDecodeMode.DEFERRED
+
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
 
     fused_beam_decode_attention_(
@@ -586,6 +620,8 @@ def _try_fused_beam_decode(
         active_mask=mask,
         beam_width=width,
         scale=scale,
+        wide_tile=wide_tile,
+        defer_denominator=defer_denominator,
     )
     return True
 

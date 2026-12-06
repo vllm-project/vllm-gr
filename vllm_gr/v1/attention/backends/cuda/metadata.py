@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from enum import IntEnum
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -21,6 +23,66 @@ from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_versi
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 
 
+class A100BeamDecodeMode(IntEnum):
+    NATIVE = 0
+    WIDE = 1
+    DEFERRED = 2
+
+
+@lru_cache(maxsize=16)
+def _is_a100_pcie_40gb(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    return (props.major, props.minor, props.multi_processor_count) == (
+        8,
+        0,
+        108,
+    ) and props.name == "NVIDIA A100-PCIE-40GB"
+
+
+def is_a100_beam_decode_shape(
+    device: torch.device,
+    dtype: torch.dtype,
+    batch: int,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    page_size: int,
+) -> bool:
+    """The device and static geometry covered by the A100 FA2 comparison."""
+    return (
+        device.type == "cuda"
+        and dtype == torch.bfloat16
+        and batch in (1, 2, 4)
+        and width in (128, 256)
+        and (heads, kv_heads, dim, page_size) == (16, 8, 128, 16)
+        and _is_a100_pcie_40gb(
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+    )
+
+
+def a100_beam_decode_mode(
+    batch: int, width: int, prefix_lengths: Sequence[int], suffix_length: int
+) -> A100BeamDecodeMode:
+    """Select from the paired A100 runs using host request lengths and a one-based suffix length."""
+    if batch < 1 or len(prefix_lengths) != batch or suffix_length not in (1, 2):
+        return A100BeamDecodeMode.NATIVE
+    if batch == 1 and width == 128:
+        length = prefix_lengths[0]
+        if length in (512, 1024) or (length in (256, 2048) and suffix_length == 1):
+            return A100BeamDecodeMode.DEFERRED
+        if length == 128 or (length == 256 and suffix_length == 2):
+            return A100BeamDecodeMode.WIDE
+    if (
+        (batch, width) in ((1, 256), (2, 128))
+        and suffix_length == 1
+        and all(length == 128 for length in prefix_lengths)
+    ):
+        return A100BeamDecodeMode.WIDE
+    return A100BeamDecodeMode.NATIVE
+
+
 @dataclass
 class CudaBeamAttentionMetadata(BeamAttentionMetadata):
     scheduler_metadata: dict | None = None
@@ -31,6 +93,8 @@ class CudaBeamAttentionMetadata(BeamAttentionMetadata):
     prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us
     prefix_calibrations: dict | None = None
     explicit_fa_version: int | None = None
+    # Async Beam graphs key this mode. Other builders leave capture decisions to their owner.
+    a100_beam_decode_mode: A100BeamDecodeMode | None = None
 
 
 def _get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
@@ -161,11 +225,35 @@ def build_async(
             chunk = max(1, (pages + plan.segments - 1) // plan.segments)
             if chunk * plan.segments <= blocks.shape[1]:
                 bucket = candidate
+    mode = A100BeamDecodeMode.NATIVE
+    if (
+        not bucket
+        and getattr(session.context, "enable_fused_beam_decode", False)
+        and session.context.enable_short_suffix_attention
+        and not envs.VLLM_BATCH_INVARIANT
+        and explicit_fa_version in (None, 2)
+        and is_a100_beam_decode_shape(
+            blocks.device,
+            session.context.dtype,
+            batch,
+            width,
+            num_heads,
+            num_kv_heads,
+            session.context.pools[0].unshared_key.shape[-1],
+            block_size,
+        )
+    ):
+        # CPU preparation uses one decode step for the entire batch. Re-evaluate
+        # on every dispatch before graph selection, without reading device values.
+        mode = a100_beam_decode_mode(
+            batch, width, layout["prefix_lengths"], layout["suffix_lengths"][0]
+        )
     return CudaBeamAttentionMetadata(
         num_actual_tokens=rows,
         prefix_policy=prefix_policy,
         prefix_min_chain_us=prefix_min_chain_us,
         explicit_fa_version=explicit_fa_version,
+        a100_beam_decode_mode=mode,
         prefix_calibrations=prefix_calibrations,
         num_reqs=batch,
         max_query_len=width,

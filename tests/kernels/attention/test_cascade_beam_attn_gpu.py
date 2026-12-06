@@ -606,3 +606,76 @@ def test_full_beam_decode_ineligible_uses_existing_dispatch(
             beam_pool=inputs.session.pools[0],
         )
     prefix.assert_called_once()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "width,prefix_len,capture,expected",
+    [
+        (128, 128, False, "wide"),
+        (128, 512, False, "deferred"),
+        (256, 256, False, "native"),
+        (128, 512, True, "native"),
+    ],
+)
+@torch.inference_mode()  # type: ignore[misc]
+def test_a100_unkeyed_cascade_dispatch(
+    width: int, prefix_len: int, capture: bool, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
+    from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.name != "NVIDIA A100-PCIE-40GB"
+        or props.multi_processor_count != 108
+        or not is_fa_version_supported(2)
+    ):
+        pytest.skip("requires FA2 on the measured A100 PCIe 40GB")
+
+    set_random_seed(17)
+    inputs = prepare_inputs(
+        1, width, 16, 8, 128, 1, prefix_len + 1, 16, torch.bfloat16, suffix_kv_len=1, fa_version=2
+    )
+    metadata = build_beam_attn_metadata(inputs, "cuda")
+    assert metadata.a100_beam_decode_mode is None
+    assert metadata.prefix_seqlens_kv_cpu == [prefix_len]
+    assert metadata.incremental_suffix_kv_len == 1
+    context = inputs.session.context
+    context.enable_short_suffix_attention = True
+    context.enable_fused_beam_decode = False
+
+    def run() -> torch.Tensor:
+        return run_cascade_beam_attention(inputs, "cuda", 2, metadata=metadata)
+
+    # Also warms the actual FA2 + short-suffix path before graph capture.
+    reference = run()
+    fused = Mock(wraps=beam_fused_decode.fused_beam_decode_attention_)
+    prefix = Mock(wraps=beam_attn_gpu.prefix_attention)
+    monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", fused)
+    monkeypatch.setattr(beam_attn_gpu, "prefix_attention", prefix)
+    context.enable_fused_beam_decode = True
+    if capture:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = run()
+        torch.cuda.current_stream().wait_stream(stream)
+        output.fill_(float("nan"))
+        graph.replay()
+    else:
+        output = run()
+    if expected == "native":
+        fused.assert_not_called()
+        prefix.assert_called_once()
+        assert prefix.call_args.kwargs["fa_version"] == 2
+        torch.testing.assert_close(output, reference, atol=0, rtol=0)
+    else:
+        prefix.assert_not_called()
+        fused.assert_called_once()
+        assert fused.call_args.kwargs["wide_tile"] is True
+        assert fused.call_args.kwargs["defer_denominator"] is (expected == "deferred")
+        torch.testing.assert_close(output, reference, atol=2e-4, rtol=5e-3)

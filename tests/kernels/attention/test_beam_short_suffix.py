@@ -163,6 +163,15 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
     _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, batch == 2, torch.bfloat16)
 
 
+@pytest.mark.l2
+@torch.inference_mode()
+def test_deferred_beam_decode_replays_changing_prefix_and_suffix() -> None:
+    # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
+    if torch.cuda.get_device_capability() != (8, 0):
+        pytest.skip("the delayed reduction is tuned for SM80")
+    _check_fused_beam_decode(1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16, defer=True)
+
+
 def _check_fused_beam_decode(
     batch: int,
     width: int,
@@ -173,6 +182,8 @@ def _check_fused_beam_decode(
     max_prefix: int,
     graph_replay: bool,
     dtype: torch.dtype,
+    *,
+    defer: bool = False,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
@@ -212,6 +223,7 @@ def _check_fused_beam_decode(
             active_mask=mask,
             beam_width=width,
             scale=scale,
+            defer_denominator=defer,
         )
 
     graph = None

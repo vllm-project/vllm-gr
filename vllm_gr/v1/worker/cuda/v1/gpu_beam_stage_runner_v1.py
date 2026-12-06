@@ -117,6 +117,7 @@ class CudaStageHooksV1(CudaStageHooks):
         """V1 can capture a missing graph against a new stage's buffers."""
         assert owner.inputs is not None
         worker = self.worker
+        from vllm_gr.v1.worker.cuda.beam_decode_graph import attention_graph_variant
         from vllm_gr.v1.worker.gr_context import (
             _get_gr_config,
         )
@@ -135,9 +136,9 @@ class CudaStageHooksV1(CudaStageHooks):
         )
         if graph_enabled:
             graph = self.decode_graph(len(owner.bindings), owner.inputs.width)
-            bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
-            if bucket:
-                graph.select(len(owner.bindings), owner.inputs.width, bucket)
+            variant = attention_graph_variant(getattr(owner, "metadata", None))
+            if variant:
+                graph.select(len(owner.bindings), owner.inputs.width, *variant)
             if not graph.ready:
                 graph.capture(
                     owner._forward_hidden,
