@@ -20,8 +20,14 @@ from filelock import FileLock
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 
+if __package__ in (None, ""):
+    # Direct script invocation adds this directory to sys.path.
+    from revisions import OPENONEREC_RECIF_REVISION
+else:
+    from .revisions import OPENONEREC_RECIF_REVISION
+
 DEFAULT_REPO_ID = "OpenOneRec/OpenOneRec-RecIF"
-DEFAULT_REVISION = "8f7cf2ee0b949e955a87a708d02024687be232c8"
+DEFAULT_REVISION = OPENONEREC_RECIF_REVISION
 DOWNLOAD_SOURCE = "hf-hub-download"
 MANIFEST_SCHEMA = "vllm-gr.dataset.v1"
 TASK_FILES = {
