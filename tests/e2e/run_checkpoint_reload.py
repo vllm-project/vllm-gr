@@ -44,8 +44,10 @@ def prepare(
     from vllm.utils.torch_utils import set_random_seed
 
     from examples.online_serving.grpc.prepare_model import prepare_model
+    from vllm_gr.config.parser import read_settings
 
-    first, config = prepare_model(output / "a", context_length=128)
+    first, config_path = prepare_model(output / "a", context_length=128)
+    config = read_settings(config_path)["gr"]
     if head_cache == "transposed":
         set_random_seed(7)
         Qwen3ForCausalLM(
