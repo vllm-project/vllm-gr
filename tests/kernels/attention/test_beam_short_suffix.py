@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import FUSED_CONFIG, BeamDecodeConfig
+from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import FUSED_CONFIG, BeamDecodeConfig
 
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 

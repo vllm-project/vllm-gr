@@ -406,7 +406,6 @@ def test_ab_driver_prepares_equivalent_startup_settings(
         request_timeout=60,
         ab_prefill_grid=True,
         ab_legacy_config=legacy_config,
-        beam_decode_policy=None,
     )
     gate.prepare(args)
     setup = json.loads((tmp_path / "setup.json").read_text())

@@ -145,13 +145,6 @@ VLLM_USE_V2_MODEL_RUNNER=0 vllm bench beam-recall --gr \
   --result-dir /results/recall --num-prompts 100 --batch-size 4 --n 128
 ```
 
-Use `--beam-decode-policy native` (default) for the CUDA attention baseline
-and `--beam-decode-policy force_fused` for a paired fused-kernel run.
-The forced run fails if Beam Decode cannot launch the fused kernel. Select
-`auto` to evaluate production dispatch with fusion enabled.
-Use a separate `--result-dir` for each policy. The per-task JSON records
-the requested policy in `beam_decode_policy_requested`.
-
 Use `--validate-only` to load and tokenize the data before engine allocation,
 and `--help` for output, memory, and context options. The
 [CI acceptance guide](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)

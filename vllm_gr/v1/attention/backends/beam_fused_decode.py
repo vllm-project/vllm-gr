@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import BeamDecodeConfig
+from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import BeamDecodeConfig
 
 
 @triton.jit(do_not_specialize=["SLOT"])

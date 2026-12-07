@@ -156,3 +156,26 @@ original messages. See [prompt templates](../serving/completions.md#model-prompt
 **Match the served model name.** Use the same model identifier in the client
 and server. Choose either the model ID or a local snapshot path that both sides
 can resolve.
+
+### Paired CUDA Beam decode runs
+
+Use the same model, samples and FA version for both implementations. For example,
+run the official five-task Recall gate twice on an A100 with FA2:
+
+```bash
+python tools/run_beam_gate.py recall --impl native --fa-version 2
+python tools/run_beam_gate.py recall --impl fused --fa-version 2
+```
+
+Use `performance` instead of `recall` for the official offline request latency
+workload. On Hopper, run each pair with `--fa-version 2` and again with
+`--fa-version 3` when the runtime supports both. The launcher sets the startup
+configuration in a temporary checkout. It saves the configuration and gate log,
+checks the observed prefill and decode FA versions, and flags explicit fused
+runs that reported native fallback during pure Beam decode. Verify actual GPU
+launch counts separately with a trace outside the latency timer.
+
+The gates select a reference by GPU model. This revision provides fixed Recall
+floors for L4 and A100 PCIe 40 GB, and a fixed latency reference for L4.
+A device without a matching reference can produce measurements for a same-device
+pair; the official gate cannot assign a passing baseline comparison to that pair.

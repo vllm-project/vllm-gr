@@ -130,23 +130,6 @@ def prepare(args: argparse.Namespace) -> None:
         },
         "candidate_width": [args.beam_width] * args.generated_steps,
     }
-    if args.beam_decode_policy is not None:
-        # The default A/B setup remains usable on runtimes predating fused decode.
-        if current_platform.device_type != "cuda":
-            raise ValueError("--beam-decode-policy requires CUDA")
-        if args.beam_decode_policy != "native":
-            config.update(
-                enable_short_suffix_attention=True,
-                enable_fused_beam_decode=True,
-                beam_decode_policy=args.beam_decode_policy,
-            )
-        else:
-            from vllm_gr.config import GRConfig
-
-            if hasattr(GRConfig, "enable_short_suffix_attention"):
-                config["enable_short_suffix_attention"] = True
-            if hasattr(GRConfig, "enable_fused_beam_decode"):
-                config["enable_fused_beam_decode"] = False
     if args.ab_prefill_grid:
         config.update(
             prefill_graph_enabled=True,
@@ -161,7 +144,6 @@ def prepare(args: argparse.Namespace) -> None:
         args.output_dir / "setup.json",
         {
             "gr": config,
-            "beam_decode_policy_requested": args.beam_decode_policy,
             "benchmark_driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "model": args.model,
             "revision": args.revision,
@@ -366,8 +348,6 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
         "seed": 0,
     }
     if args.ab_legacy_config:
-        if gr.get("enable_fused_beam_decode"):
-            raise ValueError("The legacy A/B runtime does not support fused Beam decode")
         engine_args["vllm_gr_config"] = _legacy_ab_config(gr)
     else:
         engine_args.update(gr=gr, attention_config={"backend": "CUSTOM"})
@@ -507,11 +487,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--beam-width", type=int, default=32)
     parser.add_argument("--generated-steps", type=int, default=3)
-    parser.add_argument(
-        "--beam-decode-policy",
-        choices=("native", "auto", "force_fused"),
-        help="Set the CUDA attention policy in the prepare stage's generated engine configuration.",
-    )
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 2, 4])
     parser.add_argument("--warmup-runs", type=int, default=2)
     parser.add_argument("--measured-runs", type=int, default=5)
@@ -532,8 +507,6 @@ def parse_args() -> argparse.Namespace:
         help="Use schema-v1 startup for an offline A/B pass",
     )
     args = parser.parse_args()
-    if args.beam_decode_policy is not None and args.mode != "prepare":
-        parser.error("--beam-decode-policy belongs to prepare; offline reads the saved setup")
     if args.ab_legacy_config and (not args.ab_prefill_grid or args.mode == "online"):
         parser.error("--ab-legacy-config requires an offline A/B pass")
     if (

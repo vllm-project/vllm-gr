@@ -147,7 +147,9 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
                 self.vllm_flash_attn_version,
             )
         # The fused suffix consumes model-dtype queries, not quantized Q.
-        self.supports_quant_query_input = not short_suffix_attention
+        self.supports_quant_query_input = not (
+            short_suffix_attention or getattr(config, "enable_fused_beam_decode", False)
+        )
 
     def _run_cascade_attention(
         self, output, query, key_cache, value_cache, attn_metadata, *, beam_pool=None

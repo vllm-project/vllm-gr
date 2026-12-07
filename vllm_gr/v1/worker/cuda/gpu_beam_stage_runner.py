@@ -711,7 +711,6 @@ class GPUBeamStageRunner:
             prefix_min_chain_us=self.gr_settings.prefix_min_chain_us,
             explicit_fa_version=self.explicit_fa_version,
             prefix_calibrations=getattr(self.worker, "_gr_prefix_calibrations", None),
-            beam_decode_calibration=getattr(self.worker, "_gr_beam_decode_calibration", None),
             layout=self.prepared.layout,
             views=views,
             session=GPUBeamAttentionBatch(

@@ -493,10 +493,7 @@ def _try_fused_beam_decode(
     sinks: torch.Tensor | None,
 ) -> bool:
     """Dispatch the opt-in single launch using capture-stable shape information."""
-    context = session.context
-    mode = getattr(context, "beam_decode_policy", "auto")
     config = metadata.beam_decode_config
-    generic_capture = False
     if metadata.beam_decode_fa_version is not None:
         # A keyed stage graph must launch exactly the plan used for lookup.
         if (
@@ -506,17 +503,10 @@ def _try_fused_beam_decode(
             or key_cache.shape[1:3] != (metadata.block_size, metadata.num_kv_heads)
         ):
             return False
-    elif query.is_cuda:
-        generic_capture = torch.cuda.is_current_stream_capturing()
-        if generic_capture and mode == "auto":
-            # Generic graphs can replay different lengths and steps under the same key.
-            return False
-
     # A nonzero length bucket selects a calibrated, potentially different FA
     # prefix plan. Preserve that plan and its graph instead of replacing it.
     if (
         not _is_pure_beam_decode(metadata, session.beam_width)
-        or not getattr(context, "enable_short_suffix_attention", False)
         or not query.is_cuda
         or query.dtype not in (torch.float16, torch.bfloat16)
         or fa_version not in (2, 3)
@@ -577,38 +567,18 @@ def _try_fused_beam_decode(
         mask.device != query.device or mask.dtype != torch.bool or mask.shape != (rows,)
     ):
         return False
-    calibration = metadata.beam_decode_calibration
-    execution = None
-    if mode == "auto":
-        from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import beam_decode_kv_layout
-
-        if (
-            calibration is None
-            or metadata.prefix_scheduler_metadata is not None
-            or metadata.max_num_splits
-        ):
-            return False
-        execution = (
-            metadata.prefix_max_seq_len,
-            suffix_k.shape[3],
-            beam_decode_kv_layout(key_cache, value_cache),
-        )
-        if calibration.context != execution:
-            return False
     if metadata.beam_decode_fa_version is None:
-        from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-            PrefixShape,
-            available_prefix_versions,
-            device_fingerprint,
-        )
-        from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import resolve_beam_decode_plan
+        from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, device_fingerprint
+        from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import resolve_fused_config
 
-        if fa_version not in available_prefix_versions(query.device.index):
-            return False
-        # A generic forced graph has no tile in its key. Use the universal tile
+        # A generic graph has no tile in its key. Use the universal tile
         # regardless of the first request's host lengths.
-        host_lengths = [] if generic_capture else (metadata.prefix_seqlens_kv_cpu or [])
-        config = resolve_beam_decode_plan(
+        host_lengths = (
+            []
+            if torch.cuda.is_current_stream_capturing()
+            else (metadata.prefix_seqlens_kv_cpu or [])
+        )
+        config = resolve_fused_config(
             PrefixShape(
                 batch=batch,
                 width=width,
@@ -622,10 +592,7 @@ def _try_fused_beam_decode(
             prefix_lengths=host_lengths,
             suffix_length=metadata.incremental_suffix_kv_len,
             fa_version=fa_version,
-            fingerprint=device_fingerprint(query.device.index),
-            mode=mode,
-            calibration=calibration,
-            context=execution,
+            capability=tuple(device_fingerprint(query.device.index)["capability"]),
         )
     if config is None:
         return False
@@ -649,6 +616,9 @@ def _try_fused_beam_decode(
         scale=scale,
         config=config,
     )
+    if not getattr(session.context, "_reported_fused_launch", False):
+        logger.info("Launched fused Beam decode with FA%d configuration", fa_version)
+        session.context._reported_fused_launch = True
     return True
 
 
@@ -878,13 +848,12 @@ def cascade_attention(
                 sinks=s_aux,
             ):
                 return
-            mode = getattr(beam_session.context, "beam_decode_policy", "auto")
-            if mode != "auto":
-                raise RuntimeError(
-                    f"Beam decode policy {mode!r} requires the fused kernel; "
-                    f"unsupported decode dispatch (FA{vllm_flash_attn_version}, "
-                    f"query={tuple(beam_query.shape)}, dtype={beam_query.dtype}, "
-                    f"device={beam_query.device})"
+            if _is_pure_beam_decode(attn_metadata, beam_session.beam_width):
+                logger.warning_once(
+                    "Fused Beam decode fell back to native: FA%d, beam widths=%s, query shape=%s",
+                    vllm_flash_attn_version,
+                    tuple(attn_metadata.prefix_seqlens_q_cpu or ()),
+                    tuple(beam_query.shape),
                 )
 
         prefix_out, prefix_lse = prefix_attention(

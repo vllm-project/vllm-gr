@@ -166,12 +166,6 @@ vllm serve /models/OneRec --gr --port 7001 \
   --gpu-memory-utilization 0.7 --no-enable-prefix-caching --no-enable-chunked-prefill
 ```
 
-For paired CUDA kernel measurements, run `prepare` with `--beam-decode-policy native`
-for the baseline and `--beam-decode-policy force_fused` for the fused kernel.
-Use `auto` for production dispatch with fusion enabled. Prepare a separate
-output directory for each policy. Offline runs read its `setup.json` and the server uses its generated
-`gr-config.yaml`.
-
 After the server is ready, replay the recorded workload.
 
 ```bash

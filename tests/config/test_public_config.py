@@ -81,18 +81,12 @@ def test_default_document_declares_every_public_option() -> None:
     assert gr_config_to_mapping(config)["gr"] == settings
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "policy", [None, "native", "auto", "force_fused"]
-)
 def test_performance_gate_emits_server_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm import platforms
-
     from benchmarks.beam_search import measure_latency
     from tools.constraints import build_constraint_table
 
-    monkeypatch.setattr(platforms, "current_platform", SimpleNamespace(device_type="cuda"))
     digests = ("sha256:" + "a" * 64, "sha256:" + "b" * 64)
     monkeypatch.setattr(
         build_constraint_table, "build_constraint_table", lambda **kwargs: (*digests, None)
@@ -116,7 +110,6 @@ def test_performance_gate_emits_server_config(
             "--output-dir",
             str(tmp_path),
             "--ab-prefill-grid",
-            *(["--beam-decode-policy", policy] if policy is not None else []),
         ],
     )
     measure_latency.prepare(measure_latency.parse_args())
@@ -124,8 +117,6 @@ def test_performance_gate_emits_server_config(
     config = load_gr_config(config_path)
     assert config.attention_backend is not None and config.attention_backend.value == "CUSTOM"
     assert config.constraint_config.table is not None
-    assert config.enable_fused_beam_decode is (policy not in (None, "native"))
-    assert config.beam_decode_policy == (policy if policy not in (None, "native") else "auto")
     assert config.constraint_config.table.artifact_digest == digests[0]
     assert config.constraint_config.table.tokenizer_digest == digests[1]
     assert config.deployment.prefill_token_buckets == (1024, 2048, 4096)

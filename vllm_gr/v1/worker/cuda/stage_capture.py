@@ -85,21 +85,14 @@ def _capture_batches(
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
     log_radix_summary: bool = True,
-    profile_only: bool = False,
 ) -> dict[int, str]:
     from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
         ensure_prefix_calibration,
     )
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_calibrate import (
-        ensure_beam_decode_calibration,
-    )
 
-    # Load or measure each cost model before any serving graph is captured.
+    # Measure or load the device-local prefix cost model before Beam capture.
     # The probe needs the GPU to itself and degrades to no calibration on failure.
     ensure_prefix_calibration(worker)
-    if not profile_only:
-        # V2 profiles graph memory with temporary KV bindings. Calibrate the serving layout.
-        ensure_beam_decode_calibration(worker)
     failures = {}
     radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
     for batch in batches:

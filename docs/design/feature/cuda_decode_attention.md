@@ -82,39 +82,13 @@ buffers during replay.
 | `prefix_calibration` | `false` disables segmentation outright, not only measurement. |
 | `prefix_calibration_path`, `prefix_min_chain_us` | Select the calibration profile and the minimum predicted unsplit chain time for segmentation. |
 | `enable_short_suffix_attention` | Defaults to `true` on eligible CUDA CUSTOM engines. Set to `false` under `gr` at startup to use the packed path. |
-| `enable_fused_beam_decode` | Defaults to `false`. Opt in with `--gr-config '{"enable_fused_beam_decode":true}'` to evaluate single-kernel prefix and suffix attention for pure CUDA Beam decode. The existing dispatcher handles other cases, including calibrated segmented-prefix buckets. |
-| `beam_decode_policy` | Defaults to `auto`. With both fusion flags enabled, `force_fused` requires the fused kernel for validation. Unsupported Beam decode calls fail. |
+| `enable_fused_beam_decode` | Defaults to `false`. Set to `true` to use a single Triton launch for supported pure CUDA Beam decode. Other calls use the existing BeamAttn path. |
 
-The CUDA stage runner initializes fused calibration before its serving Decode
-graphs when fusion and short-suffix attention are enabled in `auto`. A
-calibrated segmented prefix retains priority. Forced runs skip fused
-calibration and require the fused kernel.
-
-Calibration times native paged FA plus the short-suffix merge and single-launch
-fused decode on the same inputs, in microseconds. The worker reuses a
-versioned cache under `$XDG_CACHE_HOME/vllm_gr/beam_decode` (by default
-`~/.cache/vllm_gr/beam_decode`). The cache identity includes the device and
-runtime fingerprint, FA version, head and page geometry, native prefix bound,
-suffix capacity and KV layout.
-
-The CUDA backend first selects a fused launch configuration using host shape
-metadata. Offline measurements of the same kernel determine the query rows,
-prefix columns, warp count and pipeline depth for supported geometries.
-Other geometries use the general configuration. All tiles carry sixteen FP32
-partial denominator sums across prefix tiles and reduce them before the suffix.
-
-For each calibration anchor, the worker times the selected tile against the
-native path. It enables fusion when the native-to-fused time ratio is at least
-1.05. It interpolates timings between adjacent successful anchors within a
-factor of two only when both anchors and the requested length use the same
-configuration. Mixed prefix lengths, missing calibration, failed anchors and
-out-of-range lengths retain native attention in `auto`.
-
-Stage graphs are keyed by the complete launch configuration. The same tile can
-reuse a graph across lengths and steps. On an eligible uniform request,
-`force_fused` uses the same static tile and bypasses the speed threshold.
-A generic graph without a tile in its key uses native attention in `auto` and
-the general fused configuration in forced validation.
+The fused kernel scans paged prefix KV and each beam's private suffix KV in one
+program. Both regions contribute to the same softmax state. Its tile dimensions,
+warp count and pipeline depth come from the shape and device capability. A stage
+graph records the chosen launch configuration in its key. Generic capture uses
+a tile that can replay changing prefix lengths and suffix steps.
 
 `attention_config.flash_attn_version` affects segmentation; the
 `gr.prefill_flash_attn_version` option is resolved for Prefill only. An
@@ -148,7 +122,7 @@ packed FA2 and an independent dense reference.
 | File | Responsibility |
 | --- | --- |
 | [CUDA attention backend](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Dispatches prefix and suffix work and checks fusion eligibility. |
-| [Fused decode planner](../../../vllm_gr/v1/attention/backends/cuda/beam_decode_policy.py) | Resolves the fused launch configuration for automatic dispatch and forced validation. |
+| [Fused decode tiles](../../../vllm_gr/v1/attention/backends/cuda/beam_decode_tiles.py) | Checks device and shape support and selects the launch configuration. |
 | [Prefix planner](../../../vllm_gr/v1/attention/backends/beam_prefix_policy.py) | Selects native or segmented prefix attention. |
 | [Short-suffix kernels](../../../vllm_gr/v1/attention/backends/beam_short_suffix.py) | Dispatch to the fused Gluon kernel or the generic Triton merge. |
 | [FA2-aligned suffix kernel](../../../vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py) | Implements the Gluon path for eligible shapes. |

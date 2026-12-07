@@ -35,11 +35,11 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         from vllm_gr.config import GRAttentionBackend, GRConfig
 
         gr = GRConfig.from_vllm_config(config)
-        if gr.beam_decode_policy != "auto" and (
+        if gr.enable_fused_beam_decode and (
             gr.attention_backend is not GRAttentionBackend.CUSTOM or gr.beam_max_width is None
         ):
             raise ValueError(
-                "Forced fused Beam decode requires the CUSTOM attention backend "
+                "Fused Beam decode requires the CUSTOM attention backend "
                 "and a configured Beam width"
             )
         if gr.npu_decode_execution == "xllm":
