@@ -3,8 +3,10 @@
 """Resolve a single-launch Beam decode configuration from host metadata."""
 
 from collections.abc import Sequence
+from functools import lru_cache
 from typing import Any
 
+from vllm_gr.v1.attention.backends import beam_prefix_policy
 from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
 from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
 from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
@@ -14,7 +16,12 @@ from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import (
     DecodeContext,
 )
 
-__all__ = ["BeamDecodeConfig", "FUSED_CONFIG", "resolve_beam_decode_plan"]
+__all__ = [
+    "BeamDecodeConfig",
+    "FUSED_CONFIG",
+    "cached_stage_decode_plan",
+    "resolve_beam_decode_plan",
+]
 
 _SUPPORTED_FA = {(8, 0): (2,), (9, 0): (2, 3), (12, 0): (2,)}
 
@@ -77,3 +84,102 @@ def resolve_beam_decode_plan(
         return None
 
     return calibration.best(shape.batch, shape.width, shape.length, suffix_length, config)
+
+
+class _StageDecodePlans:
+    """Bounded per-context cache for one device and startup calibration snapshot."""
+
+    def __init__(self, fingerprint: dict[str, Any], calibration: BeamDecodeCalibration | None):
+        self.fingerprint = fingerprint
+        self.calibration = calibration
+
+        @lru_cache(maxsize=256)
+        def select(
+            lengths: tuple[int, ...],
+            suffix: int,
+            width: int,
+            heads: int,
+            kv_heads: int,
+            dim: int,
+            dtype: Any,
+            block_size: int,
+            model_bound: int,
+            capacity: int,
+            mode: str,
+            version: int,
+        ) -> tuple[int, BeamDecodeConfig | None]:
+            shape = PrefixShape(
+                len(lengths), width, max(lengths), heads, kv_heads, dim, str(dtype), block_size
+            )
+            execution = (
+                (model_bound, capacity, calibration.context[2])
+                if calibration is not None and calibration.context is not None
+                else None
+            )
+            config = resolve_beam_decode_plan(
+                shape,
+                prefix_lengths=lengths,
+                suffix_length=suffix,
+                fa_version=version,
+                fingerprint=fingerprint,
+                mode=mode,
+                calibration=calibration,
+                context=execution,
+            )
+            return version, config
+
+        self.select = select
+
+
+def cached_stage_decode_plan(
+    context: Any,
+    calibration: BeamDecodeCalibration | None,
+    *,
+    device_index: int | None,
+    explicit_version: int | None,
+    prefix_lengths: Sequence[int],
+    suffix_length: int,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    block_size: int,
+    model_bound: int,
+    mode: str,
+) -> tuple[int | None, BeamDecodeConfig | None]:
+    """Reuse both fused and native decisions across sessions sharing a CUDA context."""
+    versions = beam_prefix_policy.available_prefix_versions(device_index)
+    version = explicit_version
+    dim = context.pools[0].unshared_key.shape[-1]
+    if version is None and versions:
+        if len(versions) == 1:
+            version = versions[0]
+        else:
+            from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+
+            version = get_flash_attn_version(head_size=dim)
+    if version is None or version not in versions:
+        return version, None
+
+    # Each device index owns a persistent fingerprint from device_fingerprint's LRU.
+    fingerprint = beam_prefix_policy.device_fingerprint(device_index)
+    plans = getattr(context, "_beam_decode_plans", None)
+    if (
+        plans is None
+        or plans.calibration is not calibration
+        or plans.fingerprint is not fingerprint
+    ):
+        plans = context._beam_decode_plans = _StageDecodePlans(fingerprint, calibration)
+    return plans.select(
+        tuple(prefix_lengths),
+        suffix_length,
+        width,
+        heads,
+        kv_heads,
+        dim,
+        context.dtype,
+        block_size,
+        model_bound,
+        context.max_decode_steps,
+        mode,
+        version,
+    )

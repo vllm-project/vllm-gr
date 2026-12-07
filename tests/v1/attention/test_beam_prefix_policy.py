@@ -511,6 +511,68 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch, de
     assert forced.prefix_length_bucket == 0
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_stage_decode_cache_reuses_fused_and_native_decisions(monkeypatch, decode_calibration):
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_policy as decode
+
+    device = decode_calibration.fingerprint
+    monkeypatch.setattr(policy, "available_prefix_versions", lambda index: (2,))
+    monkeypatch.setattr(policy, "device_fingerprint", lambda index: device)
+    resolver = Mock(wraps=decode.resolve_beam_decode_plan)
+    monkeypatch.setattr(decode, "resolve_beam_decode_plan", resolver)
+    context = SimpleNamespace(
+        pools=[SimpleNamespace(unshared_key=SimpleNamespace(shape=(128,)))],
+        dtype="torch.bfloat16",
+        max_decode_steps=3,
+    )
+    options = dict(
+        device_index=0,
+        explicit_version=2,
+        width=128,
+        heads=16,
+        kv_heads=8,
+        block_size=16,
+        model_bound=16384,
+        mode="auto",
+        suffix_length=1,
+    )
+
+    def select(lengths, calibration=decode_calibration, **changes):
+        return decode.cached_stage_decode_plan(
+            context, calibration, prefix_lengths=lengths, **(options | changes)
+        )
+
+    for _ in range(2):
+        assert select([128, 128]) == (2, FUSED_CONFIG)
+        assert select([127, 128]) == (2, None)
+    assert resolver.call_count == 2
+
+    assert select([128, 128], suffix_length=2) == (2, None)
+    assert select([128, 128], width=64) == (2, None)
+    assert select([128, 128], model_bound=8192) == (2, None)
+    assert select([128, 128], heads=8) == (2, None)
+    assert select([127, 128], mode="force_fused") == (2, FUSED_CONFIG)
+
+    # Replacing the startup snapshot must invalidate both positive and negative answers.
+    updated = replace(
+        decode_calibration, timings={(2, 128, 2): {128: DecodeTimes(100, 80, FUSED_CONFIG)}}
+    )
+    assert select([128, 128], updated) == (2, None)
+    assert select([128, 128], updated, suffix_length=2) == (2, FUSED_CONFIG)
+
+    before = resolver.call_count
+    for length in range(300, 600):
+        select([length], updated)
+    assert resolver.call_count == before + 300
+    cache = context._beam_decode_plans.select.cache_info()
+    assert 0 < cache.currsize == cache.maxsize < 300
+    assert select([128, 128], updated, suffix_length=2) == (2, FUSED_CONFIG)
+    assert resolver.call_count == before + 301
+
+
 def test_bucket_ladder_is_1024_aligned_and_splittable():
     for length, expected in ((1024, 1024), (1025, 2048), (10240, 10240), (10241, 11264)):
         bucket = policy.prefix_bucket(length, 16, 16384)

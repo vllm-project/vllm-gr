@@ -20,7 +20,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.attention.backends.cuda.beam_decode_policy import (
     BeamDecodeConfig,
-    resolve_beam_decode_plan,
+    cached_stage_decode_plan,
 )
 from vllm_gr.v1.attention.backends.cuda.beam_decode_profiles import BeamDecodeCalibration
 from vllm_gr.v1.beam import BEAM_DATA_VAR
@@ -182,40 +182,20 @@ def build_async(
         and context.enable_short_suffix_attention
         and not envs.VLLM_BATCH_INVARIANT
     ):
-        from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
-
-        dim = context.pools[0].unshared_key.shape[-1]
-        versions = available_prefix_versions(blocks.device.index)
-        decode_version = explicit_fa_version
-        if decode_version is None and versions:
-            decode_version = (
-                versions[0] if len(versions) == 1 else get_flash_attn_version(head_size=dim)
-            )
-        if decode_version is not None and decode_version in versions:
-            lengths = layout["prefix_lengths"]
-            config = resolve_beam_decode_plan(
-                PrefixShape(
-                    batch=batch,
-                    width=width,
-                    length=max(lengths),
-                    heads=num_heads,
-                    kv_heads=num_kv_heads,
-                    dim=dim,
-                    dtype=str(context.dtype),
-                    block_size=block_size,
-                ),
-                prefix_lengths=lengths,
-                suffix_length=layout["suffix_lengths"][0],
-                fa_version=decode_version,
-                fingerprint=device_fingerprint(blocks.device.index),
-                mode=mode,
-                calibration=beam_decode_calibration,
-                context=(
-                    (model_bound, context.max_decode_steps, beam_decode_calibration.context[2])
-                    if beam_decode_calibration is not None and beam_decode_calibration.context
-                    else None
-                ),
-            )
+        decode_version, config = cached_stage_decode_plan(
+            context,
+            beam_decode_calibration,
+            device_index=blocks.device.index,
+            explicit_version=explicit_fa_version,
+            prefix_lengths=layout["prefix_lengths"],
+            suffix_length=layout["suffix_lengths"][0],
+            width=width,
+            heads=num_heads,
+            kv_heads=num_kv_heads,
+            block_size=block_size,
+            model_bound=model_bound,
+            mode=mode,
+        )
     return CudaBeamAttentionMetadata(
         num_actual_tokens=rows,
         prefix_policy=prefix_policy,
