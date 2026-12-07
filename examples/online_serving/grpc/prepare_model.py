@@ -65,6 +65,19 @@ def prepare_model(output: Path, *, context_length: int = 128, width: int = 4) ->
     return model_path, gr_path
 
 
+def read_gr_settings(gr_path: Path) -> dict:
+    """Read back the ``gr`` mapping written by :func:`prepare_model`.
+
+    ``prepare_model`` returns the config *path*, so callers that mutate the
+    settings before launching a server must parse it first. The written file
+    is a startup document: the GR settings live under the ``gr`` key next to
+    ``attention-config``. Unlike :func:`vllm_gr.config.parser.load_gr_config`,
+    this returns the raw mapping so a caller can edit it and pass it on.
+    """
+    document = yaml.safe_load(Path(gr_path).read_text(encoding="utf-8"))
+    return document["gr"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
