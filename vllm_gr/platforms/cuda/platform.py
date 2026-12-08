@@ -42,10 +42,10 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         compilation = getattr(config, "compilation_config", None)
         if (
             gr.beam_max_width is not None
-            and not getattr(config, "use_v2_model_runner", False)
             and compilation is not None
             and compilation.backend == "inductor"
         ):
+            # Keep the reduction order stable across independently compiled Beam engines.
             compilation.inductor_compile_config.setdefault("dynamic_scale_rblock", False)
 
     def check_environment(self) -> dict[str, str]:

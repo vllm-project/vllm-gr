@@ -90,7 +90,9 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     "device_type,use_v2,with_beam,backend,expected_default",
     [
         ("cuda", False, True, "inductor", False),
-        ("cuda", True, True, "inductor", None),
+        ("cuda", True, True, "inductor", False),
+        ("cuda", True, False, "inductor", None),
+        ("cuda", True, True, "eager", None),
         ("cuda", False, False, "inductor", None),
         ("cuda", False, True, "eager", None),
         ("npu", False, True, "inductor", None),
@@ -98,7 +100,7 @@ def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     ],
 )
 @pytest.mark.parametrize("override", [None, True, False])  # type: ignore[misc]
-def test_v1_reduction_policy_scope_overrides_and_cache_identity(
+def test_cuda_beam_reduction_policy_scope_overrides_and_cache_identity(
     monkeypatch: pytest.MonkeyPatch,
     device_type: str,
     use_v2: bool,
@@ -153,9 +155,6 @@ def test_v1_reduction_policy_scope_overrides_and_cache_identity(
     config.additional_config = {}  # upstream returns a fresh transport on each setup
     arg_utils_gr.create_engine_config(args)
     assert compilation.compute_hash() == restored.compute_hash()
-
-
-# Exercise each admission branch; non-V2 and non-Beam paths ignore V2 policy.
 
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]

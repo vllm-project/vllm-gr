@@ -162,6 +162,11 @@ can use either ModelRunner on CUDA within the supported scope. The names
 `constraint_table_v1` and `constraint_table_v2` refer to the
 [catalog artifact layout](constraint_tables.md#build).
 
+CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
+to `false` with the Inductor backend on both runners. This keeps the reduction
+order stable across independent compiles. An explicit native setting takes
+precedence. Compile a fresh AOT artifact after changing the setting.
+
 ## Beam settings
 
 | Setting | How to choose it |

@@ -306,50 +306,6 @@
     "tests/e2e/test_multibatch_accuracy_checks.py::test_score_drift_remains_visible_when_candidates_match": "l1",
     "tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch": "l4",
     "tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_public_api_end_to_end": "l3",
-    "tests/e2e/test_onerec_scheduler_gpu.py::test_onerec_async_scheduling": {
-      "default": "l3",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "eq": "v1",
-                "ref": "params.runner"
-              },
-              {
-                "eq": true,
-                "ref": "params.online"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "tests/e2e/test_onerec_scheduler_gpu.py::test_onerec_completion_batch_online": {
-      "default": "l3",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "eq": "v1",
-                "ref": "params.runner"
-              },
-              {
-                "eq": null,
-                "ref": "params.batch_sizes"
-              },
-              {
-                "eq": false,
-                "ref": "params.unconstrained"
-              }
-            ]
-          }
-        }
-      ]
-    },
     "tests/engine/test_offline_backend_wiring.py::TestEngineArgsConfiguration::test_patch_applies_engine_defaults_and_preserves_overrides": "l1",
     "tests/engine/test_offline_backend_wiring.py::TestGrllmCanonicalConstruction::test_canonical_config_passed_without_legacy_injection": "l1",
     "tests/engine/test_offline_backend_wiring.py::TestGrllmCanonicalConstruction::test_legacy_arguments_rejected_before_initialization": "l1",
