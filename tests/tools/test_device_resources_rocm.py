@@ -228,3 +228,21 @@ def test_rocm_lock_refuses_a_device_outside_the_visible_set(
     with pytest.raises(SystemExit, match="No HIP-visible device"):
         lock_gpu.lock_gpu_rocm("0000:05:00.0", 4)
     hip.hipMalloc.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("power_state", "available"),
+    [("suspended", True), ("active", False), (None, False)],
+)  # type: ignore[misc]
+def test_an_unreadable_busy_counter_is_idle_only_for_a_suspended_gpu(
+    sysfs: Path, power_state: str | None, available: bool
+) -> None:
+    pci = sysfs / "pci" / "0000:05:00.0"
+    # Reading a directory fails like the EBUSY a runtime-suspended GPU returns.
+    (pci / "gpu_busy_percent").unlink()
+    (pci / "gpu_busy_percent").mkdir()
+    if power_state is not None:
+        (pci / "power").mkdir()
+        (pci / "power" / "runtime_status").write_text(f"{power_state}\n")
+    result = run_rocm(sysfs, "is_available 1 18 && echo yes || echo no")
+    assert result.stdout.strip() == ("yes" if available else "no")
