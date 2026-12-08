@@ -101,6 +101,8 @@ checks the accelerator and runs the isolated resource probe for automatic
 runs. CUDA Recall and performance A/B gates remain in GitHub Actions;
 the NPU Video-100 workload runs in Buildkite nightly. See
 [benchmark acceptance](benchmark_acceptance.md).
+An optional [AMD ROCm job](rocm_ci.md) runs OneRec on a self-hosted W7900
+agent.
 The separate Pre-commit checks workflow runs static hooks on Ubuntu for
 non-draft PRs without waiting for the `ready` label.
 By default the local test hook runs the full pytest suite with `--run-slow`
