@@ -84,7 +84,11 @@ function is_available_rocm() {
     # Sustained activity: busy in every sample.
     local busy sample idle=false
     for sample in 1 2 3; do
-        busy=$(cat "$device/gpu_busy_percent" 2>/dev/null) || return 1
+        if ! busy=$(cat "$device/gpu_busy_percent" 2>/dev/null); then
+            # A runtime-suspended GPU rejects this read (EBUSY). It runs nothing, so it is idle.
+            [ "$(cat "$device/power/runtime_status" 2>/dev/null)" = suspended ] || return 1
+            busy=0
+        fi
         [[ $busy =~ ^[0-9]+$ ]] || return 1
         if [ "$busy" -eq 0 ]; then
             idle=true
