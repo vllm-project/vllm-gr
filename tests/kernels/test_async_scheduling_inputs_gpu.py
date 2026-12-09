@@ -36,7 +36,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.worker import gr_gc as _gc_runtime
 from vllm_gr.v1.worker.cuda.gr_inputs import ERROR_DISPATCH_STATE, GRInputBuffers
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 
@@ -264,13 +264,16 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
     from tests.kernels.beam_stage_test_utils import (
         admission_worker,
         install_decode_model,
+        v2_prefill_state,
     )
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
         GPUBeamStageRunner,
         get_stage_runner,
     )
-    from vllm_gr.v1.worker.cuda.stage_capture import capture_cuda_v1_forward
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        capture_multibatch_forward,
+    )
 
     captures: list[tuple[int, int, int]] = []
     original_capture = BeamDecodeGraph.capture
@@ -289,7 +292,6 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
         "schedule_warmup_gc_freeze",
         lambda: freezes.append("scheduled"),
     )
-    worker.requests = {}
     worker.prepare_inputs_event = None
     worker.model_config.enforce_eager = False
     worker.model_config.max_model_len = 64
@@ -298,17 +300,16 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
 
     worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=1)
     worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec = SimpleNamespace(block_size=16)
-    worker._update_states = lambda _: None
     install_decode_model(
         worker,
         lambda ids, positions: ids[:, None].to(torch.float16).expand(-1, 6) + positions[:, None],
     )
-    assert capture_cuda_v1_forward(worker, hooks_type=CudaStageHooksV1)
+    assert capture_multibatch_forward(worker)
     assert freezes == []
     owner = worker._gr_gpu_stage_runner
     graph = owner.graph
     assert owner.closed and graph is not None
-    assert captures == [(1, 4, 4)]
+    assert [(batch, width) for batch, width, _ in captures] == [(1, 4)]
     fixed_inputs = (owner.input_ids, owner.positions, owner.slots, owner.execution_mask)
     input_buffers = owner.inputs
     previous_state = owner.beam.state
@@ -325,7 +326,7 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
             num_prompt_tokens=prompt,
             num_prompt_tokens_by_request=(prompt,),
         )
-        assert get_stage_runner(worker, dispatch(first), hooks_type=CudaStageHooksV1) is owner
+        assert get_stage_runner(worker, dispatch(first), hooks_type=CudaStageHooksV2) is owner
         assert owner.beam.state.max_new_tokens == budget
         if budget != previous_state.max_new_tokens:
             assert owner.beam.state is not previous_state
@@ -338,11 +339,10 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
                 fixed_inputs,
             )
         )
-        worker.requests["session-0"] = SimpleNamespace(block_ids=[[1, 2]])
 
-        def prefill(worker, output):
-            worker.execute_model_state = SimpleNamespace(
-                logits=torch.zeros((1, 6), device="cuda", dtype=torch.float16)
+        def prefill(worker, scheduled):
+            worker.execute_model_state = v2_prefill_state(
+                scheduled, torch.zeros((1, 6), device="cuda", dtype=torch.float16)
             )
 
         receipts: list[Any] = []
@@ -353,6 +353,7 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
                 metadata(step, n=budget),
                 num_prompt_tokens=prompt,
                 num_prompt_tokens_by_request=(prompt,),
+                kv_blocks=((1, 2),),
             )
             owner.execute(dispatch(m), prefill)
             assert worker._beam_decode_graph is graph

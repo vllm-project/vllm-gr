@@ -47,16 +47,21 @@ def test_memory_probes_serialize_versions_and_flush_only_after_final_expiry(
     monkeypatch.delenv("GR_RELOAD_HEAD_CACHE", raising=False)
     from vllm.v1.worker.gpu_worker import Worker
 
+    import tests.e2e.run_reload_memory as reload_probes
     from tests.e2e.run_reload_memory import install_probes
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
+    from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
+        GRPrefillCudaGraphManager,
+    )
     from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
 
     # Register the originals for restoration after install_probes replaces them.
     for owner, name in (
         (CudaGRWorker, "reload_weights"),
         (BeamDecodeGraph, "replay"),
-        (GPUPrefillGraphRunner, "execute_model_prefill"),
+        (GRPrefillCudaGraphManager, "dispatch"),
+        (GRPrefillCudaGraphManager, "run_fullgraph"),
+        (GRPrefillCudaGraphManager, "run_pw_graph"),
         (VersionedConstraintTable, "reload"),
         (VersionedConstraintTable, "get"),
     ):
@@ -69,6 +74,39 @@ def test_memory_probes_serialize_versions_and_flush_only_after_final_expiry(
         return native_reload(self, *args, **kwargs)
 
     monkeypatch.setattr(CudaGRWorker, "reload_weights", reload_weights)
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    full_dispatch = Mock(return_value=BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 2))
+    monkeypatch.setattr(GRPrefillCudaGraphManager, "dispatch", full_dispatch)
+    confirmed_replays = SimpleNamespace(enabled=True)
+
+    # A CPU process cannot construct a CUDAGraph; stand in for the native
+    # replay so the installed torch.cuda.CUDAGraph.replay hook can be
+    # exercised end to end, including its delegation.
+    native_graph_replay = Mock(return_value=None)
+
+    def fake_graph_replay(self: Any) -> None:
+        native_graph_replay(self)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", fake_graph_replay)
+
+    def confirmed(self: Any, *args: Any, **kwargs: Any) -> object:
+        # A real FULL replay ends in torch.cuda.CUDAGraph.replay; exercise the
+        # installed hook instead of mutating the probe counter directly.
+        torch.cuda.CUDAGraph.replay(object())
+        return object()
+
+    def piecewise(self: Any, *args: Any, **kwargs: Any) -> object:
+        if confirmed_replays.enabled:
+            torch.cuda.CUDAGraph.replay(object())
+        return object()
+
+    full_replay = Mock(side_effect=confirmed)
+    monkeypatch.setattr(GRPrefillCudaGraphManager, "run_fullgraph", full_replay)
+    pw_replay = Mock(side_effect=piecewise)
+    monkeypatch.setattr(GRPrefillCudaGraphManager, "run_pw_graph", pw_replay)
 
     log = tmp_path / "memory.jsonl"
     monkeypatch.setenv("GR_RELOAD_MEMORY_LOG", str(log))
@@ -134,6 +172,34 @@ def test_memory_probes_serialize_versions_and_flush_only_after_final_expiry(
         records = [json.loads(line) for line in log.read_text().splitlines()]
         assert [record["event"] for record in records[-2:]] == ["weight_before", "weight_after"]
         torch.accelerator.reset_peak_memory_stats.assert_called_once_with()
+
+        prefill_manager = SimpleNamespace(_prefill_scope=object())
+        assert (
+            GRPrefillCudaGraphManager.dispatch(prefill_manager, 2, 8, None)
+            is full_dispatch.return_value
+        )
+        GRPrefillCudaGraphManager.dispatch(SimpleNamespace(_prefill_scope=None), 2, 8, None)
+        descriptor = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 2)
+        GRPrefillCudaGraphManager.run_fullgraph(prefill_manager, descriptor)
+        GRPrefillCudaGraphManager.run_pw_graph(prefill_manager, object(), {})
+        confirmed_replays.enabled = False
+        GRPrefillCudaGraphManager.run_pw_graph(prefill_manager, object(), {})
+        GRPrefillCudaGraphManager.run_fullgraph(SimpleNamespace(_prefill_scope=None), descriptor)
+        GRPrefillCudaGraphManager.run_pw_graph(SimpleNamespace(_prefill_scope=None), object(), {})
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [record["event"] for record in records[-5:]] == [
+            "weight_after",
+            "prefill_graph_dispatch",
+            "prefill_graph_replay",
+            "prefill_graph_replay",
+            "prefill_graph_capture",
+        ]
+        assert records[-3]["graphs"] == 1
+        assert records[-2]["graphs"] == 1
+        # Three replay calls reach the native stand-in; only the two inside a
+        # Prefill scope are counted as confirmed replays above.
+        assert native_graph_replay.call_count == 3
+        assert reload_probes._prefill_graph == {"forwards": 0, "replays": 2}
     finally:
         manager.close()
 

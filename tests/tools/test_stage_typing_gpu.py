@@ -105,10 +105,8 @@ def test_validate_rejects_a_different_hooks_class() -> None:
 
 
 def test_implementations_subclass_the_contract() -> None:
-    """Both CUDA runners must inherit the ABC, not merely match it structurally."""
-    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+    """The CUDA runner must inherit the ABC, not merely match it structurally."""
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
-    for implementation in (CudaStageHooksV1, CudaStageHooksV2):
-        assert issubclass(implementation, CudaStageHooks)
-        assert not implementation.__abstractmethods__
+    assert issubclass(CudaStageHooksV2, CudaStageHooks)
+    assert not CudaStageHooksV2.__abstractmethods__

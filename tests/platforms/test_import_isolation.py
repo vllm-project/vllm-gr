@@ -78,7 +78,6 @@ for module_name in (
     "vllm_ascend",
     "vllm_musa",
     "vllm_gr.platforms.musa.platform",
-    "vllm_gr.v1.worker.cuda.v1.gpu_model_runner_patch",
     "vllm_gr.v1.worker.npu.npu_model_runner_patch",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_gr.v1.attention.backends.beam_attn_npu",
@@ -137,9 +136,13 @@ assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWork
 assert "vllm_gr.v1.worker.musa" not in sys.modules
 
 from vllm_gr.v1.worker.prefill_graph_runner import get_active_v1_prefill_graph_runner_cls
-from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
 
-assert get_active_v1_prefill_graph_runner_cls() is GPUPrefillGraphRunner
+try:
+    get_active_v1_prefill_graph_runner_cls()
+except NotImplementedError as exc:
+    assert "not migrated" in str(exc)
+else:
+    raise AssertionError("MUSA prefill graph runner must fail with a migration message")
 """
 
     subprocess.run(
@@ -283,7 +286,7 @@ import os
 import sys
 from unittest.mock import Mock
 
-blocked_packages = ("vllm_gr.v1.worker.cuda.v1", "vllm_gr.v1.worker.npu")
+blocked_packages = ("vllm_gr.v1.worker.npu",)
 
 def forbidden(name):
     return name == "vllm_gr.v1.worker.model_runner_common" or any(
@@ -318,14 +321,17 @@ def test_runner_contracts_import_stays_hardware_free() -> None:
     code = """
 import sys
 from vllm_gr.v1.worker import cuda, model_runner_contracts, npu, runner
-from vllm_gr.v1.worker.cuda import v1, v2
+from vllm_gr.v1.worker.cuda import v2
 
-for package in (cuda, v1, v2, npu):
+for package in (cuda, v2, npu):
     assert not any(
         name.startswith(package.__name__ + ".")
-        and (package is not cuda or name not in (v1.__name__, v2.__name__))
+        and (package is not cuda or name != v2.__name__)
         for name in sys.modules
     )
+assert not any(
+    name.startswith("vllm_gr.v1.worker.cuda.v1") for name in sys.modules
+)
 assert callable(model_runner_contracts.is_worker_runner_patched)
 assert callable(runner.require_gr_runner)
 for name in ("torch", "vllm", "torch_npu", "vllm_ascend",

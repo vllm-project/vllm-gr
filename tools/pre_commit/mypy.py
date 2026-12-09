@@ -32,7 +32,6 @@ CUDA_STAGE_GROUP = "cuda-stage"
 CUDA_STAGE_FILES = [
     "vllm_gr/v1/worker/cuda/gpu_stage_hooks.py",
     "vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py",
-    "vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py",
     "vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py",
     "vllm_gr/v1/worker/gr_execution.py",
     "vllm_gr/v1/worker/gr_startup.py",

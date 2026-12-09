@@ -72,9 +72,11 @@ gr:
     5248, 5376, 5504, 5632, 5760, 5888, 6016, 6144,
     6272, 6400, 6528, 6656, 6784, 6912, 7040, 7168,
     7296, 7424, 7552, 7680, 7808, 7936, 8064, 8192
-  ]                                        # Replace the whole list. null: native V2 buckets or the V1 default range.
-  prefill_kv_bound: null                   # Positive lower bound for captured Attention KV length; null: infer from buckets.
-                                           # An explicit bound also adds short buckets 1 and 16, up to the largest bucket.
+  ]                                        # Replace the whole list. null: native capture sizes on CUDA V2 or the built-in range on other platforms.
+  prefill_kv_bound: null                   # Set to add short Prefill buckets 1 and 16, up to the largest bucket; null: no short buckets.
+                                           # Applies to the GR bucket list: prefill_token_buckets as a list, or null where no
+                                           # native Prefill capture list resolves. CUDA V2 with a native capture list ignores it.
+                                           # On CUDA it never changes attention coverage; Ascend uses it to cap captured max_kvlen.
   enable_short_suffix_attention: true      # Allow short-suffix Attention optimization for Beam.
   trie_retention_seconds: 60               # Retain old tries for this many seconds after hot update; nonnegative.
   admin_host: 127.0.0.1                    # Bind address for the gRPC management service.

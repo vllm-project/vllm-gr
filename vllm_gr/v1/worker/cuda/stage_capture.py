@@ -22,60 +22,11 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRStageMetadata,
 )
-from vllm_gr.v1.worker.gr_startup import _capture_enabled
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
 
 logger = init_logger(__name__)
-
-
-def capture_cuda_v1_forward(
-    worker: Any, *, hooks_type: CudaStageHooksType, allow_eager_fallback: bool = False
-) -> bool:
-    from vllm_gr.v1.worker.cuda.gpu_stage_hooks import validate_stage_hooks_type
-
-    with torch.inference_mode():
-        if not _capture_enabled(worker):
-            return False
-        from vllm_gr.v1.worker.gr_context import _get_gr_config
-
-        cfg = _get_gr_config(worker)
-        if getattr(cfg, "beam_graph_widths", None) is not None:
-            logger.warning(
-                "beam.graph_widths is NPU-only startup pre-capture; CUDA captures "
-                "dynamic Decode (batch, width) shapes lazily on first use."
-            )
-
-        max_reqs = worker.vllm_config.scheduler_config.max_num_seqs
-        batches = tuple(b for b in cfg.deployment.beam_batch_sizes if b <= max_reqs)
-        if not batches:
-            return False
-        if hasattr(worker, "_gr_decode_capture_failures"):
-            owner = getattr(worker, "_gr_gpu_stage_runner", None)
-            if owner is None or not owner.closed:
-                raise RuntimeError(
-                    "Asynchronous scheduling startup encountered an incomplete capture state"
-                )
-            validate_stage_hooks_type(owner.hooks, hooks_type)
-            graph = getattr(worker, "_beam_decode_graph", None)
-            for batch in batches:
-                if batch not in worker._gr_decode_capture_failures and (
-                    graph is None or not graph.select(batch, cfg.beam_max_width).ready
-                ):
-                    raise RuntimeError("Published Decode graph is not ready")
-            return len(worker._gr_decode_capture_failures) < len(batches)
-        if getattr(worker, "_gr_gpu_stage_runner", None) is not None:
-            raise RuntimeError(
-                "Asynchronous scheduling startup encountered an incomplete capture state"
-            )
-        failures = _capture_batches(
-            worker, batches, hooks_type=hooks_type, allow_eager_fallback=allow_eager_fallback
-        )
-        worker._gr_decode_capture_failures = failures
-        worker._gr_async_decode_graph_capture_failed = len(failures) == len(batches)
-        worker._gr_async_decode_graph_capture_error = next(iter(failures.values()), None)
-        return len(failures) < len(batches)
 
 
 def _capture_batches(
@@ -123,7 +74,7 @@ def _capture_batch(
     allow_eager_fallback: bool,
     radix_capture_rows: dict[tuple[int, int], bool] | None = None,
 ) -> str | None:
-    """Capture the explicit batch selected by the V1 or V2 entry point."""
+    """Capture the explicit batch selected by the V2 entry point."""
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
         get_stage_runner,

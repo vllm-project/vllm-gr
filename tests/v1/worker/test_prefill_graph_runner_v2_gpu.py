@@ -240,39 +240,6 @@ def test_full_capture_admits_native_dummy_lengths_and_preserves_fallback(
             assert desc.num_tokens == size
 
 
-@pytest.mark.parametrize("sizes", [[], [1, 2, 16, 128, 1024, 2048, 4096]])  # type: ignore[misc]
-def test_v2_native_capture_sizes_do_not_change_v1_grid(
-    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, sizes: list[int]
-) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    monkeypatch.setattr(
-        GRConfig,
-        "from_vllm_config",
-        lambda _: SimpleNamespace(
-            beam_max_width=128,
-            deployment=DeploymentOptions(prefill_token_buckets=None),
-        ),
-    )
-    runner.device = torch.device("cpu")
-    runner.model_config.max_model_len = 1000
-    runner.scheduler_config.max_num_batched_tokens = 4096
-    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = sizes
-    v1 = GPUPrefillGraphRunner(runner)
-    v2 = pg2.PrefillCapturePlan.for_runner(runner)
-    assert v1.buckets == [128, 256, 384, 512, 640, 768, 896, 1000]
-    assert v1.match_bucket(900) == 1000
-    assert v1.match_bucket(1001) is None
-    assert v2.buckets == tuple(t for t in sizes if t <= 4000)
-    shapes = {(d.num_reqs, d.num_tokens) for d in v2.descriptors().get(Mode.FULL, [])}
-    assert (1, 1024) not in shapes
-    assert (2, 2048) not in shapes
-    assert ((2, 1024) in shapes) == (1024 in sizes)
-    assert ((4, 2048) in shapes) == (2048 in sizes)
-
-
 @pytest.mark.l1  # type: ignore[misc]
 def test_explicit_token_buckets_override_native_capture_sizes(
     runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch

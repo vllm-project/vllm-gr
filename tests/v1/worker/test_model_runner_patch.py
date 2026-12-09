@@ -37,6 +37,16 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
     factory.assert_called_once_with(worker.vllm_config, worker.device)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA native classes required")  # type: ignore[misc]
+def test_cuda_worker_rejects_explicit_v1_selection() -> None:
+    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
+
+    worker = object.__new__(CudaGRWorker)
+    worker.vllm_config = SimpleNamespace(is_mm_encoder_only=False, use_v2_model_runner=False)
+    with pytest.raises(ValueError, match="requires ModelRunner V2"):
+        worker._make_model_runner()
+
+
 def test_execute_failure_is_rethrown_at_native_sample_boundary() -> None:
     from vllm_gr.v1.worker.gr_execution import execute_gr_stage
     from vllm_gr.v1.worker.runner import sample_gr_tokens

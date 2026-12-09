@@ -17,12 +17,13 @@ from tests.kernels.beam_stage_test_utils import (
     dispatch,
     install_decode_model,
     metadata,
+    v2_prefill_state,
 )
-from vllm_gr.config import ConstraintConfig
+from vllm_gr.config import ConstraintConfig, GRConfig
 from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 
@@ -38,12 +39,13 @@ def test_admission_rejects_later_candidate_width_beyond_backend_capacity(per_par
         ),
     )
     with pytest.raises(ValueError, match="constraint backend capacity"):
-        get_stage_runner(worker, dispatch(m), hooks_type=CudaStageHooksV1)
+        get_stage_runner(worker, dispatch(m), hooks_type=CudaStageHooksV2)
     assert not hasattr(worker, "_beam_context")
     assert not hasattr(worker, "_gr_gpu_stage_runner")
     worker._beam_postprocess_workspaces.require.assert_not_called()
 
 
+@torch.inference_mode()
 @pytest.mark.parametrize("constrained", [True, False])
 @pytest.mark.parametrize("batch", [1, 2, 4])
 @pytest.mark.parametrize("graph", [False, True])
@@ -89,6 +91,23 @@ def test_dynamic_stage_execution_and_reuse(
     base = torch.tensor([0.1, 0.7, -0.3, 0.2, 0.5, -0.9], device="cuda", dtype=torch.float16)
     weights = torch.arange(6, device="cuda", dtype=torch.float16) * 0.031
     install_decode_model(worker, lambda ids, positions: base + ids[:, None] * weights)
+    if graph and per_parent_beam_widths is None and all(width == 4 for width in widths):
+        # V2 publishes fixed-width Decode graphs only through startup capture.
+        from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+            capture_multibatch_forward,
+        )
+
+        # Startup capture must fit the backend capacity: the default set
+        # (1, 2, 4) exceeds max_rows = batch * 4. Capture only this B.
+        update_worker_config(
+            worker,
+            deployment=replace(
+                GRConfig.from_vllm_config(worker.vllm_config).deployment,
+                beam_batch_sizes=(batch,),
+            ),
+        )
+        update_worker_config(worker, beam_worker_decision=True)
+        assert capture_multibatch_forward(worker, allow_eager_fallback=False)
     legal = {(): [1, 3], (1,): [2, 4], (3,): [5], (1, 2): [0, 1], (1, 4): [3], (3, 5): [1, 4]}
     first_owner = None
     for repeat in range(2):
@@ -116,7 +135,7 @@ def test_dynamic_stage_execution_and_reuse(
             scheduled.num_scheduled_tokens = {
                 req: (7 + i if stage == 0 else 1) for i, req in enumerate(m.request_ids)
             }
-            owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV1)
+            owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
             assert (owner.dynamic is not None) == (
                 per_parent_beam_widths is not None or any(width != 4 for width in widths)
             )
@@ -125,8 +144,8 @@ def test_dynamic_stage_execution_and_reuse(
             assert owner is first_owner
 
             def prefill(w, scheduled):
-                w.execute_model_state = SimpleNamespace(
-                    logits=base[None, :].expand(batch, -1).contiguous()
+                w.execute_model_state = v2_prefill_state(
+                    scheduled, base[None, :].expand(batch, -1).contiguous()
                 )
 
             owner.execute(scheduled, prefill)

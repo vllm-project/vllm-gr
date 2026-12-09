@@ -91,7 +91,6 @@ worker_package = "vllm_gr.v1.worker"
 for module in (
     "model_runner_patch",
     "cuda.gpu_stage_hooks",
-    "cuda.v1.gpu_model_runner_patch",
     "cuda.v2.gpu_model_runner_v2_patch",
     "cuda.v2.gpu_model_runner_v2_resources",
     "npu.npu_model_runner_patch",

@@ -10,7 +10,13 @@ from vllm_gr.v1.worker.hot_update import reload_trie
 
 
 class MUSAGRWorker(MTGPUWorker):
-    """Select the GR model runner through the vLLM-MUSA worker."""
+    """MUSA GR worker: not migrated to ModelRunner V2 yet.
+
+    The CUDA ModelRunner V1 integration it inherited was removed. Worker
+    construction fails with an explicit migration message instead of running
+    the unmigrated vendor V2 runner or recommending a runner selection MUSA
+    cannot resolve.
+    """
 
     get_gr_worker_readiness = worker_backend_readiness
     get_gr_beam_graph_runtime_stats = get_beam_graph_runtime_stats
@@ -24,10 +30,8 @@ class MUSAGRWorker(MTGPUWorker):
         install_gr_platform_on_worker(self.vllm_config)
 
     def _make_model_runner(self):
-        # MUSA still uses the 0.32 runtime and owns its native V2 runner.
-        if self.use_v2_model_runner:
-            return super()._make_model_runner()
-
-        from ..cuda.v1.model_runner import CudaGRModelRunnerV1
-
-        return CudaGRModelRunnerV1(self.vllm_config, self.device)
+        raise NotImplementedError(
+            "MUSA GR inference is not migrated to ModelRunner V2 yet; the CUDA "
+            "ModelRunner V1 runner it reused was removed. MUSA GR is unsupported "
+            "until its V2 migration lands."
+        )

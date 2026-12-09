@@ -56,9 +56,9 @@ def make_patched_execute_model_v2(
 
     - dispatches retirement and stage control frames (shared helpers);
     - FAILS FAST on a ``beam_data`` frame — the historical alternative was a
-      silent wrong-beam-results mode when the V1/V2 flag resolved differently
-      than the patch layer assumed (ISSUES §1.1); a loud error names both
-      remediations (configure gr.beam_width or explicitly select V1);
+      silent wrong-beam-results mode when the retired V1/V2 flag resolved
+      differently than the patch layer assumed (ISSUES §1.1); a loud error
+      names the remediation (configure gr.beam_width);
 
     Everything else is the untouched native ``execute_model``.
     """

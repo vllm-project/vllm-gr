@@ -10,10 +10,8 @@ import or execute these deliberately incompatible implementations.
 from typing import Any, ClassVar
 
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks, CudaStageHooksType
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
-v1: CudaStageHooksType = CudaStageHooksV1
 v2: CudaStageHooksType = CudaStageHooksV2
 
 
@@ -27,7 +25,7 @@ class WrongFinishReturn(CudaStageHooks):
         return 1
 
 
-class WrongConstructor(CudaStageHooksV1):
+class WrongConstructor(CudaStageHooksV2):
     def __init__(self, worker: Any, required_argument: int) -> None:
         super().__init__(worker)
 

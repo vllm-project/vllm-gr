@@ -43,7 +43,8 @@ def get_gpu_prefill_buckets(runner: Any) -> list[int]:
     Native config has already resolved its default/list/maximum precedence.
     Do not union in extra sizes or capacity endpoints: capacity is not a
     capture budget. An empty native list must stay empty. The KV-bound knob
-    changes attention coverage, not an explicitly configured native list.
+    only opts the small buckets into a GR list; it does not change a native
+    list or the attention coverage of a capture.
     """
     from vllm_gr.config import GRConfig
 

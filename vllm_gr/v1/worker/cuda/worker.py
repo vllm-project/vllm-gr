@@ -25,6 +25,8 @@ class CudaGRWorker(Worker):
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
             return super()._make_model_runner()
+        if getattr(self.vllm_config, "use_v2_model_runner", True) is False:
+            raise ValueError("CUDA GR requires ModelRunner V2; unset VLLM_USE_V2_MODEL_RUNNER")
 
         from .v2.model_runner import CudaGRModelRunnerV2
 

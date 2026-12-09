@@ -124,10 +124,12 @@ and the portable admission checks used by frontends and EngineCore.
 owns Ascend-specific request validation and local KV geometry checks.
 
 Both workers use the native 0.34 `_make_model_runner()` factory after device
-initialization. CUDA constructs `CudaGRModelRunnerV2` for GR. Ascend calls the
-vendor factory, then binds the GR Beam execution methods on the resulting runner
-instance when the configuration enables Beam. Native device initialization and
-workspace allocation remain with each platform worker.
+initialization. CUDA constructs `CudaGRModelRunnerV2` for GR, and an
+explicitly resolved native `use_v2_model_runner` value of False fails Worker
+construction. Ascend calls the vendor factory, then binds the GR Beam
+execution methods on the resulting runner instance when the configuration
+enables Beam. Native device initialization and workspace allocation remain
+with each platform worker.
 
 Loading a model initializes its canonical constraints and constructs each
 Attention Impl through its selected Backend. The runner validates the actual

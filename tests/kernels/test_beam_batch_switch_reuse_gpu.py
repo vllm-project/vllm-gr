@@ -4,7 +4,6 @@
 
 import gc
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any
 
 import msgspec
@@ -17,12 +16,13 @@ from tests.kernels.beam_stage_test_utils import (
     dispatch,
     install_decode_model,
     metadata,
+    v2_prefill_state,
 )
 from vllm_gr.config import ConstraintConfig, GRConfig
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = [
     pytest.mark.gpu_test,
@@ -79,10 +79,10 @@ def run(
         scheduled.num_scheduled_tokens = dict(
             zip(m.request_ids, lengths if stage == 0 else (1,) * batch)
         )
-        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV1)
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
 
         def prefill(w: Any, scheduled: Any) -> None:
-            w.execute_model_state = SimpleNamespace(logits=base.repeat(batch, 1))
+            w.execute_model_state = v2_prefill_state(scheduled, base.repeat(batch, 1))
 
         owner.execute(scheduled, prefill)
         result = getattr(owner.sample().get_output(), GR_WORKER_RESULT_ATTR)[m.session_id]
@@ -114,6 +114,18 @@ def test_batch_switch_reuses_graphs_and_updates_inputs(
         original(self, *args, **kwargs)
 
     monkeypatch.setattr(BeamDecodeGraph, "capture", capture)
+    if widths is None:
+        # V2 publishes fixed-width Decode graphs only through startup capture.
+        from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+            capture_multibatch_forward,
+            startup_decode_batches,
+        )
+
+        update_worker_config(worker, beam_worker_decision=True)
+        assert capture_multibatch_forward(worker, allow_eager_fallback=False)
+        assert [signature.batch_size for signature in captures] == list(
+            startup_decode_batches(worker)
+        )
     owners: dict[int, Any] = {}
     for iteration, batch in enumerate((1, 2, 3, 4, 1, 4, 2, 3, 1, 2, 4, 3)):
         before = len(captures)
@@ -125,7 +137,7 @@ def test_batch_switch_reuses_graphs_and_updates_inputs(
             assert len(captures) == before
         else:
             owners[batch] = owner
-            assert len(captures) - before == (1 if widths is None else 2)
+            assert len(captures) - before == (0 if widths is None else 2)
         assert len(worker._gr_gpu_stage_runner_cache) <= 4
     assert set(worker._gr_gpu_stage_runner_cache) == {1, 2, 3, 4}
 
@@ -180,10 +192,10 @@ def test_cancelled_adapter_can_be_reused_after_another_batch() -> None:
         m, beam_params=msgspec.structs.replace(m.beam_params, dynamic_beam_widths=(2, 3, 4))
     )
     scheduled = dispatch(m)
-    owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV1)
+    owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
 
     def prefill(w: Any, scheduled: Any) -> None:
-        w.execute_model_state = SimpleNamespace(logits=base[None, :])
+        w.execute_model_state = v2_prefill_state(scheduled, base[None, :])
 
     owner.execute(scheduled, prefill)
     owner.sample().get_output()
@@ -234,8 +246,8 @@ def test_cache_disabled_keeps_latest_adapter_and_cuda_graphs(
     monkeypatch: pytest.MonkeyPatch, explicit_false: bool
 ) -> None:
     worker, base = make_worker(torch.float16, True, True)
-    # V1 retains adapters for multiple configured capture batches even with
-    # the optional cache off. Exercise a single captured B and eager fallback.
+    # Exercise a single captured B and eager fallback with the optional cache
+    # off.
     update_worker_config(
         worker,
         deployment=replace(

@@ -12,7 +12,7 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_musa_worker_uses_the_vendor_lifecycle_and_runner_factory() -> None:
+def test_musa_worker_fails_with_the_migration_message() -> None:
     code = """
 import importlib
 import sys
@@ -36,15 +36,8 @@ class NativeWorker:
         events.append("vendor V2")
         return object()
 
-class GRV1Runner:
-    def __init__(self, config, device):
-        events.append("GR V1")
-        self.config = config
-        self.device = device
-
 for name, attributes in (
     ("vllm_musa.worker", {"MTGPUWorker": NativeWorker}),
-    ("vllm_gr.v1.worker.cuda.v1.model_runner", {"CudaGRModelRunnerV1": GRV1Runner}),
     ("vllm_gr.v1.engine.worker_readiness", {"worker_backend_readiness": None}),
     ("vllm_gr.v1.worker.gr_context", {"get_beam_graph_runtime_stats": None}),
     ("vllm_gr.v1.worker.gr_gc", {"freeze_gc_after_warmup": None}),
@@ -59,14 +52,16 @@ with patch("vllm_gr.platforms.install_gr_platform_on_worker") as install:
     worker = worker_cls(False)
     install.assert_called_once_with(worker.vllm_config)
     assert worker_cls.init_device is NativeWorker.init_device
-    worker.init_device()
-    assert events == ["vendor device/workspace", "GR V1", "vendor architecture check"]
-    assert worker.model_runner.config is worker.vllm_config
-    assert worker.model_runner.device is worker.device
-
-    events.clear()
-    worker_cls(True).init_device()
-    assert events == ["vendor device/workspace", "vendor V2", "vendor architecture check"]
+    for use_v2 in (False, True):
+        events.clear()
+        try:
+            worker_cls(use_v2).init_device()
+        except NotImplementedError as exc:
+            assert "not migrated to ModelRunner V2" in str(exc)
+        else:
+            raise AssertionError("MUSA worker construction must fail with a migration message")
+        assert events == ["vendor device/workspace"]
+        assert "vllm_gr.v1.worker.cuda.v1" not in sys.modules
 assert "vllm_gr.v1.worker.cuda.worker" not in sys.modules
 assert "vllm_gr.v1.worker.cuda.v2.model_runner" not in sys.modules
 """

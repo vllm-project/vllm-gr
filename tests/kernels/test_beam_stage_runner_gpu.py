@@ -54,7 +54,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     validate_dispatch,
 )
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers, bind_device_inputs
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
@@ -69,7 +69,7 @@ def test_batch_finishes_only_when_all_members_finish_or_any_member_errors():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_admission_accepts_full_attention(dtype):
     worker = admission_worker(dtype=dtype)
-    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     assert owner.beam.session.is_active
     assert worker._beam_context.registry.num_active_sessions == 1
     assert worker._beam_context._gr_execution_owner is owner
@@ -94,7 +94,7 @@ def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
     wrapper = worker.constraint_backend
     assert isinstance(wrapper, VersionedConstraintTable)
 
-    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     assert owner.backend is wrapper
     assert current_backend(owner.backend) is wrapper.get()
 
@@ -114,12 +114,12 @@ def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
 @pytest.mark.parametrize("failure", ["abstract", "constructor"])
 @pytest.mark.parametrize("stale_cache", [False, True])
 def test_failed_hooks_construction_preserves_admission(failure, stale_cache):
-    class Incomplete(CudaStageHooksV1):  # type: ignore[misc]
+    class Incomplete(CudaStageHooksV2):  # type: ignore[misc]
         @abstractmethod
         def decode_block_ids(self, session_id):
             raise NotImplementedError
 
-    class BrokenConstructor(CudaStageHooksV1):  # type: ignore[misc]
+    class BrokenConstructor(CudaStageHooksV2):  # type: ignore[misc]
         def __init__(self, worker):
             raise RuntimeError("hooks construction failed")
 
@@ -142,7 +142,7 @@ def test_failed_hooks_construction_preserves_admission(failure, stale_cache):
     assert cache == before_cache
     graph.clear.assert_not_called()
 
-    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     assert context.registry.num_active_sessions == 1
     done = torch.Event()
     done.record()
@@ -156,7 +156,7 @@ def test_admission_rejects_sliding_window_before_resource_creation(windows, monk
     create_context = Mock(wraps=_gr_context._create_beam_context)
     monkeypatch.setattr(_gr_context, "_create_beam_context", create_context)
     with pytest.raises(ValueError, match="does not support sliding-window attention") as exc:
-        get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+        get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     first_window_layer = next(i for i, window in enumerate(windows) if window is not None)
     assert f"layer.{first_window_layer}" in str(exc.value)
     create_context.assert_not_called()
@@ -168,7 +168,7 @@ def test_admission_rejects_sliding_window_before_resource_creation(windows, monk
 
 def test_admission_rejects_sliding_window_before_reuse_reset(monkeypatch):
     worker = admission_worker()
-    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     owner.previous = metadata(2)
     state = owner.beam.state
     state.sequence.fill_(123)
@@ -185,7 +185,7 @@ def test_admission_rejects_sliding_window_before_reuse_reset(monkeypatch):
     worker.compilation_config.static_forward_context["layer.1"].impl.sliding_window = (3, 0)
 
     with pytest.raises(ValueError, match="does not support sliding-window attention"):
-        get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+        get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
     reset.assert_not_called()
     allocate.assert_not_called()
     worker._beam_postprocess_workspaces.require.assert_not_called()
@@ -251,7 +251,13 @@ def test_continuous_dispatch_snapshots_and_resource_isolation(dtype, n):
     assert owner.final_output.final_d2h_count == 1
     assert owner.closed
     assert not owner.beam.session.context.registry.has_session("session-0")
-    cleanup = owner.worker._update_states.call_args.args[0]
+    # V2 retires the request through the native Worker surface, not _update_states.
+    native = owner.worker
+    native.finish_requests.assert_called_once()
+    native.free_states.assert_called_once()
+    native.update_requests.assert_called_once()
+    native.block_tables.apply_staged_writes.assert_called_once()
+    cleanup = native.finish_requests.call_args.args[0]
     assert cleanup.total_num_scheduled_tokens == 0
     assert cleanup.finished_req_ids == {"session-0"}
     state.reset(0)
@@ -650,7 +656,6 @@ def test_workspace_bounds_and_exclusive_shared_scratch():
 def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner = runtime()
     owner.metadata = None
-    owner.worker.requests = {"session-0": SimpleNamespace(block_ids=([1],))}
     owner.worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(layer_names=["layer"], kv_cache_spec=SimpleNamespace(block_size=16))
@@ -660,13 +665,17 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner.worker.model_config = SimpleNamespace(
         max_model_len=64, get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1
     )
-    first = metadata(1)
+    first = replace(metadata(1), kv_blocks=((1,),))
     owner.prepared = owner.prepare_cpu(first, 0)
     owner._bind_attention(first)
     old = owner.metadata
     graph = owner.graph = object()
-    owner.worker.requests["session-0"].block_ids = ([2],)
-    changed = replace(metadata(2), num_prompt_tokens=8, num_prompt_tokens_by_request=(8,))
+    changed = replace(
+        metadata(2),
+        num_prompt_tokens=8,
+        num_prompt_tokens_by_request=(8,),
+        kv_blocks=((2,),),
+    )
     owner.prepared = owner.prepare_cpu(changed, 1)
     owner._bind_attention(changed)
     assert owner.metadata is not old
@@ -822,25 +831,17 @@ def test_head_logits_buffers_are_allocated_lazily_per_mode() -> None:
     assert _HeadLogits(None, device).slice_buffer(rows, cols) is None
 
 
-@pytest.mark.parametrize("runner_version", ["v1", "v2"])
 @pytest.mark.parametrize("slice_setting", [0, "auto", 16384])
-def test_transposed_head_allocation_requires_slicing(monkeypatch, runner_version, slice_setting):
+def test_transposed_head_allocation_requires_slicing(monkeypatch, slice_setting):
     from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
-    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
-    # Isolate the head-allocation boundary from V2's native input storage.
-    monkeypatch.setattr(
-        CudaStageHooksV2,
-        "initialize_inputs",
-        CudaStageHooksV1.initialize_inputs,
-    )
     layout = (torch.empty((8, 32768), dtype=torch.bfloat16, device="cuda"), None)
     get_layout = Mock(return_value=layout)
     monkeypatch.setattr(stage_runner, "_get_unconstrained_head_layout", get_layout)
     owner = runtime(
         unconstrained=True,
         gr_options={"unconstrained_head_layout": "transposed", "head_slice": slice_setting},
-        hooks_cls=CudaStageHooksV2 if runner_version == "v2" else CudaStageHooksV1,
+        hooks_cls=CudaStageHooksV2,
     )
     if slice_setting == 0:
         get_layout.assert_not_called()

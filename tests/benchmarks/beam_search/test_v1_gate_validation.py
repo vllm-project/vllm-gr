@@ -257,11 +257,6 @@ def test_recall_rejects_full_batch_after_tail() -> None:
 @pytest.mark.l1  # type: ignore[misc]
 def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> None:
     from vllm_gr.config import gr_config_from_mapping
-    from vllm_gr.v1.worker.cuda.v1.prefill_capture_plan import plan_prefill_capture
-    from vllm_gr.v1.worker.prefill_graph_common import (
-        get_default_buckets,
-        get_prefill_graph_capture_num_reqs,
-    )
 
     baseline_path = get_baseline_path("beam_v1_recall.json")
     profile = json.loads(baseline_path.read_text(encoding="utf-8"))["graph_profile"]
@@ -287,20 +282,11 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     config = gr_config_from_mapping({"gr": options, "attention-config": {"backend": "CUSTOM"}})
     assert config.deployment.candidate_width == config.deployment.beam_width == (128, 128, 128)
     assert str(config.deployment.prefill_kv_bound) == profile["prefill_kv_bound"]
+    assert config.deployment.prefill_token_buckets == tuple(buckets)
+    assert config.deployment.prefill_token_buckets[-1] >= token_budget
     assert config.constraint_config.table is not None
     assert config.constraint_config.table.path == str(artifact)
     assert config.constraint_config.table.max_top_k == 128
-    host = SimpleNamespace(additional_config={"vllm_gr": {"gr": options}})
-    captures = plan_prefill_capture(
-        get_default_buckets(host),
-        get_prefill_graph_capture_num_reqs(host),
-        max_num_seqs=128,
-        max_num_batched_tokens=token_budget,
-        max_model_len=8192,
-        total_token_buckets=True,
-    )
-    assert captures[token_budget] == (4,)
-    assert set(captures.values()) == {(4,)}
 
 
 pytestmark = pytest.mark.cpu_test

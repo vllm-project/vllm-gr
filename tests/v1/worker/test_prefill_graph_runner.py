@@ -8,17 +8,17 @@ from typing import Any
 import pytest
 import torch
 
-from tests.helpers.gr_config import engine_config, worker_config
+from tests.helpers.gr_config import engine_config
 from vllm_gr.v1.worker import prefill_graph_common
 from vllm_gr.v1.worker.prefill_graph_runner import BeamPrefillGraphRunner
 
 
 @pytest.fixture(autouse=True)  # type: ignore
-def _select_cuda_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.helpers.cuda_platform import CudaGRPlatform
+def _select_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.helpers.ascend_platform import AscendGRPlatform
 
     monkeypatch.setattr(
-        "vllm_gr.v1.worker.prefill_graph_runner.get_current_gr_platform", CudaGRPlatform
+        "vllm_gr.v1.worker.prefill_graph_runner.get_current_gr_platform", AscendGRPlatform
     )
 
 
@@ -65,42 +65,6 @@ def test_match_bucket_small_buckets_opt_in(monkeypatch: pytest.MonkeyPatch) -> N
     assert graph_runner.match_bucket(17) == 128
     assert graph_runner.match_bucket(128) == 128
     assert graph_runner.match_bucket(129) == 256
-
-
-def test_small_buckets_never_shrink_replay_coverage(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Under one environment the opt-in grid admits at least the KV extent the
-    step grid admits for the same scheduled total.
-
-    A cache hit lands in the smallest bucket by scheduled tail while its KV
-    length is the whole context, so moving such a step into a *smaller* bucket
-    is only safe if the bound baked for that bucket is at least as wide as the
-    bound the step grid baked for the same request. That is the regression the
-    small buckets introduced when they were added to the default grid.
-    """
-    from vllm_gr.v1.worker.prefill_graph_common import (
-        SMALL_PREFILL_BUCKETS,
-    )
-
-    # The grid the env leaves untouched, captured with the env unset.
-    default_buckets = list(BeamPrefillGraphRunner(MockModelRunner()).buckets)
-
-    # The opt-in grid under the bound the feature requires, compared against
-    # the default grid under the *same* environment.
-    opt_in_runner = BeamPrefillGraphRunner(MockModelRunner(prefill_kv_bound=1024))
-    assert set(opt_in_runner.buckets) - set(default_buckets) == set(SMALL_PREFILL_BUCKETS)
-    assert set(default_buckets) - set(opt_in_runner.buckets) == set()
-
-    def coverage(bucket: int | None) -> int:
-        """KV extent a step landing in ``bucket`` is admitted for."""
-        if bucket is None:
-            return 0
-        return int(opt_in_runner._kv_capture_bound(bucket))
-
-    for total in range(1, max(default_buckets) + 1):
-        step_bucket = next((b for b in default_buckets if b >= total), None)
-        assert coverage(opt_in_runner.match_bucket(total)) >= coverage(step_bucket)
 
 
 def test_get_prefill_logit_indices() -> None:
@@ -253,6 +217,8 @@ def test_npu_gates_allow_prefill_graph(
 def test_multi_req_graph_buffers() -> None:
     runner = MockModelRunner()
     graph_runner = BeamPrefillGraphRunner(runner, buckets=[1024])
+    # NPU replays a bucket only once its capture entry is registered.
+    graph_runner.entries[1024] = object()
     buf = graph_runner.buffers[1024]
 
     # Initially empty
@@ -275,17 +241,17 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.helpers.cuda_platform import CudaGRPlatform
     from vllm_gr.platforms.interface import GRPlatform
     from vllm_gr.v1.worker import prefill_graph_runner as dispatcher
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
     from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
 
     runner = MockModelRunner()
-    for platform_cls, runner_cls in (
-        (AscendGRPlatform, NPUPrefillGraphRunner),
-        (CudaGRPlatform, GPUPrefillGraphRunner),
-    ):
-        monkeypatch.setattr(dispatcher, "get_current_gr_platform", platform_cls)
-        assert dispatcher.get_active_v1_prefill_graph_runner_cls() is runner_cls
-        assert isinstance(BeamPrefillGraphRunner(runner, buckets=[512]), runner_cls)
+    monkeypatch.setattr(dispatcher, "get_current_gr_platform", AscendGRPlatform)
+    assert dispatcher.get_active_v1_prefill_graph_runner_cls() is NPUPrefillGraphRunner
+    assert isinstance(BeamPrefillGraphRunner(runner, buckets=[512]), NPUPrefillGraphRunner)
+
+    # CUDA no longer provides a Prefill graph runner through the facade.
+    monkeypatch.setattr(dispatcher, "get_current_gr_platform", CudaGRPlatform)
+    with pytest.raises(NotImplementedError, match="cuda has no GR prefill graph runner"):
+        dispatcher.get_active_v1_prefill_graph_runner_cls()
 
     vendor = GRPlatform()
     monkeypatch.setattr(dispatcher, "get_current_gr_platform", lambda: vendor)
@@ -568,63 +534,26 @@ def test_prefill_capture_policy_and_explicit_wider_sizes(sizes: Any) -> None:
     assert get_prefill_graph_capture_num_reqs(engine_config(beam_batch_sizes=sizes)) == tuple(sizes)
 
 
-def test_custom_b4_bucket_limit_uses_total_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-    runner = MockModelRunner()
+def test_npu_explicit_buckets_clamp_to_max_model_len(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The NPU runner sizes explicit buckets per request, not per batch total."""
     from dataclasses import replace
+    from types import SimpleNamespace
 
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
 
+    runner = MockModelRunner()
     config = GRConfig(beam_max_width=4)
     config.write_to_vllm_config(runner.vllm_config)
     setattr(runner, "scheduler_config", SimpleNamespace(max_num_batched_tokens=24))
     setattr(runner, "model_config", SimpleNamespace(max_model_len=8))
 
-    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8, 12, 24]
+    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
+    # A configured GR bucket list does not lift the per-request clamp.
     replace(
         config, deployment=DeploymentOptions(prefill_token_buckets=(4, 8, 12, 24))
     ).write_to_vllm_config(runner.vllm_config)
-    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8, 12, 24]
-    assert NPUPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_prefill_uses_configured_batch_sizes() -> None:
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-        _capture_request_counts,
-    )
-
-    assert _capture_request_counts((4,), 3) == ()
-    assert _capture_request_counts((4,), 4) == (4,)
-
-
-def test_b4_capture_geometry_respects_per_request_model_limit() -> None:
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-        _capture_dummy_positions,
-        _capture_eligible_request_counts,
-        _capture_query_len,
-        _capture_request_counts,
-        _capture_request_lengths,
-    )
-    from vllm_gr.v1.worker.prefill_graph_common import PREFILL_GRAPH_CAPTURE_NUM_REQS
-
-    counts = _capture_request_counts(PREFILL_GRAPH_CAPTURE_NUM_REQS, 4)
-    assert counts == (1, 2, 4)
-    assert _capture_eligible_request_counts(32768, counts, 8192, True) == (4,)
-    assert _capture_eligible_request_counts(8192, counts, 8192, True) == counts
-    assert _capture_request_lengths(32768, 4, 8192, True) == [8192] * 4
-
-    lengths = _capture_request_lengths(24, 4, 8, True)
-    assert lengths == [6, 6, 6, 6]
-    positions = _capture_dummy_positions(lengths, torch.device("cpu"))
-    assert positions.tolist() == list(range(6)) * 4
-    assert _capture_query_len(24, 8, True) == 8
-    with pytest.raises(ValueError, match="per-request model limit"):
-        _capture_request_lengths(36, 4, 8, True)
+    assert BeamPrefillGraphRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
 
 
 def test_npu_max_kvlen_from_model_config() -> None:
@@ -652,127 +581,6 @@ def test_npu_max_kvlen_from_model_config() -> None:
     assert NPUPrefillGraphRunner._get_max_kvlen(runner) == 0
 
 
-def test_gpu_replay_falls_back_without_slot_mapping() -> None:
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    runner = MockModelRunner()
-    gpu_runner = GPUPrefillGraphRunner(runner, buckets=[512])
-    buf = gpu_runner.buffers[512]
-    buf.captured_graphs[2] = object()
-    buf.output_bufs[2] = torch.zeros(512, 8, 64)
-
-    # A missing slot mapping must never reach the replay (stale slots would
-    # corrupt the KV cache); the runner falls back to eager.
-    assert (
-        gpu_runner.execute_model_prefill(
-            bucket=512,
-            input_ids=torch.zeros(64, dtype=torch.int32),
-            positions=torch.zeros(64, dtype=torch.int64),
-            slot_mapping=None,
-            num_scheduled_tokens=[30, 34],
-        )
-        is None
-    )
-    assert gpu_runner.last_replay_reason == "missing_slot_mapping"
-
-
-def test_gpu_multi_request_replay_refreshes_request_local_buffers() -> None:
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    request_ids = ("r0", "r1", "r2", "r3")
-    token_counts = {"r0": 3, "r1": 4, "r2": 2, "r3": 5}
-    total_tokens = sum(token_counts.values())
-    live_query_start_loc = torch.tensor([0, 3, 7, 9, 14], dtype=torch.int32)
-    live_seq_lens = torch.tensor([3, 14, 22, 35], dtype=torch.int32)
-    live_block_table = torch.arange(16, dtype=torch.int32).reshape(4, 4)
-    live_slots = torch.arange(total_tokens, dtype=torch.int64)
-
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        input_batch=SimpleNamespace(
-            req_id_to_index={request_id: index for index, request_id in enumerate(request_ids)},
-            num_computed_tokens_cpu=np.array([0, 10, 20, 30]),
-            block_table=[
-                SimpleNamespace(
-                    block_table=SimpleNamespace(gpu=live_block_table),
-                )
-            ],
-        ),
-        query_start_loc=SimpleNamespace(gpu=live_query_start_loc),
-        seq_lens=live_seq_lens,
-    )
-    graph_runner = GPUPrefillGraphRunner(runner, buckets=[16])
-    buf = graph_runner.buffers[16]
-    replayed: list[bool] = []
-
-    class Graph:
-        def replay(self) -> None:
-            replayed.append(True)
-
-    buf.captured_graphs[4] = Graph()
-    buf.output_bufs[4] = torch.zeros(16, 8)
-    buf.max_seq_len_bounds[4] = 64
-    buf.block_table_buf = torch.zeros_like(live_block_table)
-
-    input_ids = torch.arange(total_tokens, dtype=torch.int32)
-    positions = torch.arange(total_tokens, dtype=torch.int64)
-    output = graph_runner.execute_model_prefill(
-        bucket=16,
-        input_ids=input_ids,
-        positions=positions,
-        slot_mapping=live_slots,
-        num_scheduled_tokens=token_counts,
-    )
-
-    assert output is buf.output_bufs[4]
-    assert replayed == [True]
-    assert graph_runner.last_replay_reason == "replay"
-    assert torch.equal(buf.input_ids_buf[:total_tokens], input_ids)
-    assert torch.all(buf.input_ids_buf[total_tokens:] == buf.pad_token_id)
-    assert torch.equal(buf.positions_buf[:total_tokens], positions)
-    assert torch.all(buf.positions_buf[total_tokens:] == 0)
-    assert torch.equal(buf.slot_mapping_buf[:total_tokens], live_slots)
-    assert torch.all(buf.slot_mapping_buf[total_tokens:] == -1)
-    assert torch.equal(buf.query_start_loc_buf[:5], live_query_start_loc)
-    assert torch.equal(buf.seq_lens_buf[:4], live_seq_lens)
-    assert torch.equal(buf.block_table_buf, live_block_table)
-
-    runner.input_batch.req_id_to_index = {
-        "r0": 1,
-        "r1": 0,
-        "r2": 2,
-        "r3": 3,
-    }
-    assert (
-        graph_runner.execute_model_prefill(
-            bucket=16,
-            input_ids=input_ids,
-            positions=positions,
-            slot_mapping=live_slots,
-            num_scheduled_tokens=token_counts,
-        )
-        is None
-    )
-    assert graph_runner.last_replay_reason == "request_order_mismatch"
-    assert replayed == [True]
-
-    assert (
-        graph_runner.execute_model_prefill(
-            bucket=16,
-            input_ids=torch.zeros(17, dtype=torch.int32),
-            positions=torch.zeros(17, dtype=torch.int64),
-            slot_mapping=torch.zeros(17, dtype=torch.int64),
-            num_scheduled_tokens={"r0": 5, "r1": 4, "r2": 4, "r3": 4},
-        )
-        is None
-    )
-    assert graph_runner.last_replay_reason == "token_count_exceeds_bucket"
-
-
 def test_get_max_context_len() -> None:
     from types import SimpleNamespace
 
@@ -794,321 +602,6 @@ def test_get_max_context_len() -> None:
     assert get_max_context_len(MockModelRunner()) == 0
 
 
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("dcp_size", [1, 2, None])  # type: ignore[misc]
-@pytest.mark.parametrize("as_dict", [False, True])  # type: ignore[misc]
-def test_gpu_capture_preserves_only_valid_native_fa_schedules(
-    dcp_size: int | None, as_dict: bool
-) -> None:
-    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
-
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    schedule = object()
-    ordinary = object.__new__(FlashAttentionMetadata)
-    ordinary.use_cascade = False
-    ordinary.scheduler_metadata = schedule
-    cascade = object.__new__(FlashAttentionMetadata)
-    cascade.use_cascade = True
-    cascade.scheduler_metadata = schedule
-    gr_metadata = SimpleNamespace(use_cascade=False, scheduler_metadata=schedule)
-
-    if as_dict:
-        metas: Any = {"ordinary": ordinary, "cascade": cascade, "gr": gr_metadata}
-        GPUPrefillGraphRunner._disable_stale_native_fa_scheduler(metas, dcp_size)
-    else:
-        for meta in (ordinary, cascade, gr_metadata):
-            GPUPrefillGraphRunner._disable_stale_native_fa_scheduler(meta, dcp_size)
-
-    assert ordinary.scheduler_metadata is (None if dcp_size == 1 else schedule)
-    assert cascade.scheduler_metadata is schedule
-    assert gr_metadata.scheduler_metadata is schedule
-
-
-def test_gpu_max_seq_len_bound() -> None:
-    from types import SimpleNamespace
-
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    # Per-layer dict: every layer's scalar is bound to the replay KV-length
-    # bound (2x the bucket).
-    layer_a = SimpleNamespace(max_seq_len=512)
-    layer_b = SimpleNamespace(max_seq_len=512)
-    attn_metadata = {"l0": layer_a, "l1": layer_b}
-    GPUPrefillGraphRunner._apply_max_seq_len_bound(attn_metadata, 1024)
-    assert layer_a.max_seq_len == 1024
-    assert layer_b.max_seq_len == 1024
-
-    # bound == 0 keeps the dummy value.
-    layer_c = SimpleNamespace(max_seq_len=512)
-    GPUPrefillGraphRunner._apply_max_seq_len_bound({"l0": layer_c}, 0)
-    assert layer_c.max_seq_len == 512
-
-    # Non-dict metadata is handled too.
-    meta = SimpleNamespace(max_seq_len=512)
-    GPUPrefillGraphRunner._apply_max_seq_len_bound(meta, 2048)
-    assert meta.max_seq_len == 2048
-
-
-def test_gpu_kv_capture_bound_matches_replay_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The value baked into the graph is the value the replay gate reads.
-
-    With the override unset the small buckets keep ``2 * bucket`` (they are
-    not in the grid at all), and the override only ever widens.
-    """
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    graph = GPUPrefillGraphRunner(MockModelRunner(), buckets=[16])
-    assert graph._kv_capture_bound(1) == 2
-    assert graph._kv_capture_bound(16) == 32
-    assert graph._kv_capture_bound(128) == 256
-    assert graph._kv_capture_bound(1024) == 2048
-
-    graph = GPUPrefillGraphRunner(MockModelRunner(prefill_kv_bound=1024), buckets=[16])
-    # Small buckets: the override is what makes them usable for cache hits.
-    assert graph._kv_capture_bound(1) == 1024
-    assert graph._kv_capture_bound(16) == 1024
-    # Buckets whose default already covers their contexts keep it.
-    assert graph._kv_capture_bound(1024) == 2048
-    assert graph._kv_capture_bound(2048) == 4096
-
-
-def test_gpu_bucket16_gate_uses_capture_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cache hit in bucket 16 is admitted within the bound, rejected beyond it.
-
-    This is the shape the small buckets exist for: 16 scheduled tokens with a
-    KV length equal to the whole context.
-    """
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    gpu_runner = GPUPrefillGraphRunner(MockModelRunner(prefill_kv_bound=1024), buckets=[16])
-    buf = gpu_runner.buffers[16]
-    buf.captured_graphs[1] = SimpleNamespace(replay=lambda: None)
-    buf.output_bufs[1] = torch.zeros(16, 8)
-    # What capture_graphs records for the gate; must be the same value it bakes
-    # into the graph (asserted by the sibling test above).
-    buf.max_seq_len_bounds[1] = gpu_runner._kv_capture_bound(16)
-    assert buf.max_seq_len_bounds[1] == 1024
-
-    def runner_for(computed: int) -> Any:
-        return SimpleNamespace(
-            device=torch.device("cpu"),
-            input_batch=SimpleNamespace(
-                req_id_to_index={"rA": 0},
-                num_computed_tokens_cpu=np.array([computed]),
-                block_table=[
-                    SimpleNamespace(
-                        block_table=SimpleNamespace(gpu=torch.zeros(1, 4, dtype=torch.int32))
-                    )
-                ],
-            ),
-            query_start_loc=SimpleNamespace(gpu=torch.tensor([0, 16], dtype=torch.int32)),
-            seq_lens=torch.tensor([computed + 16], dtype=torch.int32),
-            kv_caches=[],
-        )
-
-    def replay(computed: int) -> Any:
-        gpu_runner.model_runner = runner_for(computed)
-        return gpu_runner.execute_model_prefill(
-            bucket=16,
-            input_ids=torch.zeros(16, dtype=torch.int32),
-            positions=torch.zeros(16, dtype=torch.int64),
-            slot_mapping=torch.zeros(16, dtype=torch.int64),
-            num_scheduled_tokens={"rA": 16},
-        )
-
-    # kvlen 1008 (16 scheduled onto a 992-token cached prefix) is within the
-    # capture bound, so the graph is replayed.
-    assert replay(992) is buf.output_bufs[1]
-    # Beyond it the step must fall back to eager: the captured scalar cannot
-    # change at replay time, so attention would only see the first 1024 keys.
-    assert replay(2000) is None
-
-
-def test_gpu_replay_falls_back_when_kvlen_exceeds_bound() -> None:
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        input_batch=SimpleNamespace(
-            req_id_to_index={"rA": 0},
-            num_computed_tokens_cpu=np.array([1000]),
-        ),
-        query_start_loc=SimpleNamespace(gpu=torch.tensor([0, 64], dtype=torch.int32)),
-        seq_lens=torch.tensor([564], dtype=torch.int32),
-    )
-    gpu_runner = GPUPrefillGraphRunner(runner, buckets=[512])
-    buf = gpu_runner.buffers[512]
-    buf.captured_graphs[1] = object()
-    buf.output_bufs[1] = torch.zeros(512, 8, 64)
-    buf.max_seq_len_bounds[1] = 1024  # 2 x bucket
-
-    # A cached request whose KV length (1000 + 64) exceeds the bound must
-    # fall back to eager before touching the buffers.
-    assert (
-        gpu_runner.execute_model_prefill(
-            bucket=512,
-            input_ids=torch.zeros(64, dtype=torch.int32),
-            positions=torch.zeros(64, dtype=torch.int64),
-            slot_mapping=torch.zeros(64, dtype=torch.int64),
-            num_scheduled_tokens={"rA": 64},
-        )
-        is None
-    )
-
-    # Within the bound, the replay proceeds (no-op fake graph).
-    assert gpu_runner.last_replay_reason == "kv_length_exceeds_bound"
-
-    class FakeGraph:
-        def replay(self) -> None:
-            pass
-
-    runner.input_batch.num_computed_tokens_cpu = np.array([500])
-    buf.captured_graphs[1] = FakeGraph()
-    assert (
-        gpu_runner.execute_model_prefill(
-            bucket=512,
-            input_ids=torch.zeros(64, dtype=torch.int32),
-            positions=torch.zeros(64, dtype=torch.int64),
-            slot_mapping=torch.zeros(64, dtype=torch.int64),
-            num_scheduled_tokens={"rA": 64},
-        )
-        is buf.output_bufs[1]
-    )
-    assert gpu_runner.last_replay_reason == "replay"
-
-
-@pytest.mark.parametrize("async_stage", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize("native_padding", ["none", "bucket", "larger"])  # type: ignore[misc]
-def test_gpu_padded_prefill_preserves_live_lengths_and_refreshes_static_buffers(
-    monkeypatch: pytest.MonkeyPatch, async_stage: bool, native_padding: str
-) -> None:
-    """Both dispatch paths replay padded buffers with the real Attention extent."""
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    from vllm_gr.v1.beam.dispatch import GRStageKind
-    from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    live_slots = torch.arange(1152, dtype=torch.int64)
-    live_table = torch.zeros((1, 72), dtype=torch.int32)
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        model_config=SimpleNamespace(enforce_eager=False),
-        input_batch=SimpleNamespace(
-            req_id_to_index={"r": 0},
-            num_computed_tokens_cpu=np.array([0]),
-            num_prompt_tokens=np.array([2048]),
-            block_table=[
-                SimpleNamespace(
-                    slot_mapping=SimpleNamespace(gpu=live_slots),
-                    block_table=SimpleNamespace(gpu=live_table),
-                )
-            ],
-        ),
-        query_start_loc=SimpleNamespace(gpu=torch.zeros(2, dtype=torch.int32)),
-        seq_lens=torch.zeros(1, dtype=torch.int32),
-    )
-    graph_runner = GPUPrefillGraphRunner(runner, buckets=[1024, 1152])
-    runner._prefill_graph_runner = graph_runner
-    monkeypatch.setattr(patch, "is_prefill_graph_enabled", lambda runner=None: True)
-    monkeypatch.setattr(patch, "get_prefill_graph_runner", lambda _: graph_runner)
-    replays: list[int] = []
-
-    class Graph:
-        def __init__(self, bucket: int) -> None:
-            self.bucket = bucket
-
-        def replay(self) -> None:
-            replays.append(self.bucket)
-
-    for bucket, buf in graph_runner.buffers.items():
-        buf.captured_graphs[1] = Graph(bucket)
-        buf.output_bufs[1] = torch.zeros(bucket, 8)
-        buf.max_seq_len_bounds[1] = 2 * bucket
-        buf.block_table_buf = torch.zeros_like(live_table)
-
-    def pointers() -> list[int]:
-        return [
-            getattr(buf, name).data_ptr()
-            for buf in graph_runner.buffers.values()
-            for name in (
-                "input_ids_buf",
-                "positions_buf",
-                "slot_mapping_buf",
-                "query_start_loc_buf",
-                "seq_lens_buf",
-                "block_table_buf",
-            )
-        ]
-
-    addresses = pointers()
-
-    wrapped = patch.make_patched_model_forward(lambda *args, **kwargs: "fallback")
-    for index, length in enumerate((900, 1024, 1025, 900)):
-        scheduled = SimpleNamespace(
-            num_scheduled_tokens={"r": length},
-            total_num_scheduled_tokens=length,
-        )
-        if async_stage:
-            scheduled.gr_stage_metadata = {
-                "r": SimpleNamespace(
-                    session_id="r",
-                    dispatch_id=index,
-                    stage_index=0,
-                    kind=GRStageKind.PREFILL,
-                    decode_step=None,
-                    owner_generation=0,
-                    request_ids=("r",),
-                    num_prompt_tokens_by_request=(2048,),
-                    num_prompt_tokens=2048,
-                    beam_params=SimpleNamespace(beam_width=4),
-                    produces_output=True,
-                )
-            }
-        runner._current_scheduler_output = scheduled
-        runner.query_start_loc.gpu[1] = length
-        runner.seq_lens[0] = length
-        live_table.fill_(index + 1)
-        bucket = 1024 if length <= 1024 else 1152
-        input_length = {"none": length, "bucket": bucket, "larger": bucket + 128}[native_padding]
-        ids = torch.full((input_length,), index + 7, dtype=torch.int32)
-        ids[length:].fill_(999)
-        positions = torch.arange(input_length)
-        buf = graph_runner.buffers[bucket]
-        assert wrapped(runner, ids, positions) is buf.output_bufs[1]
-        assert graph_runner.last_replay_reason == "replay"
-        assert torch.equal(buf.input_ids_buf[:length], ids[:length])
-        assert torch.all(buf.input_ids_buf[length:] == buf.pad_token_id)
-        assert torch.equal(buf.positions_buf[:length], positions[:length])
-        assert torch.all(buf.positions_buf[length:] == 0)
-        assert torch.equal(buf.slot_mapping_buf[:length], live_slots[:length])
-        assert torch.all(buf.slot_mapping_buf[length:] == -1)
-        assert buf.query_start_loc_buf[:2].tolist() == [0, length]
-        assert buf.seq_lens_buf[0].item() == length
-        assert torch.equal(buf.block_table_buf, live_table)
-        assert pointers() == addresses
-    assert replays == [1024, 1024, 1152, 1024]
-    if async_stage:
-        fallback = patch.make_patched_model_forward(lambda *args, **kwargs: "fallback")
-        assert fallback(runner, ids[:899], positions) == "fallback"
-        assert fallback(runner, ids, positions[:899]) == "fallback"
-        assert fallback(runner, ids[None, :], positions) == "fallback"
-        assert replays == [1024, 1024, 1152, 1024]
-
-
 def test_prefill_runner_init_propagates_allocation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1121,58 +614,6 @@ def test_prefill_runner_init_propagates_allocation_failure(
     monkeypatch.setattr(torch, "full", fail_full)
     with pytest.raises(RuntimeError, match="no memory"):
         BeamPrefillGraphRunner(MockModelRunner(), buckets=[512])
-
-
-def test_fatal_prefill_capture_error_reaches_worker_startup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    # Native imports evaluate Stream type annotations; load them before the
-    # capture-only stream constructor is replaced with a test function.
-    GPUModelRunner = pytest.importorskip("vllm.v1.worker.gpu_model_runner").GPUModelRunner
-
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
-    from vllm_gr.v1.worker.cuda.v1 import model_runner as concrete
-
-    stream = SimpleNamespace(wait_stream=lambda _other: None)
-    monkeypatch.setattr(patch, "is_prefill_graph_enabled", lambda runner=None: True)
-    monkeypatch.setattr(patch.torch.cuda, "Stream", lambda: stream)
-    monkeypatch.setattr(patch.torch.cuda, "stream", lambda _side: nullcontext())
-    monkeypatch.setattr(patch.torch.accelerator, "current_stream", lambda: stream)
-    monkeypatch.setattr(patch.torch.accelerator, "synchronize", lambda: None)
-    error = RuntimeError("operation failed due to a previous error during capture")
-
-    def fail(_runner: Any) -> None:
-        raise error
-
-    monkeypatch.setattr(
-        patch, "get_prefill_graph_runner", lambda _runner: SimpleNamespace(capture_graphs=fail)
-    )
-    runner = SimpleNamespace()
-    with pytest.raises(RuntimeError) as raised:
-        patch.capture_prefill_graphs(runner)
-    assert raised.value is error
-    assert not getattr(runner, "_prefill_graphs_captured", False)
-
-    events: list[str] = []
-
-    monkeypatch.setattr(GPUModelRunner, "capture_model", lambda self: events.append("native"))
-    monkeypatch.setattr(
-        concrete, "freeze_gc_after_graph_capture", lambda self: events.append("freeze")
-    )
-    worker = object.__new__(concrete.CudaGRModelRunnerV1)
-    worker.vllm_config = worker_config(GRConfig(beam_max_width=128))
-    capture_async = Mock(return_value=None)
-    worker.capture_gr_startup = capture_async
-    with pytest.raises(RuntimeError) as raised:
-        worker.capture_model()
-    capture_async.assert_called_once_with(False)
-    assert raised.value is error
-    assert events == ["native"]
 
 
 def test_npu_bsnd_config_defaults_off() -> None:
@@ -1275,54 +716,3 @@ def test_scheduled_requests_are_fresh() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_prefill_allocates_only_shapes_in_capture_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.worker import prefill_graph_common as common
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-    from vllm_gr.v1.worker.cuda.v1.prefill_capture_plan import plan_prefill_capture
-
-    allocated: list[int] = []
-    monkeypatch.setattr(
-        common, "PrefillBucketBuffers", lambda b, *args, **kwargs: allocated.append(b)
-    )
-    monkeypatch.setattr(common, "_get_block_table_cols", lambda runner: None)
-    monkeypatch.setattr(common, "get_max_context_len", lambda runner: 512)
-    scheduler = SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=4)
-    config = SimpleNamespace(
-        additional_config={
-            "vllm_gr": {
-                "gr": {
-                    "beam_width": [8, 4, 2],
-                    "candidate_width": [8, 4, 2],
-                    "max_decode_steps": 5,
-                    "beam_batch_sizes": [1, 2, 4],
-                }
-            }
-        }
-    )
-    config.scheduler_config = scheduler
-    runner = SimpleNamespace(vllm_config=config, scheduler_config=scheduler, device="cpu")
-    graph = GPUPrefillGraphRunner(runner, list(range(128, 8193, 128)))
-    assert allocated == list(graph.capture_plan) == list(range(128, 2049, 128))
-    assert graph.capture_plan[512] == (1, 2, 4)
-    assert graph.capture_plan[2048] == (4,)
-    limited = plan_prefill_capture(
-        [512, 1024, 2048],
-        [1, 2, 4],
-        max_num_seqs=2,
-        max_num_batched_tokens=8192,
-        max_model_len=512,
-        total_token_buckets=True,
-    )
-    assert limited == {512: (1, 2), 1024: (2,)}
-    per_context = plan_prefill_capture(
-        [512, 1024],
-        [1, 2],
-        max_num_seqs=4,
-        max_num_batched_tokens=8192,
-        max_model_len=512,
-        total_token_buckets=False,
-    )
-    assert per_context == {512: (1, 2)}

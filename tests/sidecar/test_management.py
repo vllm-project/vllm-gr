@@ -239,7 +239,7 @@ def test_production_routes_forward_arguments_and_map_errors() -> None:
 @pytest.mark.l1
 def test_runner_keeps_the_same_wrapper_across_reload() -> None:
     from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
-    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
     old, new = _backend(), _backend()
     table = VersionedConstraintTable(old, loader=lambda _: new)
@@ -247,10 +247,10 @@ def test_runner_keeps_the_same_wrapper_across_reload() -> None:
     owner = SimpleNamespace(
         closed=False,
         backend=table,
-        hooks=CudaStageHooksV1(SimpleNamespace()),
+        hooks=CudaStageHooksV2(SimpleNamespace()),
     )
     runner = SimpleNamespace(constraint_backend=table, _gr_gpu_stage_runner=owner)
-    assert stages.get_stage_runner(runner, object(), hooks_type=CudaStageHooksV1) is owner
+    assert stages.get_stage_runner(runner, object(), hooks_type=CudaStageHooksV2) is owner
     assert owner.backend is runner.constraint_backend
     assert owner.backend.current.info is new.info
     assert not hasattr(runner, "_gr_versioned_constraint_table")

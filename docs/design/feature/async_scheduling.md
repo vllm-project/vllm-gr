@@ -51,11 +51,10 @@ uses its own stream.
 | Orange | Host layout preparation and the next Decode. |
 | Cyan | Status copy on its own stream. |
 
-The two model runners hand off host buffers differently:
+The CUDA model runner hands off host buffers as follows:
 
 | First Decode after Prefill | When the worker can update native request state |
 | --- | --- |
-| CUDA ModelRunner V1 | After the input event, when present. Prefill can still be reading pinned host buffers that the update will reuse, so the stage fence waits for it. |
 | CUDA ModelRunner V2 | As soon as the layout is ready. V2 builds a fresh input batch for every step and reuses no pinned host buffers, so its fence is a no-op. |
 
 ## Ascend stage execution
@@ -107,7 +106,7 @@ host preparation overlaps the previous GPU stage.
 ## Validation
 
 The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
-covers offline and online execution on both CUDA runners, including retirement
+covers offline and online execution on the CUDA runner, including retirement
 at result delivery; on Ascend, the [worker](../../../tests/v1/worker/test_model_runner_patch_npu.py),
 [cleanup](../../../tests/v1/worker/test_stage_preparation_rollback_npu.py) and
 [dynamic-width](../../../tests/e2e/test_dynamic_beam_npu.py) tests cover row
@@ -119,8 +118,7 @@ counts, failure recovery and eager or graph execution.
 | --- | --- |
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
-| [V1 hooks](../../../vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py) | Implements the pinned-host-buffer fence after Prefill. |
-| [V2 hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Reuses no host buffers, so its fence is a no-op. |
+| [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Reuses no host buffers, so the native-output fence is a no-op. |
 | [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines

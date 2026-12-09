@@ -100,9 +100,6 @@ class OneRecSchedulerWorkerExtension:
             AsyncGPUBeamOutput,
             GPUBeamStageRunner,
         )
-        from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-            GPUPrefillGraphRunner,
-        )
 
         runner = getattr(self, "model_runner")
         is_v2 = hasattr(runner, "req_states")
@@ -171,53 +168,9 @@ class OneRecSchedulerWorkerExtension:
             "_forward",
             lambda owner, args, kwargs: {"kind": "decode_eager"},
         )
-        if is_v2:
-            _observe_runner_prefill(runner, events, wrap)
-            return
-        wrap(
-            GPUPrefillGraphRunner,
-            "execute_model_prefill",
-            lambda graph, args, kwargs: {
-                "bucket": kwargs["bucket"],
-                "token_counts": list(kwargs["num_scheduled_tokens"].values())
-                if isinstance(kwargs["num_scheduled_tokens"], dict)
-                else list(kwargs["num_scheduled_tokens"]),
-            },
-        )
-
-        runner = getattr(self, "model_runner")
-        original_forward = runner._model_forward
-
-        def observe_forward(*args: Any, **kwargs: Any) -> Any:
-            scheduled = getattr(runner, "_current_scheduler_output", None)
-            stages = getattr(scheduled, "gr_stage_metadata", {})
-            if scheduled is None or not stages or any(m.stage_index != 0 for m in stages.values()):
-                return original_forward(*args, **kwargs)
-            ids = kwargs.get("input_ids", args[0] if args else None)
-            positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
-            graph = getattr(runner, "_prefill_graph_runner", None)
-            before = dict(getattr(runner, "_gr_prefill_graph_dispatches", {}))
-            total = scheduled.total_num_scheduled_tokens
-            event = dict(
-                method="prefill_inputs",
-                scheduled=total,
-                request_tokens=list(scheduled.num_scheduled_tokens.values()),
-                input_shape=None if ids is None else list(ids.shape),
-                position_shape=None if positions is None else list(positions.shape),
-                inputs_embeds=kwargs.get("inputs_embeds") is not None,
-                intermediate_tensors=kwargs.get("intermediate_tensors") is not None,
-                bucket=None if graph is None else graph.match_bucket(total),
-            )
-            events.append(event)
-            result = original_forward(*args, **kwargs)
-            event["dispatches"] = {
-                key: count - before.get(key, 0)
-                for key, count in getattr(runner, "_gr_prefill_graph_dispatches", {}).items()
-                if count != before.get(key, 0)
-            }
-            return result
-
-        runner._model_forward = observe_forward
+        if not is_v2:
+            raise AssertionError("The OneRec scheduler probe requires the native V2 runner")
+        _observe_runner_prefill(runner, events, wrap)
 
     def onerec_scheduler_events(self) -> list[dict[str, Any]]:
         return self._onerec_events

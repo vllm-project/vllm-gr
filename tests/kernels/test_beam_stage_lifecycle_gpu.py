@@ -18,7 +18,6 @@ from tests.kernels.beam_stage_test_utils import (
 )
 from tests.kernels.v2_input_test_utils import make_native_v2_worker
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
 
@@ -33,18 +32,16 @@ def release(owner):
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("hooks_cls", [CudaStageHooksV1, CudaStageHooksV2])
 @pytest.mark.parametrize("case", ["prefill", "decode", "terminal", "cancelled"])
 @torch.inference_mode()
-def test_native_output_completion_preserves_async_receipt(monkeypatch, hooks_cls, case):
+def test_native_output_completion_preserves_async_receipt(monkeypatch, case):
     n = 1 if case == "terminal" else 3
-    owner = runtime(n=n, hooks_cls=hooks_cls)
-    if hooks_cls is CudaStageHooksV2:
-        worker = make_native_v2_worker(list(range(7)))
-        worker._beam_sessions = owner.worker._beam_sessions
-        get_v2_runtime(worker).inputs = owner.inputs
-        owner.worker = worker
-        owner.hooks = CudaStageHooksV2(worker)
+    owner = runtime(n=n, hooks_cls=CudaStageHooksV2)
+    worker = make_native_v2_worker(list(range(7)))
+    worker._beam_sessions = owner.worker._beam_sessions
+    get_v2_runtime(worker).inputs = owner.inputs
+    owner.worker = worker
+    owner.hooks = CudaStageHooksV2(worker)
     owner.admit(dispatch(metadata(n=n)))
     owner.logits = torch.zeros((1, 6), device="cuda", dtype=torch.float16)
     if case in ("decode", "cancelled"):
@@ -66,9 +63,7 @@ def test_native_output_completion_preserves_async_receipt(monkeypatch, hooks_cls
     finish.assert_called_once_with()
     assert owner.pending is None
     assert owner.worker.execute_model_state is None
-    assert owner.worker.kv_connector_output is (
-        connector if hooks_cls is CudaStageHooksV2 else None
-    )
+    assert owner.worker.kv_connector_output is connector
     assert owner.inputs is inputs
     result = getattr(receipt.get_output(), GR_WORKER_RESULT_ATTR)["session-0"]
     assert result.produced_token_count == (0 if case == "cancelled" else 1)
@@ -79,15 +74,9 @@ def test_native_output_completion_preserves_async_receipt(monkeypatch, hooks_cls
     # drained. Native work must consume its own fresh output, not old GR state.
     from vllm.v1.core.sched.output import SchedulerOutput
 
-    from vllm_gr.v1.worker.cuda.v1.gpu_model_runner_patch import (
-        make_patched_sample_tokens_gpu,
-    )
     from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
         make_patched_execute_model_v2,
         make_patched_sample_tokens_v2,
-    )
-    from vllm_gr.v1.worker.model_runner_common import (
-        make_patched_execute_model,
     )
 
     worker = owner.worker
@@ -106,21 +95,16 @@ def test_native_output_completion_preserves_async_receipt(monkeypatch, hooks_cls
         runner.execute_model_state = None
         return output
 
-    if hooks_cls is CudaStageHooksV2:
-        execute = make_patched_execute_model_v2(native_execute)
-        sample = make_patched_sample_tokens_v2(native_sample)
-    else:
-        execute = make_patched_execute_model(native_execute)
-        sample = make_patched_sample_tokens_gpu(native_sample)
+    execute = make_patched_execute_model_v2(native_execute)
+    sample = make_patched_sample_tokens_v2(native_sample)
     assert execute(worker, scheduled) is None
     assert sample(worker, None) is output
     finish.assert_called_once_with()
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("hooks_cls", [CudaStageHooksV1, CudaStageHooksV2])
 @pytest.mark.parametrize("fault", ["no_output", "partial_extent"])
-def test_partial_gr_prefill_rejected_without_native_side_effects(monkeypatch, hooks_cls, fault):
+def test_partial_gr_prefill_rejected_without_native_side_effects(monkeypatch, fault):
     from vllm.v1.core.sched.output import SchedulerOutput
 
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import execute_cuda_stage
@@ -139,10 +123,10 @@ def test_partial_gr_prefill_rejected_without_native_side_effects(monkeypatch, ho
     scheduled.scheduled_cached_reqs.num_computed_tokens = [0]
     native = Mock(side_effect=AssertionError("partial GR Prefill executed"))
     finish = Mock(side_effect=AssertionError("partial GR Prefill cleaned native state"))
-    monkeypatch.setattr(hooks_cls, "finish_native_output", finish)
+    monkeypatch.setattr(CudaStageHooksV2, "finish_native_output", finish)
     message = "complete, output-producing Prefill" if fault == "no_output" else "partial Prefill"
     with pytest.raises(ValueError, match=message):
-        execute_cuda_stage(worker, scheduled, native, hooks_type=hooks_cls)
+        execute_cuda_stage(worker, scheduled, native, hooks_type=CudaStageHooksV2)
     native.assert_not_called()
     finish.assert_not_called()
     assert vars(worker) == before
