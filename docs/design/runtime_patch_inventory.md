@@ -28,6 +28,10 @@ hook. Its installer can run later, for example when a Worker initializes its
 device or when native configuration becomes available. The patch modules
 verify native bindings so repeated initialization can reuse existing wrappers.
 
+The ROCm platform owns no hooks of its own. It selects the CUDA Worker, so the
+CUDA-owned hooks also run on ROCm, and the machine inventory records its runtime
+pin under `rocm` in `current_runtime`.
+
 ## Maintaining a patch
 
 1. Update the [machine inventory](patch_inventory.yaml) and the

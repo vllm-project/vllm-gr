@@ -11,8 +11,9 @@ constraints, live updates, and evaluation.
 ## Install for your device
 
 Follow the [shared installation steps](installation.md#shared-steps) to
-prepare a source checkout, then complete the [CUDA](installation/gpu.md)
-or [Ascend NPU](installation/npu.md) installation and environment check.
+prepare a source checkout, then complete the [CUDA](installation/gpu.md),
+[ROCm](installation/rocm.md) or [Ascend NPU](installation/npu.md) installation and
+environment check. On ROCm, run the CUDA commands below.
 Keep that environment active and run the remaining commands from the
 repository root.
 

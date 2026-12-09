@@ -49,6 +49,8 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
+    supports_short_suffix_attention = False
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")

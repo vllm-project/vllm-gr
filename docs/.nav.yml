@@ -7,6 +7,7 @@ nav:
       - Installation:
         - getting_started/installation.md
         - CUDA: getting_started/installation/gpu.md
+        - AMD ROCm: getting_started/installation/rocm.md
         - Ascend NPU: getting_started/installation/npu.md
     - OneRec model: models/onerec.md
     - Serving:
@@ -30,6 +31,7 @@ nav:
     - CI:
       - Test Levels and Platform Markers: contributing/ci/test_levels.md
       - contributing/ci/local_runner.md
+      - AMD ROCm CI: contributing/ci/rocm_ci.md
       - Benchmark Acceptance and Gates: contributing/ci/benchmark_acceptance.md
       - contributing/ci/pr_merge_loop.md
     - Design Documents:

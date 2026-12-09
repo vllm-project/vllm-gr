@@ -192,6 +192,11 @@ def main() -> None:
         type=Path,
         help="Parent of the retained run directory (default: system temporary directory)",
     )
+    parser.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        help="Fraction of GPU memory for the server (default: the vLLM default)",
+    )
     args = parser.parse_args()
     if os.name != "posix":
         parser.error("The HTTP quickstart requires a POSIX host for service and worker cleanup.")
@@ -254,6 +259,8 @@ def main() -> None:
         "--shutdown-timeout",
         str(ENGINE_SHUTDOWN_TIMEOUT),
     ]
+    if args.gpu_memory_utilization is not None:
+        command += ["--gpu-memory-utilization", str(args.gpu_memory_utilization)]
     log = workdir / "server.log"
     result = workdir / "result.json"
     print(f"Starting server. Log: {log}", flush=True)

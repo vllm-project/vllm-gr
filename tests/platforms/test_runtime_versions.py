@@ -323,7 +323,7 @@ def test_npu_cli_rejects_unusable_fla(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("platform_enum", "placement", "require_npu", "message"),
     [
-        ("ROCM", "cuda", False, "ROCM"),
+        ("TPU", "tpu", False, "TPU"),
         ("OOT", "npu", False, "OOT"),
         ("CUDA", "cuda", True, "--npu requires the native Ascend platform"),
     ],
