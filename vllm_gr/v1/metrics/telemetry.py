@@ -57,7 +57,12 @@ def stage_started(session: Any, metadata: Any, scheduled: Any, *, scheduler: Any
         work = tuple(int(scheduled.num_scheduled_tokens[r]) for r in session.request_ids)
         if all(0 <= n <= p for p, n in zip(prompts, work, strict=True)):
             session._metrics_prompt_work = tuple(zip(prompts, work, strict=True))
-            total = observe_total_prompt_samples(len(prompts), metric_model_name(scheduler))
+            # vLLM creates this ID in the frontend VllmConfig and transports it
+            # to every EngineCore belonging to that serving instance.
+            instance_id = getattr(getattr(scheduler, "vllm_config", None), "instance_id", "")
+            total = observe_total_prompt_samples(
+                len(prompts), metric_model_name(scheduler), instance_id
+            )
             session._metrics_prompt_total_window_samples = total
             session._metrics_prompt_aggregation_error = total is None
 

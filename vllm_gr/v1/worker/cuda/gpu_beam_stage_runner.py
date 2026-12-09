@@ -9,6 +9,7 @@ so expanding storage capacity does not implicitly enable concurrent scratch use.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from threading import Condition, Lock
@@ -86,6 +87,8 @@ from vllm_gr.v1.worker.cuda.gr_inputs import (
     bind_device_inputs,
 )
 
+logger = logging.getLogger(__name__)
+
 METADATA_ABI = 1
 _UNCONSTRAINED_HEAD_LAYOUT_LOCK = Lock()
 CONTROL_CAPACITY = 2
@@ -152,26 +155,13 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 else:
                     self.owner.copy_done[self.slot].synchronize()
                     controls = self.owner.host_control[self.slot].tolist()
-                from vllm_gr.v1.metrics.timer import WallTimer
-
-                metrics = getattr(self.owner, "metrics", None)
-                sampled = (
-                    metrics is not None and metrics.enabled and metrics.slots[self.slot]["sampled"]
-                )
-                timer = WallTimer().start() if sampled else None
-                self._output = self._convert(controls, final_ready=self.terminal_payload)
-                materialize_seconds = timer.stop() if timer is not None else None
-                measurement = metrics.consume(self.slot) if metrics is not None else None
-                if measurement is not None:
-                    if materialize_seconds is not None:
-                        measurement.setdefault("timings", {})["output_materialize"] = (
-                            materialize_seconds
-                        )
-                    results = getattr(self._output, GR_WORKER_RESULT_ATTR)
-                    for sid, receipt in results.items():
-                        results[sid] = replace(receipt, metrics=measurement)
-            except (ValueError, TypeError, IndexError) as error:
-                self._output = self._conversion_failure(error)
+                timer = self._start_materialize_timer()
+                try:
+                    self._output = self._convert(controls, final_ready=self.terminal_payload)
+                except (ValueError, TypeError, IndexError) as error:
+                    self._output = self._conversion_failure(error)
+                else:
+                    self._attach_metrics(timer)
             finally:
                 with self.owner.control_drained:
                     self.owner.control_busy[self.slot] = False
@@ -189,6 +179,36 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 result = results[session_id]
                 results[session_id] = replace(result, resources_released=True)
             return self._output
+
+    def _start_materialize_timer(self) -> Any:
+        try:
+            from vllm_gr.v1.metrics.timer import WallTimer
+
+            metrics = getattr(self.owner, "metrics", None)
+            if metrics is not None and metrics.enabled and metrics.slots[self.slot]["sampled"]:
+                return WallTimer().start()
+        except Exception:
+            logger.exception("GR output timing unavailable; inference continues")
+        return None
+
+    def _attach_metrics(self, timer: Any) -> None:
+        # This boundary covers only telemetry. Native conversion and its CUDA
+        # or D2H failures must still reach the Executor's failure channel.
+        try:
+            materialize_seconds = timer.stop() if timer is not None else None
+            metrics = getattr(self.owner, "metrics", None)
+            measurement = metrics.consume(self.slot) if metrics is not None else None
+            if measurement is not None:
+                if materialize_seconds is not None:
+                    measurement.setdefault("timings", {})["output_materialize"] = (
+                        materialize_seconds
+                    )
+                results = getattr(self._output, GR_WORKER_RESULT_ATTR)
+                results.update(
+                    {sid: replace(receipt, metrics=measurement) for sid, receipt in results.items()}
+                )
+        except Exception:
+            logger.exception("GR output metrics unavailable; inference continues")
 
     def _conversion_failure(self, error: Exception) -> ModelRunnerOutput:
         out = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
@@ -1587,6 +1607,8 @@ def get_stage_runner(
         adapter.prepared = None
         adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]
         adapter.configure_trie_ids(trie_ids)
+        for runner in beam.runners:
+            runner._gr_metrics = adapter.metrics
         context._gr_execution_owner = adapter
         workspace.execution_owner = adapter
     else:

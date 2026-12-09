@@ -78,6 +78,66 @@ def test_admission_accepts_full_attention(dtype):
 
 
 @pytest.mark.l2
+@torch.inference_mode()
+def test_metrics_rebind_when_reused_adapter_replaces_beam_runners(monkeypatch):
+    from vllm_gr.v1.metrics.telemetry import metrics_config
+
+    monkeypatch.setenv("VLLM_GR_METRICS_ENABLED", "1")
+    monkeypatch.setenv("VLLM_GR_METRICS_SAMPLE_EVERY", "1")
+    metrics_config.cache_clear()
+    owner = None
+    try:
+        worker = admission_worker()
+        owner = get_stage_runner(
+            worker, dispatch(metadata(n=2)), hooks_type=CudaStageHooksV1, for_startup_capture=True
+        )
+        original_runners = owner.beam.runners
+        original_metrics = owner.metrics
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+
+        reused = get_stage_runner(worker, dispatch(metadata(n=3)), hooks_type=CudaStageHooksV1)
+        assert reused is owner
+        assert owner.beam.state.max_new_tokens == 3
+        assert all(new is not old for new, old in zip(owner.beam.runners, original_runners))
+        assert all(runner._gr_metrics is original_metrics for runner in owner.beam.runners)
+        # This component test supplies logits directly, so prime the Decode
+        # metadata normally installed by the native forward preparation.
+        owner.metadata = SimpleNamespace(
+            suffix_cu_seqlens_q_device=torch.arange(5, device="cuda", dtype=torch.int32),
+            suffix_seqlens_kv_device=torch.empty(4, device="cuda", dtype=torch.int32),
+            suffix_cu_seqlens_k_device=torch.empty(5, device="cuda", dtype=torch.int32),
+        )
+        owner.temperatures.fill_(1)
+
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage=stage, n=3)))
+            owner.metrics.begin(owner.pending[1], execution.entries[0].metadata, owner)
+            owner.metrics.stop("forward")
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            rows = 1 if stage == 0 else 4
+            owner.logits = torch.zeros(
+                (rows, owner.backend.info.table_metadata.vocab_size),
+                device="cuda",
+                dtype=torch.float16,
+            )
+            result = getattr(owner.sample().get_output(), GR_WORKER_RESULT_ATTR)["session-0"]
+            timings = result.metrics["timings"]
+            assert result.metrics["sampled"]
+            assert {"beam_select", "lineage_kv"} <= timings.keys()
+            assert timings["beam_select"] >= 0 and timings["lineage_kv"] >= 0
+        assert result.finished and result.resources_released
+    finally:
+        if owner is not None and not owner.closed:
+            done = torch.Event()
+            done.record()
+            owner.release(owner.binding, consumer_done=done)
+        metrics_config.cache_clear()
+
+
+@pytest.mark.l2
 @pytest.mark.parametrize("failure", ["abstract", "constructor"])
 @pytest.mark.parametrize("stale_cache", [False, True])
 def test_failed_hooks_construction_preserves_admission(failure, stale_cache):

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Count prompt rows over a sliding 100 ms window in the dispatch process."""
 
 from __future__ import annotations
@@ -10,10 +9,10 @@ import hashlib
 import logging
 import mmap
 import os
-from pathlib import Path
 import socket
 import struct
 import tempfile
+from pathlib import Path
 from time import monotonic_ns
 
 logger = logging.getLogger(__name__)
@@ -30,14 +29,19 @@ class SharedPromptSampleWindow:
     HEADER = struct.Struct("<5Q")  # head, size, rows, last clock, invalid-until
     EVENT = struct.Struct("<2Q")  # monotonic time, input rows
 
-    def __init__(self, model: str, directory: Path | None = None, capacity: int = 4096):
+    def __init__(
+        self, model: str, instance_id: str, directory: Path | None = None, capacity: int = 4096
+    ):
         if capacity < 1:
             raise ValueError("shared window capacity must be positive")
+        if not instance_id:
+            raise ValueError("shared window requires a serving instance ID")
         self.capacity = capacity
         namespace = "\0".join(
             (
                 socket.gethostname(),
                 str(os.getuid()),
+                instance_id,
                 os.getenv("VLLM_GR_METRICS_PREFIX", "vllm_gr"),
                 model,
                 str(capacity),
@@ -126,20 +130,21 @@ class SharedPromptSampleWindow:
         self._pid = None
 
 
-_shared_windows: dict[str, SharedPromptSampleWindow | None] = {}
+_shared_windows: dict[tuple[str, str], SharedPromptSampleWindow | None] = {}
 
 
-def observe_total_prompt_samples(rows: int, model: str) -> int | None:
+def observe_total_prompt_samples(rows: int, model: str, instance_id: str) -> int | None:
+    key = (instance_id, model)
     try:
-        if model not in _shared_windows:
-            _shared_windows[model] = SharedPromptSampleWindow(model)
-        window = _shared_windows[model]
+        if key not in _shared_windows:
+            _shared_windows[key] = SharedPromptSampleWindow(model, instance_id)
+        window = _shared_windows[key]
         return window.observe(rows) if window is not None else None
     except Exception:
-        window = _shared_windows.pop(model, None)
+        window = _shared_windows.pop(key, None)
         if window is not None:
             window.close()
-        _shared_windows[model] = None
+        _shared_windows[key] = None
         logger.exception("GR shared 100 ms window unavailable; aggregate metric disabled")
         return None
 

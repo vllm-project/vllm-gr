@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Metric units, receipt isolation and shared-window behavior without a GPU."""
 
+import json
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -134,8 +137,8 @@ def test_shared_window_combines_writers_and_expires(
 ) -> None:
     now = [1_000_000_000]
     monkeypatch.setattr(throughput, "monotonic_ns", lambda: now[0])
-    first = throughput.SharedPromptSampleWindow("model", tmp_path)
-    second = throughput.SharedPromptSampleWindow("model", tmp_path)
+    first = throughput.SharedPromptSampleWindow("model", "instance", tmp_path)
+    second = throughput.SharedPromptSampleWindow("model", "instance", tmp_path)
     try:
         assert first.observe(2) == 2
         now[0] += 50_000_000
@@ -155,7 +158,7 @@ def test_shared_window_overflow_reports_missing_aggregate(
 ) -> None:
     now = [1_000_000_000]
     monkeypatch.setattr(throughput, "monotonic_ns", lambda: now[0])
-    window = throughput.SharedPromptSampleWindow("model", tmp_path, capacity=1)
+    window = throughput.SharedPromptSampleWindow("model", "instance", tmp_path, capacity=1)
     try:
         assert window.observe(2) == 2
         assert window.observe(3) is None
@@ -163,6 +166,41 @@ def test_shared_window_overflow_reports_missing_aggregate(
         assert window.observe(1) == 1
     finally:
         window.close()
+
+
+def test_shared_window_isolates_serving_instances(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(throughput, "monotonic_ns", lambda: 1_000_000_000)
+    assert throughput.observe_total_prompt_samples(4, "model", "server-a") == 4
+    assert throughput.observe_total_prompt_samples(4, "model", "server-b") == 4
+    assert throughput.observe_total_prompt_samples(4, "model", "server-a") == 8
+
+
+def test_shared_window_combines_spawned_enginecores() -> None:
+    # Each child receives a serialized copy of the frontend's instance ID,
+    # just as EngineCores do. Neither inherits this process's window cache.
+    code = """
+import json
+import sys
+from vllm_gr.v1.metrics import throughput
+throughput.monotonic_ns = lambda: 1_000_000_000
+config = json.loads(sys.argv[1])
+print(throughput.observe_total_prompt_samples(4, "model", config["instance_id"]))
+"""
+    totals = []
+    for instance_id in ("server-a", "server-a", "server-b"):
+        result = subprocess.run(
+            [sys.executable, "-c", code, json.dumps({"instance_id": instance_id})],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        totals.append(int(result.stdout))
+    assert totals == [4, 8, 4]
+
+
+def test_shared_window_missing_instance_disables_only_aggregate() -> None:
+    assert throughput.observe_total_prompt_samples(4, "model", "") is None
+    assert throughput.observe_total_prompt_samples(4, "model", "server-a") == 4
 
 
 def test_terminal_metrics_never_read_token_ids_scores_or_parents() -> None:
@@ -221,7 +259,7 @@ def test_dispatch_receipt_intervals_allow_decode_lookahead(
     )
     prefill = SimpleNamespace(dispatch_id=0, stage_index=0, num_prompt_tokens_by_request=(8, 10))
     decode = SimpleNamespace(dispatch_id=1, stage_index=1)
-    scheduler = SimpleNamespace()
+    scheduler = SimpleNamespace(vllm_config=SimpleNamespace(instance_id="server-a"))
     telemetry.stage_started(
         session,
         prefill,
@@ -237,6 +275,7 @@ def test_dispatch_receipt_intervals_allow_decode_lookahead(
     second = telemetry.stage_finished(session, decode, receipt, error=False)
     assert first["prefill_seconds"] == pytest.approx(0.010)
     assert first["prompt_work"] == ((8, 3), (10, 6))
+    assert first["prompt_samples_total_window_100ms"] == 2
     assert second["stage_seconds"] == pytest.approx(0.011)
     assert session._metrics_decode_seconds == pytest.approx(0.006)
     assert telemetry.stage_finished(session, decode, receipt, error=False) == {}

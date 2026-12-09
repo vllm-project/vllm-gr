@@ -11,9 +11,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRDeviceStateRef, GRWorkerResult
-from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+from vllm_gr.v1.beam.dispatch import (
+    GR_WORKER_RESULT_ATTR,
+    GRDeviceStateRef,
+    GRWorkerResult,
+)
 from vllm_gr.v1.metrics.gpu import GPUStageMetrics
+from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
@@ -63,6 +67,96 @@ def test_metric_harvest_preserves_receipt_and_control_slot_order() -> None:
     assert not owner.control_busy[0]
     assert pending.get_output() is output
     owner.metrics.consume.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError, TypeError, IndexError])
+@pytest.mark.parametrize("terminal_payload", [False, True])
+def test_metric_harvest_failure_preserves_result_and_terminal_cleanup(
+    error_type: type[Exception], terminal_payload: bool
+) -> None:
+    terminal = object()
+    receipt = GRWorkerResult(
+        session_id="session",
+        dispatch_id=0,
+        stage_index=0,
+        produced_token_count=1,
+        device_state=GRDeviceStateRef("session", 0),
+        finished=True,
+        terminal_result=terminal,
+    )
+    output = stages.ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+    setattr(output, GR_WORKER_RESULT_ATTR, {"session": receipt})
+    owner = SimpleNamespace(
+        binding=SimpleNamespace(session_id="session"),
+        copy_done=[Mock()],
+        host_control=torch.tensor([[[1, 1, 0]]]),
+        final_output=SimpleNamespace(wait_embedded_control=Mock(return_value=[1, 1, 0])),
+        control_drained=Condition(),
+        control_busy=[True],
+        request_terminal_release=Mock(),
+        release_terminal_if_drained=Mock(return_value=True),
+        metrics=SimpleNamespace(
+            enabled=True,
+            slots=[{"sampled": True}],
+            consume=Mock(side_effect=error_type("timing read failed")),
+        ),
+    )
+    execution = SimpleNamespace(
+        entries=(SimpleNamespace(metadata=SimpleNamespace(is_last_stage=True)),)
+    )
+    pending = stages.AsyncGPUBeamOutput(owner, execution, 0, terminal_payload)
+    pending._convert = Mock(return_value=output)
+    pending._conversion_failure = Mock(side_effect=AssertionError("native result was replaced"))
+
+    def release() -> bool:
+        assert not owner.control_busy[0]
+        owner.request_terminal_release.assert_called_once_with()
+        return True
+
+    owner.release_terminal_if_drained.side_effect = release
+    assert pending.get_output() is output
+    returned = getattr(output, GR_WORKER_RESULT_ATTR)["session"]
+    assert returned.terminal_result is terminal
+    assert returned.produced_token_count == 1
+    assert returned.device_state == receipt.device_state
+    assert returned.finished and returned.resources_released
+    assert returned.metrics is None
+    assert pending.get_output() is output
+    owner.metrics.consume.assert_called_once_with(0)
+    owner.release_terminal_if_drained.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure_at", ["control_d2h", "terminal_d2h", "conversion"])
+def test_native_output_failure_still_propagates(failure_at: str) -> None:
+    error = RuntimeError("native CUDA or D2H failure")
+    owner = SimpleNamespace(
+        copy_done=[Mock()],
+        host_control=torch.tensor([[[1, 1, 0]]]),
+        final_output=SimpleNamespace(wait_embedded_control=Mock()),
+        control_drained=Condition(),
+        control_busy=[True],
+        request_terminal_release=Mock(),
+        release_terminal_if_drained=Mock(),
+        metrics=SimpleNamespace(enabled=False, consume=Mock()),
+    )
+    execution = SimpleNamespace(
+        entries=(SimpleNamespace(metadata=SimpleNamespace(is_last_stage=True)),)
+    )
+    pending = stages.AsyncGPUBeamOutput(owner, execution, 0, failure_at == "terminal_d2h")
+    if failure_at == "control_d2h":
+        owner.copy_done[0].synchronize.side_effect = error
+    elif failure_at == "terminal_d2h":
+        owner.final_output.wait_embedded_control.side_effect = error
+    else:
+        pending._convert = Mock(side_effect=error)
+    with pytest.raises(RuntimeError) as caught:
+        pending.get_output()
+    assert caught.value is error
+    assert not owner.control_busy[0]
+    assert pending._output is None
+    owner.metrics.consume.assert_not_called()
+    owner.request_terminal_release.assert_not_called()
+    owner.release_terminal_if_drained.assert_not_called()
 
 
 @pytest.mark.parametrize("hooks_type", [CudaStageHooksV1, CudaStageHooksV2])  # type: ignore[misc]
