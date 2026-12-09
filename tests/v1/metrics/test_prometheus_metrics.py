@@ -51,6 +51,31 @@ def test_metrics_enabled_by_default_and_disabled_without_device_allocation(
     assert metrics.consume(0) is None
 
 
+@pytest.mark.parametrize("failure", ["allocation", "record"])  # type: ignore[misc]
+def test_cuda_event_failures_do_not_escape_timing_hooks(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    class Event:
+        def __init__(self, *, enable_timing: bool) -> None:
+            if failure == "allocation":
+                raise RuntimeError("timing event allocation failed")
+
+        def record(self) -> None:
+            raise RuntimeError("timing event record failed")
+
+    monkeypatch.setattr(torch, "Event", Event)
+    original_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: original_empty(*a, dtype=kw["dtype"]))
+    owner = SimpleNamespace(
+        bindings=(0,), beam=SimpleNamespace(state=SimpleNamespace(device="cuda"))
+    )
+    metrics = gpu.GPUStageMetrics(owner, 1)
+    metrics.begin(0, SimpleNamespace(owner_generation=1), owner)
+    metrics.stop("stage_total")
+    assert not metrics.enabled
+    assert metrics.consume(0) is None
+
+
 def test_prometheus_units_counting_and_duplicate_receipts() -> None:
     registry = CollectorRegistry()
     collector = prometheus.PrometheusMetricsCollector(registry)
@@ -315,12 +340,15 @@ def test_device_events_use_completed_slot_and_seconds_without_synchronizing(
     with metrics.measure("beam_select"):
         now[0] += 0.001
     metrics.snapshot(owner, SimpleNamespace(output_width=4))
+    metrics.stop("stage_total")
     metrics.enqueue_copy(0)
     metrics.begin(1, metadata, owner)
     now[0] += 0.020
     metrics.stop("forward")
     completed = metrics.consume(0)
     assert completed["timings"] == pytest.approx({"forward": 0.004, "beam_select": 0.001})
+    assert completed["backend"] == "cuda"
+    assert completed["stage_seconds"] == pytest.approx(0.005)
     assert completed["effective_widths"] == [4, 3]
     assert set(metrics.slots[0]) == {
         "events",

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -53,6 +54,11 @@ def stage_started(session: Any, metadata: Any, scheduled: Any, *, scheduler: Any
     session._metrics_dispatch_timers[metadata.dispatch_id] = WallTimer().start()
     if metadata.stage_index == 0:
         session._metrics_started = True
+        device_config = getattr(getattr(scheduler, "vllm_config", None), "device_config", None)
+        session._metrics_device_clock = getattr(device_config, "device_type", None) in (
+            "cuda",
+            "npu",
+        )
         prompts = metadata.num_prompt_tokens_by_request
         work = tuple(int(scheduled.num_scheduled_tokens[r]) for r in session.request_ids)
         if all(0 <= n <= p for p, n in zip(prompts, work, strict=True)):
@@ -72,6 +78,10 @@ def stage_finished(session: Any, metadata: Any, result: Any, *, error: bool) -> 
     if timer is None:
         return {}
     elapsed = timer.stop()
+    device = getattr(result, "metrics", None)
+    if isinstance(device, dict) and device.get("backend") in ("cuda", "npu"):
+        session._metrics_device_clock = True
+    device_clock = getattr(session, "_metrics_device_clock", False)
     terminal = getattr(result, "terminal_result", None)
     successful = (
         not error
@@ -79,22 +89,25 @@ def stage_finished(session: Any, metadata: Any, result: Any, *, error: bool) -> 
         and getattr(result, "produced_token_count", 0) == 1
         and (terminal is None or terminal.failure is None)
     )
-    if successful:
+    if successful and not device_clock:
         if metadata.stage_index == 0:
             session._metrics_prefill_seconds = elapsed
             session._metrics_decode_timer = WallTimer().start()
-        if metadata.stage_index == session.total_stages - 1:
-            if session._metrics_decode_timer is not None:
-                seconds = session._metrics_decode_timer.stop()
-                session._metrics_decode_seconds = 0.0 if session.total_stages == 1 else seconds
+        if (
+            metadata.stage_index == session.total_stages - 1
+            and session._metrics_decode_timer is not None
+        ):
+            seconds = session._metrics_decode_timer.stop()
+            session._metrics_decode_seconds = 0.0 if session.total_stages == 1 else seconds
     value = {
         "version": 1,
         "generation": session.owner_generation,
         "dispatch_id": metadata.dispatch_id,
         "sid_level": metadata.stage_index + 1,
         "batch_size": session.batch_size,
-        "stage_seconds": elapsed,
     }
+    if not device_clock:
+        value["stage_seconds"] = elapsed
     if metadata.stage_index == 0:
         value["prompt_work"] = session._metrics_prompt_work
         total = session._metrics_prompt_total_window_samples
@@ -102,13 +115,12 @@ def stage_finished(session: Any, metadata: Any, result: Any, *, error: bool) -> 
             value["prompt_samples_total_window_100ms"] = total
         if session._metrics_prompt_aggregation_error:
             value["prompt_samples_aggregation_error"] = True
-        if successful:
+        if successful and not device_clock:
             value["prefill_seconds"] = elapsed
     if not error and result is not None:
         from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
-        device = getattr(result, "metrics", None)
         candidate_width = (device or {}).get("candidate_width")
         value["widths"] = (
             view.input_width,
@@ -117,6 +129,28 @@ def stage_finished(session: Any, metadata: Any, result: Any, *, error: bool) -> 
         )
         if isinstance(device, dict):
             value["device"] = device
+            if successful and device_clock and device.get("sampled", False):
+                totals = session._metrics_device_stage_seconds
+                for stage in device.get("stages", (device,)):
+                    sid = stage.get("sid_level", metadata.stage_index + 1)
+                    seconds = stage.get("stage_seconds")
+                    if (
+                        type(sid) is int
+                        and 1 <= sid <= session.total_stages
+                        and type(seconds) in (int, float)
+                        and math.isfinite(seconds)
+                        and seconds >= 0
+                    ):
+                        totals[sid] = seconds
+                if 1 in totals and session._metrics_prefill_seconds is None:
+                    session._metrics_prefill_seconds = totals[1]
+                    value["prefill_seconds"] = totals[1]
+                if set(totals) == set(range(1, session.total_stages + 1)):
+                    # CUDA sends each completed SID separately; NPU sends all
+                    # SIDs after terminal D2H. Both use the same phase boundaries.
+                    session._metrics_decode_seconds = sum(
+                        totals[sid] for sid in range(2, session.total_stages + 1)
+                    )
     return value
 
 

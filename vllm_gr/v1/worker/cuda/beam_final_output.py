@@ -308,6 +308,7 @@ class GPUBeamFinalOutput:
         metrics = getattr(owner, "metrics", None) if control is not None else None
         if metrics is not None:
             metrics.stop("final_pack")
+            metrics.stop("stage_total")
             metrics.snapshot(owner, None, final=True)
         self.pack_ready.record(produced)
         copy_words = (

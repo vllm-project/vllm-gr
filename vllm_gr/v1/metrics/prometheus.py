@@ -9,10 +9,11 @@ import logging
 import math
 import os
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import Any, Callable
+from typing import Any
 
 import regex as re
 
@@ -64,9 +65,13 @@ _COUNT_BUCKETS = (
     65536,
 )
 HISTOGRAMS: dict[str, tuple[str, tuple[str, ...], tuple[float, ...]]] = {
-    "request.prefill.seconds": ("First SID dispatch to receipt.", ("model",), _TIME_BUCKETS),
+    "request.prefill.seconds": (
+        "First SID device stream interval, excluding result D2H.",
+        ("model",),
+        _TIME_BUCKETS,
+    ),
     "request.decode.seconds": (
-        "First SID receipt to final SID receipt.",
+        "Sum of Decode SID device stream intervals, excluding result D2H.",
         ("model",),
         _TIME_BUCKETS,
     ),
@@ -76,7 +81,7 @@ HISTOGRAMS: dict[str, tuple[str, tuple[str, ...], tuple[float, ...]]] = {
         _TIME_BUCKETS,
     ),
     "stage.elapsed.seconds": (
-        "Dispatch to receipt per SID batch.",
+        "Device stream interval per SID batch, excluding result D2H.",
         ("model", "sid_level"),
         _TIME_BUCKETS,
     ),
@@ -242,7 +247,8 @@ class PrometheusMetricsCollector:
                 self._timer("request.prefill_decode.seconds", value["prefill_decode_seconds"], tags)
             return
         stage_tags = {**tags, "sid_level": str(value["sid_level"])}
-        self._timer("stage.elapsed.seconds", value["stage_seconds"], stage_tags)
+        if "stage_seconds" in value:
+            self._timer("stage.elapsed.seconds", value["stage_seconds"], stage_tags)
         if "prefill_seconds" in value:
             self._timer("request.prefill.seconds", value["prefill_seconds"], tags)
         prompts = value.get("prompt_work", ())
@@ -270,7 +276,21 @@ class PrometheusMetricsCollector:
         device = value.get("device")
         if not device or not device.get("sampled", False):
             return
+        for stage in device.get("stages", (device,)):
+            device_tags = {
+                **stage_tags,
+                "sid_level": str(stage.get("sid_level", value["sid_level"])),
+            }
+            self._observe_device(
+                stage, device_tags, device_clock=device.get("backend") in ("cuda", "npu")
+            )
+
+    def _observe_device(self, device: dict, stage_tags: dict, *, device_clock: bool) -> None:
+        if not device.get("sampled", False):
+            return
         self._counter("stage.device_samples", 1, stage_tags)
+        if device_clock and "stage_seconds" in device:
+            self._timer("stage.elapsed.seconds", device["stage_seconds"], stage_tags)
         for component, seconds in device.get("timings", {}).items():
             if component == "forward":
                 self._timer("stage.forward.seconds", seconds, stage_tags)
@@ -338,8 +358,9 @@ class MetricsReporter:
                 if self.collector is not None:
                     try:
                         self.collector.flush()
-                    except Exception:
+                    except Exception as error:
                         self.report_errors += 1
+                        logger.debug("GR metrics flush failed: %s", error, exc_info=True)
                 continue
             try:
                 if item is None:

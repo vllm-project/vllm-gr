@@ -37,6 +37,8 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     allocate_mcap_topk_scratch as allocate_unconstrained_topk_scratch,
 )
+
+# isort: split
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     repair_emit,
     stream_slice,
@@ -1107,6 +1109,8 @@ class GPUBeamStageRunner:
             if m.is_last_stage:
                 self.metrics.start("final_pack")
                 terminal_payload = self.final_output.enqueue(self, control)
+        if not terminal_payload:
+            self.metrics.stop("stage_total")
         stream = torch.cuda.current_stream(self.beam.state.device)
         self.produced_ready[slot].record(stream)
         self.last_work.record(stream)

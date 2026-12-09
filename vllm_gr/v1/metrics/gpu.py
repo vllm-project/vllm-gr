@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from typing import Any
 
@@ -11,7 +12,15 @@ import torch
 
 from vllm_gr.v1.metrics.telemetry import metrics_config
 
-_COMPONENTS = ("forward", "constraint_select", "beam_select", "lineage_kv", "final_pack")
+logger = logging.getLogger(__name__)
+_COMPONENTS = (
+    "stage_total",
+    "forward",
+    "constraint_select",
+    "beam_select",
+    "lineage_kv",
+    "final_pack",
+)
 
 
 class GPUStageMetrics:
@@ -22,6 +31,14 @@ class GPUStageMetrics:
         self.slots: list[dict[str, Any]] = []
         if not self.enabled:
             return
+        try:
+            self._allocate_slots(owner, capacity)
+        except Exception:
+            self.enabled = False
+            self.slots.clear()
+            logger.exception("CUDA timing allocation unavailable; inference continues")
+
+    def _allocate_slots(self, owner: Any, capacity: int) -> None:
         batch = len(owner.bindings)
         for _ in range(capacity):
             self.slots.append(
@@ -53,23 +70,34 @@ class GPUStageMetrics:
         record["candidate_width"] = None
         record["width"] = 0
         self.active_slot = slot if record["sampled"] else None
+        self.start("stage_total")
         self.start("forward")
 
     def start(self, name: str) -> None:
         if self.active_slot is not None:
-            record = self.slots[self.active_slot]
-            index = record["used"].get(name, 0)
-            record["events"][name][index][0].record()
-            record["running"].add(name)
+            try:
+                record = self.slots[self.active_slot]
+                index = record["used"].get(name, 0)
+                record["events"][name][index][0].record()
+                record["running"].add(name)
+            except Exception:
+                self.enabled = False
+                self.active_slot = None
+                logger.exception("CUDA device timing unavailable; inference continues")
 
     def stop(self, name: str) -> None:
         if self.active_slot is not None:
-            record = self.slots[self.active_slot]
-            if name in record["running"]:
-                index = record["used"].get(name, 0)
-                record["events"][name][index][1].record()
-                record["used"][name] = index + 1
-                record["running"].remove(name)
+            try:
+                record = self.slots[self.active_slot]
+                if name in record["running"]:
+                    index = record["used"].get(name, 0)
+                    record["events"][name][index][1].record()
+                    record["used"][name] = index + 1
+                    record["running"].remove(name)
+            except Exception:
+                self.enabled = False
+                self.active_slot = None
+                logger.exception("CUDA device timing unavailable; inference continues")
 
     @contextmanager
     def measure(self, name: str):
@@ -108,11 +136,18 @@ class GPUStageMetrics:
         if not self.enabled:
             return None
         record = self.slots[slot]
-        result = {"sampled": record["sampled"], "candidate_width": record["candidate_width"]}
+        result = {
+            "backend": "cuda",
+            "sampled": record["sampled"],
+            "candidate_width": record["candidate_width"],
+        }
         if record["sampled"]:
             result["timings"] = {
                 name: sum(a.elapsed_time(b) for a, b in record["events"][name][:n]) / 1000
                 for name, n in record["used"].items()
             }
+            total = result["timings"].pop("stage_total", None)
+            if total is not None:
+                result["stage_seconds"] = total
             result["effective_widths"] = record["host"].tolist() if record["width"] else []
         return result
