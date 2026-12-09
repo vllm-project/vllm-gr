@@ -5,7 +5,7 @@ steps:
   - label: "Build CUDA CI image"
     key: cuda-image-build
     if: >-
-      !(build.branch == "zhanghanleo10:ci/issue-1072-l4" || build.branch == "ci/issue-1072-l4")
+      build.branch != "zhanghanleo10:ci/issue-1072-l4" && build.branch != "ci/issue-1072-l4"
     agents:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
@@ -13,13 +13,14 @@ steps:
   - label: "Build NPU CI image"
     key: npu-image-build
     if: >-
-      (build.branch == "main" && build.pull_request.id == null) ||
+      build.branch != "zhanghanleo10:ci/issue-1072-l4" && build.branch != "ci/issue-1072-l4" &&
+      ((build.branch == "main" && build.pull_request.id == null) ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
        (build.pull_request.labels includes "ready" ||
         build.pull_request.labels includes "merge-test" ||
-        build.pull_request.labels includes "nightly-test"))
+        build.pull_request.labels includes "nightly-test")))
     agents:
       # Build the ARM64 xLLM operators and Python binding on a native host.
       queue: arm64_cpu_queue_premerge
@@ -72,12 +73,13 @@ steps:
   - label: "Upload CUDA nightly pipeline"
     key: upload-cuda-nightly-pipeline
     if: &nightly_condition >-
-      (build.branch == "main" && build.pull_request.id == null &&
+      build.branch != "zhanghanleo10:ci/issue-1072-l4" && build.branch != "ci/issue-1072-l4" &&
+      ((build.branch == "main" && build.pull_request.id == null &&
        build.env("NIGHTLY") == "1") ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
-       build.pull_request.labels includes "nightly-test")
+       build.pull_request.labels includes "nightly-test"))
     depends_on: cuda-image-build
     agents:
       queue: medium_cpu_queue_premerge
