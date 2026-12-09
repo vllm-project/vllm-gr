@@ -110,7 +110,9 @@ def trace_reductions(path: Path) -> None:
             return run_kernel(tuner, *args, **kwargs)
         tuner_id = id(tuner)
         if tuner_id not in pinned:
-            assert len(tuner.launchers) == 1, "The target must be loaded from the seed AOT"
+            if not tuner.launchers:
+                tuner.precompile()
+            assert tuner.launchers, "No launchers after normal Inductor precompile"
             config = deepcopy(tuner.launchers[0].config)
             assert config.kwargs["R0_BLOCK"] in (64, 128)
             config.kwargs.update(R0_BLOCK=block, XBLOCK=4)
