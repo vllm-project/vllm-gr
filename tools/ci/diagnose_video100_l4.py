@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Compare Video-100 SID output in the two historical L4 CI images."""
+"""Isolate the effect of the CUDA prefill reduction block on Video-100."""
 
 import functools
 import hashlib
@@ -13,21 +13,20 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 
-PASSING = "7610f7000e224505e7cf08df76c60f719cde6bf6"
-BASE = "bccb81da73260fbd81017b56e24218fe3f33f9c7"
 MERGE = "25c099b02081ac226ca76090bb06f1a504de815e"
 MODEL_REV = "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
 DATA_REV = "8f7cf2ee0b949e955a87a708d02024687be232c8"
 DATA_HASH = "66079915e3c3daab7df3487f9babb658df99ec1672c3ef42d7893d87cef2e6d8"
 IMAGES = {
-    "211": "78803e84d5c3339d092862f688320d6aeea8398af445a7402dd061b86d890251",
     "218": "4eab7b95fbeb101b1b01bdbdba7faec3bf6f4a93820103673a321050750c9edb",
 }
 UPSTREAM = "https://github.com/vllm-project/vllm-gr.git"
 OUTPUT = Path("results/issue-1072")
 FLOOR = 0.04415079365079366
+TARGET = "triton_red_fused_3"
 
 
 def write_json(path: Path, value) -> None:
@@ -53,13 +52,13 @@ def pipeline(upload: bool) -> None:
         container = plugin["podSpec"]["containers"][0]
         container["image"] = f"public.ecr.aws/q9t5s3a7/vllm-ci-test-repo@sha256:{image}"
         steps.append({
-            "label": f"#1072 Video-100 L4 / image #{build}",
+            "label": f"#1072 Video-100 L4 / forced R0_BLOCK / image #{build}",
             "key": name,
             "depends_on": "upload-issue-1072-l4",
             "timeout_in_minutes": 50,
             "mirror_hardwares": name,
             "command": f"python3 tools/ci/diagnose_video100_l4.py run {build}",
-            "artifact_paths": [f"{OUTPUT}/{build}/**/*.json", f"{OUTPUT}/{build}/**/*.jsonl"],
+            "artifact_paths": [f"{OUTPUT}/{build}/**/*.json"],
         })
     helper["expand_steps"](steps, hardware)
     payload = yaml.safe_dump({"steps": steps}, sort_keys=False)
@@ -73,7 +72,13 @@ def trace_reductions(path: Path) -> None:
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
     original = CachingAutotuner._pre_launch
+    run_kernel = CachingAutotuner.run
+    block = int(os.environ.get("VLLM_GR_1072_R0_BLOCK", "0"))
     seen = set()
+    pinned = {}
+
+    def target(tuner):
+        return TARGET in (tuner.inductor_meta.get("kernel_name"), getattr(tuner.fn, "__name__", None))
 
     @functools.wraps(original)
     def record(tuner, launcher, *args, **kwargs):
@@ -92,14 +97,44 @@ def trace_reductions(path: Path) -> None:
             record_key = digest(entry)
             if record_key not in seen:
                 seen.add(record_key)
+                source = getattr(tuner.fn, "src", "") or ""
+                entry["source_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+                entry["pinned_target"] = id(tuner) in pinned and launcher is pinned[id(tuner)]
                 with (path / f"reductions-{os.getpid()}.jsonl").open("a", encoding="utf-8") as out:
                     out.write(json.dumps(entry) + "\n")
         return original(tuner, launcher, *args, **kwargs)
 
+    @functools.wraps(run_kernel)
+    def run_with_fixed_block(tuner, *args, **kwargs):
+        if not target(tuner):
+            return run_kernel(tuner, *args, **kwargs)
+        tuner_id = id(tuner)
+        if tuner_id not in pinned:
+            assert len(tuner.launchers) == 1, "The target must be loaded from the seed AOT"
+            config = deepcopy(tuner.launchers[0].config)
+            assert config.kwargs["R0_BLOCK"] in (64, 128)
+            config.kwargs.update(R0_BLOCK=block, XBLOCK=4)
+            config.num_warps = 4
+            config.num_stages = 1
+            config.found_by_combo_autotune = True
+            config.found_by_coordesc = True
+            tuner._ensure_kernel_loaded()
+            pinned[tuner_id] = tuner._precompile_config(config).make_launcher()
+        launchers, fast_launcher = tuner.launchers, tuner._cached_launcher
+        try:
+            tuner.launchers = [pinned[tuner_id]]
+            tuner._cached_launcher = None
+            return run_kernel(tuner, *args, **kwargs)
+        finally:
+            tuner.launchers = launchers
+            tuner._cached_launcher = fast_launcher
+
     CachingAutotuner._pre_launch = record
+    if block:
+        CachingAutotuner.run = run_with_fixed_block
 
 
-def benchmark(model: Path, dataset: Path, work: Path, output: Path) -> int:
+def benchmark(model: Path, dataset: Path, shared: Path, work: Path, output: Path) -> int:
     import vllm_gr
     from tests.e2e import test_onerec_video_benchmark as gate
     from tools.constraints.build_constraint_triples import process_catalog
@@ -108,12 +143,17 @@ def benchmark(model: Path, dataset: Path, work: Path, output: Path) -> int:
     trace_reductions(output)
     from benchmarks.open_one_rec import one_rec_acc_test as accuracy
 
-    catalog = work / "catalog.json"
-    triples = work / "triples.json"
-    gate.run_module(f"{gate.BENCHMARK_MODULE}.tools.create_task_catalog", "-t", "video",
-                    "-d", str(dataset), "-o", str(catalog))
-    process_catalog(str(catalog), str(triples), begin_token="<|sid_begin|>", end_token="<|sid_end|>")
-    config = gate.build_gr_overrides(model, triples, work / "constraint.safetensors", "cuda")
+    overrides = shared / "overrides.json"
+    if overrides.is_file():
+        config = json.loads(overrides.read_text(encoding="utf-8"))
+    else:
+        catalog = shared / "catalog.json"
+        triples = shared / "triples.json"
+        gate.run_module(f"{gate.BENCHMARK_MODULE}.tools.create_task_catalog", "-t", "video",
+                        "-d", str(dataset), "-o", str(catalog))
+        process_catalog(str(catalog), str(triples), begin_token="<|sid_begin|>", end_token="<|sid_end|>")
+        config = gate.build_gr_overrides(model, triples, shared / "constraint.safetensors", "cuda")
+        write_json(overrides, config)
     evaluator = accuracy.TASK_REGISTRY["video"].evaluator_class
     evaluate = evaluator.evaluate
 
@@ -160,17 +200,6 @@ def source_checkout(sha: str, folder: Path) -> None:
     archive.unlink()
 
 
-def variants():
-    return (
-        ("passing-default", PASSING, False),
-        ("base-default", BASE, False),
-        ("merge-default", MERGE, False),
-        ("merge-repeat", MERGE, False),
-        ("passing-fixed", PASSING, True),
-        ("merge-fixed", MERGE, True),
-    )
-
-
 def runtime_versions() -> dict:
     import torch
     import vllm
@@ -204,33 +233,54 @@ def run(build: str) -> int:
         assert hashlib.file_digest(video, "sha256").hexdigest() == DATA_HASH
 
     outcomes = {}
+    seed_aot = {}
     with tempfile.TemporaryDirectory(prefix="video100-l4-") as tmp:
         root = Path(tmp)
-        for label, sha, fixed in variants():
-            print(f"--- {label} {sha} fixed={fixed}", flush=True)
+        source = root / "source"
+        source_checkout(MERGE, source)
+        for label, block in (("seed", 0), ("rblock-128", 128), ("rblock-64", 64)):
+            print(f"--- {label} {MERGE} R0_BLOCK={block or 'auto'}", flush=True)
             scratch = root / label
             scratch.mkdir()
-            source = scratch / "source"
-            source_checkout(sha, source)
-            if fixed:
-                platform = source / "vllm_gr/platforms/cuda/platform.py"
-                original = platform.read_text(encoding="utf-8")
-                condition = '            and not getattr(config, "use_v2_model_runner", False)\n'
-                assert original.count(condition) == 1
-                platform.write_text(original.replace(condition, ""), encoding="utf-8")
             evidence = report_dir / label
             evidence.mkdir()
             env = dict(os.environ, PYTHONPATH=str(source), PYTHONNOUSERSITE="1", HF_HUB_OFFLINE="1",
                        VLLM_USE_V2_MODEL_RUNNER="1", VLLM_ENABLE_V1_MULTIPROCESSING="1",
                        VLLM_WORKER_MULTIPROC_METHOD="spawn", VLLM_GR_1072_TRACE=str(evidence),
-                       VLLM_CACHE_ROOT=str(scratch / "vllm"), FLASHINFER_WORKSPACE_BASE=str(scratch / "flashinfer"),
-                       TORCHINDUCTOR_CACHE_DIR=str(scratch / "inductor"), TRITON_CACHE_DIR=str(scratch / "triton"))
-            completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), "benchmark",
-                                        str(model), str(data), str(scratch), str(evidence)], cwd=source, env=env)
-            outcomes[label] = {"sha": sha, "fixed": fixed, "exit_code": completed.returncode}
+                       VLLM_GR_1072_R0_BLOCK=str(block), VLLM_CACHE_ROOT=str(root / "vllm"),
+                       FLASHINFER_WORKSPACE_BASE=str(root / "flashinfer"),
+                       TORCHINDUCTOR_CACHE_DIR=str(root / "inductor"), TRITON_CACHE_DIR=str(root / "triton"))
+            command = [sys.executable, str(Path(__file__).resolve()), "benchmark",
+                       str(model), str(data), str(root), str(scratch), str(evidence)]
+            saved, loaded = set(), set()
+            with subprocess.Popen(command, cwd=source, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as child:
+                assert child.stdout is not None
+                for line in child.stdout:
+                    print(line, end="", flush=True)
+                    for marker, paths in (("saved AOT compiled function to ", saved),
+                                          ("Directly load AOT compilation from path ", loaded)):
+                        if marker in line:
+                            paths.add(line.split(marker, 1)[1].split()[0])
+                status = child.wait()
+            outcomes[label] = {"sha": MERGE, "R0_BLOCK": block, "exit_code": status}
             summary = evidence / "metrics.json"
             if summary.is_file():
                 outcomes[label].update(json.loads(summary.read_text(encoding="utf-8")))
+            reductions = [json.loads(row) for path in evidence.glob("reductions-*.jsonl")
+                          for row in path.read_text(encoding="utf-8").splitlines()]
+            write_json(evidence / "reduction-configs.json", reductions)
+            selected = [row for row in reductions if row["pinned_target"]]
+            if status == 0:
+                if not block:
+                    assert saved and not loaded, "Seed must compile a fresh AOT artifact"
+                    seed_aot = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in saved}
+                else:
+                    assert not saved and loaded == seed_aot.keys(), "Run did not reuse the seed AOT"
+                    assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in seed_aot.items())
+                    assert selected and all(row["kwargs"]["R0_BLOCK"] == block for row in selected), selected
+            outcomes[label]["verified_pins"] = selected
+            outcomes[label]["aot_sha256"] = list(seed_aot.values())
             write_json(report_dir / "outcomes.json", outcomes)
 
     pairs = []
@@ -246,7 +296,7 @@ def run(build: str) -> int:
                       "changed_recall": [i for i, (l, r) in enumerate(zip(left, right, strict=True))
                                          if l["recall@32"] != r["recall@32"]]})
     write_json(report_dir / "comparisons.json", pairs)
-    print(json.dumps(outcomes, indent=2), flush=True)
+    print(json.dumps({"outcomes": outcomes, "pairs": pairs}, indent=2), flush=True)
     return int(len(successful) != len(outcomes))
 
 
