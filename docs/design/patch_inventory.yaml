@@ -8,6 +8,9 @@ pre_upgrade_baseline:
 current_runtime:
   cuda:
     vllm: 0.34.0
+  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
+  rocm:
+    vllm: 0.34.0
   npu:
     vllm: 0.34.0
     vllm_ascend: 0.34.0rc1

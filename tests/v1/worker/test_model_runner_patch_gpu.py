@@ -735,9 +735,16 @@ def test_capture_beam_decode_graph_forwards_run_under_inference_mode(
 
 @pytest.mark.parametrize("device", ["cuda", "cpu", "privateuseone"])  # type: ignore[misc]
 @pytest.mark.parametrize("enabled", [None, False, True])  # type: ignore[misc]
-def test_create_beam_context_uses_grconfig_params(device: str, enabled: bool | None) -> None:
+def test_create_beam_context_uses_grconfig_params(
+    device: str, enabled: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """_create_beam_context must pass gr_cfg.max_width/max_decode_steps."""
     from unittest.mock import MagicMock, patch
+
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    # The short-suffix capability belongs to the GR platform: CUDA on any host.
+    use_cuda_gr_platform(monkeypatch)
 
     gr_cfg = GRConfig(beam_max_width=64, beam_max_decode_steps=10)
     if enabled is not None:
@@ -767,9 +774,13 @@ def test_create_beam_context_uses_grconfig_params(device: str, enabled: bool | N
         assert call_kwargs["enable_short_suffix_attention"] is (enabled is not False)
 
 
-def test_create_beam_context_dtype_from_model_config() -> None:
+def test_create_beam_context_dtype_from_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """dtype must come from model_config.dtype, not hardcoded."""
     from unittest.mock import MagicMock, patch
+
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
 
     gr_cfg = GRConfig(beam_max_width=32, beam_max_decode_steps=5)
     runner = SimpleNamespace(

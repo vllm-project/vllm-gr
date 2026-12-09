@@ -22,6 +22,14 @@ from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionIm
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
+@pytest.fixture(autouse=True)
+def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise CUDA policy, so the GR platform is CUDA on any host."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
 @pytest.fixture
 def flash_backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     # These tests exercise policy selection without loading CUDA extensions on NPU.

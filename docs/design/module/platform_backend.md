@@ -37,6 +37,14 @@ outside token execution.
 concrete native `CudaPlatform`; [AscendGRPlatform](../../../vllm_gr/platforms/ascend/platform.py)
 also inherits `vllm_ascend.platform.NPUPlatform`. This reuses native hardware
 methods while keeping GR-specific methods on the independent GR object.
+[RocmGRPlatform](../../../vllm_gr/platforms/rocm/platform.py) inherits the native
+`RocmPlatform`. ROCm tensors use CUDA placement, so it reuses the CUDA Worker,
+graphs and constraint kernels. The settings the two platforms share live in
+[`vllm_gr/platforms/cuda_family.py`](../../../vllm_gr/platforms/cuda_family.py), which
+imports no vendor platform, so the ROCm platform loads on a build without vLLM's CUDA
+extension. Its other differences live in
+[`vllm_gr/platforms/rocm/`](../../../vllm_gr/platforms/rocm/). ModelRunner V2 is the
+only runner it supports.
 
 | Platform method | Responsibility |
 | --- | --- |
@@ -230,8 +238,10 @@ for hook activation, ownership, and runtime compatibility constraints.
 
 For a GR engine, native `CUSTOM` selection calls `GRPlatform.get_attn_backend_cls`.
 Each platform supplies `beam_attention_backend_cls`: CUDA selects
-`CudaBeamAttentionBackend`; Ascend selects `AscendBeamAttentionBackend`.
-A plugin supplies its own qualified backend class path. A platform without
+`CudaBeamAttentionBackend`; Ascend selects `AscendBeamAttentionBackend`; ROCm selects
+`RocmBeamAttentionBackend`, a CUDA backend subclass whose Impl rejects logits
+soft-capping and whose KV blocks are 128 tokens (the CK paged kernel). A plugin
+supplies its own qualified backend class path. A platform without
 this declaration rejects GR CUSTOM instead of inheriting a built-in layout.
 
 Each concrete backend implements vLLM's `get_impl_cls()` and `get_builder_cls()`.
@@ -307,6 +317,12 @@ It does not infer execution capabilities from the allocation device.
 
 - CUDA runner paths select `CudaBeamAttentionContext`. It validates short-suffix
   attention and allocates stable all-layer pointer tables before graph capture.
+  Whether short-suffix attention is enabled follows the platform capability
+  `supports_short_suffix_attention` (CUDA `True`; ROCm `False`, since the fused kernel
+  needs NVIDIA Gluon). The ROCm Impl takes
+  [its own kernels](../../../vllm_gr/platforms/rocm/attention.py) as `_ops` (FA2 only,
+  no sinks), and the shared GPU primitives take that FlashAttention's entry points as
+  an `ops` argument.
 - Ascend V2 owns its Beam state and prepares fixed-address Decode inputs
   in its graph manager for the engine's cascade or xllm implementation.
 - A plugin can supply its own context subclass and options while reusing shared
