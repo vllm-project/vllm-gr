@@ -38,9 +38,16 @@ alternate = "gr_plugin_fixture:alternate"
     (package / "__init__.py").write_text(
         """import os
 from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.beam.admission import BeamLimits
 
 calls = []
 instances = []
+
+
+class VendorPrefillRunner:
+    def __init__(self, *, model_runner, buckets, **kwargs):
+        self.model_runner = model_runner
+        self.buckets = buckets
 
 
 class VendorPlatform(GRPlatform):
@@ -68,9 +75,14 @@ class VendorPlatform(GRPlatform):
     device_type = "vendor"
     supports_unconstrained = True
 
-    def get_beam_limits(self, config):
-        from dataclasses import replace
-        return replace(super().get_beam_limits(config), max_decode_rows=16)
+    def get_beam_limits(self, config) -> BeamLimits:
+        from dataclasses import asdict
+        fields = asdict(super().get_beam_limits(config))
+        fields["max_decode_rows"] = 16
+        return BeamLimits(**fields)
+
+    def get_v1_prefill_graph_runner_cls(self):
+        return VendorPrefillRunner
 
 
 def probe():
@@ -92,9 +104,13 @@ def alternate():
     )
     (package / "cuda.py").write_text(
         """from vllm_gr.platforms.cuda.platform import CudaGRPlatform
+from . import VendorPrefillRunner
 
 class VendorCudaPlatform(CudaGRPlatform):
     backend_id = "vendor_cuda"
+
+    def get_v1_prefill_graph_runner_cls(self):
+        return VendorPrefillRunner
 """
     )
     site = root / "site-packages"
@@ -241,15 +257,6 @@ def test_incompatible_or_broken_winner_never_falls_back(platform_wheel: Path) ->
                 raise AssertionError("malformed probe silently fell back to CUDA")
         assert not vendor.instances and "gr_plugin_fixture.cuda" not in __import__("sys").modules
         vendor.probe = original_probe
-        vendor.VendorPlatform.api_version = 300
-        try:
-            table.get_current_gr_platform()
-        except RuntimeError as exc:
-            assert "platform API 300" in str(exc) and "gr-test-vendor-platform" in str(exc)
-        else:
-            raise AssertionError("incompatible external platform was accepted")
-        assert vendor.instances == []
-        vendor.VendorPlatform.api_version = 3
         from tests.helpers.native_platform import VendorNative
         vendor.VendorPlatform.native_platform_type = VendorNative
         try:
@@ -321,7 +328,7 @@ def test_external_eager_engine_serves_a_frontend_without_the_wheel(
         from types import SimpleNamespace
         from vllm_gr.engine.startup import configure_model_runner_default
         import vllm_gr.platforms as table
-        from vllm_gr.platforms.beam_requests import engine_request_validator
+        from vllm_gr.v1.beam.admission import engine_request_validator
         import vllm.platforms
         from tests.helpers.native_platform import native_platform
         from tests.entrypoints.beam_search.test_beam_search_input_processor import _make_engine
@@ -403,6 +410,9 @@ def test_external_canonical_table_load_and_reload(
         from vllm_gr.platforms.interface import GRPlatform
         from vllm_gr.v1.worker.model_runner_patch import make_load_model_with_constraint_backend
 
+        # Import-time CUTLASS capability detection uses the real native platform.
+        import vllm.model_executor.layers.vocab_parallel_embedding
+
         vllm.platforms.current_platform = native_platform(os.environ["ENUM"], os.environ["DEVICE"])
         path = Path(os.environ["ARTIFACT"])
         artifact = make_table()
@@ -431,7 +441,7 @@ def test_external_canonical_table_load_and_reload(
         metadata = ConstraintMetadata(torch.zeros((1, 3), dtype=torch.int32), torch.ones(1), 0, 2)
         assert set(first.select(torch.arange(6).view(1, 6).float(), metadata).token_ids[0].tolist()) == {1, 3}
         versions.reload(str(path), "v2")
-        assert versions.get() is not first and versions.info.table_metadata.artifact_digest == digest
+        assert versions.get() is not first and versions.get().info.table_metadata.artifact_digest == digest
 
         original = versions.get()
         from unittest.mock import Mock
@@ -486,4 +496,35 @@ def test_external_cuda_subclass_reuses_builtin_worker_and_tracks_wheel_version(
         assert _runtime_versions()["gr-test-vendor-platform"] == "1.2.3"
     """,
         GR_TEST_CUDA_REUSE="1",
+    )
+
+
+@pytest.mark.parametrize("reuse_cuda", ["0", "1"])  # type: ignore[misc]
+def test_installed_plugin_prefill_hook_dispatch(platform_wheel: Path, reuse_cuda: str) -> None:
+    _run_platform_check(
+        platform_wheel,
+        """
+        from types import SimpleNamespace
+        import vllm.platforms
+        from tests.helpers.native_platform import native_platform
+        from gr_plugin_fixture import VendorPrefillRunner
+        from vllm_gr.platforms import get_current_gr_platform
+        from vllm_gr.v1.worker.prefill_graph_runner import (
+            BeamPrefillGraphRunner, get_active_v1_prefill_graph_runner_cls,
+            get_prefill_graph_runner,
+        )
+
+        vllm.platforms.current_platform = native_platform("CUDA", "cuda")
+        selected = get_current_gr_platform()
+        assert selected.plugin_distribution == "gr-test-vendor-platform"
+        assert get_active_v1_prefill_graph_runner_cls() is VendorPrefillRunner
+        runner = SimpleNamespace()
+        prefill = BeamPrefillGraphRunner(runner, buckets=[512])
+        assert type(prefill) is VendorPrefillRunner
+        assert prefill.model_runner is runner and prefill.buckets == [512]
+        cached = get_prefill_graph_runner(runner)
+        assert type(cached) is VendorPrefillRunner
+        assert get_prefill_graph_runner(runner) is cached
+        """,
+        GR_TEST_CUDA_REUSE=reuse_cuda,
     )

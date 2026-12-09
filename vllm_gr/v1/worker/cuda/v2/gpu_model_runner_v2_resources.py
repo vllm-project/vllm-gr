@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
@@ -136,17 +137,23 @@ def close_v2_runtime(runner: Any) -> None:
     a live borrower is rejected before any runtime reference is changed.
     Weight-only updates keep their existing model-owned cache refresh path.
     """
+    from vllm_gr.v1.worker.cuda.head_projection import close_head_slice_workspace
     from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
         uninstall_prefill_graph_manager_v2,
     )
 
     _require_released_v2_runtime(runner)
+    close_head_slice_workspace(runner)
     uninstall_prefill_graph_manager_v2(runner)
     graph = getattr(runner, "_beam_decode_graph", None)
     if graph is not None:
         graph.uninstall()
         graph.clear()
         runner._beam_decode_graph = None
+    pool = getattr(runner, "_beam_postprocess_workspaces", None)
+    if pool is not None:
+        for key in pool.keys:
+            pool.require(key).radix_graphs.clear()
     for name in (
         "_gr_v2_runtime",
         "_gr_gpu_stage_runner",
@@ -158,24 +165,34 @@ def close_v2_runtime(runner: Any) -> None:
             delattr(runner, name)
 
 
-def capture_multibatch_forward(worker: Any, *, allow_eager_fallback: bool = True) -> bool:
-    """Publish configured V2 Decode shapes, with shape-local fallback."""
-    from vllm_gr.v1.worker.cuda.gpu_stage_hooks import validate_stage_hooks_type
-    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batch
-    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
+def startup_decode_batches(worker: Any) -> tuple[int, ...]:
+    """Use the same Decode shapes during graph profiling and final capture."""
     from vllm_gr.v1.worker.gr_context import _get_gr_config
     from vllm_gr.v1.worker.gr_startup import _capture_enabled
 
+    cfg = _get_gr_config(worker)
+    if cfg.beam_max_width is None or not _capture_enabled(worker):
+        return ()
+    max_reqs = beam_execution_batch_limit(worker.vllm_config.scheduler_config)
+    return tuple(batch for batch in cfg.deployment.beam_batch_sizes if batch <= max_reqs)
+
+
+def capture_multibatch_forward(
+    worker: Any, *, allow_eager_fallback: bool = True, profile_only: bool = False
+) -> bool:
+    """Publish configured V2 Decode shapes, with shape-local fallback."""
+    from vllm_gr.v1.worker.cuda.gpu_stage_hooks import validate_stage_hooks_type
+    from vllm_gr.v1.worker.cuda.stage_capture import _capture_batches
+    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+
     with torch.inference_mode():
-        if not _capture_enabled(worker):
-            return False
-        cfg = _get_gr_config(worker)
-        max_reqs = worker.vllm_config.scheduler_config.max_num_seqs
-        batches = tuple(b for b in cfg.deployment.beam_batch_sizes if b <= max_reqs)
+        batches = startup_decode_batches(worker)
         if not batches:
             return False
         runtime = get_v2_runtime(worker)
         if runtime.startup_failures is not None:
+            width = _get_gr_config(worker).beam_max_width
             owner = getattr(worker, "_gr_gpu_stage_runner", None)
             if owner is None or not owner.closed:
                 raise RuntimeError(
@@ -185,7 +202,7 @@ def capture_multibatch_forward(worker: Any, *, allow_eager_fallback: bool = True
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, cfg.beam_max_width).ready
+                    graph is None or not graph.select(batch, width).ready
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(runtime.startup_failures) < len(batches)
@@ -193,21 +210,13 @@ def capture_multibatch_forward(worker: Any, *, allow_eager_fallback: bool = True
             raise RuntimeError(
                 "Asynchronous scheduling startup encountered an incomplete capture state"
             )
-        from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
-            ensure_prefix_calibration,
+        failures = _capture_batches(
+            worker,
+            batches,
+            hooks_type=CudaStageHooksV2,
+            allow_eager_fallback=allow_eager_fallback,
+            log_radix_summary=not profile_only,
         )
-
-        ensure_prefix_calibration(worker)
-        failures = {}
-        for batch in batches:
-            error = _capture_batch(
-                worker,
-                batch,
-                hooks_type=CudaStageHooksV2,
-                allow_eager_fallback=allow_eager_fallback,
-            )
-            if error is not None:
-                failures[batch] = error
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)
         runtime.capture_error = next(iter(failures.values()), None)

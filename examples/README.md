@@ -71,7 +71,7 @@ instructions for keeping a server running.
 ## Run gRPC
 
 - [Check the CUDA gRPC installation](online_serving/grpc/README.md#check-the-grpc-installation)
-  with two RPCs against a locally generated tiny Llama.
+  with two RPCs against a locally generated test checkpoint.
 - [Serve a real OneRec model over gRPC](online_serving/grpc/README.md#serve-onerec-over-grpc)
   with the same catalog and server configuration as HTTP.
 
@@ -80,30 +80,13 @@ instructions for keeping a server running.
 Follow the [Sidecar example](sidecar/README.md) to configure checkpoint and
 Trie updates for running gRPC instances and check the version on each instance.
 
-## Choose a ModelRunner
+## ModelRunner
 
-| Entry point | Default with `VLLM_USE_V2_MODEL_RUNNER` unset |
-| --- | --- |
-| Library and general CLI | ModelRunner V1 |
-| CUDA direct offline OneRec, HTTP serving and OneRec gRPC examples | ModelRunner V2 |
-| CUDA offline thinking and tiny-model gRPC smoke test | ModelRunner V1 |
-| Ascend Beam examples | ModelRunner V1 |
-
-Set `VLLM_USE_V2_MODEL_RUNNER=0` before startup to run a CUDA example with V1.
-
-```bash
-export VLLM_USE_V2_MODEL_RUNNER=0
-```
-
-The CUDA examples listed under V2 also select V2 for an empty value. Restart
-the process after changing the setting. The Ascend Beam examples and tiny-model
-gRPC smoke test explicitly select V1. See [ModelRunner configuration](../docs/configuration/README.md#modelrunner-selection)
-for library and CLI use.
-
-Both runners use the same Beam Search API and `gr` configuration.
-CUDA Prefill and Decode capture policies differ by runner. See the
-[V2 integration guide](../docs/design/module/model_runner_v2.md) and
-[Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
+The CUDA examples use ModelRunner V2 with vLLM 0.34.0. See the
+[configuration guide](../docs/configuration/README.md#modelrunner-selection)
+and [Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
+The [Ascend guide](../docs/getting_started/installation/npu.md) covers the
+vLLM-Ascend 0.34.0rc1 vendor stack.
 
 ## Measure performance
 

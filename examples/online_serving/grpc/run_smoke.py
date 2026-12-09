@@ -34,7 +34,8 @@ def main():
         port = reservation.getsockname()[1]
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join([str(root), env.get("PYTHONPATH", "")])
-    env.update(VLLM_USE_V2_MODEL_RUNNER="0", HF_HUB_OFFLINE="1")
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+    env["HF_HUB_OFFLINE"] = "1"
     command = [
         sys.executable,
         "-m",
@@ -60,8 +61,8 @@ def main():
         "128",
         "--max-num-seqs",
         "16",
-        "--gpu-memory-utilization",
-        "0.1",
+        "--kv-cache-memory-bytes",
+        str(64 * 1024**2),
         "--enforce-eager",
         "--kernel-config",
         '{"enable_jit_warmup": false, "enable_flashinfer_autotune": false}',

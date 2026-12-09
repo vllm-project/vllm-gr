@@ -63,9 +63,9 @@ step.
 
 | Boundary | Checks |
 | --- | --- |
-| Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt is a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. |
+| Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt travels as a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. EngineCore verifies every token fits signed `int32` before constructing native requests. |
 | Request form | Rejects `prompt_embeds`, `mm_features`, empty prompts and LoRA. Requires `ignore_eos=true`, `sampling_params.max_tokens` equal to `beam_params.max_tokens`, and `n=1`. EngineCore also clears native stop tokens. |
-| Engine capacity | Dispatch accepts one to eight prompts within native request, Prefill token, context and KV limits. The request beam width must equal the engine's fixed startup beam width. |
+| Engine capacity | Dispatch accepts one to eight prompts within native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
 | Dynamic widths | `dynamic_beam_widths` and `per_parent_beam_widths` must be tuples of length `max_tokens`; `max_tokens` must be 1 to 3 when either is set. Entries must be positive and at most the beam width, the first per-parent width must equal the first retained width, and each stage must satisfy `input_width * per_parent >= output_width`. |
 | Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
@@ -99,18 +99,10 @@ finish reason `length` with no stop token; it does not validate
 
 ## Configuration
 
-`gr.beam_batch_sizes` selects the prompt counts eligible for grouped HTTP
-completions and the CUDA request counts used to capture FULL Prefill and Beam
-Decode graphs. The packaged list is `[1, 2, 4]`. Add `8` to make eight-prompt
-HTTP completions eligible for grouping. An explicit Beam batch outside the
-list can still pass admission. On CUDA V2, that batch can replay a PIECEWISE
-Prefill graph if its token bucket was captured. PIECEWISE uses the token
-bucket alone and can serve different admitted request counts.
-
-Size `max-num-seqs` for logical requests and `max-num-batched-tokens` for the
-Prefill workload and, on Ascend, the peak Decode row count. See the
-[batch and token budgets](../../configuration/README.md#batch-sizes-and-token-budgets)
-and [OneRec walkthrough](../../user_guide/onerec_quickstart.md).
+The [configuration reference](../../configuration/README.md#batch-sizes-and-token-budgets)
+owns batch eligibility and capacity settings. An explicit Beam batch outside
+the CUDA capture list can still pass admission; its Prefill dispatch follows
+the [FULL and PIECEWISE selection rules](cuda_prefill_graph.md#capture-shape-selection).
 
 ## Performance
 

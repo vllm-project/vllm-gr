@@ -91,7 +91,7 @@ def _fake_vllm() -> None:
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, stop)
-        print(f"runner={os.environ['VLLM_USE_V2_MODEL_RUNNER']}", flush=True)
+        print(f"runner={os.environ.get('VLLM_USE_V2_MODEL_RUNNER')!r}", flush=True)
         (run_dir / "port").write_text(str(port), encoding="ascii")
         server.serve_forever()
 
@@ -185,11 +185,15 @@ def test_http_quickstart_verifies_results(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("backend", "override", "runner"),
-    [("cuda", None, "1"), ("cuda", "0", "0"), ("npu", "1", "0")],
+    ("backend", "override", "runner_env"),
+    [("cuda", None, None), ("cuda", "0", "0"), ("npu", "1", "1")],
 )
-def test_http_quickstart_selects_runner(
-    backend: str, override: str | None, runner: str, workdir: Path, monkeypatch: pytest.MonkeyPatch
+def test_http_quickstart_configures_runner_env(
+    backend: str,
+    override: str | None,
+    runner_env: str | None,
+    workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if override is None:
         monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
@@ -198,7 +202,10 @@ def test_http_quickstart_selects_runner(
     sys.argv.extend(["--constraint-backend", backend])
     quickstart.main()
     (run_dir,) = workdir.iterdir()
-    assert f"runner={runner}" in (run_dir / "server.log").read_text(encoding="utf-8")
+    assert (
+        f"runner={runner_env!r}"
+        in (run_dir / "server.log").read_text(encoding="utf-8").splitlines()
+    )
 
 
 @pytest.mark.parametrize("scenario", ["empty", "bad-sid"])  # type: ignore[misc]

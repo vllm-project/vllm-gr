@@ -1,7 +1,8 @@
 # vllm check-env
 
-`vllm check-env --gr` checks the installed vLLM version and reports the
-selected platform. On Ascend it also checks the vendor runtime packages.
+`vllm check-env --gr` runs the selected GR platform's environment check and
+reports the runtime versions and platform. The built-in Ascend integration also
+checks the vendor runtime packages.
 
 ## Usage
 
@@ -12,36 +13,38 @@ vllm check-env --gr --npu    # Require the Ascend NPU platform
 
 ## What it checks
 
-The command runs the environment check supplied by the selected GR platform.
-`--npu` additionally requires an Ascend native platform, including when an
-installed GR plugin handles it. The built-in CUDA and Ascend implementations
-support vLLM 0.30.0. The built-in Ascend class checks the following runtime.
+The command runs the check supplied by the selected GR platform. `--npu`
+additionally requires the native Ascend platform, including when an installed
+GR plugin handles it. See
+[runtime compatibility](../getting_started/installation.md#runtime-compatibility)
+for the supported built-in runtime versions.
 
-| Item | Required |
-| --- | --- |
-| `vllm` | 0.30.0 |
-| `vllm-ascend` | 0.30.0rc2 |
-| `triton-ascend` | 3.6.0 |
-| `triton` module | Provides `triton._C.libtriton.ascend` |
+The built-in Ascend platform checks `vllm-ascend` and `triton-ascend`. It imports
+the FLA operators for the installed vendor hardware family and the active `triton` module
+to verify that it exposes `triton._C.libtriton.ascend`. A standard `triton`
+wheel can replace the top-level module installed by `triton-ascend`, so the
+check probes the module that Python actually loads.
 
-The Triton check imports the module that Python actually resolves. Installing
-the `triton-ascend` distribution is not sufficient on its own: a standard
-`triton` wheel installs the same top-level package and can overwrite it.
+On Atlas A2 the command checks the version of `flash-linear-attention-npu-a2`
+and loads the three GDN operators that vLLM-Ascend imports from
+`fla_npu.ops.ascendc`. It reports the installed wheel version and
+`fla_npu.ops.ascendc: available` when those imports succeed.
 
 ## Output and exit status
 
-On success the command prints a header followed by one `name: value` line per
-validated item:
+On success the command prints a header followed by one line per validated
+item. A CUDA report has this shape, where `<installed-version>` is the
+resolved vLLM version.
 
 ```text
 vLLM-GR environment check passed
-  vllm: 0.30.0
+  vllm: <installed-version>
   platform: cuda
 ```
 
 A version mismatch or a missing or broken Ascend runtime raises an error with
 the found and required versions, and the command exits non-zero. `--npu` on a
-host whose auto-detection selects another device fails the platform check.
+host whose native platform is not Ascend fails the platform check.
 
 ## Scope
 
@@ -50,5 +53,5 @@ vendor runtimes are not validated, and the command does not import the serving
 command's optional dependencies, such as the gRPC extra.
 
 For the package contract behind these versions, see
-[installation](../getting_started/installation/README.md) and
+[installation](../getting_started/installation.md) and
 [dependency policy](../contributing/dependency_policy.md).

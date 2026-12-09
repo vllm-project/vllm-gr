@@ -5,14 +5,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from importlib import import_module
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from vllm_ascend.platform import NPUPlatform
 
-from ..interface import BeamAttentionExecution, GRPlatform
+from ..interface import GRPlatform
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.executor.abstract import Executor
+
+    from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
 
 
@@ -20,9 +23,10 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     native_platform_type = NPUPlatform
     backend_id = "ascend"
     vendor_distribution = "vllm-ascend"
-    beam_attention_layout = "ascend"
+    beam_attention_backend_cls = (
+        "vllm_gr.v1.attention.backends.ascend_v2.AscendBeamAttentionBackend"
+    )
     canonical_constraint_backend = "npu"
-    default_use_v2_model_runner = False
     default_worker_decision = True
     supports_unconstrained = True
     supports_dynamic_width = True
@@ -36,13 +40,18 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
         return check_ascend_environment(require_npu_platform=True)
 
+    def check_cli_environment(self) -> dict[str, str]:
+        from .environment import check_fla_runtime
+
+        return {**self.check_environment(), **check_fla_runtime()}
+
     def prepare_gr_engine(self) -> int:
         from .spawn_patch import apply_npu_spawn_patch
 
         spawn_count = int(apply_npu_spawn_patch())
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_patch import apply_engine_core_config_sanitizer
+        from .config_compat import apply_engine_core_config_sanitizer
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
         return spawn_count
@@ -61,20 +70,18 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
         gr = GRConfig.from_vllm_config(config)
         if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
-            if getattr(config, "use_v2_model_runner", False):
-                raise ValueError("NPU GR requires ModelRunner V1; set VLLM_USE_V2_MODEL_RUNNER=0")
             self.validate_gr_request(config, None)
         # Native plugin initialization can replace the process entrypoint again.
         from vllm.v1.engine.core import EngineCoreProc
 
-        from .config_patch import apply_engine_core_config_sanitizer
+        from .config_compat import apply_engine_core_config_sanitizer
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
 
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig
 
-        from ..admission import local_kv_geometry
+        from .admission import local_kv_geometry
 
         heads, size = None, None
         if GRConfig.from_vllm_config(config).beam_max_decode_steps > 3:
@@ -92,26 +99,21 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     def validate_gr_request(self, config, request) -> None:
         from vllm_gr.config import GRConfig
 
-        from ..admission import beam_limits
         from .admission import validate_npu_device_config
 
-        validate_npu_device_config(beam_limits(config), GRConfig.from_vllm_config(config), request)
+        validate_npu_device_config(GRConfig.from_vllm_config(config), request)
 
-    def get_attention_execution(self) -> BeamAttentionExecution:
-        from vllm.config import get_current_vllm_config_or_none
-
-        from .decode import engine_mode
-
-        return self._attention_module(engine_mode(get_current_vllm_config_or_none()))
-
-    @staticmethod
-    def _attention_module(mode: str) -> BeamAttentionExecution:
-        path = "vllm_gr.v1.attention.backends.beam_attn_npu"
-        if mode == "xllm":
-            path += "_xllm"
-        return cast(BeamAttentionExecution, import_module(path))
-
-    def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
+    def get_v1_prefill_graph_runner_cls(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
 
         return NPUPrefillGraphRunner
+
+    def validate_user_kv_startup(self, config: VllmConfig) -> None:
+        from .user_kv import validate_ascend_user_kv_startup
+
+        validate_ascend_user_kv_startup(config)
+
+    def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
+        from .user_kv import load_ascend_user_kv_graph_policy
+
+        return load_ascend_user_kv_graph_policy(executor)

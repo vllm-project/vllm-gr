@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 **
+!tools/npu/build_xllm_binding.py
 !LICENSE
 !NOTICE
 !README.md
@@ -9,6 +10,8 @@
 !pyproject.toml
 !setup.py
 !tools/packaging/git_version.py
+!tools/packaging/apply_gr_cli_patch.py
+!docs/cli/patches/vllm-0.34.0-gr-cli.patch
 !requirements/
 !vllm_gr/
 !benchmarks/open_one_rec/

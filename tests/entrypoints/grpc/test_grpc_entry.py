@@ -22,6 +22,7 @@ pytest.importorskip("smg_grpc_servicer", reason="install vllm-gr[grpc]")
 
 from google.protobuf import descriptor_pb2
 
+from tests.helpers.gr_config import publish_test_limits
 from tests.v1.engine.test_gr_admission_queue import core as _admission_core_fixture
 from tests.v1.engine.test_gr_admission_queue import (
     scheduler as _admission_scheduler_fixture,
@@ -32,6 +33,7 @@ from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
+    PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
     BeamBatchOutput,
     BeamBatchResult,
@@ -59,12 +61,17 @@ def message(index: int = 0, *, binary: bool = True) -> Any:
 
 
 def engine() -> SimpleNamespace:
+    vllm_config = SimpleNamespace()
+    publish_test_limits(vllm_config, "cuda")
     return SimpleNamespace(
+        vllm_config=vllm_config,
         model_config=SimpleNamespace(max_model_len=8192, get_vocab_size=lambda: 128),
         input_processor=SimpleNamespace(
             tokenizer=SimpleNamespace(max_token_id=127, truncation_side="left")
         ),
         errored=False,
+        scheduler_config=SimpleNamespace(max_num_queued_reqs=None, max_num_queued_tokens=None),
+        check_admission=Mock(),
     )
 
 
@@ -189,6 +196,7 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
     runtime.vllm_config = SimpleNamespace(
         additional_config={"vllm_gr": config}, device_config=SimpleNamespace(device=backend)
     )
+    publish_test_limits(runtime.vllm_config, backend)
     servicer = BeamVllmEngineServicer(runtime, 0.0)
     decode = Mock(wraps=servicer.decode_tokens)
     servicer.decode_tokens = decode
@@ -225,6 +233,7 @@ def test_per_input_trie_selector_wire_and_batch_mapping(binary: bool, trie_id: i
 def test_npu_trie_selector_matches_http_validation(trie_id: int) -> None:
     backend = engine()
     backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device="npu:0"))
+    publish_test_limits(backend.vllm_config, "npu:0")
     request = message()
     request.trie_id = trie_id
     servicer = BeamVllmEngineServicer(backend, 0.0)
@@ -253,6 +262,7 @@ def test_grpc_beam_deployment_defaults(override_schedule: bool, override_result:
     runtime.vllm_config = SimpleNamespace(
         additional_config={"vllm_gr": config}, device_config=SimpleNamespace(device="cuda")
     )
+    publish_test_limits(runtime.vllm_config, "cuda")
     request = message()
     request.sampling_params.n = request.beam_search.beam_width = 4
     if override_schedule:
@@ -297,12 +307,22 @@ def test_beam_options_map_to_execution_and_output_contracts(result_width: int | 
 @pytest.mark.parametrize("binary", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "tokenizer_max,token_id,accepted",
-    [(63, 127, True), (63, 128, False), (255, 255, True), (255, 256, False), (None, 256, True)],
+    [
+        (63, 127, True),
+        (63, 128, False),
+        (255, 255, True),
+        (255, 256, False),
+        (None, 127, True),
+        (None, 128, False),
+    ],
 )
 def test_vocabulary_validation_matches_native_input_processor(
     binary: bool, tokenizer_max: int | None, token_id: int, accepted: bool
 ) -> None:
+    from functools import partial
+
     from vllm.exceptions import VLLMValidationError
+    from vllm.renderers.base import BaseRenderer
     from vllm.v1.engine.input_processor import InputProcessor
 
     backend = engine()
@@ -312,11 +332,9 @@ def test_vocabulary_validation_matches_native_input_processor(
         else SimpleNamespace(max_token_id=tokenizer_max, truncation_side="left")
     )
     backend.input_processor.tokenizer = tokenizer
-    native = SimpleNamespace(
-        tokenizer=tokenizer,
-        model_config=backend.model_config,
-        _validate_prompt_len=lambda *args: None,
-    )
+    renderer = SimpleNamespace(tokenizer=tokenizer, model_config=backend.model_config)
+    renderer.validate_token_ids = partial(BaseRenderer.validate_token_ids, renderer)
+    native = SimpleNamespace(renderer=renderer, _validate_prompt_len=lambda *args: None)
     request = message(binary=binary)
     request.tokenized.ClearField("input_ids")
     request.tokenized.ClearField("input_ids_i64_le")
@@ -630,6 +648,7 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
             backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
+            publish_test_limits(backend.vllm_config, device)
             if method == "Generate":
                 request = message(binary=binary)
                 request.trie_id = 1
@@ -668,8 +687,11 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
             backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
+            publish_test_limits(backend.vllm_config, device)
             original_submit = backend.submit_gr_session
-            core = SimpleNamespace(_gr_trie_count=trie_count, input_queue=Queue())
+            core = SimpleNamespace(
+                _gr_trie_count=trie_count, input_queue=Queue(), vllm_config=backend.vllm_config
+            )
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
@@ -965,7 +987,10 @@ def test_single_generate_keeps_original_response_shape() -> None:
 
 
 @pytest.mark.parametrize("width", [2, 5])  # type: ignore[misc]
-@pytest.mark.parametrize("code", [ADMISSION_REJECTED_CODE, "model_failure"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "code",
+    [ADMISSION_REJECTED_CODE, PREFILL_BUDGET_EXCEEDED_CODE, "engine_paused", "model_failure"],
+)
 def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: str) -> None:
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
@@ -985,11 +1010,12 @@ def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: 
             request.beam_search.beam_width = width
             with pytest.raises(grpc.aio.AioRpcError) as caught:
                 await stub.GenerateBatch(pb.BatchGenerateRequest(requests=[request]), timeout=5)
-            expected = (
-                grpc.StatusCode.INVALID_ARGUMENT
-                if code == ADMISSION_REJECTED_CODE
-                else grpc.StatusCode.INTERNAL
-            )
+            expected = {
+                ADMISSION_REJECTED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                PREFILL_BUDGET_EXCEEDED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                "engine_paused": grpc.StatusCode.UNAVAILABLE,
+                "model_failure": grpc.StatusCode.INTERNAL,
+            }[code]
             assert caught.value.code() == expected
             assert caught.value.details() == "request rejected"
             await asyncio.wait_for(
@@ -1200,9 +1226,10 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
         backend.check_health = AsyncMock()
         logged = asyncio.Event()
         backend.do_log_stats = AsyncMock(side_effect=logged.set)
+        backend.get_num_unfinished_requests = lambda: 0
         cleanup_done = asyncio.Event()
         shutdown_order: list[bool] = []
-        backend.shutdown = lambda: shutdown_order.append(cleanup_done.is_set())
+        backend.shutdown = lambda **_: shutdown_order.append(cleanup_done.is_set())
         signals = {}
         signals_ready = asyncio.Event()
         listener_stopped = asyncio.Event()
@@ -1231,7 +1258,9 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
             upstream,
             "AsyncEngineArgs",
             SimpleNamespace(
-                from_cli_args=lambda args: SimpleNamespace(create_engine_config=lambda **kw: None),
+                from_cli_args=lambda args: SimpleNamespace(
+                    create_engine_config=lambda **kw: SimpleNamespace(shutdown_timeout=1)
+                ),
             ),
         )
         monkeypatch.setattr(
@@ -1245,6 +1274,7 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
         original = {
             name: getattr(upstream, name)
             for name in (
+                "_wait_for_requests",
                 "vllm_engine_pb2",
                 "vllm_engine_pb2_grpc",
                 "VllmEngineServicer",
@@ -1356,7 +1386,72 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
 
 
 @pytest.mark.l2  # type: ignore[misc]
-def test_admin_stop_error_propagates_after_beam_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("force_stop", [False, True])  # type: ignore[misc]
+def test_upstream_shutdown_bounds_unacknowledged_beam_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    force_stop: bool,
+) -> None:
+    from vllm.entrypoints.launchers import grpc_server as upstream
+
+    from vllm_gr.entrypoints.beam_search.client import _start_async_cleanup
+    from vllm_gr.entrypoints.grpc import serve
+
+    async def run() -> None:
+        backend = engine()
+        backend.get_num_unfinished_requests = lambda: 0
+        backend.shutdown = Mock()
+        server = SimpleNamespace(
+            stop=AsyncMock(),
+            add_generic_rpc_handlers=Mock(),
+            add_registered_method_handlers=Mock(),
+        )
+        entered_drain = asyncio.Event()
+        drain_cleanup = serve.drain_async_cleanup
+
+        async def observe_drain() -> None:
+            entered_drain.set()
+            await drain_cleanup()
+
+        async def missing_ack() -> None:
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(serve, "drain_async_cleanup", observe_drain)
+        monkeypatch.setattr(upstream, "_RPC_GRACE_S", 0.05)
+        pending, _ = _start_async_cleanup(missing_ack, "unacknowledged-retirement")
+        try:
+            with serve.patch_grpc_server():
+                servicer = BeamVllmEngineServicer(backend, 0.0)
+                upstream.vllm_engine_pb2_grpc.add_VllmEngineServicer_to_server(servicer, server)
+                task = asyncio.create_task(
+                    upstream._drain_and_stop(
+                        server,
+                        backend,
+                        30 if force_stop else 1,
+                        SimpleNamespace(count=0),
+                    )
+                )
+                try:
+                    await asyncio.wait_for(entered_drain.wait(), timeout=1)
+                    if force_stop:
+                        await asyncio.wait_for(server.stop(grace=None), timeout=1)
+                    await asyncio.wait_for(task, timeout=2)
+                    backend.shutdown.assert_called_once()
+                    assert not pending.done()
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("acknowledged", [True, False])  # type: ignore[misc]
+def test_admin_stop_error_propagates_after_beam_cleanup(
+    monkeypatch: pytest.MonkeyPatch, acknowledged: bool
+) -> None:
     from vllm_gr.entrypoints.beam_search.client import _start_async_cleanup
     from vllm_gr.entrypoints.grpc.serve import patch_grpc_server
     from vllm_gr.entrypoints.serve.management import AdminServer
@@ -1371,6 +1466,8 @@ def test_admin_stop_error_propagates_after_beam_cleanup(monkeypatch: pytest.Monk
 
         async def cleanup() -> None:
             await admin_stopped.wait()
+            if not acknowledged:
+                await asyncio.Event().wait()
 
         monkeypatch.setattr(AdminServer, "stop", fail_stop)
         with patch_grpc_server(admin_port=8080) as upstream:
@@ -1378,10 +1475,15 @@ def test_admin_stop_error_propagates_after_beam_cleanup(monkeypatch: pytest.Monk
             servicer = BeamVllmEngineServicer(engine(), 0.0)
             upstream.vllm_engine_pb2_grpc.add_VllmEngineServicer_to_server(servicer, server)
             pending, _ = _start_async_cleanup(cleanup, "session")
-            with pytest.raises(RuntimeError) as exc:
-                await server.stop(0)
-            assert exc.value is error
-            assert pending.done() and not pending.cancelled()
+            try:
+                with pytest.raises(RuntimeError) as exc:
+                    await server.stop(1)
+                assert exc.value is error
+                assert pending.done() == acknowledged
+                assert not pending.cancelled()
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 

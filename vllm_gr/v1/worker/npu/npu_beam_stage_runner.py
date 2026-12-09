@@ -22,7 +22,16 @@ import numpy as np
 import torch
 
 from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    ConstraintMetadata,
+    ConstraintOutput,
+    DeviceRoots,
+    HostRoots,
+    Routing,
+    SelectionRequest,
+    SingleRoot,
+)
+from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -48,6 +57,7 @@ from vllm_gr.v1.beam.execution_batch import (
     BeamExecutionContractError,
 )
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.npu.beam_decision import run_beam_decision_candidates
 from vllm_gr.v1.worker.npu.beam_execution_batch import NPUBeamExecutionBatch
 from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
@@ -65,6 +75,7 @@ class NPUEagerBeamStageRunner:
         self.previous: BeamBatchExecutionView | None = None
         self.pending_plan: NPUEagerStagePlan | None = None
         self.execution_error: Exception | None = None
+        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
         self.logical_scheduler_output: Any = None
         self.prefill_candidates: Any = None
         self.latest_token_ids: torch.Tensor | None = None
@@ -117,7 +128,7 @@ class NPUEagerBeamStageRunner:
         expected_step = 0 if self.previous.kind == "prefill" else int(self.previous.decode_step) + 1
         if current.decode_step != expected_step:
             raise ValueError("NPU Batch Session Decode steps must be contiguous")
-        if self.latest_token_ids is None:
+        if self.latest_token_ids is None and self._rejected_stage is None:
             raise RuntimeError("Decode requires a device-resident previous winner")
 
     def _ensure_attention_batch(self, plan: NPUEagerStagePlan) -> None:
@@ -128,7 +139,7 @@ class NPUEagerBeamStageRunner:
                     plan.execution, self.attention_batch.sessions
                 )
             return
-        from vllm_gr.platforms.ascend.decode import create_beam_context
+        from vllm_gr.v1.attention.backends.ascend.context import create_beam_context
         from vllm_gr.v1.worker.gr_context import _get_gr_config
 
         execution = plan.execution
@@ -330,6 +341,10 @@ class NPUEagerBeamStageRunner:
         self.pending_plan = plan
         self.logical_scheduler_output = scheduler_output
         self.worker._gr_npu_stage_runner = self
+        if self._rejected_stage is not None:
+            # EngineCore may already have issued another stage of this owner.
+            # Acknowledge it through sample() without running model code.
+            return None
         token = None
         try:
             runtime_output = self._runtime_scheduler_output(scheduler_output, plan)
@@ -378,6 +393,18 @@ class NPUEagerBeamStageRunner:
                 raise RuntimeError("NPU GR stage did not publish model logits")
             self.logits = logits
             return result
+        except UserKVGraphReplayRejected as error:
+            self._rejected_stage = (
+                plan.execution.dispatch_id,
+                BeamBatchResult(
+                    protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
+                    batch_id=plan.execution.session_id,
+                    output=None,
+                    failure=BeamBatchFailure("user_kv_replay_rejected", str(error), None),
+                ),
+            )
+            self.logits = None
+            return None
         except Exception as error:
             self.execution_error = error
             self.pending_plan = None
@@ -403,6 +430,12 @@ class NPUEagerBeamStageRunner:
         prepared_output = scheduler_output
         prepared_counts = num_scheduled_tokens
         if execution.kind == "decode":
+            # Native preparation commits the current row order to attention
+            # metadata. Stop here if the earlier reorder hook did not align it.
+            if tuple(self.worker.input_batch.req_ids) != execution.request_ids:
+                raise BeamExecutionContractError(
+                    "NPU Decode request order does not match Beam rows"
+                )
             physical = {request_id: execution.input_width for request_id in execution.request_ids}
             prepared_output.num_scheduled_tokens = physical
             prepared_output.total_num_scheduled_tokens = plan.model_token_count
@@ -430,6 +463,27 @@ class NPUEagerBeamStageRunner:
             _materialize_logits_indices,
         )
 
+        if execution.kind == "prefill":
+            # Native logits indices follow Ascend's packed request order.
+            # Beam candidates and trie selectors follow the session order.
+            native_ids = tuple(self.worker.input_batch.req_ids)
+            logical = execution.request_ids
+            count = execution.batch_size
+            if (
+                not isinstance(logits_indices, torch.Tensor)
+                or logits_indices.ndim != 1
+                or logits_indices.shape[0] < count
+            ):
+                raise BeamExecutionContractError("NPU Prefill lacks native last-token indices")
+            last = logits_indices[:count]
+            if native_ids != logical:
+                if len(native_ids) != count or set(native_ids) != set(logical):
+                    raise BeamExecutionContractError("NPU Prefill request membership changed")
+                by_request = {request_id: row for row, request_id in enumerate(native_ids)}
+                rows = _materialize_logits_indices(self.worker, [by_request[r] for r in logical])
+                last = last.index_select(0, rows)
+            return last, spec_metadata, total
+
         if execution.kind == "decode":
             if self.latest_token_ids is None:
                 raise RuntimeError("Decode preparation has no previous Beam winners")
@@ -456,7 +510,17 @@ class NPUEagerBeamStageRunner:
         if self.execution_error is not None:
             raise RuntimeError("NPU GR execute_model failed") from self.execution_error
         plan = self.pending_plan
-        if grammar_output is not None or plan is None or self.logits is None:
+        if grammar_output is not None or plan is None:
+            raise RuntimeError("NPU GR sample requires one pending stage and no grammar")
+        if self._rejected_stage is not None:
+            failed_dispatch, failure = self._rejected_stage
+            return self._complete_stage(
+                plan.execution,
+                self._metadata(self.logical_scheduler_output),
+                failure if plan.execution.dispatch_id == failed_dispatch else None,
+                rejected=True,
+            )
+        if self.logits is None:
             raise RuntimeError("NPU GR sample requires one pending stage and no grammar")
         from vllm_gr.v1.worker.gr_context import (
             _get_gr_config,
@@ -479,8 +543,8 @@ class NPUEagerBeamStageRunner:
                 current_step=plan.execution.stage_index,
                 top_k=plan.execution.candidate_top_k,
             )
-            backend = getattr(self.worker, "constraint_backend", None)
-            if backend is None or not callable(getattr(backend, "select", None)):
+            backend = current_backend(getattr(self.worker, "constraint_backend", None))
+            if backend is None or not callable(getattr(backend, "select_request", None)):
                 raise RuntimeError("NPU GR requires a loaded canonical constraint backend")
             candidates = self._select_constraint_candidates(
                 backend,
@@ -565,24 +629,34 @@ class NPUEagerBeamStageRunner:
             if terminal_result is None:
                 raise RuntimeError("terminal NPU Beam stage produced no result")
             self._release()
+        return self._complete_stage(execution, stage_metadata, terminal_result)
 
+    def _complete_stage(
+        self,
+        execution: BeamBatchExecutionView,
+        metadata: GRStageMetadata,
+        terminal_result: BeamBatchResult | None,
+        *,
+        rejected: bool = False,
+    ) -> Any:
         from vllm.v1.outputs import ModelRunnerOutput
 
         request_ids = list(execution.request_ids)
+        is_last = bool(metadata.is_last_stage)
+        produced = 0 if rejected else 1
         output = ModelRunnerOutput(
             req_ids=request_ids,
-            req_id_to_index={request_id: index for index, request_id in enumerate(request_ids)},
-            sampled_token_ids=[[0] for _ in request_ids],
+            sampled_token_ids=[[0] * produced for _ in request_ids],
         )
         worker_result = GRWorkerResult(
             session_id=execution.session_id,
             dispatch_id=execution.dispatch_id,
             stage_index=execution.stage_index,
-            produced_token_count=1,
-            device_state=self._metadata(self.worker._current_scheduler_output).output_device_state,
-            finished=is_last,
+            produced_token_count=produced,
+            device_state=metadata.output_device_state,
+            finished=rejected or is_last,
             terminal_result=terminal_result,
-            resources_released=is_last,
+            resources_released=is_last and not rejected,
             owner_generation=execution.owner_generation,
         )
         setattr(output, GR_WORKER_RESULT_ATTR, {execution.session_id: worker_result})
@@ -661,20 +735,38 @@ class NPUEagerBeamStageRunner:
             raise RuntimeError(f"NPU constraint backend has invalid max_rows={max_rows}")
         if trie_ids is not None and len(trie_ids) != logits.shape[0]:
             raise RuntimeError("NPU Trie selectors must match physical candidate rows")
-
-        select_for_rows: (
-            Callable[[torch.Tensor, ConstraintMetadata, tuple[int, ...]], ConstraintOutput] | None
-        ) = None
         if trie_ids is not None:
-            host_selector = getattr(backend, "select_for_rows", None)
-            if not callable(host_selector):
+            capabilities = getattr(backend.info, "capabilities", None)
+            if capabilities is None or not capabilities.host_routing:
                 raise RuntimeError("NPU multi-trie selection requires host-row routing")
-            select_for_rows = host_selector
+
+        def run(
+            chunk_logits: torch.Tensor,
+            chunk_metadata: ConstraintMetadata,
+            chunk_roots: tuple[int, ...] | None,
+        ) -> ConstraintOutput:
+            if chunk_roots is not None:
+                routing: Routing = HostRoots(chunk_roots)
+            elif chunk_metadata.trie_ids is not None:
+                routing = DeviceRoots(chunk_metadata.trie_ids)
+            else:
+                routing = SingleRoot()
+            request = SelectionRequest(
+                prefixes=chunk_metadata.prefix_token_ids,
+                temperatures=chunk_metadata.temperatures,
+                step=chunk_metadata.current_step,
+                top_k=chunk_metadata.top_k,
+                routing=routing,
+            )
+            result = backend.select_request(chunk_logits, request)
+            return ConstraintOutput(
+                token_ids=result.token_ids,
+                logprobs=result.logprobs,
+                valid_mask=result.valid_mask,
+            )
+
         if logits.shape[0] <= max_rows:
-            if trie_ids is None:
-                return backend.select(logits, metadata)
-            assert select_for_rows is not None
-            return select_for_rows(logits, metadata, trie_ids)
+            return run(logits, metadata, trie_ids)
 
         outputs: list[ConstraintOutput] = []
         for start in range(0, logits.shape[0], max_rows):
@@ -690,11 +782,11 @@ class NPUEagerBeamStageRunner:
                 trie_ids=None if metadata.trie_ids is None else metadata.trie_ids[start:stop],
             )
             chunk_logits = logits[start:stop].contiguous()
-            if trie_ids is None:
-                outputs.append(backend.select(chunk_logits, chunk_metadata))
-            else:
-                assert select_for_rows is not None
-                outputs.append(select_for_rows(chunk_logits, chunk_metadata, trie_ids[start:stop]))
+            outputs.append(
+                run(
+                    chunk_logits, chunk_metadata, None if trie_ids is None else trie_ids[start:stop]
+                )
+            )
 
         return ConstraintOutput(
             token_ids=torch.cat([output.token_ids for output in outputs], dim=0),
@@ -907,12 +999,13 @@ class NPUEagerBeamStageRunner:
         self._trie_ids_by_width = {}
         self.logical_scheduler_output = None
         self.execution_error = None
+        self._rejected_stage = None
 
     def _validate_session_trie_ids(
         self, plan: NPUEagerStagePlan, request: BeamBatchRequest | None
     ) -> tuple[int, ...] | None:
         """Validate immutable request selectors before retaining session state."""
-        backend = getattr(self.worker, "constraint_backend", None)
+        backend = current_backend(getattr(self.worker, "constraint_backend", None))
         trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
         if type(trie_count) is not int or trie_count < 1:
             raise RuntimeError("NPU constraint backend has an invalid live Trie count")
@@ -969,7 +1062,7 @@ def get_npu_stage_runner(worker: Any, scheduler_output: Any) -> NPUEagerBeamStag
     metadata = next(iter(getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR).values()))
     candidate_widths = getattr(metadata.beam_params, "per_parent_beam_widths", None)
     if candidate_widths is not None:
-        backend = getattr(worker, "constraint_backend", None)
+        backend = current_backend(getattr(worker, "constraint_backend", None))
         info = getattr(backend, "info", None)
         if backend is None or info is None:
             raise ValueError("NPU per-parent widths require a loaded constraint backend")
@@ -1015,7 +1108,7 @@ def execute_npu_gr_retirement(worker: Any, scheduler_output: Any) -> Any:
 
     from vllm.v1.outputs import ModelRunnerOutput
 
-    output = ModelRunnerOutput(req_ids=[], req_id_to_index={}, sampled_token_ids=[])
+    output = ModelRunnerOutput(req_ids=[])
     setattr(
         output,
         GR_RETIRE_RESULT_ATTR,

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-FROM quay.io/ascend/vllm-ascend:v0.30.0rc2
+# The ascend-rc-base context selects the official A2 release image or its source build.
+# Both include the editable vLLM and vLLM-Ascend source trees.
+FROM ascend-rc-base
+
+RUN test "$(git -C /vllm-workspace/vllm-ascend rev-parse HEAD)" = f76408ca5744871adfe43a15a31a458d973b45fd \
+    && test "$(git -C /vllm-workspace/vllm rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 
 ENV VLLM_GR_TARGET_DEVICE=npu
 
@@ -11,6 +16,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/vllm-gr
+COPY tools/npu/build_xllm_binding.py /opt/vllm-gr-build/build_xllm_binding.py
 # Keep GR source changes from invalidating the expensive operator build.
 # Pin before the optional ops-info dependency regression in xllm-ops #113.
 RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
@@ -19,12 +25,13 @@ RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
     && git submodule init \
     && git submodule update \
     && source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
-    && bash build.sh \
+    && bash build.sh -c ascend910b \
        -n 'beam_search_group;cache_unshared_kv;select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k' \
        --no-build-transformer --no-build-flash \
     && source "${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math/bin/set_env.bash" \
     && cd /tmp/xllm-ops/test/python_test \
-    && bash build_and_run.sh \
+    && TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /opt/vllm-gr-build/build_xllm_binding.py bdist_wheel \
+    && cd /opt && python3 -m pip install --force-reinstall --no-deps /tmp/xllm-ops/test/python_test/dist/custom_ops-*.whl \
     && cd /opt/vllm-gr \
     && ln -s "${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME}}/opp/vendors/custom_xllm_math" /opt/xllm-opp \
     && test -d /opt/xllm-opp/op_api/lib \
@@ -33,6 +40,7 @@ RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
     && rm -rf /tmp/xllm-ops
 
 # Keep the custom OPP visible to pytest launched by the Buildkite command shell.
+ARG ASCEND_CUSTOM_OPP_PATH
 ENV ASCEND_CUSTOM_OPP_PATH="/opt/xllm-opp${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
 
 COPY LICENSE NOTICE README.md MANIFEST.in pyproject.toml setup.py ./
@@ -40,11 +48,22 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
+ARG PIP_INDEX_URL
 RUN source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
     && python3 -m pip install --no-cache-dir --no-build-isolation -e '.[dev,grpc]'
+COPY docs/cli/patches/vllm-0.34.0-gr-cli.patch docs/cli/patches/
+COPY tools/packaging/apply_gr_cli_patch.py tools/packaging/
+RUN python3 tools/packaging/apply_gr_cli_patch.py
+# Inspect wheel metadata without requiring a host driver during the image build.
+RUN python3 -c "from importlib.metadata import version; \
+    pins = {'vllm':'0.34.0', 'vllm-ascend':'0.34.0rc1', 'triton-ascend':'3.6.0.post2', \
+            'torch':'2.10.0', 'torch-npu':'2.10.0.post7', 'numpy':'2.2.6', \
+            'flash-linear-attention-npu-a2':'26.11.0.dev20261126'}; \
+    actual = {name:version(name).partition('+')[0] for name in pins}; \
+    assert actual == pins, (actual, pins); import numpy, cv2"
 # Loading torch_npu requires the host driver supplied to runtime containers.
 RUN python3 -c "from importlib.util import find_spec; \
     assert all(find_spec(name) is not None for name in \
-    ('torch', 'torch_npu', 'custom_ops_lib'))"
+    ('torch', 'torch_npu', 'fla_npu', 'custom_ops_lib'))"
 
 ENTRYPOINT []

@@ -5,9 +5,10 @@ retains a native request, and the worker produces one `GRWorkerResult` per
 session (batch) carrying the per-item results. The scheduler counts logical
 requests; the worker allocates the expanded Decode rows. See
 [Beam batch execution](../feature/beam_batch_execution.md) for admission,
-widths and generation limits; the [OneRec walkthrough](../../user_guide/onerec_quickstart.md)
-covers engine setup. Set `VLLM_USE_V2_MODEL_RUNNER=1` before importing vLLM to
-select V2 explicitly.
+widths and generation limits; the [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine)
+covers engine setup. See
+[ModelRunner selection](../../configuration/README.md#modelrunner-selection)
+for the supported CUDA and Ascend runtimes.
 
 ## Reuse of native vLLM
 
@@ -50,13 +51,15 @@ before they invalidate the Prefill and Decode bindings; a live borrower is
 rejected. A subsequent capture uses fresh output storage.
 `profile_cudagraph_memory` re-runs the GR capture plan and closes the V2
 runtime in its `finally`, which deletes the runtime and the Decode graph.
+An empty Prefill capture grid still profiles the memory required by any
+configured Beam Decode graphs.
 
 The V2 runner also has these limits:
 
 - A legacy `beam_data` frame fails fast with a `ValueError` naming both
   remediations.
 - Startup Decode capture covers only configured batch sizes that fit
-  `max_num_seqs`; a larger configured size never captures.
+  the effective Beam admission limit.
 - Capture is disabled entirely when `beam_max_decode_steps <= 1`, because a
   one-token session completes in Prefill and never replays a Decode graph.
 - A runtime capture refusal is recorded per `(batch_size, width,
@@ -67,19 +70,17 @@ The V2 runner also has these limits:
 
 ## Configuration and limits
 
-Admission accepts one to `max_decode_steps` generation steps; the reference
-OneRec workload uses three. The V2 Prefill plan exists only for a single rank
-with no data-parallel ubatching, LoRA, speculative decoding, auxiliary hidden
-states, multimodal input or `enforce_eager`. Chunked Prefill is rejected, and
-GR enforces `ignore_eos=true` on admitted requests.
+Use the shared [Beam admission contract](../feature/beam_batch_execution.md#validation-boundaries)
+and [CUDA Prefill capture requirements](../feature/cuda_prefill_graph.md#capture-shape-selection).
+Select the runner through the [ModelRunner setting](../../configuration/README.md#modelrunner-selection).
 
 ## Validation
 
 | Test | Coverage |
 | --- | --- |
-| [Worker lifecycle tests](../../../tests/kernels/test_gpu_beam_stage_lifecycle.py) | Completion, cancellation and retirement. |
-| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs.py) | Batch switching and replay. |
-| [V2 patch tests](../../../tests/v1/worker/test_gpu_model_runner_v2_patch.py) | Input adaptation and native output completion. |
+| [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion, cancellation and retirement. |
+| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs_gpu.py) | Batch switching and replay. |
+| [V2 patch tests](../../../tests/v1/worker/test_model_runner_v2_patch_gpu.py) | Input adaptation and native output completion. |
 | [Stage binding tests](../../../tests/v1/worker/test_model_runner_stage_binding.py) | Concrete Runner stage dispatch and execute/sample ownership. |
 
 ## Source map
@@ -89,5 +90,6 @@ GR enforces `ignore_eos=true` on admitted requests.
 | [Stage hooks](../../../vllm_gr/v1/worker/cuda/gpu_stage_hooks.py) | Define runner-specific input, output and graph policy. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Owns pending dispatches, status copies and retirement. |
 | [V2 resources](../../../vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py) | Owns the V2 runtime, Decode graphs and cleanup checks. |
-| [V2 runner patch](../../../vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py) | Adapts native input preparation and output completion. |
+| [V2 ModelRunner](../../../vllm_gr/v1/worker/cuda/v2/model_runner.py) | Owns the concrete GR Runner subclass and its native lifecycle integration. |
+| [V2 runner adaptation helpers](../../../vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py) | Adapt native input preparation and output completion. |
 | [GR startup](../../../vllm_gr/v1/worker/gr_startup.py) | Decides which capture sizes and widths are installed at startup. |

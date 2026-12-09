@@ -48,12 +48,35 @@ def absolute_config_path(value: str, name: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class UserKVConfig:
+    """Capacity and trusted namespace for the offline history directory."""
+
+    enabled: bool = False
+    namespace: str | None = None
+    max_users: int | None = None
+    max_blocks: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("gr.user_kv.enabled must be a boolean")
+        if (self.enabled or self.namespace is not None) and (
+            not isinstance(self.namespace, str) or not self.namespace.strip()
+        ):
+            raise ValueError("gr.user_kv.namespace must be a nonempty string")
+        for name in ("max_users", "max_blocks"):
+            value = getattr(self, name)
+            if (self.enabled or value is not None) and (type(value) is not int or value < 1):
+                raise ValueError(f"gr.user_kv.{name} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
 class DeploymentOptions:
     """Settings serialized with the engine, including request/worker defaults."""
 
     beam_width: tuple[int, ...] | None = None
     candidate_width: tuple[int, ...] | None = None
     result_width: int | None = None
+    beam_only: bool = False
     prefill_graph_enabled: bool = True
     dense_prefill: str = "off"
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
@@ -121,7 +144,12 @@ class DeploymentOptions:
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
             )
-        for key in ("prefill_graph_enabled", "npu_stage_lm_head", "prefix_calibration"):
+        for key in (
+            "beam_only",
+            "prefill_graph_enabled",
+            "npu_stage_lm_head",
+            "prefix_calibration",
+        ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
@@ -484,11 +512,30 @@ class GRConfig:
     )
     """Resolved startup settings shared by the driver and workers."""
 
+    enable_radix_topk: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_enable_radix_topk",
+                canonical_path=("gr", "enable_radix_topk"),
+            )
+        },
+    )
+    """Opt into Radix Top-K for request-level CUDA Beam Decode selection."""
+
+    user_kv: UserKVConfig = field(
+        default_factory=UserKVConfig,
+        metadata={"gr": ConfigFieldSpec("validate_user_kv", canonical_path=("gr", "user_kv"))},
+    )
+    """Opt-in history residency for single-prompt offline Ascend requests."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
         self._resolve_beam_widths()
+        if self.deployment.beam_only and self.beam_max_width is None:
+            raise ValueError("gr.beam_only requires a configured Beam width")
         if self.beam_graph_widths is not None and (
             self.beam_max_width is None or max(self.beam_graph_widths) > self.beam_max_width
         ):
@@ -566,6 +613,7 @@ class GRConfig:
             or self.npu_decode_execution is not None
             or self.beam_worker_decision is not None
             or self.beam_sid_stage_vocab
+            or self.user_kv.enabled
         )
 
     @property

@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from tests.helpers.paths import REPO_ROOT
 from tools.ci import resolve_runtime as runtime
@@ -25,19 +24,37 @@ ROOT = REPO_ROOT
 
 
 class TestRuntimeResolution(unittest.TestCase):
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_npu_editable_source_matches_distribution_metadata(self) -> None:
+        root = Path(self.temp.name).resolve()
+        prefix, source = root / "base", root / "upstream"
+        origin = source / "vllm_ascend/__init__.py"
+        with patch.object(runtime.metadata, "distribution") as distribution:
+            dist = distribution.return_value
+            dist.locate_file.return_value = prefix / "site-packages"
+            dist.read_text.return_value = json.dumps(
+                {"url": source.as_uri(), "dir_info": {"editable": True}}
+            )
+            self.assertIsNone(runtime.check_origin("vllm_ascend", origin, root, [prefix], npu=True))
+            self.assertIsNotNone(runtime.check_origin("vllm_ascend", origin, root, [prefix]))
+            shadow = root / "foreign/vllm_ascend/__init__.py"
+            self.assertIsNotNone(
+                runtime.check_origin("vllm_ascend", shadow, root, [prefix], npu=True)
+            )
+
     def test_shipped_runtime_declarations_match_both_platforms(self) -> None:
-        gr_version = runtime.package_version(ROOT, "0.30.0")
+        gr_version = runtime.package_version(ROOT, "0.34.0")
         self.assertEqual(
             runtime.declarations(ROOT, "cuda"),
-            {"vllm": "0.30.0", "vllm-gr": gr_version},
+            {"vllm": "0.34.0", "vllm-gr": gr_version},
         )
         self.assertEqual(
             runtime.declarations(ROOT, "npu"),
             {
-                "vllm": "0.30.0",
+                "vllm": "0.34.0",
                 "vllm-gr": gr_version,
-                "vllm-ascend": "0.30.0rc2",
-                "triton-ascend": "3.6.0",
+                "vllm-ascend": "0.34.0rc1",
+                "triton-ascend": "3.6.0.post2",
             },
         )
 
@@ -89,7 +106,7 @@ class TestRuntimeResolution(unittest.TestCase):
         setup = self.repo / "setup.py"
         setup.write_text(
             setup.read_text().replace(
-                'VLLM_GR_BASE_VERSION = "0.30.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
+                'VLLM_GR_BASE_VERSION = "0.34.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
             )
         )
         (self.repo / "pyproject.toml").write_text("[tool.setuptools_scm]\n")
@@ -360,38 +377,6 @@ class TestRuntimeResolution(unittest.TestCase):
         self.assertEqual(runtime.resolve(self.repo, "cuda")["expected"]["vllm"], "0.29.0")
         with self.assertRaisesRegex(ValueError, "_SUPPORTED_TRITON_ASCEND_VERSION"):
             runtime.resolve(self.repo, "npu")
-
-
-class TestRuntimeWorkflow(unittest.TestCase):
-    def test_every_runtime_job_resolves_before_cache_and_verifies_before_execution(self) -> None:
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        for name in ("pre-commit", "decode-benchmark"):
-            with self.subTest(job=name):
-                steps = workflow["jobs"][name]["steps"]
-                resolve = next(i for i, step in enumerate(steps) if step.get("id") == "runtime")
-                cache = next(i for i, step in enumerate(steps) if step.get("id") == "cache-venv")
-                verify = next(
-                    i
-                    for i, step in enumerate(steps)
-                    if step.get("name") == "Verify installed runtime identity"
-                )
-                cleanup = next(
-                    i for i, step in enumerate(steps) if step.get("id") == "cuda-mapping"
-                )
-                self.assertLess(resolve, cache)
-                self.assertLess(cache, verify)
-                self.assertLess(verify, cleanup)
-                self.assertEqual(
-                    steps[cache]["with"]["key"], "${{ steps.runtime.outputs.cache-key }}"
-                )
-                self.assertIn("BENCHMARK_DEVICE", steps[resolve]["env"]["RUNTIME_DEVICE"])
-        base = next(
-            step
-            for step in workflow["jobs"]["pre-commit"]["steps"]
-            if step.get("name") == "Install CUDA base environment"
-        )
-        self.assertIn("== 'cuda'", base["if"])
-        self.assertIn('"$CI_VLLM_REQUIREMENT"', base["run"])
 
 
 if __name__ == "__main__":

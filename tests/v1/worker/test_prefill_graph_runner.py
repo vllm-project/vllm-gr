@@ -284,7 +284,7 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
         (CudaGRPlatform, GPUPrefillGraphRunner),
     ):
         monkeypatch.setattr(dispatcher, "get_current_gr_platform", platform_cls)
-        assert dispatcher.get_active_prefill_graph_runner_class() is runner_cls
+        assert dispatcher.get_active_v1_prefill_graph_runner_cls() is runner_cls
         assert isinstance(BeamPrefillGraphRunner(runner, buckets=[512]), runner_cls)
 
     vendor = GRPlatform()
@@ -296,7 +296,7 @@ def test_platform_dispatcher(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, **kwargs: Any) -> None:
             self.model_runner = kwargs["model_runner"]
 
-    monkeypatch.setattr(vendor, "get_prefill_graph_runner_class", lambda: VendorRunner)
+    monkeypatch.setattr(vendor, "get_v1_prefill_graph_runner_cls", lambda: VendorRunner)
     custom = BeamPrefillGraphRunner(runner)
     assert isinstance(custom, VendorRunner)
     assert custom.model_runner is runner
@@ -1130,7 +1130,13 @@ def test_fatal_prefill_capture_error_reaches_worker_startup(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    # Native imports evaluate Stream type annotations; load them before the
+    # capture-only stream constructor is replaced with a test function.
+    GPUModelRunner = pytest.importorskip("vllm.v1.worker.gpu_model_runner").GPUModelRunner
+
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
+    from vllm_gr.v1.worker.cuda.v1 import model_runner as concrete
 
     stream = SimpleNamespace(wait_stream=lambda _other: None)
     monkeypatch.setattr(patch, "is_prefill_graph_enabled", lambda runner=None: True)
@@ -1153,11 +1159,6 @@ def test_fatal_prefill_capture_error_reaches_worker_startup(
     assert not getattr(runner, "_prefill_graphs_captured", False)
 
     events: list[str] = []
-
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.worker.cuda.v1 import model_runner as concrete
 
     monkeypatch.setattr(GPUModelRunner, "capture_model", lambda self: events.append("native"))
     monkeypatch.setattr(
@@ -1182,7 +1183,9 @@ def test_npu_bsnd_config_defaults_off() -> None:
 
 
 def test_bsnd_metadata_resources_are_instance_owned() -> None:
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
+    from vllm_gr.v1.attention.backends.ascend.metadata import (
+        AscendBeamAttentionMetadata as BeamAttentionMetadata,
+    )
 
     tensor = torch.empty(0)
     first = BeamAttentionMetadata(0, 0, tensor, 0, tensor, tensor, tensor)

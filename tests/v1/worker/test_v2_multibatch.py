@@ -57,7 +57,7 @@ def test_prefill_restores_member_order_without_reordering_native_state(
     assert worker.execute_model_state is None
     assert worker.kv_connector_output is connector
     hooks.finish_native_output()
-    assert worker.kv_connector_output is None
+    assert worker.kv_connector_output is connector
     worker.postprocess_num_computed_tokens.assert_called_once_with(batch)
     worker.execute_model_state = state
     worker.kv_connector_output = connector
@@ -72,8 +72,8 @@ def test_prefill_restores_member_order_without_reordering_native_state(
 def test_capture_attention_bounds_are_local_to_v2_pure_prefill() -> None:
     from dataclasses import dataclass
 
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-        BeamAttentionMetadataBuilder,
+    from vllm_gr.v1.attention.backends.cuda.metadata import (
+        CudaBeamAttentionMetadataBuilder,
     )
 
     @dataclass
@@ -82,7 +82,7 @@ def test_capture_attention_bounds_are_local_to_v2_pure_prefill() -> None:
         max_query_len: int = 128
         max_seq_len: int = 128
 
-    builder = BeamAttentionMetadataBuilder.__new__(BeamAttentionMetadataBuilder)
+    builder = CudaBeamAttentionMetadataBuilder.__new__(CudaBeamAttentionMetadataBuilder)
     builder._v2_gr_prefill_capture = True
     builder.model_config = SimpleNamespace(max_model_len=2048)
     builder.build = lambda **kw: kw["common_attn_metadata"]
@@ -138,6 +138,45 @@ def test_stage_replacement_and_capacity_are_runner_specific(v2: bool) -> None:
         graph.discard_geometry.assert_called_once_with(2, 4)
     assert hooks.required_constraint_rows(2, 4) == (8 if v2 else 4)
     assert hooks.specialize_constraint_steps is v2
+
+
+def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+
+    rows, width = 32, 8
+    inputs = SimpleNamespace(
+        width=width,
+        max_batch=4,
+        max_model_len=4096,
+        block_size=16,
+        input_ids=torch.empty(rows),
+        positions=torch.empty(rows),
+        slots=torch.empty(rows),
+        execution_mask=torch.empty(rows, dtype=torch.bool),
+    )
+    spec = SimpleNamespace(block_size=16)
+    worker = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4096),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+    )
+    get_v2_runtime(worker).inputs = inputs
+    beam = SimpleNamespace(
+        state=SimpleNamespace(beam_width=width), workspace=SimpleNamespace(max_batch=4)
+    )
+    hooks = CudaStageHooksV2(worker)
+    first, second = SimpleNamespace(beam=beam), SimpleNamespace(beam=beam)
+    hooks.initialize_inputs(first, width)
+
+    worker.model_config.max_model_len = 3072
+    hooks.initialize_inputs(second, rows)
+    assert first.inputs is second.inputs is inputs
+    assert first.input_ids.data_ptr() == second.input_ids.data_ptr() == inputs.input_ids.data_ptr()
+    assert len(second.input_ids) == rows
+    assert second.inputs.max_model_len == 4096
+
+    worker.model_config.max_model_len = 4097
+    with pytest.raises(RuntimeError, match="fixed input capacity changed"):
+        hooks.initialize_inputs(second, rows)
 
 
 pytestmark = pytest.mark.cpu_test

@@ -32,6 +32,8 @@ def _run_offline_beam_search(
     evidence: Path | None = None,
     full_prefill: bool = False,
 ) -> None:
+    # B1 schedules 1024 tokens. B4 schedules 4102 and pads to 4224.
+    config = {**config, "prefill_token_buckets": [1024, 4224]}
     beam_width = gr_config_from_mapping({"gr": config}).beam_max_width
     assert beam_width is not None
     params = BeamSearchParams(
@@ -47,12 +49,12 @@ def _run_offline_beam_search(
         {}
         if evidence is None
         else dict(
-            worker_extension_cls="tests.e2e.test_onerec_v1_scheduler_st.OneRecV1STWorkerExtension"
+            worker_extension_cls="tests.e2e.test_onerec_scheduler_gpu.OneRecSchedulerWorkerExtension"
         )
     )
     if full_prefill:
         # Cover B1=1024 tokens and the non-aligned B4 total=4102, including
-        # padding to 4224. V2 consumes this native grid; V1 uses its GR grid.
+        # padding to 4224 in the native capture grid.
         probe["compilation_config"] = {"cudagraph_capture_sizes": [1, 4, 128, 512, 1024, 4224]}
     rows = []
     with (
@@ -76,21 +78,16 @@ def _run_offline_beam_search(
         ) as llm,
     ):
         if evidence is not None:
-            from tests.e2e.test_onerec_v1_scheduler_st import (
+            from tests.e2e.test_onerec_scheduler_gpu import (
                 _check_completion_prefill,
-                _check_v2_graph_events,
-                _check_v2_idle,
+                _check_runner_graph_events,
+                _check_runner_idle,
             )
 
             processes = list(llm.llm_engine.engine_core.resources.engine_manager.processes)
-            runner = llm.collective_rpc("onerec_v1_st_runner")[0]
-            expected_runner = (
-                "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2"
-                if os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") == "1"
-                else "vllm_gr.v1.worker.cuda.v1.model_runner.CudaGRModelRunnerV1"
-            )
-            assert runner == expected_runner, runner
-            llm.collective_rpc("onerec_v1_st_observe")
+            runner = llm.collective_rpc("onerec_scheduler_runner")[0]
+            assert runner == "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2", runner
+            llm.collective_rpc("onerec_scheduler_observe")
         start = time.perf_counter()
         for _ in range(max(1, loops)):
             for batch_size in (1, 4):
@@ -99,7 +96,7 @@ def _run_offline_beam_search(
                     for index in range(batch_size)
                 ]
                 if evidence is not None:
-                    before = len(llm.collective_rpc("onerec_v1_st_events")[0])
+                    before = len(llm.collective_rpc("onerec_scheduler_events")[0])
                 outputs = llm.beam_search(
                     [{"prompt_token_ids": ids} for ids in prompt_ids], params, output_mode="full"
                 )
@@ -118,16 +115,16 @@ def _run_offline_beam_search(
                         )
                 assert not llm.llm_engine.has_unfinished_requests()
                 if evidence is not None:
-                    snapshot = llm.collective_rpc("onerec_v1_st_snapshot")[0]
-                    assert snapshot["runner"] == expected_runner
-                    _check_v2_idle(snapshot)
+                    snapshot = llm.collective_rpc("onerec_scheduler_snapshot")[0]
+                    assert snapshot["runner"] == runner
+                    _check_runner_idle(snapshot)
                     assert snapshot["retired"] and not snapshot["active_sessions"]
                     assert snapshot["registry_size"] == 0 and snapshot["context_released"]
                     assert snapshot["workspace_released"] and not snapshot["pending"]
                     assert not any(snapshot["control_busy"])
                     assert snapshot["constraint_backend"] is None
                     assert snapshot["unconstrained_topk"]
-                    request_events = llm.collective_rpc("onerec_v1_st_events")[0][before:]
+                    request_events = llm.collective_rpc("onerec_scheduler_events")[0][before:]
                     if full_prefill:
                         _check_completion_prefill(request_events, batch_size)
                         prefill = [e for e in request_events if e["method"] == "prefill_inputs"]
@@ -136,7 +133,7 @@ def _run_offline_beam_search(
                         assert event["scheduled"] == sum(len(ids) + 1 for ids in prompt_ids)
                         assert event["bucket"] == (1024 if batch_size == 1 else 4224)
                         assert event["input_shape"] == [event["bucket"]]
-                    _check_v2_graph_events(request_events)
+                    _check_runner_graph_events(request_events)
                     rows.append(
                         dict(
                             batch_size=batch_size,
@@ -154,14 +151,14 @@ def _run_offline_beam_search(
                     )
         end = time.perf_counter()
         if evidence is not None:
-            events = llm.collective_rpc("onerec_v1_st_events")[0]
+            events = llm.collective_rpc("onerec_scheduler_events")[0]
             assert any(e["method"] == "replay" for e in events) is config["beam_graph_enabled"]
             decode = "replay" if config["beam_graph_enabled"] else "_forward"
             assert sum(e["method"] == decode for e in events) == 4 * max(1, loops)
             assert not any(
                 e["method"] == ("_forward" if decode == "replay" else "replay") for e in events
             )
-            graphs = llm.collective_rpc("onerec_v1_st_graphs")[0]
+            graphs = llm.collective_rpc("onerec_scheduler_graphs")[0]
     if evidence is not None:
         shutdown = [dict(pid=p.pid, exitcode=p.exitcode, alive=p.is_alive()) for p in processes]
         assert shutdown and all(not p["alive"] and p["exitcode"] == 0 for p in shutdown), shutdown
@@ -183,7 +180,7 @@ def _run_offline_beam_search(
 
 
 def _run_offline_gr_beam_search_target(loops: int) -> None:
-    from tests.e2e.test_onerec_v1_scheduler_st import _inputs
+    from tests.e2e.test_onerec_scheduler_gpu import _inputs
 
     # The memory-delta check below needs two engine lifecycles in one process.
     with TemporaryDirectory(prefix="gr-offline-v1-") as tmp:
@@ -226,7 +223,7 @@ def _run_offline_gr_beam_search_target(loops: int) -> None:
 @pytest.mark.slow  # type: ignore
 @pytest.mark.timeout(600)  # spawn subprocess compiles + loads engine twice
 def test_offline_gr_beam_search(loops: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     ctx = multiprocessing.get_context("spawn")
     p = ctx.Process(
         target=_run_offline_gr_beam_search_target,
@@ -238,13 +235,11 @@ def test_offline_gr_beam_search(loops: int, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> None:
-    from tests.e2e.test_onerec_v1_scheduler_st import _inputs
+    from tests.e2e.test_onerec_scheduler_gpu import _inputs
 
     model, _, config, source, newline, _ = _inputs(work_dir)
     config.pop("constraint_table")
     config["constraint_mode"] = "none"
-    if full_prefill and os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == "0":
-        config["prefill_token_buckets"] = [1024, 4224]
     _run_offline_beam_search(
         1,
         model,
@@ -258,16 +253,15 @@ def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> Non
 
 @pytest.mark.slow
 @pytest.mark.timeout(660)
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize(
     ("eager", "full_prefill"),
     [(True, False), (False, False), (False, True)],
     ids=["eager", "graph", "full-graph"],
 )
 def test_offline_unconstrained_beam_search(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: str, eager: bool, full_prefill: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eager: bool, full_prefill: bool
 ) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(runner == "v2")))
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setenv("VLLM_GR_TEST_EAGER", str(int(eager)))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     process = multiprocessing.get_context("spawn").Process(
@@ -276,7 +270,7 @@ def test_offline_unconstrained_beam_search(
     process.start()
     try:
         process.join(timeout=600)
-        assert process.exitcode == 0, "Unconstrained Beam V1 subprocess failed"
+        assert process.exitcode == 0, "Unconstrained Beam subprocess failed"
     finally:
         if process.is_alive():
             process.kill()

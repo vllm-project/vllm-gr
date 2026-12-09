@@ -4,7 +4,7 @@
 
 import logging
 from functools import wraps
-from typing import Any
+from typing import Any, cast
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 
@@ -12,67 +12,65 @@ logger = logging.getLogger(__name__)
 
 
 def close_gr_attention(runner: Any) -> None:
-    execution = getattr(runner, "_gr_attention_execution", None)
-    runner._gr_attention_execution = None
+    """Clear model readiness; buffers and graphs belong to the concrete runner."""
     runner._gr_ready = False
-    layers = getattr(runner, "_gr_attention_layers", ())
+    runner._gr_loaded_config = None
     runner._gr_attention_layers = ()
-    errors = []
-    for impl in layers:
-        try:
-            impl.release_gr_attention_execution(execution)
-        except Exception as exc:
-            errors.append(exc)
-    close = getattr(execution, "close", None)
-    if callable(close):
-        try:
-            close()
-        except Exception as exc:
-            errors.append(exc)
-    if errors:
-        raise errors[0]
 
 
 def initialize_gr_attention(runner: Any) -> None:
-    from vllm_gr.platforms import current_gr_platform
+    """Validate the Backend/Impl pairs that native model construction selected."""
+    from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
+    from vllm_gr.platforms import current_gr_platform
+    from vllm_gr.v1.attention.backends.beam_attn import (
+        BeamAttentionBackend,
+        BeamAttentionImpl,
+    )
+
+    close_gr_attention(runner)
     gr = GRConfig.from_vllm_config(runner.vllm_config)
-    execution = None
-    layers: tuple[Any, ...] = ()
-    try:
-        if gr.attention_backend is GRAttentionBackend.CUSTOM:
-            execution = current_gr_platform.get_attention_execution()
-            if not execution.is_available():
-                raise RuntimeError("GR attention implementation is unavailable")
-            model = (
-                runner.get_model() if callable(getattr(runner, "get_model", None)) else runner.model
-            )
-            layers = tuple(
-                impl
-                for layer in model.modules()
-                if callable(
-                    getattr(
-                        impl := getattr(layer, "impl", None), "bind_gr_attention_execution", None
+    layers = []
+    if gr.attention_backend is GRAttentionBackend.CUSTOM:
+        model = runner.get_model() if callable(getattr(runner, "get_model", None)) else runner.model
+        for layer in model.modules():
+            backend = getattr(layer, "attn_backend", None)
+            if not isinstance(backend, type) or not issubclass(backend, AttentionBackend):
+                continue
+            if not issubclass(backend, BeamAttentionBackend):
+                # Native encoder and cross-attention layers do not use Beam decoder KV.
+                if getattr(layer, "attn_type", None) in (
+                    AttentionType.ENCODER,
+                    AttentionType.ENCODER_ONLY,
+                    AttentionType.ENCODER_DECODER,
+                ):
+                    continue
+                # A backend can extend the vendor class directly when it must
+                # preserve the native builder and KV layout, as Ascend V2 does.
+                backend_name = ".".join(cast(type[AttentionBackend], backend).full_cls_name())
+                if backend_name != current_gr_platform.beam_attention_backend_cls:
+                    raise RuntimeError(
+                        "GR CUSTOM attention misrouted a layer to a native attention backend"
                     )
+            impl_cls = layer.attn_backend.get_impl_cls()
+            if impl_cls is BeamAttentionImpl:
+                raise RuntimeError(
+                    "GR Beam attention backend must declare a concrete implementation"
                 )
+            if not isinstance(getattr(layer, "impl", None), impl_cls):
+                raise RuntimeError(
+                    "GR Beam attention layer does not match its selected Backend/Impl"
+                )
+            layers.append(layer)
+        if not layers:
+            raise RuntimeError(
+                "GR attention backend CUSTOM selected but no Beam attention layers were "
+                "constructed: the platform attention seam misrouted this engine to native attention"
             )
-            for impl in layers:
-                impl.validate_execution(execution)
-            for impl in layers:
-                impl.bind_gr_attention_execution(execution)
-        runner._gr_loaded_config = gr
-        runner._gr_attention_execution = execution
-        runner._gr_attention_layers = layers
-        runner._gr_pending_stage_sample = False
-        runner._gr_ready = True
-    except BaseException:
-        runner._gr_attention_execution = execution
-        runner._gr_attention_layers = layers
-        try:
-            close_gr_attention(runner)
-        except Exception:
-            logger.exception("Failed to release attention after model initialization failure")
-        raise
+    runner._gr_loaded_config = gr
+    runner._gr_attention_layers = tuple(layers)
+    runner._gr_pending_stage_sample = False
+    runner._gr_ready = True
 
 
 def load_gr_model(original, *, close_runtime=None):
@@ -105,6 +103,15 @@ def load_gr_model(original, *, close_runtime=None):
             except Exception:
                 logger.exception("Failed to release constraints after model load failure")
             raise
+        finally:
+            # Model construction resolved this engine's attention classes.
+            # vLLM's selector cache does not key on the engine and CUSTOM is
+            # shared with native custom backends, so a later engine in this
+            # process must not be answered from these entries. This runs for
+            # a failed load too, which may have constructed some layers.
+            from vllm_gr.platforms import fence_attention_selection_cache
+
+            fence_attention_selection_cache()
 
     return load
 

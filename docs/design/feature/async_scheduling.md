@@ -11,10 +11,15 @@ but implement the handoff differently.
 ### Batch ownership
 
 The GR scheduler gives one fixed batch at a time ownership of native
-scheduling, in arrival order. While a batch owns execution, the native
+scheduling. With the default FCFS policy, waiting batches are selected in
+submission order. With the priority policy, the first request in each batch
+sets its order by numeric priority, arrival time and request ID. Lower
+priority values are selected first. While a batch owns execution, the native
 scheduler can see and schedule only that batch's members: ordinary requests
 are held back, and any allocation outside the owner raises. Up to two stages
-of the owning batch can await acknowledgement.
+of the owning batch can await acknowledgement. The scheduler selects waiting
+batches when unpaused and can reconsider its selection until the first stage
+is issued.
 
 ### Native request accounting
 
@@ -89,18 +94,11 @@ success and releases the owner before admitting the next batch. See
 
 ## Configuration
 
-The packaged Beam configuration uses these native vLLM options at startup.
-Batch and token budgets are described in the
-[configuration reference](../../configuration/README.md#asynchronous-scheduling).
-
-```yaml
-async-scheduling: true
-enable-chunked-prefill: false
-```
+Use the [asynchronous scheduling settings and token budgets](../../configuration/README.md#asynchronous-scheduling).
 
 ## Performance
 
-Use the [Beam performance workload](../../cli/bench/beam_performance.md) to
+Use the [Beam performance workload](../../benchmarking/throughput.md#controlled-beam-latency) to
 measure a specific scheduler revision. Keep the model, prompt, batch size,
 beam width and Prefill mode fixed across runs. The workload reports JSON
 timings and does not emit a timeline; use an external profiler to check whether
@@ -108,11 +106,11 @@ host preparation overlaps the previous GPU stage.
 
 ## Validation
 
-The [OneRec scheduler system test](../../../tests/e2e/test_onerec_v1_scheduler_st.py)
+The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
 covers offline and online execution on both CUDA runners, including retirement
-at result delivery; on Ascend, the [worker](../../../tests/v1/worker/test_npu_model_runner_patch.py),
-[cleanup](../../../tests/v1/worker/test_npu_stage_preparation_rollback.py) and
-[dynamic-width](../../../tests/e2e/test_npu_dynamic_beam_st.py) tests cover row
+at result delivery; on Ascend, the [worker](../../../tests/v1/worker/test_model_runner_patch_npu.py),
+[cleanup](../../../tests/v1/worker/test_stage_preparation_rollback_npu.py) and
+[dynamic-width](../../../tests/e2e/test_dynamic_beam_npu.py) tests cover row
 counts, failure recovery and eager or graph execution.
 
 ## Source map
@@ -126,5 +124,5 @@ counts, failure recovery and eager or graph execution.
 | [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
-admission. The [OneRec walkthrough](../../user_guide/onerec_quickstart.md) shows
+admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows
 a complete request.

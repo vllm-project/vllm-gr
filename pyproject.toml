@@ -76,10 +76,10 @@ gpu = [
 npu = []
 
 [project.urls]
-Homepage = "https://github.com/JiusiServe/vllm-gr"
-Documentation = "https://github.com/JiusiServe/vllm-gr#readme"
-Repository = "https://github.com/JiusiServe/vllm-gr.git"
-Issues = "https://github.com/JiusiServe/vllm-gr/issues"
+Homepage = "https://github.com/vllm-project/vllm-gr"
+Documentation = "https://github.com/vllm-project/vllm-gr#readme"
+Repository = "https://github.com/vllm-project/vllm-gr.git"
+Issues = "https://github.com/vllm-project/vllm-gr/issues"
 
 [project.entry-points."vllm.general_plugins"]
 vllm_gr = "vllm_gr.plugin:register"
@@ -117,6 +117,8 @@ markers = [
     "gpu_test: mark test as requiring a CUDA device",
     "npu_test: mark test as requiring an Ascend NPU runtime",
     "model_test: mark test as requiring model weights",
+    "cuda_ready: include a startup smoke test in the CUDA Ready system step",
+    "cuda_merge: include an integration test in the CUDA Merge kernels step",
     "network: mark test as requiring network access",
     # Also registered by tests/level_plugin.py. Listed here so entry points that
     # skip tests/conftest.py (--confcutdir) still pass --strict-markers.

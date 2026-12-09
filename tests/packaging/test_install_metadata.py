@@ -22,7 +22,7 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 from tests.helpers.paths import REPO_ROOT
-from tools.ci.resolve_runtime import check_versions, package_version
+from tools.ci.resolve_runtime import check_versions, literal, package_version
 
 COMMON_FILE = REPO_ROOT / "requirements" / "common.txt"
 #: Release tag created by the ``package_source`` fixture and reused in expectations.
@@ -85,9 +85,15 @@ def _load_setup_module() -> _SetupModule:
         ),
         (
             "npu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
-            {"vllm"},
+            {"vllm", "vllm-ascend", "torch-npu", "triton-ascend"},
+        ),
+        (
+            "musa",
+            {"numpy<2", "msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"numpy", "msgspec", "regex", "safetensors", "pyyaml"},
+            {"vllm", "torch", "opencv-python-headless"},
         ),
     ],
 )
@@ -123,6 +129,16 @@ def test_common_requirements_exclude_vllm_and_dev_tools() -> None:
         if line.strip() and not line.strip().startswith(("#", "-"))
     }
     assert names.isdisjoint({"vllm", "pytest", "ruff"})
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_source_tree_version_fallback_matches_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "vllm_gr._version", None)
+    with pytest.warns(RuntimeWarning, match="source-tree fallback version"):
+        version = runpy.run_path(str(REPO_ROOT / "vllm_gr" / "version.py"))
+
+    assert version["__version__"] == literal(REPO_ROOT / "setup.py", "VLLM_GR_BASE_VERSION")
+    assert version["__version_tuple__"] == Version(version["__version__"]).release
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -187,11 +203,16 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
-    _assert_version(version_source, f"0.30.0{suffix}")
+    _assert_version(version_source, f"0.34.0{suffix}")
 
 
-@pytest.mark.parametrize("release_tag", [None, "0.30.1", "0.30.1rc1"])  # type: ignore[misc]
-def test_git_version_source(version_source: _SetupModule, release_tag: str | None) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("release_tag", "next_release"),
+    [(None, "0.34.0"), ("0.30.0", "0.34.0"), ("0.34.0", "0.34.1"), ("0.34.0rc1", "0.34.0rc2")],
+)
+def test_git_version_source(
+    version_source: _SetupModule, release_tag: str | None, next_release: str
+) -> None:
     root = version_source.ROOT_DIR
     _init_git(root)
     version_source._cached_device = "npu"
@@ -199,7 +220,6 @@ def test_git_version_source(version_source: _SetupModule, release_tag: str | Non
         _git(root, "tag", f"v{release_tag}")
         _assert_version(version_source, f"{release_tag}+npu")
 
-    next_release = {None: "0.30.0", "0.30.1": "0.30.2", "0.30.1rc1": "0.30.1rc2"}[release_tag]
     versions = []
     for step in (1, 2):
         _git(root, "commit", "--allow-empty", "-qm", f"Development commit {step}")
@@ -214,7 +234,7 @@ def test_git_version_source(version_source: _SetupModule, release_tag: str | Non
 
 
 def test_repeated_version_generation_does_not_leak_override(version_source: _SetupModule) -> None:
-    for device, expected in [("cpu", "0.30.0+cpu"), ("npu", "0.30.0+npu"), ("cuda", "0.30.0")]:
+    for device, expected in [("cpu", "0.34.0+cpu"), ("npu", "0.34.0+npu"), ("cuda", "0.34.0")]:
         version_source._cached_device = device
         _assert_version(version_source, expected)
 
@@ -316,7 +336,14 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("source_device", "device"),
-    [("cuda", "cuda"), ("npu", "npu"), ("cpu", "cpu"), ("cpu", "cuda"), ("cuda", "npu")],
+    [
+        ("cuda", "cuda"),
+        ("npu", "npu"),
+        ("cpu", "cpu"),
+        ("musa", "musa"),
+        ("cpu", "cuda"),
+        ("cuda", "npu"),
+    ],
 )
 def test_sdist_wheel_metadata(
     tmp_path: Path,
@@ -388,6 +415,8 @@ def test_sdist_wheel_metadata(
     requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
     runtime = [str(req) for req in requirements if req.name == "vllm" and req.marker is None]
     assert runtime == ([_requirement_line("cuda", "vllm")] if device == "cuda" else [])
+    if device == "musa":
+        assert [str(req) for req in requirements if req.name == "numpy"] == ["numpy<2"]
     assert not any(req.name == "black" for req in requirements)
 
 

@@ -9,6 +9,9 @@ from functools import wraps
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.cuda.context import (
+    create_beam_context as _create_beam_context,
+)
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
@@ -18,7 +21,6 @@ from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
-    _create_beam_context,
     _get_gr_config,
 )
 
@@ -46,15 +48,20 @@ def make_patched_prepare_inputs_gpu(_orig_prepare_inputs):
         return _orig_prepare_inputs
 
     @wraps(_orig_prepare_inputs)
-    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens, **kwargs):
         # Publish the scheduler output so the _model_forward prefill-graph
         # interception can classify the batch and extract token counts.
         self._current_scheduler_output = scheduler_output
 
-        logits_indices = try_prepare_gr_prefill_inputs(self, scheduler_output, num_scheduled_tokens)
+        logits_indices = None
+        # Vendor-specific options must be handled by the native input preparation.
+        if not kwargs:
+            logits_indices = try_prepare_gr_prefill_inputs(
+                self, scheduler_output, num_scheduled_tokens
+            )
         if logits_indices is None:
             logits_indices, spec_decode_metadata, max_num_sampled_tokens = _orig_prepare_inputs(
-                self, scheduler_output, num_scheduled_tokens
+                self, scheduler_output, num_scheduled_tokens, **kwargs
             )
         else:
             spec_decode_metadata = None
@@ -106,7 +113,8 @@ def make_patched_determine_batch_execution_and_padding_gpu(_orig_determine):
 
     @wraps(_orig_determine)
     def patched_determine(self, *args, **kwargs):
-        from vllm.v1.cudagraph_dispatcher import BatchDescriptor, CUDAGraphMode
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import BatchDescriptor
 
         result = _orig_determine(self, *args, **kwargs)
 
@@ -240,7 +248,7 @@ def _capture_create_dummy_context(
         ``(context, session, beam_info, batch_descriptor)`` — all needed by
         ``_dummy_beam_forward`` and the capture orchestration loop.
     """
-    from vllm.v1.cudagraph_dispatcher import BatchDescriptor
+    from vllm.forward_context import BatchDescriptor
 
     from vllm_gr.v1.beam.session import BeamSearchSession
 
@@ -309,8 +317,8 @@ def _dummy_beam_forward(
         capture: ``True`` for the FULL-mode capture forward; ``False`` for
             eager warmup forwards (NONE mode — primes Triton JIT + FA2 shapes).
     """
+    from vllm.config import CUDAGraphMode
     from vllm.forward_context import set_forward_context
-    from vllm.v1.cudagraph_dispatcher import CUDAGraphMode
 
     from vllm_gr.v1.beam import BEAM_DATA_VAR
 
@@ -399,9 +407,7 @@ def capture_beam_decode_graph(runner) -> bool:
     Returns True if a graph was captured.
     """
     from vllm_gr.v1.worker.cuda.beam_decode_graph import get_beam_decode_graph
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
     width = gr_cfg.beam_max_width

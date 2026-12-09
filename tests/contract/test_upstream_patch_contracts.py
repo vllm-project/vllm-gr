@@ -109,7 +109,12 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
 
     from vllm_gr.v1.engine import hot_update
 
-    assert _parameter_names(EngineCoreProc.pause_scheduler) == ["self", "mode", "clear_cache"]
+    assert _parameter_names(EngineCoreProc.pause_scheduler) == [
+        "self",
+        "mode",
+        "clear_cache",
+        "reset_connector",
+    ]
     assert _parameter_names(EngineCoreProc.resume_scheduler) == ["self"]
 
     class Core(EngineCoreProc):
@@ -177,30 +182,34 @@ def test_attention_selector_contracts() -> None:
     )
     from vllm.v1.attention.selector import _cached_get_attn_backend
 
-    assert _parameter_names(_cached_get_attn_backend) == [
+    parameters = inspect.signature(_cached_get_attn_backend).parameters
+    assert list(parameters) == [
         "backend",
         "attn_selector_config",
         "num_heads",
+        "_run_kv_cache_dtype",
     ]
+    assert parameters["_run_kv_cache_dtype"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["_run_kv_cache_dtype"].default is None
     assert AttentionBackendEnum.CUSTOM is not None
     assert callable(register_backend)
 
 
 def test_gpu_model_runner_private_method_contracts() -> None:
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_worker import Worker
 
-    assert _parameter_names(GPUModelRunner._prepare_inputs) == [
+    assert _parameter_names(Worker._make_model_runner) == ["self"]
+    assert _parameter_names(GPUModelRunner.prepare_inputs) == [
         "self",
         "scheduler_output",
-        "num_scheduled_tokens",
+        "batch_req_state",
+        "batch_desc",
+        "num_active_loras",
     ]
-    assert _parameter_names(GPUModelRunner._bookkeeping_sync) == [
+    assert _parameter_names(GPUModelRunner.postprocess_num_computed_tokens) == [
         "self",
-        "scheduler_output",
-        "sampler_output",
-        "logits",
-        "hidden_states",
-        "num_scheduled_tokens",
+        "input_batch",
     ]
 
 

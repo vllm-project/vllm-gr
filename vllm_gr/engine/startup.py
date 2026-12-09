@@ -3,29 +3,24 @@
 """Native startup settings shared by Python and CLI entrypoints."""
 
 import argparse
-import logging
 import os
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
 
 def configure_model_runner_default() -> None:
     """Apply the selected platform's runner default before native config creation."""
+    from vllm_gr.platforms import get_current_gr_platform
+
+    platform = get_current_gr_platform(required=False)
+    default = platform.default_use_v2_model_runner
+    if default is None:
+        return
+
     value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
     if value is None:
-        from vllm_gr.platforms import get_current_gr_platform
-        from vllm_gr.platforms.errors import UnsupportedBackendError
-
-        try:
-            platform = get_current_gr_platform()
-        except UnsupportedBackendError:
-            return
-        default = platform.default_use_v2_model_runner
-        if default is not None:
-            os.environ["VLLM_USE_V2_MODEL_RUNNER"] = str(int(default))
+        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = str(int(default))
         return
 
     normalized = value.strip().lower()
@@ -33,12 +28,6 @@ def configure_model_runner_default() -> None:
         # Normalize truthy spellings to "1": vLLM's env parser converts the
         # value with int(), which rejects "true"/"yes"/"on" (ValueError).
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
-        logger.warning(
-            "VLLM_USE_V2_MODEL_RUNNER=%s is an experimental vllm-gr path; "
-            "the V2 runner is beam_search-only (legacy beam_data frames "
-            "fail fast).",
-            value,
-        )
     elif normalized in ("0", "false", "no", "off", ""):
         # Likewise normalize falsy spellings (and empty string) to "0".
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"

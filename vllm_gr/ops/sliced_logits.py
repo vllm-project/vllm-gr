@@ -7,7 +7,7 @@ Optimizes output projection (lm_head) by slicing the weight matrix to a contiguo
 subset of the vocabulary (e.g., 24k tokens out of 170k).
 """
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,11 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 
 logger = init_logger("vllm.ops.sliced_logits")
+
+
+def get_vocab_slice(processor: Any) -> tuple[int, int] | None:
+    """Read the active native projection window, if GR bound one."""
+    return cast(tuple[int, int] | None, getattr(processor, "_gr_vocab_slice", None))
 
 
 class SlicedLMHeadProxy(nn.Module):
@@ -84,6 +89,18 @@ def is_supported_unquantized_lm_head(lm_head: Any) -> bool:
         "UnquantizedLinearMethod",
         "UnquantizedBaseMethod",
     )
+
+
+def uses_direct_qwen_logits(model: Any) -> bool:
+    """Check the native logits implementations supported by direct projection."""
+    compute_logits = getattr(getattr(model, "compute_logits", None), "__func__", None)
+    if compute_logits is None:
+        return False
+
+    from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
+    return compute_logits in (Qwen2ForCausalLM.compute_logits, Qwen3ForCausalLM.compute_logits)
 
 
 def _get_sliced_head(

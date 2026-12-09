@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Exercise Beam extension parameters through the upstream HTTP routes."""
 
+import asyncio
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -21,8 +22,101 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.serve.engine import protocol as engine_protocol
 
-from vllm_gr.entrypoints.openai.beam_search_patch import patch_sampling
+from vllm_gr.entrypoints.openai.beam_search_patch import (
+    patch_beam_render_admission,
+    patch_sampling,
+)
 from vllm_gr.sampling_params import BeamSearchParams
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("owner_module", "owner_name", "method"),
+    [
+        ("vllm.entrypoints.generate.base.serving", "GenerateBaseServing", "_preflight"),
+        (
+            "vllm.entrypoints.openai.chat_completion.serving",
+            "OpenAIServingChat",
+            "render_chat_request",
+        ),
+        (
+            "vllm.entrypoints.openai.completion.serving",
+            "OpenAIServingCompletion",
+            "render_completion_request",
+        ),
+    ],
+)
+def test_preflight_patch_detects_lost_binding(
+    monkeypatch: pytest.MonkeyPatch, owner_module: str, owner_name: str, method: str
+) -> None:
+    from importlib import import_module
+
+    from vllm_gr.entrypoints.openai.beam_search_patch import (
+        _validate_beam_render_admission,
+    )
+
+    patch_beam_render_admission()
+    assert _validate_beam_render_admission() is None
+    owner = getattr(import_module(owner_module), owner_name)
+    monkeypatch.setattr(owner, method, getattr(owner, method).__wrapped__)
+    assert method in (_validate_beam_render_admission() or "")
+    patch_beam_render_admission()
+    assert _validate_beam_render_admission() is None
+
+
+def test_gr_beam_preflight_counts_prompt_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.entrypoints.generate.base.serving import GenerateBaseServing
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+
+    for cls, method in (
+        (GenerateBaseServing, "_preflight"),
+        (OpenAIServingChat, "render_chat_request"),
+        (OpenAIServingCompletion, "render_completion_request"),
+    ):
+        monkeypatch.setattr(cls, method, getattr(cls, method))
+    patch_beam_render_admission()
+    patch_beam_render_admission()
+    preflight_counts: list[int] = []
+
+    async def check_model(request: Any) -> None:
+        await asyncio.sleep(0)
+
+    async def render(request: Any) -> Any:
+        return request
+
+    serving = SimpleNamespace(
+        _check_model=check_model,
+        online_renderer=SimpleNamespace(render_completion=render, render_chat=render),
+        engine_client=SimpleNamespace(
+            errored=False,
+            check_admission=preflight_counts.append,
+            vllm_config=SimpleNamespace(
+                additional_config={
+                    "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}},
+                }
+            ),
+        ),
+    )
+    serving._preflight = lambda n: GenerateBaseServing._preflight(serving, n)
+    completion = CompletionRequest(model="test", prompt=[[1], [2]], n=128, use_beam_search=True)
+    chat = ChatCompletionRequest(
+        model="test", messages=[{"role": "user", "content": "hello"}], n=128, use_beam_search=True
+    )
+    ordinary = CompletionRequest(model="test", prompt=[1], n=3)
+
+    async def run() -> None:
+        expected = [completion, chat, ordinary]
+        actual = await asyncio.gather(
+            OpenAIServingCompletion.render_completion_request(serving, completion),
+            OpenAIServingChat.render_chat_request(serving, chat),
+            OpenAIServingCompletion.render_completion_request(serving, ordinary),
+        )
+        assert all(a is e for a, e in zip(actual, expected, strict=True))
+
+    asyncio.run(run())
+    assert preflight_counts == [2, 1, 3]
+    assert completion.n == chat.n == 128
 
 
 @pytest.fixture  # type: ignore[misc]

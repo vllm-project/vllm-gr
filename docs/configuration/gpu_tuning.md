@@ -107,13 +107,8 @@ Use the same startup YAML with the
 See the [offline Beam example](../../examples/offline_inference/beam_search/README.md)
 and [HTTP completion contract](../serving/completions.md) for requests and
 output. See [ModelRunner selection](README.md#modelrunner-selection) for the
-defaults of the current checkout. Leaving the variable unset preserves native
-fallback on releases with CUDA automatic selection. For a controlled runner
-comparison, set `VLLM_USE_V2_MODEL_RUNNER=0` or `=1` before process startup:
-explicit V2 selection can fail for unsupported configurations rather than
-falling back to V1. Record the effective runner for each experiment and see
-the [ModelRunner V2 design](../design/module/model_runner_v2.md) for its
-supported execution path.
+0.34 CUDA worker. Record the effective runner and graph replay counts for each
+experiment; see the [ModelRunner V2 design](../design/module/model_runner_v2.md).
 
 ## Search and capacity settings
 
@@ -150,8 +145,8 @@ graph capture work even if many requests use narrower widths.
 CUDA table mode derives a contiguous LM head vocabulary window from the loaded
 tables. The projected window and legal fanout affect the selection workload.
 Changing the catalog or projection window can change the candidate results and
-normalization domain. The unconstrained LM head slicing and MCAP Top-K settings
-in the following sections tune the full-vocabulary path. See
+normalization domain. Table and unconstrained Decode share the LM head slicing
+settings below. MCAP Top-K settings tune only the unconstrained selector. See
 [constraint table configuration](constraint_tables.md) and
 [constraint table design](../design/module/constraint_tables.md).
 
@@ -169,7 +164,7 @@ in the following sections tune the full-vocabulary path. See
 | `async-scheduling`, `enable-chunked-prefill` | Beam requires asynchronous scheduling and complete Prefill. Keep `true` and `false`, respectively. Partial Prefill scheduling is unsupported. |
 | `enable-prefix-caching` | Cross-request reuse of already computed prefix KV. It can reduce Prefill model work for repeated prefixes. Measure cache-miss and cache-hit workloads separately and record cache state. |
 | `enforce-eager` | `true` disables graph execution for a diagnostic reference. For replay measurements use `false` and check actual graph dispatch. |
-| `attention-config.backend` | Select the supported attention backend. The CUDA Beam optimizations use `CUSTOM`. Use the native attention configuration rather than placing the backend under `gr`. |
+| `attention-config.backend` | Select the supported attention backend. The CUDA Beam optimizations use `CUSTOM`. Use the native attention configuration rather than placing the backend under `gr`. Engine creation fails when another backend is selected explicitly together with GR `CUSTOM`, globally or for one attention kind. |
 
 The supported execution constraints are enforced in the
 [runtime validation](../../vllm_gr/config/execution.py). See
@@ -180,17 +175,18 @@ for the native engine and GR capacity relationship.
 
 The LM head maps each hidden state to vocabulary logits. Full projection
 produces all R by V values. Vocabulary slicing computes C columns at a
-time, consumes them in Top-K, and reuses the temporary buffer. The entire
-vocabulary participates in projection and normalization. Slicing can reduce
-peak storage and intermediate logits traffic at the expense of extra GEMMs,
-kernel launches, merging and repair.
+time, reduces them, and reuses the temporary buffer. The entire effective
+vocabulary window participates in projection and normalization. Table mode
+retains legal candidate logits and FP32 normalization statistics; unconstrained
+mode uses MCAP Top-K. Slicing can reduce peak storage and intermediate logits
+traffic at the expense of extra GEMMs and kernel launches.
 
 | Setting | Principle and tuning guidance |
 | --- | --- |
 | `gr.unconstrained_head_layout` | `transposed` (default) caches a contiguous transposed LM head weight for full and sliced Decode projections. The current path requires compatible unquantized Qwen3 with contiguous FP16/BF16 weights, TP=PP=1 and no LoRA, among other eligibility checks. `null` uses the model's original layout. On models without this optimization, verify the native projection. |
-| `gr.head_slice` | `auto` (default) selects eligible Decode slicing by row count. A positive integer requests the slice width and bypasses the automatic row threshold; the implementation aligns and clamps it. `0` uses native `compute_logits`. CUDA V2 Prefill uses native full logits. To isolate slicing while retaining the transposed weight path, use `auto` and raise the threshold for the full-projection control. |
+| `gr.head_slice` | `auto` (default) selects eligible Decode slicing by row count. A positive integer requests a width and bypasses the automatic row threshold; the planner aligns and clamps it. `0` disables tiling and keeps the native projection, including the existing catalog window in table mode. Prefill is unaffected. To isolate unconstrained slicing while retaining its transposed weight path, use `auto` and raise the threshold for the full-projection control. |
 | `gr.head_slice_min_rows` | Default 1024; a nonnegative minimum actual R for automatic slicing. Determine the point at which slicing is beneficial from measured workload shapes. For a full-projection reference, set it above the largest admitted R. |
-| `gr.head_slice_max_mb` | Default 128 MiB. Target budget for a single logits slice; 0 disables budget-based width reduction. This controls temporary buffer size, not the full engine memory limit. |
+| `gr.head_slice_max_mb` | Default 128 MiB. Target budget for the slice workspace; 0 disables budget-based width reduction. Table mode also budgets candidate logits and normalization statistics. This is not a full-engine memory limit. |
 
 See the [CUDA stage runner](../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py)
 and [V2 Prefill projection](../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py)
@@ -206,24 +202,27 @@ LM head FLOPs     ~ 2 * R * H * V
 Transposed weight bytes = H * V * bytes_per_weight
 ```
 
-The current automatic planner starts by rounding `floor(V / 6)` up to a
-1,024-column boundary. It constrains widths to 16,384 through 32,768 columns,
-subject to actual vocabulary size. An explicit positive width is also aligned
-and clamped. If the candidate covers the vocabulary, full projection is used.
-When a positive budget is smaller than the slice buffer, the planner halves
-the width down to its minimum and aligns it. The buffer can exceed a requested
-budget below that minimum.
+The shared automatic planner starts by rounding `floor(V / 6)` up to the
+reducer alignment: 1,024 columns for MCAP and 2,048 for table mode. It limits
+automatic widths to 16,384 through 32,768 columns, then can reduce the width to
+fit the budget down to the minimum tile. Table mode can request a smaller
+explicit width in multiples of 2,048. The unconstrained buffer can exceed a
+requested budget at the minimum tile; table mode falls back to native
+projection if its total slice workspace would exceed a positive budget or
+would not save space relative to full-window logits.
 
-For a target temporary budget Q in bytes and a 1,024-column alignment A,
-calculate an approximate aligned upper bound:
+For an unconstrained temporary budget Q in bytes and alignment A, calculate
+an approximate aligned upper bound:
 
 ```text
 C_budget = floor(Q / (R * s * A)) * A
 ```
 
-Check the implementation limits and actual slice plan. If even the minimum
-slice width exceeds the available budget, reduce the admitted workload or
-adjust the other memory allocations. Account for the LM head weight copy,
+For table mode, also budget `R * (D * s + 8)` bytes, where D is the
+power-of-two capacity covering K and the maximum legal fanout. The additional
+8 bytes per row store two FP32 normalization statistics. Check the actual
+slice plan and budget. If even the minimum slice does not fit, reduce the
+admitted workload or adjust the other memory allocations. Account for the LM head weight copy,
 model weights, KV, CUDA Graph private pools, Top-K scratch, and allocator
 reservations. Record allocated and reserved memory without adding them as
 independent costs, and leave headroom for workload variation.

@@ -22,7 +22,6 @@ from tests.helpers.gr_config import (
     prepared_engine_args,
     test_platform,
 )
-from tests.helpers.paths import REPO_ROOT
 from vllm_gr.config import (
     ConstraintMode,
     GRConfig,
@@ -43,9 +42,15 @@ def test_engine_config_entrypoint_preserves_unrelated_config(tmp_path: Path) -> 
     engine_args = engine_args_from_file(
         tmp_path, {"gr": {"beam_width": None, "candidate_width": None}}
     )
-    with mock.patch(
-        "vllm_gr.engine.arg_utils_gr.origin_create_engine_config",
-        return_value=vllm_config,
+    with (
+        mock.patch(
+            "vllm_gr.engine.arg_utils_gr.origin_create_engine_config",
+            return_value=vllm_config,
+        ),
+        mock.patch(
+            "vllm_gr.engine.arg_utils.get_current_gr_platform",
+            return_value=test_platform(None),
+        ),
     ):
         result = create_engine_config(engine_args)
 
@@ -117,19 +122,17 @@ def test_engine_config_rejects_invalid_raw_gr_value_without_cli_override() -> No
         create_engine_config(engine_args)
 
 
-def test_attention_selector_config_reader_propagates_validation_errors() -> None:
-    from vllm_gr.v1.attention.selector_patch import _get_current_gr_attention_backend
+def test_worker_attention_selection_propagates_config_validation_errors() -> None:
+    """The Worker reads the engine's GR settings when it writes the native
+    backend field; an invalid attention backend must surface there too, and
+    leave the field untouched."""
+    from vllm_gr.platforms import select_gr_attention_backend
 
-    with (
-        mock.patch(
-            "vllm.config.get_current_vllm_config_or_none",
-            return_value=config_host(
-                {"vllm_gr": {"attention-config": {"backend": "INVALID"}, "gr": {}}}
-            ),
-        ),
-        pytest.raises(ValueError, match="unsupported.*attention_backend"),
-    ):
-        _get_current_gr_attention_backend()
+    host = config_host({"vllm_gr": {"attention-config": {"backend": "INVALID"}, "gr": {}}})
+    host.attention_config = SimpleNamespace(backend=None)
+    with pytest.raises(ValueError, match="unsupported.*attention_backend"):
+        select_gr_attention_backend(host)
+    assert host.attention_config.backend is None
 
 
 def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
@@ -137,6 +140,7 @@ def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
     from vllm_gr.engine.arg_utils_gr import create_engine_config
 
     vllm_config = config_host()
+    vllm_config.device_config = SimpleNamespace(device="npu")
     with (
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.origin_create_engine_config",
@@ -194,6 +198,7 @@ def test_engine_config_preserves_explicit_decision_controls(
         beam_worker_decision=worker_decision,
     )
     vllm_config = config_host()
+    vllm_config.device_config = SimpleNamespace(device=platform)
     engine_args = engine_args_from_file(tmp_path, gr_config_to_mapping(initial))
     with (
         mock.patch(
@@ -387,7 +392,13 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
 
     assert raw == original_raw
     assert offline.additional_config == online.additional_config
-    assert offline.compute_hash() == online.compute_hash()
+    try:
+        from vllm.config.utils import hash_config
+    except ImportError:
+        # vLLM 0.30 exposes hashing on the config objects.
+        assert offline.compute_hash() == online.compute_hash()
+    else:
+        assert hash_config(offline) == hash_config(online)
 
 
 @pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
@@ -395,10 +406,11 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str
 ) -> None:
     import huggingface_hub.constants
+    import torch
+    from vllm.config.compilation import CompilationConfig, CUDAGraphMode
     from vllm.engine.arg_utils import EngineArgs
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    from benchmarks.open_one_rec.tasks.recommendation.config import VIDEO_CONFIG
     from vllm_gr.engine import arg_utils_gr
     from vllm_gr.entrypoints.cli.main import _add_mode_option, _mode_arguments
     from vllm_gr.entrypoints.cli.serve import GRServeSubcommand
@@ -426,9 +438,9 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     selected, serve_argv = _mode_arguments(argv[2:])
     assert selected
     args = parser.parse_args(serve_argv)
-    template_name = VIDEO_CONFIG["prompt_config"]["custom_chat_template"]
-    offline_template = REPO_ROOT / "benchmarks/open_one_rec" / template_name
-    assert Path(args.chat_template).samefile(offline_template)
+    # Completions clients render task templates locally before sending prompts.
+    assert args.chat_template is None
+    assert "--default-chat-template-kwargs" not in serve_argv
     serve.validate(args)
     # ServeSubcommand.cmd normally normalizes the positional model before
     # constructing EngineArgs. Keep this config-only test local and offline.
@@ -445,8 +457,8 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
             max_num_batched_tokens=8192,
         ),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
-        model_config=SimpleNamespace(is_hybrid=False),
-        use_v2_model_runner=False,
+        model_config=SimpleNamespace(is_hybrid=False, dtype=torch.float16, enforce_eager=False),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))

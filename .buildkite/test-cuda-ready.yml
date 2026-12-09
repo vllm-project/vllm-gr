@@ -2,6 +2,33 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
+  - label: "Beam V1 Performance Test"
+    key: beam-v1-performance
+    depends_on: upload-ready-pipeline
+    timeout_in_minutes: 180
+    mirror_hardwares: l4_1
+    env:
+      V1_PERF_OUTPUT_DIR: v1_performance_results
+    command: >-
+      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance.py
+    artifact_paths: "v1_performance_results/result_*.json"
+
+  - label: "Decode benchmark"
+    key: decode-benchmark
+    depends_on: upload-ready-pipeline
+    timeout_in_minutes: 360
+    mirror_hardwares: l4_1
+    env:
+      V1_RECALL_OUTPUT_DIR: v1_recall_results
+      V1_RECALL_GPU_MEMORY_UTILIZATION: "0.6"
+      V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
+    command: >-
+      pytest --run-slow --strict-test-levels -sv
+      tests/e2e/test_beam_v1_recall.py
+    artifact_paths:
+      - "v1_recall_results/**/*.json"
+      - "v1_recall_results/**/*.log"
+
   - label: "Unit tests"
     key: unit-tests
     depends_on: upload-ready-pipeline
@@ -107,5 +134,5 @@ steps:
     mirror_hardwares: l4_1
     command: >-
       pytest
-      --run-slow --durations=10 -sv -m 'l2 and gpu_test'
+      --run-slow --durations=10 -sv -m 'gpu_test and (l2 or cuda_ready)'
       tests/e2e

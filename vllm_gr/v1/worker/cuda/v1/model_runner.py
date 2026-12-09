@@ -15,6 +15,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
     make_load_model_with_beam_postprocess_workspace,
 )
+from vllm_gr.v1.worker.cuda.head_projection import close_head_slice_workspace
 from vllm_gr.v1.worker.cuda.stage_capture import capture_cuda_v1_forward
 from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as gr
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
@@ -39,9 +40,12 @@ class CudaGRModelRunnerV1(GPUModelRunner):
     load_model = load_gr_model(
         make_load_model_with_beam_postprocess_workspace(
             make_load_model_with_constraint_backend(GPUModelRunner.load_model)
-        )
+        ),
+        close_runtime=close_head_slice_workspace,
     )
-    shutdown = make_shutdown_with_constraint_backend(GPUModelRunner.shutdown)
+    shutdown = make_shutdown_with_constraint_backend(
+        GPUModelRunner.shutdown, close_runtime=close_head_slice_workspace
+    )
     execute_gr_stage = partialmethod(execute_cuda_stage, hooks_type=CudaStageHooksV1)
     retire_gr_stage = execute_gr_retirement
     cancel_finished_gr = cancel_finished_stage

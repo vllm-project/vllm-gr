@@ -63,7 +63,7 @@ def test_vllm_core_patch_contract() -> None:
 
     _assert_parameter_prefix(
         _cached_get_attn_backend,
-        ("backend", "attn_selector_config", "num_heads"),
+        ("backend", "attn_selector_config", "num_heads", "_run_kv_cache_dtype"),
     )
     _assert_parameter_prefix(EngineCore.__init__, ("self", "vllm_config", "executor_class"))
     assert callable(EngineCoreProc.run_engine_core)
@@ -74,27 +74,14 @@ def test_vllm_core_patch_contract() -> None:
 
 
 def test_vllm_gpu_model_runner_patch_contract() -> None:
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     _assert_parameter_prefix(
         GPUModelRunner.execute_model,
         ("self", "scheduler_output", "intermediate_tensors"),
     )
-    _assert_parameter_prefix(
-        GPUModelRunner._prepare_inputs,
-        ("self", "scheduler_output", "num_scheduled_tokens"),
-    )
-    _assert_parameter_prefix(
-        GPUModelRunner._bookkeeping_sync,
-        (
-            "self",
-            "scheduler_output",
-            "sampler_output",
-            "logits",
-            "hidden_states",
-            "num_scheduled_tokens",
-        ),
-    )
+    _assert_parameter_prefix(GPUModelRunner.sample_tokens, ("self", "grammar_output"))
+    _assert_parameter_prefix(GPUModelRunner.capture_model, ("self", "profile_only"))
 
 
 def test_vllm_serving_and_client_patch_contract() -> None:
@@ -145,32 +132,24 @@ def test_vllm_ascend_model_runner_patch_contract() -> None:
     if importlib.util.find_spec("vllm_ascend") is None:
         pytest.skip("vllm-ascend is not installed")
 
-    # Import through the worker entry point so vllm-ascend initializes its ops
-    # package before loading model_runner_v1. A direct model_runner_v1 import
-    # can otherwise enter the device_op/ops circular-import path.
-    from vllm_ascend.worker.worker import NPUModelRunner, NPUWorker
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.worker import NPUWorker
 
+    # The vendor owns device setup and constructs the runner. GR binds the
+    # Beam subclass to that instance and delegates the ordinary request path.
     _assert_parameter_prefix(NPUWorker.init_device, ("self",))
+    _assert_parameter_prefix(NPUWorker._make_model_runner, ("self",))
+    _assert_parameter_prefix(NPUWorker.determine_available_memory, ("self",))
+    _assert_parameter_prefix(NPUModelRunner.load_model, ("self", "load_dummy_weights"))
     _assert_parameter_prefix(
-        NPUModelRunner.execute_model,
-        ("self", "scheduler_output", "intermediate_tensors"),
+        NPUModelRunner.initialize_kv_cache,
+        ("self", "kv_cache_config", "kv_cache_allocation_context"),
     )
+    _assert_parameter_prefix(NPUModelRunner.capture_model, ("self", "profile_only"))
     _assert_parameter_prefix(
-        NPUModelRunner._prepare_inputs,
-        ("self", "scheduler_output", "num_scheduled_tokens"),
+        NPUModelRunner.execute_model, ("self", "scheduler_output", "intermediate_tensors")
     )
-    _assert_parameter_prefix(
-        NPUModelRunner._bookkeeping_sync,
-        (
-            "self",
-            "scheduler_output",
-            "sampler_output",
-            "logits",
-            "hidden_states",
-            "num_scheduled_tokens",
-            "spec_decode_metadata",
-        ),
-    )
+    _assert_parameter_prefix(NPUModelRunner.sample_tokens, ("self", "grammar_output"))
 
 
 pytestmark = pytest.mark.cpu_test
