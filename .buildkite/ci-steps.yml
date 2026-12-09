@@ -4,6 +4,8 @@
 steps:
   - label: "Build CUDA CI image"
     key: cuda-image-build
+    if: >-
+      !(build.branch == "zhanghanleo10:ci/issue-1072-l4" || build.branch == "ci/issue-1072-l4")
     agents:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
@@ -88,3 +90,11 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-nightly.yml
+
+  - label: "Upload #1072 L4 diagnostic"
+    key: upload-issue-1072-l4
+    if: >-
+      build.pull_request.id != null && (build.branch == "zhanghanleo10:ci/issue-1072-l4" || build.branch == "ci/issue-1072-l4")
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 tools/ci/diagnose_video100_l4.py upload
