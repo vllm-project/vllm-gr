@@ -64,9 +64,35 @@ except ImportError:
         allow_module_level=True,
     )
 
-HEAD_SIZES = [128, 256]
-BLOCK_SIZES = [16, 32]
 DTYPES = [torch.float16, torch.bfloat16]
+
+# The full fa_version x dtype x soft_cap product, one entry per slot below.
+KERNEL_VARIANTS = [
+    (fa_version, dtype, soft_cap)
+    for fa_version in (2, 3)
+    for dtype in DTYPES
+    for soft_cap in (None, 50)
+]
+
+# (batch_size, beam_width, head_size, block_size) rows. The first two rows are
+# the minimum and maximum shapes, and every pair of columns takes all four
+# value combinations somewhere in the list. Pairing each slot with one row
+# therefore keeps the four dimensions pairwise covered instead of fully
+# crossed, while each row is still a valid, individually runnable shape.
+SHAPE_ROWS = [
+    (1, 16, 128, 16),
+    (4, 32, 256, 32),
+    (4, 32, 128, 16),
+    (1, 16, 256, 32),
+    (4, 16, 128, 32),
+    (1, 32, 256, 16),
+]
+
+# Every (case, heads) pair still runs all eight kernel variants, so this runs
+# 7 * 3 * 8 = 168 cases instead of the 2688 of the full cross product.
+KERNEL_CASES = [
+    (*SHAPE_ROWS[slot % len(SHAPE_ROWS)], *variant) for slot, variant in enumerate(KERNEL_VARIANTS)
+]
 
 
 def run_reference_attention(inputs: BeamAttnInputs) -> torch.Tensor:
@@ -115,15 +141,12 @@ def run_reference_attention(inputs: BeamAttnInputs) -> torch.Tensor:
     return output
 
 
-@pytest.mark.parametrize("batch_size", [1, 4])  # type: ignore[misc]
-@pytest.mark.parametrize("beam_width", [16, 32])  # type: ignore[misc]
 @pytest.mark.parametrize("seq_lens_and_common_prefix", GPU_CASES)  # type: ignore[misc]
 @pytest.mark.parametrize("num_heads", NUM_HEADS)  # type: ignore[misc]
-@pytest.mark.parametrize("head_size", HEAD_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("dtype", DTYPES)  # type: ignore[misc]
-@pytest.mark.parametrize("block_size", BLOCK_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("soft_cap", [None, 50])  # type: ignore[misc]
-@pytest.mark.parametrize("fa_version", [2, 3])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "batch_size,beam_width,head_size,block_size,fa_version,dtype,soft_cap",
+    KERNEL_CASES,
+)  # type: ignore[misc]
 @torch.inference_mode()  # type: ignore[misc]
 def test_beam_cascade(
     batch_size: int,

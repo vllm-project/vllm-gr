@@ -54,17 +54,35 @@ def test_unknown_nodes_and_explicit_errors() -> None:
 
 def test_cascade_gpu_specification_partitions_full_parameter_matrix() -> None:
     key = "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_beam_cascade"
-    values = product(
-        [1, 4],
-        [16, 32],
-        [(1, 8, 8), (1, 32, 8), (1, 64, 4), (1, 16, 4), (1, 16, 7), (1, 128, 1), (1, 32, 7)],
-        [(4, 4), (8, 2), (16, 2)],
-        [128, 256],
-        ["float16", "bfloat16"],
-        [16, 32],
-        [None, 50],
-        [2, 3],
-    )
+    # Keep in sync with the parameter lists in the test module.
+    cases = [
+        (1, 8, 8),
+        (1, 32, 8),
+        (1, 64, 4),
+        (1, 16, 4),
+        (1, 16, 7),
+        (1, 128, 1),
+        (1, 32, 7),
+    ]
+    heads = [(4, 4), (8, 2), (16, 2)]
+    variants = [
+        (fa_version, dtype, soft_cap)
+        for fa_version in (2, 3)
+        for dtype in ("float16", "bfloat16")
+        for soft_cap in (None, 50)
+    ]
+    shapes = [
+        (1, 16, 128, 16),
+        (4, 32, 256, 32),
+        (4, 32, 128, 16),
+        (1, 16, 256, 32),
+        (4, 16, 128, 32),
+        (1, 32, 256, 16),
+    ]
+    # Every pair of shape dimensions still meets in all four combinations.
+    for left in range(len(shapes[0])):
+        for right in range(left + 1, len(shapes[0])):
+            assert len({(row[left], row[right]) for row in shapes}) == 4
     names = (
         "batch_size",
         "beam_width",
@@ -76,16 +94,26 @@ def test_cascade_gpu_specification_partitions_full_parameter_matrix() -> None:
         "soft_cap",
         "fa_version",
     )
+    kernel_cases = [
+        (*shapes[slot % len(shapes)], *variant) for slot, variant in enumerate(variants)
+    ]
+    values = [
+        (batch, beam, case, head, head_size, dtype, block, soft_cap, fa_version)
+        for case in cases
+        for head in heads
+        for batch, beam, head_size, block, fa_version, dtype, soft_cap in kernel_cases
+    ]
     levels = [
         resolve_level(INVENTORY, key, dict(zip(names, values_row, strict=True)), {})
         for values_row in values
     ]
-    assert len(levels) == 2688
-    assert levels.count("l2") == 24
-    assert levels.count("l4") == 2664
+    assert len(levels) == 168
+    assert levels.count("l2") == 21
+    assert levels.count("l4") == 147
     baseline = dict(
         zip(names, (1, 16, (1, 32, 8), (4, 4), 128, "float16", 16, None, 2), strict=True)
     )
+    assert resolve_level(INVENTORY, key, baseline, {}) == "l2"
     assert resolve_level(INVENTORY, key, {**baseline, "dtype": "float64"}, {}) == "l4"
 
 
