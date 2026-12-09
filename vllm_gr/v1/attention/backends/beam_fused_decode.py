@@ -89,36 +89,49 @@ def _fused_beam_decode_kernel(
 
     denominator = tl.sum(partial_sums, axis=1)
 
-    # The batch view flattens requests into beam rows at slot zero. Single
-    # sessions use the same row indexing relative to their own pool slot.
-    k_base = SLOT.to(tl.int64) * sk_stride[0] + beam * sk_stride[1] + kv_head * sk_stride[2]
-    v_base = SLOT.to(tl.int64) * sv_stride[0] + beam * sv_stride[1] + kv_head * sv_stride[2]
+    # Adjacent suffix columns hold two private positions for one beam. A query
+    # tile can start partway through a GQA group when GROUP does not divide BM.
+    # The suffix MMA can use a different Q layout. Reload here so its shared
+    # allocation does not stay live throughout the prefix scan on SM80.
+    suffix_q = tl.load(
+        Q + q_offset[:, None] + d[None, :] * q_stride[2], row_mask, other=0, volatile=True
+    )
+    BEAMS: tl.constexpr = BM // GROUP if BM % GROUP == 0 else triton.cdiv(BM + GROUP - 1, GROUP)
+    SUFFIX_N: tl.constexpr = max(16, triton.next_power_of_2(2 * BEAMS))
+    col = tl.arange(0, SUFFIX_N)
+    first_beam = tile * BM // GROUP
+    col_beam = first_beam + col // 2
+    same_beam = (row // GROUP)[:, None] == col_beam[None, :]
+    pool_row = start.to(tl.int64) + col_beam
+    valid_beam = (pool_row < end) & (col_beam <= (tile * BM + BM - 1) // GROUP)
+    k_base = SLOT.to(tl.int64) * sk_stride[0] + pool_row * sk_stride[1] + kv_head * sk_stride[2]
+    v_base = SLOT.to(tl.int64) * sv_stride[0] + pool_row * sv_stride[1] + kv_head * sv_stride[2]
     step = tl.load(Step)
-    live = valid_row & (step >= 0)
+    live = valid_beam & (step >= 0)
     if MASKED:
-        live = live & tl.load(Active + beam * mask_stride, valid_row, other=False)
-    load_suffix = live[:, None] & (d[None, :] < DIM)
+        live = live & tl.load(Active + pool_row * mask_stride, valid_beam, other=False)
     extent = tl.minimum(tl.maximum(step + 1, 1), CAPACITY)
-    q_float = q.to(tl.float32)
-    for t in range(extent):
+    for first in range(0, extent, 2):
+        token = first + col % 2
+        load_suffix = (live & (token < extent))[:, None] & (d[None, :] < DIM)
         k = tl.load(
-            SuffixK + k_base[:, None] + t * sk_stride[3] + d[None, :] * sk_stride[4],
+            SuffixK + (k_base + token * sk_stride[3])[:, None] + d[None, :] * sk_stride[4],
             load_suffix,
             other=0,
-        ).to(tl.float32)
+        )
         v = tl.load(
-            SuffixV + v_base[:, None] + t * sv_stride[3] + d[None, :] * sv_stride[4],
+            SuffixV + (v_base + token * sv_stride[3])[:, None] + d[None, :] * sv_stride[4],
             load_suffix,
             other=0,
-        ).to(tl.float32)
-        # Inactive rows retain the same number of zero K/V tokens: their scores
-        # still contribute to the denominator, as in the packed baseline.
-        score = tl.sum(q_float * k, axis=1) * SCALE
-        next_max = tl.maximum(maximum, score)
+        )
+        scores = tl.dot(suffix_q, tl.trans(k), out_dtype=tl.float32) * SCALE
+        # Inactive beams still count their zero K/V tokens in the denominator.
+        scores = tl.where(same_beam & (token < extent)[None, :], scores, -float("inf"))
+        next_max = tl.maximum(maximum, tl.max(scores, axis=1))
         old = tl.exp(maximum - next_max)
-        weight = tl.exp(score - next_max)
-        denominator = old * denominator + weight
-        accumulator = old[:, None] * accumulator + weight[:, None] * v
+        weights = tl.exp(scores - next_max[:, None])
+        denominator = old * denominator + tl.sum(weights, axis=1)
+        accumulator = tl.dot(weights.to(v.dtype), v, acc=old[:, None] * accumulator)
         maximum = next_max
 
     out_offset = beam * out_stride[0] + head * out_stride[1]
@@ -159,7 +172,15 @@ def fused_beam_decode_attention_(
     group = heads // kv_heads
     batch = prefix_lengths.shape[0]
     grid = (triton.cdiv(beam_width * group, config.block_m), kv_heads, batch)
-    _fused_beam_decode_kernel[grid](
+    if config.fa_version == 3:
+        from vllm_gr.v1.attention.backends.beam_fused_decode_sm90 import (
+            _fused_beam_decode_sm90_kernel,
+        )
+
+        kernel = _fused_beam_decode_sm90_kernel
+    else:
+        kernel = _fused_beam_decode_kernel
+    kernel[grid](
         query,
         prefix_key,
         prefix_value,

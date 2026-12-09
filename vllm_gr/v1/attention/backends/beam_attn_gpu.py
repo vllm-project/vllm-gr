@@ -596,6 +596,14 @@ def _try_fused_beam_decode(
         )
     if config is None:
         return False
+    if config.fa_version == 3 and any(
+        cache.stride(-1) != 1
+        or cache.data_ptr() % 16
+        or any(stride % 8 for stride in cache.stride()[:-1])
+        for cache in (key_cache, value_cache)
+    ):
+        # The Hopper producer copies eight BF16 values along D per 16-byte transaction.
+        return False
 
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
 

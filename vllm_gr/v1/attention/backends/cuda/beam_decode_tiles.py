@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Static tile selection for the single-launch GQA Beam decode kernel."""
+"""Static tile selection for the single-launch Beam decode kernels."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,13 +14,15 @@ class BeamDecodeConfig:
     block_n: int
     num_warps: int
     num_stages: int
+    fa_version: int = 2
 
     @property
     def graph_key(self) -> tuple[int, ...]:
-        return (self.block_m, self.block_n, self.num_warps, self.num_stages)
+        return (self.fa_version, self.block_m, self.block_n, self.num_warps, self.num_stages)
 
 
 FUSED_CONFIG = BeamDecodeConfig(block_m=32, block_n=128, num_warps=4, num_stages=2)
+_HOPPER_FA3 = BeamDecodeConfig(block_m=64, block_n=128, num_warps=4, num_stages=2, fa_version=3)
 _SUPPORTED_FA = {(8, 0): (2,), (9, 0): (2, 3), (12, 0): (2,)}
 
 
@@ -71,7 +73,16 @@ def resolve_fused_config(
         or shape.heads % shape.kv_heads
     ):
         return None
-    # Ragged batches and captures with dynamic lengths use the general tile.
+    if fa_version == 3:
+        if (
+            shape.dtype == "torch.bfloat16"
+            and shape.dim == 128
+            and shape.block_size == 16
+            and shape.heads == 2 * shape.kv_heads
+        ):
+            return _HOPPER_FA3
+        return None
+    # Ragged batches and captures with dynamic lengths use the general FA2 tile.
     if len(prefix_lengths) != shape.batch or any(n != shape.length for n in prefix_lengths):
         return FUSED_CONFIG
     return static_fused_config(shape, suffix_length, capability)

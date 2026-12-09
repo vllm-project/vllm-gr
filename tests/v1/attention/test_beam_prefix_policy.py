@@ -1,6 +1,7 @@
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -48,7 +49,9 @@ def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_
         (1024,),
         (16384,),
         (0, *FUSED_CONFIG.graph_key),
-        (0, 16, 64, 4, 1),
+        (0, *replace(FUSED_CONFIG, block_m=16).graph_key),
+        # Identical tiles with different kernels need distinct graph registry entries.
+        (0, *replace(FUSED_CONFIG, fa_version=3).graph_key),
     ]
     startup_variant = variants[-1]
     for variant in variants:

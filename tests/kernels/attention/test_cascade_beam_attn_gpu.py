@@ -445,7 +445,6 @@ def test_incremental_forward_append_reorder_matches_dense(
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
     from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import FUSED_CONFIG
     from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 
     if not is_fa_version_supported(fa_version):
@@ -459,6 +458,9 @@ def test_incremental_forward_append_reorder_matches_dense(
     monkeypatch.setattr(beam_attn_gpu, "prefix_attention", native_prefix)
     torch.manual_seed(81)
     width, heads, kv_heads, dim, steps = 4, 8, 2, 128, 3
+    if fa_version == 3 and mode == "full":
+        heads = 2 * kv_heads
+    expect_fused = mode == "full" and (fa_version == 2 or dtype == torch.bfloat16)
     config = GRConfig(
         beam_max_width=width,
         beam_max_decode_steps=steps,
@@ -563,10 +565,13 @@ def test_incremental_forward_append_reorder_matches_dense(
             # Eager calls once; graph mode runs two warm-ups and one capture.
             # Replaying the graph executes GPU work without re-entering Python.
             calls = 3 if graph_replay else 1
-            assert fused_launch.call_count == (calls if mode == "full" else 0)
-            if graph_replay and mode == "full":
-                assert fused_launch.call_args.kwargs["config"] == FUSED_CONFIG
-            assert native_prefix.call_count == (0 if mode == "full" else calls)
+            assert fused_launch.call_count == (calls if expect_fused else 0)
+            if expect_fused:
+                selected = fused_launch.call_args.kwargs["config"]
+                assert selected.fa_version == fa_version
+                if graph_replay and fa_version == 2:
+                    assert selected == beam_decode_tiles.FUSED_CONFIG
+            assert native_prefix.call_count == (0 if expect_fused else calls)
         if mode == "full":
             # Compare the same layer inputs, pool and resolved FA with the existing
             # optimized prefix + short-suffix path. The append writes identical KV.
@@ -584,7 +589,7 @@ def test_incremental_forward_append_reorder_matches_dense(
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "reason", ["disabled", "fa4", "softcap", "batch_invariant", "prefix_bucket"]
+    "reason", ["disabled", "fa4", "softcap", "batch_invariant", "prefix_bucket", "unaligned_fa3"]
 )
 def test_full_beam_decode_ineligible_uses_existing_dispatch(
     reason: str, monkeypatch: pytest.MonkeyPatch
@@ -594,11 +599,21 @@ def test_full_beam_decode_ineligible_uses_existing_dispatch(
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
-    inputs = prepare_inputs(1, 7, 8, 2, 64, 1, 20, 16, torch.float16, suffix_kv_len=3)
+    if reason == "unaligned_fa3":
+        if torch.cuda.get_device_capability() != (9, 0):
+            pytest.skip("the fused FA3 kernel requires SM90")
+        inputs = prepare_inputs(1, 7, 4, 2, 128, 1, 20, 16, torch.bfloat16, suffix_kv_len=3)
+        # Same strides and supported geometry, but the first K row starts two bytes late.
+        keys = inputs.key_cache
+        key_cache = keys.new_empty(keys.numel() + 1)[1:].view_as(keys)
+        version = 3
+    else:
+        inputs = prepare_inputs(1, 7, 8, 2, 64, 1, 20, 16, torch.float16, suffix_kv_len=3)
+        key_cache = inputs.key_cache
+        version = 4 if reason == "fa4" else 2
     inputs.session.context.enable_short_suffix_attention = True
     inputs.session.context.enable_fused_beam_decode = reason != "disabled"
     metadata = build_beam_attn_metadata(inputs, "cuda")
-    version = 4 if reason == "fa4" else 2
     metadata.explicit_fa_version = version
     metadata.prefix_length_bucket = 128 if reason == "prefix_bucket" else 0
     monkeypatch.setattr(beam_attn_gpu.envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
@@ -611,7 +626,7 @@ def test_full_beam_decode_ineligible_uses_existing_dispatch(
         beam_attn_gpu.cascade_attention(
             torch.empty_like(inputs.query),
             inputs.query,
-            inputs.key_cache,
+            key_cache,
             inputs.value_cache,
             metadata,
             (-1, -1),

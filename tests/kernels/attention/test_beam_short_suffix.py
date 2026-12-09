@@ -134,6 +134,8 @@ def launch(
     [
         pytest.param(1, 128, 16, 8, 128, 32, 1025, False, id="onerec"),
         pytest.param(2, 7, 8, 2, 64, 16, 33, True, id="graph"),
+        # Exercise a partial GQA tile at the end of the request. Three Q heads share a KV head.
+        pytest.param(2, 65, 6, 2, 64, 16, 33, True, id="partial-beam-tile"),
         # A 128-token tile spans multiple 48-token pages.
         pytest.param(2, 1, 4, 4, 64, 48, 97, False, id="mha"),
         # A single GQA group spans two or more query tiles.
@@ -166,10 +168,31 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
 
 
 @pytest.mark.l2
+@pytest.mark.parametrize("fa_version", [2, 3])
 @torch.inference_mode()
-def test_fused_beam_decode_replays_changing_prefix_and_suffix() -> None:
+def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -> None:
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import resolve_fused_config
+
+    capability = torch.cuda.get_device_capability()
+    if fa_version == 3 and capability != (9, 0):
+        pytest.skip("the fused FA3 kernel requires SM90")
+    config = FUSED_CONFIG
+    if fa_version == 3:
+        # Generic capture cannot select a tile from the initial host prefix lengths.
+        resolved = resolve_fused_config(
+            PrefixShape(1, 128, 0, 16, 8, 128, "torch.bfloat16", 16),
+            prefix_lengths=[],
+            suffix_length=1,
+            fa_version=3,
+            capability=capability,
+        )
+        assert resolved is not None and resolved.fa_version == 3
+        config = resolved
     # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
-    _check_fused_beam_decode(1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16)
+    _check_fused_beam_decode(
+        1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16, config=config, capacity=4
+    )
 
 
 @pytest.mark.l2
@@ -219,15 +242,18 @@ def _check_fused_beam_decode(
     *,
     config: BeamDecodeConfig = FUSED_CONFIG,
     suffix_length: int | None = None,
+    capacity: int = 3,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
     from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
 
-    capacity = 3
     rows = batch * width
     slot = 1 if batch == 1 else 0
     scale = 0.17  # Distinct from the default for both head dimensions.
-    query, keys, values, _, _, active = make_case(rows, heads, kv_heads, dim, capacity, dtype)
+    query, source_keys, source_values, _, _, active = make_case(
+        rows, heads, kv_heads, dim, capacity, dtype
+    )
+    keys, values = source_keys.clone(), source_values.clone()
     # Native HND storage interleaves K/V. Both views have a non-packed head stride.
     pages = (max_prefix + page - 1) // page
     cache = torch.randn(batch * pages, kv_heads, page, 2 * dim, device="cuda", dtype=dtype)
@@ -277,18 +303,24 @@ def _check_fused_beam_decode(
         (2, [page - 1, page * 2, 0, page + 1]),
         (1, [max_prefix, page, max_prefix // 2, max_prefix - 1]),
     ]
+    if capacity > 3:
+        cases.append((3, [0, page - 1, page + 1, max_prefix]))
     if mask is not None:
         cases.append((-1, [page * 2 - 1, 0]))
     if suffix_length is not None:
         cases = [(suffix_length - 1, [max_prefix] * batch)]
-    for step, host_lengths in cases:
+    for replay, (step, host_lengths) in enumerate(cases, 1):
         lengths.copy_(torch.tensor(host_lengths[:batch], device="cuda", dtype=torch.int32))
         # Change physical pages, masks, inputs and histories after capture.
         table.copy_((table + 1) % cache.shape[0])
         step_buf.fill_(step)
         active.logical_not_()
         query.neg_()
-        values.copy_(values.roll(1, 1))
+        keys.copy_(source_keys)
+        values.copy_(source_values.roll(replay, 1))
+        # Poison padding: a masked weight times an accidentally loaded NaN value is still NaN.
+        keys[..., step + 1 :, :].fill_(float("nan"))
+        values[..., step + 1 :, :].fill_(float("nan"))
         if graph is None:
             run()
         else:
