@@ -28,7 +28,7 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     native_platform_type = NativeMUSAPlatform
     default_worker_decision = True
     supports_beam_decode_graph = True
-    supports_beam_prefill_graph = False
+    supports_beam_prefill_graph = True
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         return replace(super().get_beam_limits(config), runner_generation="v2")
