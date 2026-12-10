@@ -27,7 +27,7 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     canonical_constraint_backend = "cuda"
     native_platform_type = NativeMUSAPlatform
     default_worker_decision = True
-    supports_beam_decode_graph = False
+    supports_beam_decode_graph = True
     supports_beam_prefill_graph = False
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
