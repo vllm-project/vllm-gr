@@ -6,11 +6,13 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from examples.offline_inference.beam_search import offline_beam_search as example
+from examples.offline_inference.beam_search import _beam_common as common
+from examples.offline_inference.beam_search import cot as cot_module
+from examples.offline_inference.beam_search import thinking as thinking_module
 from tests.helpers.paths import TESTS_DIR
 
 
@@ -55,7 +57,32 @@ def args() -> Any:
         seed=0,
         generated_steps=3,
         max_model_len=1000,
+        enforce_eager=False,
+        constraint_backend="cuda",
+        batch_size=1,
+        beam_width=128,
+        repeat=None,
+        profile_dir=None,
     )
+
+
+def _execute_with_report(
+    llm: Any, options: Any, prompts: list[Any], params: Any
+) -> SimpleNamespace:
+    outputs, report = cot_module.execute_cot_beam_batch(llm, options, prompts, params)
+    return SimpleNamespace(outputs=outputs, cot_report=report)
+
+
+def _execute(llm: Any, options: Any, prompts: list[Any], params: Any) -> list[Any]:
+    outputs, _ = cot_module.execute_cot_beam_batch(llm, options, prompts, params)
+    return cast(list[Any], outputs)
+
+
+def _benchmark_with_report(
+    llm: Any, options: Any, prompts: list[Any], params: Any
+) -> SimpleNamespace:
+    outputs, benchmark, cot_report = cot_module._benchmark_cot(llm, options, prompts, params)
+    return SimpleNamespace(outputs=outputs, benchmark_report=benchmark, cot_report=cot_report)
 
 
 def runtime(monkeypatch: pytest.MonkeyPatch, completions: list[list[int]]) -> Any:
@@ -102,8 +129,10 @@ def test_exact_token_handoff_and_per_row_ownership(
     before = json.dumps(prompts)
     options = args()
     params = object()
-    outputs = example.execute_beam_batch(state.llm, options, prompts, params)
-    assert len(outputs) == batch
+    result = _execute_with_report(state.llm, options, prompts, params)
+    assert len(result.outputs) == batch
+    cot_report = result.cot_report
+    assert cot_report is not None
     assert state.generated == [prompts]
     assert state.sampling[0]["stop_token_ids"] == [11]
     assert state.sampling[0]["max_tokens"] == 100
@@ -120,7 +149,7 @@ def test_exact_token_handoff_and_per_row_ownership(
         ]
         assert transferred_row["cache_salt"] == prompts[index]["cache_salt"] + f"-sid-row-{index}"
     assert json.dumps(prompts) == before
-    assert len(options.cot_last_report["requests"]) == batch
+    assert len(cot_report["requests"]) == batch
 
 
 @pytest.mark.parametrize("completion", [[], [300], [300, 12]])  # type: ignore[misc]
@@ -129,14 +158,14 @@ def test_incomplete_thinking_never_starts_beam(
 ) -> None:
     state = runtime(monkeypatch, [completion])
     with pytest.raises(RuntimeError, match="did not reach"):
-        example.execute_beam_batch(state.llm, args(), [{"prompt_token_ids": [100]}], object())
+        _execute(state.llm, args(), [{"prompt_token_ids": [100]}], object())
     assert not state.beam_calls
 
 
 def test_bad_second_row_does_not_partially_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     state = runtime(monkeypatch, [[300, 11], [300]])
     with pytest.raises(RuntimeError):
-        example.execute_beam_batch(state.llm, args(), [{"prompt_token_ids": [100]}] * 2, object())
+        _execute(state.llm, args(), [{"prompt_token_ids": [100]}] * 2, object())
     assert not state.beam_calls
 
 
@@ -148,7 +177,7 @@ def test_reordered_thinking_results_do_not_mix_requests(monkeypatch: pytest.Monk
         {"prompt_token_ids": [100, 200 + row], "cache_salt": f"row-{row}"} for row in range(4)
     ]
     with pytest.raises(RuntimeError, match="prompt/order mismatch"):
-        example.execute_beam_batch(state.llm, args(), prompts, object())
+        _execute(state.llm, args(), prompts, object())
     assert not state.beam_calls
 
 
@@ -158,7 +187,7 @@ def test_missing_thinking_result_stops_entire_batch(
 ) -> None:
     state = runtime(monkeypatch, [[300, 11]] * count)
     with pytest.raises(RuntimeError, match="different request count"):
-        example.execute_beam_batch(state.llm, args(), [{"prompt_token_ids": [100]}] * 4, object())
+        _execute(state.llm, args(), [{"prompt_token_ids": [100]}] * 4, object())
     assert not state.beam_calls
 
 
@@ -173,7 +202,7 @@ def test_multiple_continuations_do_not_start_beam(monkeypatch: pytest.MonkeyPatc
 
     state.llm.generate = duplicated
     with pytest.raises(RuntimeError, match="one continuation"):
-        example.execute_beam_batch(state.llm, args(), [{"prompt_token_ids": [100]}], object())
+        _execute(state.llm, args(), [{"prompt_token_ids": [100]}], object())
     assert not state.beam_calls
 
 
@@ -183,22 +212,11 @@ def test_missing_beam_results_are_not_reported_as_a_complete_batch(
     state = runtime(monkeypatch, [[300, 11]] * 4)
     state.llm.beam_search = lambda *args, **kwargs: []
     with pytest.raises(RuntimeError, match="Beam returned a different request count"):
-        example.execute_beam_batch(state.llm, args(), [{"prompt_token_ids": [100]}] * 4, object())
-
-
-@pytest.mark.parametrize("batch", [1, 4])  # type: ignore[misc]
-def test_disabled_mode_does_not_generate_or_rewrite(
-    monkeypatch: pytest.MonkeyPatch, batch: int
-) -> None:
-    state = runtime(monkeypatch, [])
-    prompts = [{"prompt_token_ids": [100 + row]} for row in range(batch)]
-    example.execute_beam_batch(state.llm, SimpleNamespace(cot=False), prompts, object())
-    assert not state.generated
-    assert state.beam_calls[0][0] is prompts
+        _execute(state.llm, args(), [{"prompt_token_ids": [100]}] * 4, object())
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 @pytest.mark.parametrize("encoding", ["raw", "json"])  # type: ignore[misc]
 def test_existing_serialized_prompt_reopens_empty_think_only(
@@ -221,7 +239,7 @@ def test_existing_serialized_prompt_reopens_empty_think_only(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_legacy_single_line_recommendation_prompt_requires_explicit_encoding(builder: Any) -> None:
     tokenizer = Tokenizer()
@@ -236,7 +254,7 @@ def test_legacy_single_line_recommendation_prompt_requires_explicit_encoding(bui
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 @pytest.mark.parametrize("encoding", ["raw", "json"])  # type: ignore[misc]
 def test_explicitly_encoded_recommendation_prompt_keeps_original_conversation(
@@ -271,7 +289,7 @@ def test_plain_prompt_gets_one_chat_template_and_open_think(tmp_path: Path) -> N
     tokenizer = Tokenizer()
     path = tmp_path / "prompt.txt"
     path.write_text("user history", encoding="utf-8")
-    result = example.make_cot_prompt(tokenizer, path)
+    result = cot_module.make_cot_prompt(tokenizer, path)
     rendered = tokenizer.decode(result)
     assert rendered.count("<|im_start|>user") == 1
     assert rendered.endswith("<think>\n")
@@ -286,7 +304,7 @@ def test_plain_prompt_reopens_only_terminal_empty_template_span(
     tokenizer.apply_chat_template = lambda *args, **kwargs: [*prefix, *tail]  # type: ignore[method-assign]
     path = tmp_path / "prompt.txt"
     path.write_text("a complete user question", encoding="utf-8")
-    result = example.make_cot_prompt(tokenizer, path)
+    result = cot_module.make_cot_prompt(tokenizer, path)
     rendered = tokenizer.decode(result)
     assert rendered.count("<think>") == 1
     assert "</think>" not in rendered
@@ -295,7 +313,7 @@ def test_plain_prompt_reopens_only_terminal_empty_template_span(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 @pytest.mark.parametrize("whitespace", ["", "\n\n", " \t\r\n"])  # type: ignore[misc]
 def test_both_modes_reopen_closed_empty_template_span_without_reencoding_prefix(
@@ -322,7 +340,7 @@ def test_plain_template_nonempty_thinking_is_not_removed(tmp_path: Path) -> None
     path = tmp_path / "prompt.txt"
     path.write_text("question", encoding="utf-8")
     with pytest.raises(ValueError, match="nonempty thinking span"):
-        example.make_cot_prompt(tokenizer, path)
+        cot_module.make_cot_prompt(tokenizer, path)
 
 
 def test_thinking_only_keeps_nonempty_template_thinking(tmp_path: Path) -> None:
@@ -331,11 +349,11 @@ def test_thinking_only_keeps_nonempty_template_thinking(tmp_path: Path) -> None:
     tokenizer.apply_chat_template = lambda *args, **kwargs: list(original)  # type: ignore[method-assign]
     path = tmp_path / "question.txt"
     path.write_text("question", encoding="utf-8")
-    assert example.make_thinking_prompt(tokenizer, path) == original
+    assert thinking_module.make_thinking_prompt(tokenizer, path) == original
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_terminal_empty_span_cannot_reuse_an_earlier_opening_token(
     tmp_path: Path, builder: Any
@@ -352,7 +370,7 @@ def test_terminal_empty_span_cannot_reuse_an_earlier_opening_token(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 @pytest.mark.parametrize("encoding", ["raw", "json"])  # type: ignore[misc]
 def test_prompt_keeps_literal_escapes_and_earlier_thinking_content(
@@ -374,7 +392,7 @@ def test_prompt_keeps_literal_escapes_and_earlier_thinking_content(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_ambiguous_single_line_chat_is_rejected_without_decoding_body(
     tmp_path: Path, builder: Any
@@ -394,7 +412,7 @@ def test_ambiguous_single_line_chat_is_rejected_without_decoding_body(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_json_chat_is_decoded_once_and_preserves_body_backslashes(
     tmp_path: Path, builder: Any
@@ -417,7 +435,7 @@ def test_json_chat_is_decoded_once_and_preserves_body_backslashes(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_incomplete_json_chat_does_not_fall_back_to_plain_user_text(
     tmp_path: Path, builder: Any
@@ -435,12 +453,12 @@ def test_quoted_plain_text_is_not_treated_as_serialized_chat(tmp_path: Path) -> 
     path = tmp_path / "question.txt"
     text = json.dumps(r'Explain "quoted" and literal \n text')
     path.write_text(text, encoding="utf-8")
-    example.make_thinking_prompt(tokenizer, path)
+    thinking_module.make_thinking_prompt(tokenizer, path)
     assert tokenizer.template_calls[0][0] == [{"role": "user", "content": text}]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "builder", [example.make_thinking_prompt, example.make_cot_prompt]
+    "builder", [thinking_module.make_thinking_prompt, cot_module.make_cot_prompt]
 )
 def test_nonempty_assistant_content_is_not_silently_removed(tmp_path: Path, builder: Any) -> None:
     path = tmp_path / "prompt.txt"
@@ -452,31 +470,67 @@ def test_nonempty_assistant_content_is_not_silently_removed(tmp_path: Path, buil
         builder(Tokenizer(), path)
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "options", [["--cot", "--enable-thinking"], ["--cot", "--cot-max-tokens", "0"]]
-)
-def test_invalid_mode_or_budget_rejected(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, options: list[str]
-) -> None:
+def test_cot_rejects_nonpositive_budget(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
-        ["example", "--model", str(tmp_path), "--prompt", "p", "--catalog", "c", *options],
+        [
+            "cot",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            "p",
+            "--catalog",
+            "c",
+            "--cot-max-tokens",
+            "0",
+        ],
     )
     with pytest.raises(SystemExit):
-        example.parse_args()
+        common.parse_args(mode="cot")
 
 
-def test_cot_requires_same_catalog_but_allows_single_output_json(
+def test_cot_rejects_nonpositive_print_beams(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    model = tmp_path / "model"
+    model.mkdir()
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("prompt", encoding="utf-8")
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text("[]", encoding="utf-8")
     monkeypatch.setattr(
-        sys, "argv", ["example", "--model", str(tmp_path), "--prompt", "p", "--cot"]
+        sys,
+        "argv",
+        [
+            "cot",
+            "--model",
+            str(model),
+            "--prompt",
+            str(prompt),
+            "--catalog",
+            str(catalog),
+            "--print-beams",
+            "0",
+        ],
     )
+    with pytest.raises(ValueError, match="--print-beams must be positive"):
+        common.prepare_args(mode="cot")
+
+
+def test_common_percentile_uses_linear_interpolation() -> None:
+    assert common.percentile([10.0, 20.0], 0.50) == 15.0
+    assert common.percentile([10.0, 20.0], 0.95) == 19.5
+
+
+def test_cot_requires_catalog_but_allows_single_output_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["cot", "--model", str(tmp_path), "--prompt", "p"])
     with pytest.raises(SystemExit):
-        example.parse_args()
+        common.parse_args(mode="cot")
     monkeypatch.setattr(sys, "argv", sys.argv + ["--catalog", "c", "--output-json", "out.json"])
-    options = example.parse_args()
+    options = common.parse_args(mode="cot")
     assert options.cot and not options.enable_thinking
     assert options.cot_max_tokens == 1024
     assert options.cot_on_limit == "error"
@@ -498,9 +552,11 @@ def test_explicit_budget_truncation_is_marked_and_keeps_every_generated_token(
     options = args()
     options.cot_max_tokens = 2
     options.cot_on_limit = "truncate"
-    example.execute_beam_batch(state.llm, options, [{"prompt_token_ids": [100]}], object())
+    result = _execute_with_report(state.llm, options, [{"prompt_token_ids": [100]}], object())
+    cot_report = result.cot_report
+    assert cot_report is not None
     assert state.beam_calls[0][0][0]["prompt_token_ids"] == [100, 300, 301, 11, 20, 20]
-    report = options.cot_last_report["requests"][0]
+    report = cot_report["requests"][0]
     assert report["forced_close"] and report["thinking_truncated"]
     assert report["generated_thinking_tokens"] == 2
 
@@ -511,7 +567,7 @@ def test_truncate_opt_in_does_not_hide_other_early_stops(monkeypatch: pytest.Mon
     options.cot_max_tokens = 1
     options.cot_on_limit = "truncate"
     with pytest.raises(RuntimeError, match="did not reach"):
-        example.execute_beam_batch(state.llm, options, [{"prompt_token_ids": [100]}], object())
+        _execute(state.llm, options, [{"prompt_token_ids": [100]}], object())
     assert not state.beam_calls
 
 
@@ -520,7 +576,7 @@ def test_actual_context_overflow_never_starts_beam(monkeypatch: pytest.MonkeyPat
     options = args()
     options.max_model_len = 5
     with pytest.raises(ValueError, match="max-model-len"):
-        example.execute_beam_batch(state.llm, options, [{"prompt_token_ids": [100]}], object())
+        _execute(state.llm, options, [{"prompt_token_ids": [100]}], object())
     assert not state.beam_calls
 
 
@@ -537,21 +593,81 @@ def test_cot_benchmark_repeats_both_stages(monkeypatch: pytest.MonkeyPatch, tmp_
             "p",
             "--catalog",
             "c",
-            "--cot",
             "--repeat",
             "2",
             "--warmup-runs",
             "3",
         ],
     )
-    options = example.parse_args()
-    _, report = example.benchmark_beam_search(
+    options = common.parse_args(mode="cot")
+    result = _benchmark_with_report(
         state.llm, options, [{"prompt_token_ids": [100], "cache_salt": "row"}], object()
     )
     assert len(state.generated) == len(state.beam_calls) == 5
+    assert result.cot_report is not None
+    report = result.benchmark_report
+    assert report is not None
     assert report["mode"] == "cot_beam"
     assert report["input_len"] is None
     assert "CoT generation" in report["timing_scope"]
+
+
+def test_cot_benchmark_output_json_is_written_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tokenizer = SimpleNamespace(
+        encode=lambda text, **kwargs: [20, 20],
+        convert_ids_to_tokens=lambda ids: ids,
+    )
+    sequence = SimpleNamespace(
+        tokens=[1, 2], cum_logprob=-0.5, finish_reason="length", stop_reason=None
+    )
+    outputs = [SimpleNamespace(sequences=[sequence])]
+    benchmark = {"mode": "cot_beam"}
+    cot_report = {"requests": [{"thinking_truncated": False}]}
+
+    def fake_run_engine(args: Any, *unused: Any) -> Any:
+        return tokenizer, (outputs, benchmark, cot_report)
+
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda *args, **kwargs: tokenizer),
+    )
+    monkeypatch.setattr(cot_module, "make_cot_prompt", lambda tokenizer, path: [1, 2])
+    monkeypatch.setattr(cot_module._beam_runner, "run_engine", fake_run_engine)
+    output_path = tmp_path / "cot.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "example",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            "p",
+            "--catalog",
+            "c",
+            "--repeat",
+            "1",
+            "--warmup-runs",
+            "0",
+            "--output-json",
+            str(output_path),
+        ],
+    )
+    options = common.parse_args(mode="cot")
+    cot_module.run_cot(options)
+
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["mode"] == "cot_beam"
+    assert payload["benchmark"] == benchmark
+    assert payload["results"] == [[{"tokens": [1, 2], "cumulative_logprob": -0.5}]]
+    captured = capsys.readouterr()
+    assert "benchmark_json=" not in captured.out
+    assert f"cot_json={output_path.resolve()}" in captured.out
 
 
 @pytest.mark.parametrize("failed_stage", ["generate", "beam_search"])  # type: ignore[misc]
@@ -571,11 +687,11 @@ def test_profile_stops_after_either_stage_fails(
     options.profile_dir = tmp_path
     options.profile_warmup_runs = 0
     options.profile_runs = 1
-    options.execution = "graph"
+    options.enforce_eager = False
     options.batch_size = 1
     options.beam_width = 128
     with pytest.raises(RuntimeError, match="stage failed"):
-        example.run_beam_search(
+        cot_module._execute_cot(
             state.llm, options, [{"prompt_token_ids": [100], "cache_salt": "row"}], object()
         )
     assert events == ["start", "stop"]
@@ -583,4 +699,4 @@ def test_profile_stops_after_either_stage_fails(
         assert not state.beam_calls
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
