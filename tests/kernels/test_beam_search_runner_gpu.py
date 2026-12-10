@@ -919,3 +919,307 @@ def test_prefill_all_eos_and_layout_validation():
     assert runner.state.num_generated_tokens.cpu().item() == 1
     assert runner.state.num_decode_steps.cpu().item() == 0
     assert len(_completed(runner.state)) == 4
+
+
+@pytest.mark.l2
+def test_vec4_kv_reorder_guards_and_pair_kv_cache_parity():
+    from vllm_gr.ops.cuda.beam_kv_cache import (
+        cache_unshared_kv_graph,
+        copy_suffix_kv_graph,
+    )
+    from vllm_gr.ops.cuda.beam_kv_reorder import (
+        can_use_vec4_kv_reorder,
+        select_unshared_kv_fused,
+    )
+
+    good_pool_strides = (4096, 1024, 512, 128, 1)
+    good_aux_strides = (4096, 1024, 512, 128, 1)
+    assert can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    # Reject non-2-byte dtypes, bad dims/strides, empty/misaligned pointers, or misaligned slot.
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=1
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=4
+    )
+    assert not can_use_vec4_kv_reorder(
+        126, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        0, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 4, good_pool_strides, good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 66, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 130, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, good_aux_strides, 64, 128, (256, 514), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, (4096, 1024, 512, 128, 2), good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, (4096, 1024, 512, 128, 2), 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, (4098, 1024, 512, 128, 1), good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, (1024, 512, 128, 1), good_aux_strides, 64, 128, (256, 512), element_size=2
+    )
+    assert not can_use_vec4_kv_reorder(
+        128, 0, good_pool_strides, (1024, 512, 128, 1), 64, 128, (256, 512), element_size=2
+    )
+
+    # Verify vec4 KV reorder bit-exactness for power-of-2 D_VEC (D=128), non-power-of-2
+    # D_VEC (D=96 -> D_VEC=24, BLOCK_D_VEC=32), and scalar fallback (D=10 -> D % 4 != 0).
+    torch.manual_seed(2026)
+    perm = torch.tensor([3, 1, 7, 0, 2, 6, 5, 4], device="cuda", dtype=torch.int32)
+    for head_dim, expect_vec4 in ((128, True), (96, True), (10, False)):
+        pool_k = [
+            torch.randn((2, 8, 4, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+            for _ in range(2)
+        ]
+        pool_v = [
+            torch.randn((2, 8, 4, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+            for _ in range(2)
+        ]
+        aux_k = torch.empty((2, 8, 4, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+        aux_v = torch.empty((2, 8, 4, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+        slot_off = 1 * pool_k[0].stride(0) * 2
+        pool_addrs = tuple(t.data_ptr() for t in (*pool_k, *pool_v))
+        assert (
+            can_use_vec4_kv_reorder(
+                head_dim,
+                slot_off,
+                pool_k[0].stride(),
+                aux_k.stride(),
+                aux_k.data_ptr(),
+                aux_v.data_ptr(),
+                pool_addrs,
+            )
+            is expect_vec4
+        )
+        ref_k = [p.clone() for p in pool_k]
+        ref_v = [p.clone() for p in pool_v]
+        for rk, rv in zip(ref_k, ref_v):
+            rk[1, :, :, :3, :] = rk[1, perm, :, :3, :]
+            rv[1, :, :, :3, :] = rv[1, perm, :, :3, :]
+        assert select_unshared_kv_fused(perm, 1, pool_k, pool_v, 2, aux_k, aux_v)
+        for k, v, rk, rv in zip(pool_k, pool_v, ref_k, ref_v):
+            assert torch.equal(k, rk)
+            assert torch.equal(v, rv)
+
+    # Non-2-byte pools/aux, mixed-layer element sizes, and mismatched aux_value layout must
+    # return False immediately (for Python fallback) without mutating pools.
+    for bad_dtype in (torch.float32, torch.uint8):
+        bad_k = [torch.ones((2, 8, 4, 4, 16), device="cuda", dtype=bad_dtype) for _ in range(2)]
+        bad_v = [torch.ones((2, 8, 4, 4, 16), device="cuda", dtype=bad_dtype) for _ in range(2)]
+        bad_ak = torch.empty((2, 8, 4, 4, 16), device="cuda", dtype=bad_dtype)
+        bad_av = torch.empty((2, 8, 4, 4, 16), device="cuda", dtype=bad_dtype)
+        assert not select_unshared_kv_fused(perm, 1, bad_k, bad_v, 2, bad_ak, bad_av)
+
+    bf16_k = [torch.randn((2, 8, 4, 4, 16), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    bf16_v = [torch.randn((2, 8, 4, 4, 16), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    bf16_ak = torch.empty((2, 8, 4, 4, 16), device="cuda", dtype=torch.bfloat16)
+    bf16_av = torch.empty((2, 8, 4, 4, 16), device="cuda", dtype=torch.bfloat16)
+    # Layer 1 key has non-2-byte dtype (unshared_key_caches[1:] check)
+    mixed_k = [bf16_k[0].clone(), torch.randn((2, 8, 4, 4, 16), device="cuda", dtype=torch.float32)]
+    mixed_k0_snap = mixed_k[0].clone()
+    assert not select_unshared_kv_fused(
+        perm, 1, mixed_k, bf16_v, 2, bf16_ak, bf16_av, validate_layout=False
+    )
+    assert torch.equal(mixed_k[0], mixed_k0_snap)
+    # Value pool has non-2-byte dtype
+    fp32_v = [torch.randn((2, 8, 4, 4, 16), device="cuda", dtype=torch.float32) for _ in range(2)]
+    bf16_k_snap = [t.clone() for t in bf16_k]
+    assert not select_unshared_kv_fused(
+        perm, 1, bf16_k, fp32_v, 2, bf16_ak, bf16_av, validate_layout=False
+    )
+    for t, snap in zip(bf16_k, bf16_k_snap):
+        assert torch.equal(t, snap)
+    # aux_value has non-2-byte dtype or mismatched stride
+    fp32_av = torch.empty((2, 8, 4, 4, 16), device="cuda", dtype=torch.float32)
+    assert not select_unshared_kv_fused(perm, 1, bf16_k, bf16_v, 2, bf16_ak, fp32_av)
+    mismatched_av = torch.empty((2, 4, 8, 4, 16), device="cuda", dtype=torch.bfloat16).transpose(
+        1, 2
+    )
+    assert not select_unshared_kv_fused(perm, 1, bf16_k, bf16_v, 2, bf16_ak, mismatched_av)
+
+    # Verify paired K+V cache write & suffix copy (matching dtypes, mismatched pool dtypes,
+    # and mismatched buffer dtypes).
+    step_buf = torch.tensor([1], device="cuda", dtype=torch.int32)
+    for v_dtype, buf_v_dtype in (
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.float16),
+    ):
+        pk = torch.zeros((2, 8, 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+        pv = torch.zeros((2, 8, 4, 4, 128), device="cuda", dtype=v_dtype)
+        ck = torch.randn((8, 4, 128), device="cuda", dtype=torch.bfloat16)
+        cv = torch.randn((8, 4, 128), device="cuda", dtype=buf_v_dtype)
+        cache_unshared_kv_graph(pk, pv, ck, cv, 1, step_buf)
+        assert torch.equal(pk[1, :, :, 1, :], ck)
+        assert torch.equal(pv[1, :, :, 1, :], cv.to(v_dtype))
+        sk = torch.empty((8 * 4, 4, 128), device="cuda", dtype=torch.bfloat16)
+        sv = torch.empty((8 * 4, 4, 128), device="cuda", dtype=buf_v_dtype)
+        copy_suffix_kv_graph(pk, pv, sk, sv, 1, step_buf, beam_width=8)
+        assert torch.equal(sk[: 8 * 2].view(8, 2, 4, 128)[:, 1, :, :], ck)
+        assert torch.equal(
+            sv[: 8 * 2].view(8, 2, 4, 128)[:, 1, :, :], pv[1, :, :, 1, :].to(buf_v_dtype)
+        )
+
+
+@pytest.mark.l2
+def test_pair_kv_cache_masked_and_out_of_range_step():
+    from vllm_gr.ops.cuda.beam_kv_cache import (
+        cache_unshared_kv_graph,
+        copy_suffix_kv_graph,
+    )
+
+    torch.manual_seed(2027)
+    max_steps = 4
+    active_mask = torch.tensor([True, False, True, False], device="cuda", dtype=torch.bool)
+    sentinel = 7.5
+
+    # MASKED=True cache write: active beams written, inactive beams untouched.
+    pk = torch.full((2, 4, 2, max_steps, 32), sentinel, device="cuda", dtype=torch.bfloat16)
+    pv = torch.full((2, 4, 2, max_steps, 32), -sentinel, device="cuda", dtype=torch.bfloat16)
+    ck = torch.randn((4, 2, 32), device="cuda", dtype=torch.bfloat16)
+    cv = torch.randn((4, 2, 32), device="cuda", dtype=torch.bfloat16)
+    step_buf = torch.tensor([1], device="cuda", dtype=torch.int32)
+    cache_unshared_kv_graph(pk, pv, ck, cv, 1, step_buf, active_mask=active_mask)
+    assert torch.equal(pk[1, [0, 2], :, 1, :], ck[[0, 2]])
+    assert torch.equal(pv[1, [0, 2], :, 1, :], cv[[0, 2]])
+    assert torch.all(pk[1, [1, 3], :, 1, :] == sentinel)
+    assert torch.all(pv[1, [1, 3], :, 1, :] == -sentinel)
+
+    # MASKED=True suffix copy: active beams copied, inactive beams zero-filled.
+    sk = torch.full((4 * max_steps, 2, 32), sentinel, device="cuda", dtype=torch.bfloat16)
+    sv = torch.full((4 * max_steps, 2, 32), -sentinel, device="cuda", dtype=torch.bfloat16)
+    copy_suffix_kv_graph(pk, pv, sk, sv, 1, step_buf, beam_width=4, active_mask=active_mask)
+    sk_view = sk[: 4 * 2].view(4, 2, 2, 32)
+    sv_view = sv[: 4 * 2].view(4, 2, 2, 32)
+    assert torch.equal(sk_view[[0, 2], 1, :, :], ck[[0, 2]])
+    assert torch.equal(sv_view[[0, 2], 1, :, :], cv[[0, 2]])
+    assert torch.all(sk_view[[1, 3]] == 0)
+    assert torch.all(sv_view[[1, 3]] == 0)
+
+    # Out-of-range decode_step (< 0 and >= max_steps): cache write skips all writes.
+    for bad_step in (-1, max_steps):
+        pk_before = pk.clone()
+        pv_before = pv.clone()
+        bad_buf = torch.tensor([bad_step], device="cuda", dtype=torch.int32)
+        cache_unshared_kv_graph(pk, pv, ck, cv, 1, bad_buf, active_mask=active_mask)
+        assert torch.equal(pk, pk_before)
+        assert torch.equal(pv, pv_before)
+
+    # Out-of-range decode_step in suffix copy:
+    # - step < 0 with MASKED=True zero-fills extent=1 without reading OOB.
+    sk.fill_(sentinel)
+    sv.fill_(-sentinel)
+    copy_suffix_kv_graph(
+        pk,
+        pv,
+        sk,
+        sv,
+        1,
+        torch.tensor([-1], device="cuda", dtype=torch.int32),
+        beam_width=4,
+        active_mask=active_mask,
+    )
+    assert torch.all(sk[:4] == 0)
+    assert torch.all(sv[:4] == 0)
+    # - step >= max_steps skips all writes.
+    sk.fill_(sentinel)
+    sv.fill_(-sentinel)
+    copy_suffix_kv_graph(
+        pk,
+        pv,
+        sk,
+        sv,
+        1,
+        torch.tensor([max_steps], device="cuda", dtype=torch.int32),
+        beam_width=4,
+        active_mask=active_mask,
+    )
+    assert torch.all(sk == sentinel)
+    assert torch.all(sv == -sentinel)
+
+
+@pytest.mark.l2
+def test_beam_search_runner_vec4_device_steps_and_rebind_slot():
+    runner = _runtime(width=4, steps=5, batch=2, dtype=torch.bfloat16)
+    assert runner._kv_vec4_kwargs is not None
+    state = runner.state
+    state.parent_ids.copy_(torch.tensor([[3, 1, 1, 0]], device="cuda", dtype=torch.int32))
+    state.active_mask.copy_(torch.tensor([[True, True, True, False]], device="cuda"))
+    state.num_decode_steps.fill_(2)
+
+    sources = []
+    for layer, pool in enumerate(runner.session.pools):
+        source = (
+            torch.arange(
+                pool.unshared_key.numel(), dtype=pool.unshared_key.dtype, device="cpu"
+            ).reshape(pool.unshared_key.shape)
+            + layer * 100
+        )
+        pool.unshared_key.copy_(source)
+        pool.unshared_value.copy_(-source)
+        sources.append(source)
+
+    # execute=False must early-exit without mutating KV pools.
+    runner._scratch["reorder"].fill_(False)
+    runner._reorder_kv()
+    for pool, source in zip(runner.session.pools, sources):
+        torch.testing.assert_close(pool.unshared_key.cpu(), source, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value.cpu(), -source, rtol=0, atol=0)
+
+    # execute=True with active_mask=[True, True, True, False] reorders only active rows in slot 0.
+    runner._scratch["reorder"].fill_(True)
+    runner._reorder_kv()
+    for pool, source in zip(runner.session.pools, sources):
+        expected = source.clone()
+        expected[0, :3, :, :3] = source[0, [3, 1, 1], :, :3]
+        torch.testing.assert_close(pool.unshared_key.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(pool.unshared_value.cpu(), -expected, rtol=0, atol=0)
+
+    # Rebind to a different slot (slot=1) and verify vec4 slot_off updates and leaves slot 0 intact.
+    context = runner.session.context
+    slot1 = context.registry.allocate("s1", 4, 0)
+    assert slot1 == 1
+    runner.end_session()
+    session1 = BeamSearchSession("s1", slot1, context)
+    session1.begin_session(4, 0, decision_index=0)
+    runner.rebind_session(session1)
+    assert runner._kv_vec4_kwargs is not None
+    first = context.pools[0].unshared_key
+    assert runner._kv_args[4] == slot1 * first.stride(0) * first.element_size()
+
+    slot0_before = [(p.unshared_key[0].clone(), p.unshared_value[0].clone()) for p in context.pools]
+    slot1_before = [(p.unshared_key[1].clone(), p.unshared_value[1].clone()) for p in context.pools]
+    state.parent_ids.copy_(torch.tensor([[2, 0, 3, 1]], device="cuda", dtype=torch.int32))
+    state.active_mask.copy_(torch.tensor([[True, False, True, True]], device="cuda"))
+    runner._scratch["reorder"].fill_(True)
+    runner._reorder_kv()
+    for pool, (k0, v0), (k1, v1) in zip(context.pools, slot0_before, slot1_before):
+        assert torch.equal(pool.unshared_key[0], k0)
+        assert torch.equal(pool.unshared_value[0], v0)
+        exp_k1 = k1.clone()
+        exp_v1 = v1.clone()
+        for dst_b, src_b in ((0, 2), (2, 3), (3, 1)):
+            exp_k1[dst_b, :, :3] = k1[src_b, :, :3]
+            exp_v1[dst_b, :, :3] = v1[src_b, :, :3]
+        assert torch.equal(pool.unshared_key[1], exp_k1)
+        assert torch.equal(pool.unshared_value[1], exp_v1)
+    runner.end_session()

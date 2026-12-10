@@ -84,6 +84,57 @@ def copy_suffix_kv_kernel(
     tl.store(buf_ptr + dst_off, src)
 
 
+@triton.jit
+def _copy_suffix_kv_pair_kernel(
+    pool_k_ptr,
+    pool_v_ptr,
+    buf_k_ptr,
+    buf_v_ptr,
+    W: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    max_steps: tl.constexpr,
+    slot: tl.constexpr,
+    decode_step_buf,
+    stride_b,
+    stride_w,
+    stride_h,
+    stride_s,
+    active_mask,
+    MASKED: tl.constexpr,
+):
+    """Fused K+V suffix copy: halves launches and metadata reads per layer."""
+    pid = tl.program_id(0)
+    total = W * max_steps * H
+    if pid >= total:
+        return
+
+    head = pid % H
+    s = (pid // H) % max_steps
+    beam = pid // (H * max_steps)
+
+    step = tl.load(decode_step_buf).to(tl.int32)
+    if MASKED:
+        live = tl.load(active_mask + beam) & (step >= 0)
+        extent = tl.maximum(step + 1, 1)
+    else:
+        live = True
+        extent = step + 1
+    if s >= extent:
+        return
+    if step >= max_steps:
+        return
+
+    d = tl.arange(0, D)
+    src_off = slot * stride_b + beam * stride_w + head * stride_h + s * stride_s + d
+    dst_row = beam * extent + s
+    dst_off = (dst_row * H + head) * D + d
+    k_val = tl.load(pool_k_ptr + src_off, mask=live, other=0)
+    v_val = tl.load(pool_v_ptr + src_off, mask=live, other=0)
+    tl.store(buf_k_ptr + dst_off, k_val)
+    tl.store(buf_v_ptr + dst_off, v_val)
+
+
 def copy_suffix_kv_graph(
     pool_key: torch.Tensor,  # [max_batch, max_beams, H, max_steps, D]
     pool_value: torch.Tensor,  # [max_batch, max_beams, H, max_steps, D]
@@ -107,6 +158,32 @@ def copy_suffix_kv_graph(
     if beam_width is None:
         beam_width = suffix_k_buf.shape[0] // max_steps
     grid = (beam_width * max_steps * H,)
+
+    if (
+        pool_key.dtype == pool_value.dtype
+        and suffix_k_buf.dtype == suffix_v_buf.dtype
+        and pool_key.stride() == pool_value.stride()
+        and pool_key.shape == pool_value.shape
+    ):
+        _copy_suffix_kv_pair_kernel[grid](
+            pool_key,
+            pool_value,
+            suffix_k_buf,
+            suffix_v_buf,
+            W=beam_width,
+            H=H,
+            D=D,
+            max_steps=max_steps,
+            slot=slot,
+            decode_step_buf=decode_step_buf,
+            stride_b=pool_key.stride(0),
+            stride_w=pool_key.stride(1),
+            stride_h=pool_key.stride(2),
+            stride_s=pool_key.stride(3),
+            active_mask=active_mask,
+            MASKED=active_mask is not None,
+        )
+        return
 
     for pool, buf in ((pool_key, suffix_k_buf), (pool_value, suffix_v_buf)):
         copy_suffix_kv_kernel[grid](
@@ -185,6 +262,51 @@ def cache_unshared_kv_kernel(
     tl.store(pool_ptr + dst_off, src)
 
 
+@triton.jit
+def _cache_unshared_kv_pair_kernel(
+    pool_k_ptr,
+    pool_v_ptr,
+    curr_k_ptr,
+    curr_v_ptr,
+    W: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    max_steps: tl.constexpr,
+    slot: tl.constexpr,
+    decode_step_buf,
+    stride_b,
+    stride_w,
+    stride_h,
+    stride_s,
+    active_mask,
+    MASKED: tl.constexpr,
+):
+    """Fused K+V unshared KV write: halves per-layer launches in Decode."""
+    pid = tl.program_id(0)
+    total = W * H
+    if pid >= total:
+        return
+
+    beam = pid // H
+    head = pid % H
+
+    decode_step = tl.load(decode_step_buf).to(tl.int32)
+    if decode_step < 0 or decode_step >= max_steps:
+        return
+
+    if MASKED:
+        if not tl.load(active_mask + beam):
+            return
+
+    d = tl.arange(0, D)
+    src_off = beam * H * D + head * D + d
+    dst_off = slot * stride_b + beam * stride_w + head * stride_h + decode_step * stride_s + d
+    k_val = tl.load(curr_k_ptr + src_off)
+    v_val = tl.load(curr_v_ptr + src_off)
+    tl.store(pool_k_ptr + dst_off, k_val)
+    tl.store(pool_v_ptr + dst_off, v_val)
+
+
 def cache_unshared_kv_graph(
     pool_key: torch.Tensor,  # [max_batch, W, H, max_steps, D]
     pool_value: torch.Tensor,  # [max_batch, W, H, max_steps, D]
@@ -206,6 +328,32 @@ def cache_unshared_kv_graph(
     W, H, D = curr_key.shape
 
     grid = (W * H,)
+
+    if (
+        pool_key.dtype == pool_value.dtype
+        and curr_key.dtype == curr_value.dtype
+        and pool_key.stride() == pool_value.stride()
+        and pool_key.shape == pool_value.shape
+    ):
+        _cache_unshared_kv_pair_kernel[grid](
+            pool_key,
+            pool_value,
+            curr_key,
+            curr_value,
+            W=W,
+            H=H,
+            D=D,
+            max_steps=pool_key.shape[3],
+            slot=slot,
+            decode_step_buf=decode_step_buf,
+            stride_b=pool_key.stride(0),
+            stride_w=pool_key.stride(1),
+            stride_h=pool_key.stride(2),
+            stride_s=pool_key.stride(3),
+            active_mask=active_mask,
+            MASKED=active_mask is not None,
+        )
+        return
 
     # Launch key write
     cache_unshared_kv_kernel[grid](
