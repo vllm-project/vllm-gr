@@ -18,6 +18,7 @@ import torch
 
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
+from vllm_gr.v1.metrics.hooks import record_metric
 
 
 def _positive_int(name: str, value: object) -> int:
@@ -365,6 +366,9 @@ class DynamicBeamState:
             selected_scores = selected_scores.gather(1, order)
         token_ids = candidates.token_ids.reshape(self.batch_size, -1).gather(1, flat_indices)
         token_ids = token_ids.masked_fill(~torch.isfinite(selected_scores), 0)
+        metrics = getattr(self, "metrics", None)
+        record_metric(metrics, "stop", "beam_select")
+        record_metric(metrics, "start", "lineage_kv")
         history_index = parents[:, :, None].expand(
             self.batch_size, output_width, self.max_decode_steps
         )
@@ -377,6 +381,8 @@ class DynamicBeamState:
             reorder_stage_kv(
                 self.context, input_width, output_width, parents, history_steps=stage_index
             )
+        record_metric(metrics, "stop", "lineage_kv")
+        record_metric(metrics, "start", "beam_select")
         self.sequence = sequence
         self.scores = selected_scores
         self.parent_history = parent_history

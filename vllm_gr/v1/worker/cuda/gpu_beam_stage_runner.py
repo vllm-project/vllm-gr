@@ -9,6 +9,7 @@ so expanding storage capacity does not implicitly enable concurrent scratch use.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from threading import Condition, Lock
@@ -40,6 +41,8 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     allocate_mcap_topk_scratch as allocate_unconstrained_topk_scratch,
 )
+
+# isort: split
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     repair_emit,
     stream_slice,
@@ -72,6 +75,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.metrics.hooks import check_metric_payload, record_metric
 from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
 from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamBatchSearchRunner,
@@ -100,6 +104,8 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     worker_slice_workspace,
 )
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
+
+logger = logging.getLogger(__name__)
 
 METADATA_ABI = 1
 _UNCONSTRAINED_HEAD_LAYOUT_LOCK = Lock()
@@ -170,9 +176,13 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 else:
                     self.owner.copy_done[self.slot].synchronize()
                     controls = self.owner.host_control[self.slot].tolist()
-                self._output = self._convert(controls, final_ready=self.terminal_payload)
-            except (ValueError, TypeError, IndexError) as error:
-                self._output = self._conversion_failure(error)
+                timer = self._start_materialize_timer()
+                try:
+                    self._output = self._convert(controls, final_ready=self.terminal_payload)
+                except (ValueError, TypeError, IndexError) as error:
+                    self._output = self._conversion_failure(error)
+                else:
+                    self._attach_metrics(timer)
             finally:
                 with self.owner.control_drained:
                     self.owner.control_busy[self.slot] = False
@@ -190,6 +200,37 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                 result = results[session_id]
                 results[session_id] = replace(result, resources_released=True)
             return self._output
+
+    def _start_materialize_timer(self) -> Any:
+        try:
+            from vllm_gr.v1.metrics.timer import WallTimer
+
+            metrics = getattr(self.owner, "metrics", None)
+            if metrics is not None and metrics.enabled and metrics.slots[self.slot]["sampled"]:
+                return WallTimer().start()
+        except Exception:
+            logger.exception("GR output timing unavailable; inference continues")
+        return None
+
+    def _attach_metrics(self, timer: Any) -> None:
+        # This boundary covers only telemetry. Native conversion and its CUDA
+        # or D2H failures must still reach the Executor's failure channel.
+        try:
+            materialize_seconds = timer.stop() if timer is not None else None
+            metrics = getattr(self.owner, "metrics", None)
+            measurement = metrics.consume(self.slot) if metrics is not None else None
+            if measurement is not None:
+                if materialize_seconds is not None:
+                    measurement.setdefault("timings", {})["output_materialize"] = (
+                        materialize_seconds
+                    )
+                check_metric_payload(measurement)
+                results = getattr(self._output, GR_WORKER_RESULT_ATTR)
+                results.update(
+                    {sid: replace(receipt, metrics=measurement) for sid, receipt in results.items()}
+                )
+        except Exception:
+            logger.exception("GR output metrics unavailable; inference continues")
 
     def _conversion_failure(self, error: Exception) -> ModelRunnerOutput:
         results = {}
@@ -383,6 +424,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.metrics.gpu import GPUStageMetrics
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -558,8 +600,26 @@ class GPUBeamStageRunner:
         self.counts = w.topk_valid_counts[:batch_size].reshape(rows)
         self.trie_ids_by_width: dict[int, torch.Tensor] = {}
         self.configure_trie_ids(trie_ids)
+        self.metrics = self._init_metrics()
+        self._bind_metrics()
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
+
+    def _init_metrics(self) -> GPUStageMetrics | None:
+        try:
+            from vllm_gr.v1.metrics.gpu import GPUStageMetrics
+
+            return GPUStageMetrics(self, CONTROL_CAPACITY)
+        except Exception:
+            logger.exception("CUDA metrics initialization failed; inference continues")
+            return None
+
+    def _bind_metrics(self) -> None:
+        try:
+            for runner in self.beam.runners:
+                runner._gr_metrics = self.metrics
+        except Exception:
+            logger.exception("CUDA metrics binding failed; inference continues")
 
     def _streaming_head_for(self, hidden: torch.Tensor) -> StreamingConstrainedHead | None:
         if (
@@ -860,6 +920,8 @@ class GPUBeamStageRunner:
     ) -> Any:
         previous_kind = self.previous.kind if self.previous is not None else None
         execution = self.admit(scheduler_output)
+        slot = cast(tuple[BeamDispatchExecution, int], self.pending)[1]
+        record_metric(self.metrics, "begin", slot, execution.entries[0].metadata, self)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
         )
@@ -899,6 +961,7 @@ class GPUBeamStageRunner:
         if grammar_output is not None or self.pending is None:
             raise RuntimeError("GR sample requires a pending dispatch and no grammar output")
         execution, slot = self.pending
+        record_metric(self.metrics, "stop", "forward")
         terminal_payload = False
         for entry in execution.entries:
             m = entry.metadata
@@ -938,6 +1001,7 @@ class GPUBeamStageRunner:
                             f"{expected} on {device}, got "
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
+                record_metric(self.metrics, "start", "constraint_select")
                 if self.backend is not None:
                     hidden = self.hidden
                     # Recheck at the lookup boundary so a publication between
@@ -1018,13 +1082,25 @@ class GPUBeamStageRunner:
                             self.counts[:rows],
                             unit_temperature=self._unit_temperature,
                         )
+                record_metric(self.metrics, "stop", "constraint_select")
+                record_metric(self.metrics, "note_candidate_width", slot, candidate_width)
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
-                    self.dynamic.advance(layout, candidates, m.is_last_stage)
+                    try:
+                        self.dynamic.state.metrics = self.metrics
+                    except Exception:
+                        logger.exception("Dynamic Beam metrics binding failed; inference continues")
+                    record_metric(self.metrics, "start", "beam_select")
+                    try:
+                        self.dynamic.advance(layout, candidates, m.is_last_stage)
+                    finally:
+                        record_metric(self.metrics, "stop", "beam_select")
                 elif m.kind is GRStageKind.PREFILL:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
+                if not m.is_last_stage:
+                    record_metric(self.metrics, "snapshot", self, layout)
             state_rows = slice(0, len(self.bindings))
             control = self.device_control[slot, 0]
             control[:1].copy_(
@@ -1040,7 +1116,10 @@ class GPUBeamStageRunner:
             # The fixed-length terminal stage returns one packed payload whose
             # header replaces the separate per-stage control D2H.
             if m.is_last_stage:
+                record_metric(self.metrics, "start", "final_pack")
                 terminal_payload = self.final_output.enqueue(self, control)
+        if not terminal_payload:
+            record_metric(self.metrics, "stop", "stage_total")
         stream = torch.cuda.current_stream(self.beam.state.device)
         self.produced_ready[slot].record(stream)
         self.last_work.record(stream)
@@ -1048,6 +1127,7 @@ class GPUBeamStageRunner:
             with torch.cuda.stream(self.copy_stream):
                 self.copy_stream.wait_event(self.produced_ready[slot])
                 self.host_control[slot].copy_(self.device_control[slot], non_blocking=True)
+                record_metric(self.metrics, "enqueue_copy", slot)
                 self.copy_done[slot].record(self.copy_stream)
         self.hooks.finish_native_output()
         self.pending = None
@@ -1540,6 +1620,7 @@ def get_stage_runner(
         adapter.prepared = None
         adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]
         adapter.configure_trie_ids(trie_ids)
+        adapter._bind_metrics()
         context._gr_execution_owner = adapter
         workspace.execution_owner = adapter
     else:

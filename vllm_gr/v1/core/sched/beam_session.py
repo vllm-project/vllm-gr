@@ -71,6 +71,18 @@ class GRSessionState:
     _pending_terminal_result: BeamBatchResult | None = field(default=None, init=False, repr=False)
     _terminal_emitted: bool = field(default=False, init=False, repr=False)
     _kv_dispatch_leases: dict[int, Any] = field(default_factory=dict, init=False, repr=False)
+    _metrics_dispatch_timers: dict[int, Any] = field(default_factory=dict, init=False, repr=False)
+    _metrics_started: bool = field(default=False, init=False, repr=False)
+    _metrics_device_clock: bool = field(default=False, init=False, repr=False)
+    _metrics_device_stage_seconds: dict[int, float] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _metrics_prefill_seconds: float | None = field(default=None, init=False, repr=False)
+    _metrics_decode_timer: Any = field(default=None, init=False, repr=False)
+    _metrics_decode_seconds: float | None = field(default=None, init=False, repr=False)
+    _metrics_prompt_work: tuple[tuple[int, int], ...] = field(default=(), init=False, repr=False)
+    _metrics_prompt_total_window_samples: int | None = field(default=None, init=False, repr=False)
+    _metrics_prompt_aggregation_error: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.session_id:

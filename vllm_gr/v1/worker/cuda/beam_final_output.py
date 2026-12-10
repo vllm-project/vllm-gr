@@ -31,6 +31,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamRequestOutput,
     BeamSequenceColumns,
 )
+from vllm_gr.v1.metrics.hooks import record_metric
 
 _CONTROL_WORDS = 3
 
@@ -305,6 +306,10 @@ class GPUBeamFinalOutput:
                     ROW_STRIDE=self.layout.row_stride,
                     ROW_BLOCK=triton.next_power_of_2(2 * state.max_new_tokens),
                 )
+        metrics = getattr(owner, "metrics", None) if control is not None else None
+        record_metric(metrics, "stop", "final_pack")
+        record_metric(metrics, "stop", "stage_total")
+        record_metric(metrics, "snapshot", owner, None, final=True)
         self.pack_ready.record(produced)
         copy_words = (
             _CONTROL_WORDS
@@ -315,6 +320,8 @@ class GPUBeamFinalOutput:
         with torch.cuda.stream(owner.copy_stream):
             owner.copy_stream.wait_event(self.pack_ready)
             self.host[:copy_words].copy_(self.device[:copy_words], non_blocking=True)
+            if metrics is not None and owner.pending is not None:
+                record_metric(metrics, "enqueue_copy", owner.pending[1])
             self.ready.record(owner.copy_stream)
         self.final_d2h_count += 1
         self.final_d2h_bytes += copy_words * self.device.element_size()

@@ -23,6 +23,7 @@ from vllm_gr.ops.cuda.beam_selection import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.metrics.hooks import record_metric
 from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import BeamRadixSelectionGraph
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
@@ -487,6 +488,8 @@ class BeamSearchRunner:
                 raise ValueError(
                     f"{name} must be contiguous CUDA {dtype} [{rows}, {candidate_width}]"
                 )
+        metrics = getattr(self, "_gr_metrics", None)
+        record_metric(metrics, "start", "beam_select")
         s, w = self._state, self._scratch
         block = triton.next_power_of_2(width)
         candidate_block = triton.next_power_of_2(candidate_width)
@@ -615,6 +618,8 @@ class BeamSearchRunner:
             BLOCK=candidate_block,
             PREFILL=prefill,
         )
+        record_metric(metrics, "stop", "beam_select")
+        record_metric(metrics, "start", "lineage_kv")
         extent = self.state.sequence.shape[2]
         ops._stage_sequence_kernel[(width,)](
             s["sequence"],
@@ -657,6 +662,8 @@ class BeamSearchRunner:
                 *self._kv_args, s["parent_ids"], **self._kv_kwargs
             )
             _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
+        record_metric(metrics, "stop", "lineage_kv")
+        record_metric(metrics, "start", "beam_select")
         ops._commit_step_kernel[(1,)](
             s["active_mask"],
             s["num_generated_tokens"],
@@ -671,6 +678,7 @@ class BeamSearchRunner:
             BLOCK=block,
             PREFILL=prefill,
         )
+        record_metric(metrics, "stop", "beam_select")
 
 
 @dataclass(frozen=True, slots=True)

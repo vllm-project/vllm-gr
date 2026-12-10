@@ -7,6 +7,12 @@ from itertools import chain
 
 from vllm.logger import init_logger
 
+from vllm_gr.v1.metrics.hooks import (
+    TELEMETRY_KEY,
+    TELEMETRY_MODEL_KEY,
+    TELEMETRY_ONLY_KEY,
+)
+
 logger = init_logger(__name__)
 
 
@@ -217,14 +223,35 @@ def take_admission_rejection(
 
 
 def make_patched_process_outputs(original_process_outputs):
-    """Preserve admission reasons while forwarding every output to vLLM."""
+    """Preserve admission reasons and keep metrics-only frames out of vLLM."""
     if getattr(original_process_outputs, _PROCESS_OUTPUTS_PATCH_MARKER, False):
         return original_process_outputs
 
     @wraps(original_process_outputs)
     def patched_process_outputs(self, engine_core_outputs, *args, **kwargs):
-        note_admission_rejections(self, engine_core_outputs)
-        return original_process_outputs(self, engine_core_outputs, *args, **kwargs)
+        # Strip synthetic frames even if the reporter fails to import or run.
+        # Native vLLM can update request state even on a frame with no tokens.
+        native_outputs = engine_core_outputs
+        for index, output in enumerate(engine_core_outputs):
+            params = getattr(output, "kv_transfer_params", None)
+            if isinstance(params, dict) and params.get(TELEMETRY_ONLY_KEY) is True:
+                if native_outputs is engine_core_outputs:
+                    native_outputs = list(engine_core_outputs[:index])
+            elif native_outputs is not engine_core_outputs:
+                native_outputs.append(output)
+        note_admission_rejections(self, native_outputs)
+        try:
+            from vllm_gr.v1.metrics.prometheus import consume_outputs
+
+            consume_outputs(self, engine_core_outputs)
+        except Exception:
+            logger.exception("GR frontend metrics unavailable; inference continues")
+            for output in native_outputs:
+                params = getattr(output, "kv_transfer_params", None)
+                if isinstance(params, dict):
+                    params.pop(TELEMETRY_KEY, None)
+                    params.pop(TELEMETRY_MODEL_KEY, None)
+        return original_process_outputs(self, native_outputs, *args, **kwargs)
 
     setattr(patched_process_outputs, _PROCESS_OUTPUTS_PATCH_MARKER, True)
     return patched_process_outputs
