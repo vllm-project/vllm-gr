@@ -587,62 +587,23 @@
                 "ref": "params.beam_width"
               },
               {
-                "in": [
-                  [
-                    1,
-                    8,
-                    8
-                  ],
-                  [
-                    1,
-                    32,
-                    8
-                  ],
-                  [
-                    1,
-                    128,
-                    1
-                  ]
-                ],
-                "ref": "params.seq_lens_and_common_prefix"
-              },
-              {
-                "in": [
-                  [
-                    4,
-                    4
-                  ],
-                  [
-                    8,
-                    2
-                  ]
-                ],
-                "ref": "params.num_heads"
-              },
-              {
                 "eq": 128,
                 "ref": "params.head_size"
-              },
-              {
-                "in": [
-                  "float16",
-                  "bfloat16"
-                ],
-                "ref": "params.dtype"
               },
               {
                 "eq": 16,
                 "ref": "params.block_size"
               },
               {
+                "eq": "float16",
+                "ref": "params.dtype"
+              },
+              {
                 "eq": null,
                 "ref": "params.soft_cap"
               },
               {
-                "in": [
-                  2,
-                  3
-                ],
+                "eq": 2,
                 "ref": "params.fa_version"
               }
             ]
