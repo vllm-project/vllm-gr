@@ -74,6 +74,6 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | ModelRunner V2 and multi-GPU | Pending |
 
 See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
-execution limits and validated serving modes.
+execution limits and historical serving results.
 
 For table format and catalog preparation, see the [OneRec model guide](../models/onerec.md).

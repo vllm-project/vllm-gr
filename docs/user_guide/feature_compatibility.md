@@ -33,8 +33,8 @@ results cover their recorded vendor runtime.
 
 ## Moore Threads MUSA
 
-The [OneRec on MUSA quickstart](musa_quickstart.md) uses vLLM-MUSA 0.32.0,
-ModelRunner V1, and one S5000 with CUSTOM attention and asynchronous scheduling.
+The [OneRec on MUSA quickstart](musa_quickstart.md) targets vLLM-MUSA 0.34.0
+and ModelRunner V2 on one S5000. V2 device validation is pending.
 
 Use fixed widths, unchunked Prefill, and asynchronous scheduling on this
 path. MUSA rejects request-level `dynamic_beam_widths` and `gr.result_width`.
@@ -42,7 +42,9 @@ Radix Top-K, LM head slicing, and the CUDA Beam attention fast paths apply on
 CUDA. Use CUSTOM attention for MUSA and omit per-token `logprobs` from GR Beam
 HTTP requests.
 
-| Feature | Validated configuration |
+The results below used vLLM-MUSA 0.32.0 and ModelRunner V1 on one S5000.
+
+| Feature | Historical configuration |
 | --- | --- |
 | Full-vocabulary Beam | OneRec-1.7B, fixed width 2, offline and eager HTTP |
 | Catalog-constrained Beam | OneRec-1.7B, fixed width 2, three SID components, offline and eager HTTP with a single catalog. Two concurrent clients used a single-request execution bucket. |
@@ -50,9 +52,7 @@ HTTP requests.
 | Wider Beam graphs | OneRec-1.7B full-vocabulary Beam, width 8, with Decode-only and combined Prefill and Decode graphs. Validated offline and over HTTP with execution buckets 1 and 2. |
 | Experimental gRPC | OneRec-1.7B token-input `GenerateBatch` smoke at width 2, with full-vocabulary and single-catalog eager Beam |
 | GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
-| ModelRunner V2 and multi-GPU | Validation pending |
 
-Set `gr.prefill_token_buckets` to cover the scheduled Prefill token counts.
 Close scores can change Beam ranking across execution modes. Offline V1
 Beam smoke-tested two disjoint v2 tries with per-prompt routing, including
 reversed two-prompt batches. Eager and Decode graph both passed at width 4
@@ -65,7 +65,7 @@ modes. The test exercised two checkpoints with the same layout, checked
 the reloaded results against a fresh server, and verified that a failed
 reload kept the service paused. The
 [MUSA roadmap](https://github.com/vllm-project/vllm-gr/issues/894) tracks
-separate changes for ModelRunner V2, distributed Beam, and synchronous scheduling.
+V2 device validation, distributed Beam, and synchronous scheduling.
 
 ## How to read this matrix
 
