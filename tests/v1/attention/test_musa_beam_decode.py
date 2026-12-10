@@ -136,7 +136,11 @@ def test_musa_write_paged_kv_preserves_strides_and_skips_padding(
     projection_dtype: torch.dtype,
     cache_dtype: torch.dtype,
     cache_dtype_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False
+    )
     key = torch.linspace(-1, 1, 4 * 2 * 3, dtype=projection_dtype).reshape(4, 2, 3)
     value = -key
     key_storage = torch.full((3, 2, 2, 3), -100.0, dtype=cache_dtype)
