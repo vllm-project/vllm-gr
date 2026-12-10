@@ -18,7 +18,7 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 ```
 
 CUDA uses ModelRunner V2. On Ascend A2, add
-`--constraint-backend npu --execution eager` on the matching vendor stack.
+`--constraint-backend platform --execution eager` on the independent Ascend runtime.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -55,7 +55,7 @@ python tools/constraints/build_constraint_triples.py \
 ```
 
 With `ONEREC_MODEL` set as above, run both commands with the same prompt.
-On Ascend, append `--constraint-backend npu --execution eager` to both commands.
+On Ascend, append `--constraint-backend platform --execution eager` to both commands.
 
 ```bash
 python examples/offline_inference/beam_search/quickstart.py \
@@ -147,7 +147,7 @@ different constraint data or a different tokenizer.
 
 With `--catalog`, the script builds the CUDA configuration below in memory.
 Save the same mapping as YAML for other applications. For NPU, set
-`gr.constraint_table.backend: npu`.
+`gr.constraint_table.backend: platform`.
 
 ```yaml
 attention-config:
@@ -208,7 +208,7 @@ compiles a temporary artifact and fills in its path and digests.
 | Parameter | Example value | How to set it |
 | --- | --- | --- |
 | `gr.constraint_mode` | `table` | The script enables the table when you pass `--catalog`. It selects `none` for full-vocabulary Beam Search. |
-| `backend` | `cuda` | Use `--constraint-backend npu` on Ascend. |
+| `backend` | `cuda` | Use `--constraint-backend platform` on Ascend. |
 | `max_top_k` | `128` | The script sets this capacity to the candidate width. In YAML, set it to at least that width. |
 | `candidate_width` | Omitted, resolves to `128` | Use `--candidate-width` to set the candidates per Beam row independently of `--beam-width`. The accepted range is 1 through 256. Set it explicitly when the Beam width exceeds 256. |
 | `path` | `/absolute/path/to/video_constraint_table.safetensors` | In YAML, use the absolute path to the compiled artifact. |
@@ -288,7 +288,7 @@ tokenizer tokens and a compatible SID catalog.
 
 #### NPU setup and commands
 
-Run from the repository root in the configured vLLM-Ascend environment. Set
+Run from the repository root in the configured independent Ascend environment. Set
 `ASCEND_ENV` to the installed CANN environment script, and replace the model and
 prompt paths. All three examples below use the same input file.
 
@@ -316,7 +316,7 @@ Direct full-vocabulary Beam Search uses fixed-length input preparation.
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend platform --execution eager \
   --batch-size "$BATCH_SIZE" --beam-width 128 \
   --input-len 128 --generated-steps 3 --print-beams 5
 ```
@@ -329,7 +329,7 @@ complete generated continuation, including any thinking and final answer:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend platform --execution eager \
   --batch-size "$BATCH_SIZE" --enable-thinking \
   --max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 \
@@ -343,7 +343,7 @@ your own catalog using the [Constraint Table instructions](#constraint-table-art
 ONEREC_TRIPLES=/absolute/path/to/constraint_triples.json
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --catalog "$ONEREC_TRIPLES" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend platform --execution eager \
   --batch-size "$BATCH_SIZE" --beam-width 128 --generated-steps 3 \
   --cot --cot-max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 --print-beams 5 \
@@ -437,52 +437,16 @@ Decode stages. Graph mode checks that the requested Beam graph shape was
 captured and replayed. The `fallbacks` counter includes dispatches on the
 native PIECEWISE path and other dispatches that did not use Beam FULL graphs.
 
-The focused CPU tests cover flat EngineArgs B=1/2/4 preservation, Prefill-only
-example output, native NONE/PIECEWISE/FULL shape misses, and captured-context
-reuse across B=2 -> B=1 -> B=2. They do not load a model or execute NPU kernels.
-
-On a configured Ascend server, run the opt-in public-API regression:
+The native Ascend tests are in `tests/ascend/`. On a configured NPU runtime,
+run the OneRec eager and graph qualification:
 
 ```bash
-VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
-  python -m pytest --run-slow -s -v --tb=short \
-  tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
+ONEREC_MODEL=/path/to/OneRec-1.7B \
+  python -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+  -sv tests/ascend/test_onerec_gr_beam.py
 ```
 
-This test uses W=8, N=3 and a small catalog, loads eager, native-without-Beam-FULL
-and graph engines sequentially, then checks B=2 -> B=1 -> B=2 on the same graph
-Worker. By default it uses two **different raw 127-token prompts**. The API adds
-one SID begin token to each, giving **128+128=256 actual Prefill tokens** (not
-two raw 128-token prompts, which would give 258). The test subprocess enables
-independent Prefill graphs with buckets `[128, 256]`, overriding inherited
-Prefill bucket settings for this bounded regression. It checks actual input
-IDs/positions, request lengths, and a real `{"256": 1}` Prefill replay delta;
-native compilation and Beam FULL Decode remain enabled. Captured B=2 outputs must
-match the eager B=2 baseline (ordered tokens; scores within `abs=1e-4, rel=1e-5`).
-The uncaptured B=1 must remain valid without Beam FULL replay; cross-B exact
-determinism is not asserted. Captured context/KV/state-buffer addresses must stay
-unchanged, replay must resume for the final B=2, and N=1 must finish without Decode
-dispatches. This is a correctness test, not a profile or performance measurement.
-
-#### Open precision limitation: NPU-PREFILL-PADDING-001
-
-Padded BF16 Prefill can change scores and candidate ordering relative to eager
-execution. An exact-bucket graph regression does not establish padded Prefill
-parity or cross-batch determinism. Shape-dependent execution can reproduce the
-difference without graph replay; the responsible operator remains unresolved.
-
-Leave `VLLM_GR_TEST_PADDED_PREFILL` unset for the default exact-bucket case.
-Run the strict padded comparison explicitly:
-
-```bash
-VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
-VLLM_GR_TEST_PADDED_PREFILL=1 \
-  python -m pytest --run-slow -s -v --tb=short \
-  tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
-```
-
-The padded test sets `gr.prefill_token_buckets: [384]`.
-The default regression exercises a different, exact 256-token batch.
+Check actual graph replay separately from capture readiness and performance.
 
 ### Measure latency without profiling
 
@@ -516,7 +480,7 @@ for B in 1 2 4; do
   python -u examples/offline_inference/beam_search/offline_beam_search.py \
     --model /path/to/OneRec_Qwen3_1.7B \
     --prompt tests/resources/single_one_rec_prompt.txt \
-    --constraint-backend npu --execution graph \
+    --constraint-backend platform --execution graph \
     --batch-size "$B" --beam-width 128 --input-len 128 \
     --generated-steps 3 --print-beams 5 \
     --warmup-runs 3 --repeat 20 \
@@ -637,7 +601,7 @@ normalization preserves score order. Variable-length early stopping is not
 supported by this dynamic-width implementation.
 
 For graph execution, construct `GRLLM` with the canonical engine configuration
-above, selecting `gr.constraint_table.backend: npu`, and set these Beam fields
+above, selecting `gr.constraint_table.backend: platform`, and set these Beam fields
 before engine initialization:
 
 ```yaml
@@ -712,7 +676,7 @@ mkdir -p "$PROFILE_RUN/logs"
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model /path/to/OneRec_Qwen3_1.7B \
   --prompt tests/resources/single_one_rec_prompt.txt \
-  --constraint-backend npu --execution graph \
+  --constraint-backend platform --execution graph \
   --batch-size 2 --beam-width 128 --input-len 128 \
   --generated-steps 3 --print-beams 128 \
   --profile-dir "$PROFILE_RUN/profile/graph" \
@@ -728,7 +692,7 @@ events. Use separate unprofiled repeated runs for latency/throughput measurement
 ### NPU per-stage Beam widths from the CLI
 
 The CLI exposes the Python request options above as `--dynamic-beam-widths`
-and `--result-width`. They require `--constraint-backend npu`; CUDA examples
+and `--result-width`. They require `--constraint-backend platform`; CUDA examples
 keep their fixed-width behavior. There must be exactly `--generated-steps`
 comma-separated widths, each between 1 and `--beam-width`. `--beam-width` remains
 the engine capacity, not the first-stage width.
@@ -785,7 +749,7 @@ B=1:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend platform --execution graph \
   --batch-size 1 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --warmup-runs 3 --repeat 20 \
@@ -798,7 +762,7 @@ B=4:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend platform --execution graph \
   --batch-size 4 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --warmup-runs 3 --repeat 20 \
@@ -826,7 +790,7 @@ B=1:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend platform --execution graph \
   --batch-size 1 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --profile-dir "$DYNAMIC_RUN/profile/b1_narrow" \
@@ -839,7 +803,7 @@ B=4:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend platform --execution graph \
   --batch-size 4 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --profile-dir "$DYNAMIC_RUN/profile/b4_narrow" \
@@ -861,7 +825,7 @@ setup:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend platform --execution eager \
   --batch-size 1 --beam-width 256 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 32,64,256 --result-width 32 --print-beams 5 \
   --warmup-runs 3 --repeat 20 \

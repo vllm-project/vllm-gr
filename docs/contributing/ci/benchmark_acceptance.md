@@ -267,16 +267,10 @@ An accuracy result below a blocking threshold fails the pytest case.
 
 The Ascend Video-100 gate uses `gr.beam_only: true` for both offline and HTTP
 engines. The HTTP warmup, latency, and accuracy requests all use GR Beam.
-The OneRec [public API and graph-shape tests](../../../tests/e2e/test_onerec_public_api_npu.py)
-and [session tests](../../../tests/e2e/test_onerec_sessions_npu.py) use the same
-mode. These engines skip the native sampler profile during Worker startup
-and retain GR Beam warmup and automatic KV graph-memory profiling.
-
-The [dynamic Beam graph test](../../../tests/e2e/test_dynamic_beam_npu.py)
-issues ordinary `generate()` requests before and after Beam requests in
-the same GR engine. The [engine sequence test](../../../tests/e2e/test_engine_sequence_npu.py)
-uses ordinary generation in both GR and native engines. These tests keep
-native sampler profiling and protect ordinary generation and graph isolation.
+The independent Ascend runner owns Beam warmup and KV graph-memory profiling
+without the vendor sampler. The [native Ascend tests](../../../tests/ascend/)
+cover GR stage execution, graph shapes, and installed-runtime Beam behavior.
+Ordinary generation is not part of the independent Ascend backend.
 
 The sampler profile runs before the engine can accept requests. Deployments
 that serve only Beam can set `gr.beam_only: true`. Deployments that accept

@@ -34,8 +34,6 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
     from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
     gr = GRConfig.from_vllm_config(config)
-    if gr.npu_decode_execution == "xllm":
-        raise ValueError(f"{platform_name} does not support npu_decode_execution='xllm'")
     if gr.beam_sid_stage_vocab:
         raise ValueError("beam.sid_stage_vocab requires the Ascend NPU backend")
     if gr.beam_max_width is None or gr.attention_backend is not GRAttentionBackend.CUSTOM:

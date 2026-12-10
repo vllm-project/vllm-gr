@@ -11,7 +11,7 @@ configuration. Build it with the tokenizer from the model you will serve.
 
 Set `ONEREC_MODEL` to a [local OneRec snapshot](../../README.md#run-onerec-offline).
 In Bash at the repository root, choose an output directory and a device
-backend. On Ascend set `ONEREC_BACKEND=npu`.
+backend. On Ascend set `ONEREC_BACKEND=platform`.
 
 ```bash
 export ONEREC_WORKDIR="$PWD/results/onerec-serving"

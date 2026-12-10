@@ -9,8 +9,6 @@ from importlib import metadata
 # Exact versions supported by the in-tree integrations. The CI resolver reads
 # these literals without importing the target checkout.
 SUPPORTED_VLLM_VERSION = "0.34.0"
-SUPPORTED_VLLM_ASCEND_VERSION = "0.34.0rc1"
-SUPPORTED_TRITON_ASCEND_VERSION = "3.6.0.post2"
 #: ROCm builds vLLM from source; accept the 0.34.0 release tag and its local ROCm suffix.
 SUPPORTED_ROCM_VLLM_VERSION_RANGE = ">=0.34.0,<=0.34.0"
 

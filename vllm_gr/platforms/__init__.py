@@ -61,18 +61,6 @@ def rocm_platform_plugin() -> str | None:
     return None
 
 
-def ascend_platform_plugin() -> str | None:
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type == "npu":
-        if any(
-            (cls.__module__, cls.__qualname__) == ("vllm_ascend.platform", "NPUPlatform")
-            for cls in type(current_platform).__mro__
-        ):
-            return "vllm_gr.platforms.ascend.platform.AscendGRPlatform"
-    return None
-
-
 def musa_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
@@ -87,10 +75,21 @@ def musa_platform_plugin() -> str | None:
     return None
 
 
+def npu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "npu" and any(
+        (cls.__module__, cls.__qualname__) == ("vllm_gr.platforms.npu.platform", "AscendPlatform")
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.npu.gr_platform.AscendGRPlatform"
+    return None
+
+
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
     "rocm": rocm_platform_plugin,
-    "ascend": ascend_platform_plugin,
+    "ascend": npu_platform_plugin,
     "musa": musa_platform_plugin,
 }
 
@@ -223,8 +222,7 @@ def select_gr_attention_backend(vllm_config: Any) -> bool:
     engine resolves attention under ``(CUSTOM, ...)`` and does not share an
     entry with engines that use automatic selection. An engine that uses the
     native ``CUSTOM`` slot has the same key; ``fence_attention_selection_cache``
-    keeps the two apart. vLLM-Ascend resets the field on every ``VllmConfig``
-    post-init, so the Worker writes it from the engine's own GR settings right
+    keeps the two apart. The Worker writes it from the engine's GR settings
     before building its runner. Returns whether the engine selects Beam
     attention.
 

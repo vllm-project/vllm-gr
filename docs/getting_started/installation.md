@@ -15,18 +15,20 @@ and vendor runtime you will use.
 
 The built-in CUDA and Ascend platforms require **vLLM 0.34.0**. The
 runtime check compares the public package version and accepts a local build
-suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
-uses vLLM and its companion packages from the vendor image.
+suffix. The CUDA install resolves the pinned vLLM package. The independent
+Ascend runtime uses an empty-target vLLM build and its own platform plugin.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
-| `vllm-ascend` | `0.34.0rc1` |
+| `torch` | `2.10.0` |
+| `torch-npu` | `2.10.0.post7` |
+| CANN | `9.3.0` |
 | `triton-ascend` | `3.6.0.post2` |
 
 The executable pins live in [platform compatibility checks](../../vllm_gr/platforms/compat.py)
 and the [CUDA requirements](../../requirements/cuda.txt). See the
-[Ascend image and runtime details](installation/npu.md#vendor-images) for the rest of the
-validated vendor stack.
+[Ascend image and runtime details](installation/npu.md#runtime-requirements) for the
+independent runtime and xLLM operators.
 
 ## Shared steps
 

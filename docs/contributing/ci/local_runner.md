@@ -21,7 +21,7 @@ For multiple assigned devices, pass a comma-separated list such as
 succeed. For OneRec tests that use a local checkpoint, set
 `VLLM_GR_TEST_MODEL` to the snapshot directory. See the
 [OneRec checkpoint instructions](../../getting_started/quickstart.md#download-onerec)
-or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
+or the [Ascend system tests](../../../tests/ascend/).
 
 ## CUDA and Ascend checks
 
@@ -33,9 +33,9 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 ### Ascend test runtime
 
 For local NPU validation, use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
-and build xllm-ops for its CANN version. If the job activates Conda, check
+or prepare the same independent runtime with its required xLLM operators. If the job activates Conda, check
 that `CONDA_PREFIX`, `PATH` and the CANN environment select that runtime.
-Use the vendor stack listed in the
+Use the native stack listed in the
 [runtime compatibility table](../../getting_started/installation.md#runtime-compatibility).
 
 From the repository root, check the selected Python against the versions
@@ -48,12 +48,10 @@ python3 tools/ci/resolve_runtime.py resolve --device npu \
 VLLM_GR_TARGET_DEVICE=npu python3 -m pip install -e ".[dev]" --no-build-isolation
 ```
 
-Run the suite on your assigned devices as described above. The runner also
-checks the vendor runtime before its resource tests and operator setup.
-The xllm-ops installer checks the Python bindings for the required operators,
-including `rec_constrained_topk`, before and after a build. The runner loads
-the vendor's `bin/set_env.bash` when present. The fallback requires a single
-`set_env.bash` elsewhere in the vendor directory.
+Run the suite on your assigned devices as described above. Activate the
+prepared CANN and xLLM operator environment first, and verify it with
+`vllm check-env --gr --npu`. The test runner does not build or install the
+device runtime.
 
 ## Select devices and test levels
 

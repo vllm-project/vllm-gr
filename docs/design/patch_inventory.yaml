@@ -12,8 +12,11 @@ current_runtime:
   rocm:
     vllm: 0.34.0
   npu:
-    vllm: 0.34.0
-    vllm_ascend: 0.34.0rc1
+    vllm: "0.34.0"
+    torch: "2.10.0"
+    torch_npu: "2.10.0.post7"
+    cann: "9.3.0"
+    triton_ascend: "3.6.0.post2"
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -34,9 +37,8 @@ patches:
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
-  - tests/integration/test_attention_backend_npu.py
+  - tests/ascend/test_gr_stage.py
   - tests/v1/attention/test_attention_backend_custom.py
-  - tests/v1/attention/test_attention_backend_custom_npu.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
@@ -152,7 +154,7 @@ patches:
   owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
   shared_helpers: vllm_gr/v1/engine/user_kv_init.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
-  activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
+  activation: the shared EngineCore plan detects incomplete request
     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
@@ -166,10 +168,10 @@ patches:
   - tests/v1/engine/test_gr_pause_resume.py
   - tests/v1/engine/test_async_scheduling_scheduler.py
   - tests/v1/engine/test_user_kv_init.py
-  - tests/v1/worker/test_ascend_v2_prefill.py
-  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
-  - tests/constraints/test_multi_catalog_routing_npu.py
-  - tests/v1/test_compat_npu.py
+  - tests/ascend/test_acl_graph.py
+  - tests/ascend/test_user_kv.py
+  - tests/ascend/test_candidates.py
+  - tests/ascend/test_gr_stage.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
@@ -228,74 +230,34 @@ patches:
   risk: medium
   contract: sliced-vocabulary-projection
   removal_condition: vLLM exposes stable output-projection and logprob-width hooks
-- id: GR-PATCH-016
+- id: GR-PATCH-023
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/ascend/spawn_patch.py
-  installer: vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch
-  activation: the selected Ascend integration installs or repairs spawn protection before importing the native worker
+  owner: vllm_gr/platforms/npu/runtime.py
+  installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
+  activation: Ascend GR runtime initialization and Ascend Worker device initialization
   validator_or_test:
-  - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings
-  - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_forces_spawn_only_when_npu_initialized
-  process_roles:
-  - main
-  - engine_core
-  target: vllm.utils.system_utils._maybe_force_spawn
-  risk: medium
-  contract: npu-spawn-start-method
-  removal_condition: upstream _maybe_force_spawn() covers NPU (or delegates to the platform interface)
-- id: GR-PATCH-019
-  scope: backend
-  backend_id: ascend
-  owner: vllm_gr/platforms/ascend/config_compat.py
-  installer: vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter
-  activation: NPU engine configuration and AscendGRWorker construction;
-    repair native config caller bindings even when the sanitizer is installed; entrypoint re-asserted on every create_engine_config
-    call and initializes the shared EngineCore plan before native construction
-  validator_or_test:
-  - tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
-  - tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure
-  - tests/v1/test_compat_npu.py::test_ascend_entry_installs_filter_before_delegating
-  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
-  - tests/v1/test_compat_npu.py::test_config_binding_recheck_preserves_unrelated_overrides
+  - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
   process_roles:
   - main
   - engine_core
   - worker
-  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and vllm_ascend.ascend_config.init_ascend_config
-  risk: high
-  contract: ascend-config-additional-config-keys
-  removal_condition: vllm-ascend's AscendConfig accepts unknown additional_config keys, or vllm-gr stops carrying
-    its configuration in additional_config
-- id: GR-PATCH-021
-  scope: backend
-  backend_id: ascend
-  owner: vllm_gr/v1/worker/npu/v2/kv_cache.py
-  installer: vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy
-  activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
-    exact AscendBeamAttentionImpl layers only
-  validator_or_test:
-  - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
-  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
-  process_roles:
-  - npu_worker
-  target: vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache
-  risk: high
-  contract: npu-contiguous-prefix-kv-allocation
-  removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
-    bridge
+  target: torch.accelerator.empty_cache on the selected NPU allocator
+  risk: medium
+  contract: native-ascend-allocator-cleanup
+  removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
 retired_patches:
 - id: GR-PATCH-012
   historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance
-  reason: Ascend V2 owns graph teardown and projection refresh around native weight updates
+  reason: The native Ascend runner refreshes projections and preserves graphs with stable parameter storage
   replacement_coverage:
-  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_ascend_kernel_reload_keeps_ready_only_before_writing
-  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
+  - tests/ascend/test_weight_reload.py
 - id: GR-PATCH-018
   historical_target: vllm_ascend.model_executor.warmup.kernel_warmup.penalties_triton_warmup
-  reason: Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving
+  reason: The independent Ascend ModelRunner owns Beam selection and does not use the vendor sampler
   replacement_coverage:
-  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_ascend_sampler_warmup_respects_beam_only
+  - tests/ascend/test_native_contract.py
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__
   reason: Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker
@@ -332,4 +294,21 @@ retired_patches:
   historical_target: vllm_ascend.worker.model_runner_v1.NPUModelRunner._may_reorder_batch
   reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
   replacement_coverage:
-  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order
+  - tests/ascend/test_onerec_model.py
+- id: GR-PATCH-016
+  historical_target: vllm.utils.system_utils._maybe_force_spawn
+  reason: The standalone Ascend platform and Worker own device initialization and multiprocessing policy.
+  replacement_coverage:
+  - tests/ascend/test_native_contract.py
+- id: GR-PATCH-019
+  historical_target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and vllm_ascend.ascend_config.init_ascend_config
+  reason: The standalone Ascend platform accepts the canonical GR configuration directly; no vendor config
+    sanitizer is needed.
+  replacement_coverage:
+  - tests/ascend/test_gr_stage.py
+- id: GR-PATCH-021
+  historical_target: vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache
+  reason: Native KV cache allocation is owned by the Ascend ModelRunner and no vendor policy patch is
+    needed.
+  replacement_coverage:
+  - tests/ascend/test_onerec_model.py

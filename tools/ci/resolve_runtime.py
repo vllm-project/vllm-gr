@@ -5,7 +5,7 @@
 
 Resolution uses only the standard library and Git; it must not import setup.py,
 GR, torch, or vLLM from a previously cached environment. NPU runners must supply
-the vendor runtime in the selected base Python; this tool does not install it.
+the native runtime in the selected base Python; this tool does not install it.
 Installed GR version comparison uses packaging after environment preparation.
 """
 
@@ -30,8 +30,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 GUARDS = {
     "vllm": "SUPPORTED_VLLM_VERSION",
-    "vllm-ascend": "SUPPORTED_VLLM_ASCEND_VERSION",
-    "triton-ascend": "SUPPORTED_TRITON_ASCEND_VERSION",
 }
 
 
@@ -69,10 +67,10 @@ def literal(path: Path, name: str) -> str:
 
 
 def declarations(repo: Path, device: str) -> dict[str, str]:
-    packages = tuple(GUARDS) if device == "npu" else ("vllm",)
+    packages = ("vllm",)
     guard_source = repo / "vllm_gr/platforms/compat.py"
     prefix = ""
-    if not (repo / "vllm_gr/platforms/ascend/environment.py").is_file():
+    if not guard_source.is_file() or GUARDS["vllm"] not in guard_source.read_text(encoding="utf-8"):
         # Earlier A/B baselines may have provider compatibility code but
         # still declare their built-in version pins in _env_check.py.
         guard_source = repo / "vllm_gr/_env_check.py"
@@ -93,8 +91,29 @@ def declarations(repo: Path, device: str) -> dict[str, str]:
     _check_version_fallback(repo, base)
     expected = {"vllm": base, "vllm-gr": package_version(repo, base)}
     if device == "npu":
-        expected.update({key: guards[key] for key in ("vllm-ascend", "triton-ascend")})
+        npu_pins = _read_exact_pins(repo / "requirements/npu.txt", ("vllm", "torch", "torch-npu"))
+        overlay_pins = _read_exact_pins(
+            repo / "docker/ascend/runtime-constraints.txt", ("triton", "triton-ascend", "numpy")
+        )
+        if npu_pins["vllm"] != base:
+            raise ValueError("Native NPU vLLM pin must agree with the vLLM guard and GR base")
+        expected.update(npu_pins)
+        expected.update(overlay_pins)
     return expected
+
+
+def _read_exact_pins(path: Path, names: tuple[str, ...]) -> dict[str, str]:
+    lines = [
+        line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    pins = {}
+    for name in names:
+        prefix = name + "=="
+        matches = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+        if len(matches) != 1 or not matches[0]:
+            raise ValueError(f"{path}: expected one exact pin for {name}")
+        pins[name] = matches[0]
+    return pins
 
 
 def package_version(repo: Path, base: str) -> str:
@@ -211,7 +230,8 @@ def source_digest(repo: Path) -> str:
         "pyproject.toml",
         "vllm_gr/_env_check.py",
         "vllm_gr/platforms/compat.py",
-        "vllm_gr/platforms/ascend/environment.py",
+        "vllm_gr/platforms/npu/runtime.py",
+        "docker/ascend/runtime-constraints.txt",
         "vllm_gr/version.py",
         "tools/ci/resolve_runtime.py",
         "tools/packaging/git_version.py",
@@ -280,6 +300,17 @@ def check_versions(expected: dict[str, str], installed: dict[str, str]) -> list[
     ]
 
 
+def _native_npu_identity_errors(expected: dict[str, str], installed: dict[str, str]) -> list[str]:
+    errors = []
+    if "vllm-ascend" in installed:
+        errors.append("the native NPU runtime must not install vllm-ascend")
+    for name, suffix in (("vllm", "+empty"), ("torch", "+cpu")):
+        target = expected[name] + suffix
+        if installed.get(name) != target:
+            errors.append(f"{name}: expected native build {target}, found {installed.get(name)}")
+    return errors
+
+
 def resolve(repo: Path, device: str) -> dict[str, Any]:
     device = "cuda" if device == "gpu" else device
     spec: dict[str, Any] = {
@@ -294,14 +325,13 @@ def resolve(repo: Path, device: str) -> dict[str, Any]:
     }
     if device == "npu":
         # Inherited packages are part of the cache identity, not an implicit
-        # dependency on whichever vendor image happens to host a later job.
+        # dependency on whichever runtime image happens to host a later job.
         spec["base_packages"] = inventory()
         required = {
             name: version for name, version in spec["expected"].items() if name != "vllm-gr"
         }
         errors = check_versions(required, spec["base_packages"])
-        if "torch-npu" not in spec["base_packages"]:
-            errors.append("the NPU base Python must provide torch-npu")
+        errors.extend(_native_npu_identity_errors(required, spec["base_packages"]))
         if errors:
             raise ValueError("NPU runner image is not ready: " + "; ".join(errors))
     spec["cache_key"] = (
@@ -318,9 +348,8 @@ def check_origin(
         if origin != repo / "vllm_gr/__init__.py":
             return f"vllm_gr must import from {repo}, found {origin}"
     elif not any(origin.is_relative_to(prefix) for prefix in prefixes):
-        # Official Ascend images install both upstream runtimes editable in
-        # /vllm-workspace. Match PEP 610 metadata for this exact package root.
-        if npu and module in {"vllm", "vllm_ascend"}:
+        # A native source build may be editable. Match its PEP 610 metadata.
+        if npu and module == "vllm":
             dist = metadata.distribution(module.replace("_", "-"))
             if any(Path(dist.locate_file("")).resolve().is_relative_to(p) for p in prefixes):
                 direct = json.loads(dist.read_text("direct_url.json") or "{}")
@@ -368,6 +397,8 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
     if source_digest(repo) != spec["dependency_sha256"]:
         errors.append("runtime declarations changed after cache resolution")
     errors.extend(check_versions(spec["expected"], installed))
+    if spec["device"] == "npu":
+        errors.extend(_native_npu_identity_errors(spec["expected"], installed))
     report["distributions"] = {
         name: str(metadata.distribution(name).locate_file(""))
         for name in (*spec["expected"], "torch", "triton", "torch-npu")
@@ -377,7 +408,7 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
     prefixes = [venv]
     if spec["device"] == "npu":
         prefixes.append(Path(sys.base_prefix).resolve())
-        modules.extend(["vllm_ascend", "torch_npu"])
+        modules.append("torch_npu")
     # Fail before importing an unsupported runtime, while still saving versions.
     if not errors:
         for name in modules:
@@ -410,11 +441,13 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
         if not errors:
             try:
                 if spec["device"] == "npu":
-                    ascend_guard = "vllm_gr.platforms.ascend.environment"
-                    if not (repo / "vllm_gr/platforms/ascend/environment.py").is_file():
-                        ascend_guard = "vllm_gr._env_check"
-                    guard = importlib.import_module(ascend_guard)
-                    report["ascend"] = guard.check_ascend_environment(require_npu_platform=True)
+                    from vllm_gr.platforms import get_current_gr_platform
+                    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+
+                    integration = get_current_gr_platform()
+                    if not isinstance(integration, AscendGRPlatform):
+                        raise RuntimeError("Expected the independent GR NPU platform")
+                    report["ascend"] = integration.check_environment()
                 else:
                     platforms = importlib.import_module("vllm.platforms")
                     report["platform"] = str(platforms.current_platform.device_type)
@@ -465,6 +498,8 @@ def main() -> int:
                     "CI_VLLM_REQUIREMENT": f"vllm=={spec['expected']['vllm']}",
                 },
             )
+            if spec["device"] == "npu":
+                append_values(args.github_env, {"VLLM_PLUGINS": "vllm_gr,vllm_gr_ascend"})
         else:
             if not args.spec or not args.venv:
                 raise ValueError("verify requires --spec and --venv")

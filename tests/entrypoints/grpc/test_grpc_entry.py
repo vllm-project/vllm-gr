@@ -189,7 +189,7 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
         _canonical_gr_config,
     )
 
-    config = _canonical_gr_config(backend=backend)
+    config = _canonical_gr_config(backend="platform" if backend == "npu" else backend)
     config["gr"]["constraint_table"]["format"] = table_format
     config["gr"]["max_decode_steps"] = 7
     runtime = engine()

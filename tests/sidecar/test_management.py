@@ -363,7 +363,7 @@ def test_trie_rejects_unsupported_execution_before_worker_rpc(unsupported: str) 
     if unsupported == "disabled":
         config.constraint = None
     elif unsupported == "npu":
-        config.constraint.table.backend.value = "npu"
+        config.constraint.table.backend.value = "platform"
     else:
         core.vllm_config.scheduler_config.async_scheduling = False
     result = reload_trie(core, "/v2", "v2")

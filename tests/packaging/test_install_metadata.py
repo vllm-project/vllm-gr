@@ -85,9 +85,18 @@ def _load_setup_module() -> _SetupModule:
         ),
         (
             "npu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
-            {"msgspec", "regex", "safetensors", "pyyaml"},
-            {"vllm", "vllm-ascend", "torch-npu", "triton-ascend"},
+            {
+                "msgspec",
+                "regex",
+                "safetensors>=0.6.2",
+                "PyYAML>=6.0",
+                "numpy==2.2.6",
+                "vllm==0.34.0",
+                "torch==2.10.0",
+                "torch-npu==2.10.0.post7",
+            },
+            {"msgspec", "regex", "safetensors", "pyyaml", "vllm", "torch", "torch-npu"},
+            {"vllm-ascend", "triton-ascend"},
         ),
         (
             "musa",
@@ -316,7 +325,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     shutil.copytree(REPO_ROOT / "requirements", source / "requirements")
     (source / "vllm_gr").mkdir()
     (source / "vllm_gr" / "__init__.py").write_text("from ._version import __version__\n")
-    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/ascend/environment.py"):
+    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/npu/runtime.py"):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / name, target)
@@ -414,9 +423,13 @@ def test_sdist_wheel_metadata(
     assert generated["__version__"] == expected
     requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
     runtime = [str(req) for req in requirements if req.name == "vllm" and req.marker is None]
-    assert runtime == ([_requirement_line("cuda", "vllm")] if device == "cuda" else [])
+    assert runtime == ([_requirement_line(device, "vllm")] if device in {"cuda", "npu"} else [])
     if device == "musa":
         assert [str(req) for req in requirements if req.name == "numpy"] == ["numpy<2"]
+    if device == "npu":
+        pins = {str(req) for req in requirements if req.marker is None}
+        assert {"torch==2.10.0", "torch-npu==2.10.0.post7"} <= pins
+        assert all(req.name != "vllm-ascend" for req in requirements)
     assert not any(req.name == "black" for req in requirements)
 
 

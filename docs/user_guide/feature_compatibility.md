@@ -7,15 +7,14 @@ matrix to choose settings for your device.
 The [ModelRunner selection reference](../configuration/README.md#modelrunner-selection)
 describes how to configure the runner for a Python integration or server.
 CPU packages support packaging and host checks only.
-Both backends target vLLM 0.34.0. Ascend uses vLLM-Ascend 0.34.0rc1.
-The Ascend feature entries below describe the existing GR paths; prior device
-results cover their recorded vendor runtime.
+Both backends target vLLM 0.34.0. Ascend uses the independent GR backend,
+without vLLM-Ascend. Device results remain specific to their recorded runtime.
 
 ## Support matrix
 
 | Feature | CUDA | Ascend NPU | Details |
 | --- | --- | --- | --- |
-| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Vendor ModelRunner V2 with GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#choose-a-modelrunner) |
+| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Independent ModelRunner V2 for GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#choose-a-modelrunner) |
 | Catalog-constrained Beam (constraint table) | Supported | Supported | [Configure a constraint table](../configuration/README.md#constraint-table) |
 | Full-vocabulary Beam without a catalog | Supported | Supported within the NPU execution limits | [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
 | Dynamic Beam widths | Supported | Supported with or without a table | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
@@ -27,9 +26,8 @@ results cover their recorded vendor runtime.
 | gRPC transport | Experimental, requires the `grpc` extra | Ascend-specific validation remains to be documented | [gRPC token inputs and CUDA example](../serving/grpc.md) |
 | Checkpoint updates on running instances | Drain the instance; requires gRPC and an admin listener | Drain the instance; gRPC deployment validation remains undocumented | [Serving prerequisites](weight_update.md#serving-prerequisites) |
 | Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Compile and load the new table at startup | [Serving prerequisites](weight_update.md#serving-prerequisites) |
-| NPU decode execution modes (`xllm`, `cascade`) | Not applicable | Supported | [Decode execution](../design/feature/npu_decode_execution.md) |
+| NPU Beam Decode attention | Not applicable | xLLM XAttention | [Decode execution](../design/feature/npu_decode_execution.md) |
 | SID stage projection for catalog-free generation | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
-| Caller-owned XAttention output binding | Not applicable | Optional, separate build | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 
 ## How to read this matrix
 

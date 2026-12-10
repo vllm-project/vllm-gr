@@ -106,7 +106,7 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [CUDA runner tests](../../../tests/kernels/test_beam_search_runner_gpu.py) | Device state updates, ordering, error handling and retirement events. |
 | [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion and resource retirement. |
 | [Workspace tests](../../../tests/v1/worker/test_postprocess_workspace_gpu.py) | Workspace prewarming, bucket reuse and memory accounting. |
-| [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the vendor Ascend ModelRunner V2. |
+| [Ascend system tests](../../../tests/ascend/) | OneRec Beam behavior through the independent Ascend ModelRunner V2. |
 
 ## Source map
 
@@ -117,5 +117,5 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [Session facade](../../../vllm_gr/v1/beam/session.py) | Per-request view of the worker context. |
 | [Execution batch](../../../vllm_gr/v1/beam/execution_batch.py) | Fixed and dynamic width schedules and cross-stage validation. |
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Candidate state, width changes, terminal output and retirement. |
-| [Ascend Beam decisions](../../../vllm_gr/v1/worker/npu/beam_decision.py) | Fixed-width candidate selection and same-step KV reorder. |
+| [Ascend stage runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Candidate state, width changes, terminal output and retirement. |
+| [Ascend Beam state](../../../vllm_gr/platforms/npu/beam_state.py) | Candidate selection and KV reorder. |

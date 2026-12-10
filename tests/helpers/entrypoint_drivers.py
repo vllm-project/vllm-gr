@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Shared public-entrypoint assertions for CUDA and Ascend smoke tests."""
+"""Shared public-entrypoint assertions for CUDA smoke tests."""
 
 import argparse
 from pathlib import Path
@@ -11,7 +11,6 @@ import pytest
 CUDA_ROWS = [[7, 8, 9], [10, 11, 12], [13, 14, 15], [16, 17, 18]]
 KV_CACHE_BYTES = 64 * 1024**2
 PREFIX_CACHE_QUEUE_TOKENS = 96
-NPU_ROWS = CUDA_ROWS[:2]
 TRIE_ADMISSION_ERROR = "trie_id is outside the loaded constraint table"
 RESULT_WIDTH_ERROR = "result_width must be an integer in [1, 1]"
 
@@ -53,8 +52,7 @@ def check_offline(
     model: str,
     config: str,
     *,
-    block_size: int | None = None,
-    memory_utilization: float = 0.1,
+    block_size: int,
 ) -> None:
     from vllm import SamplingParams
     from vllm.exceptions import VLLMValidationError
@@ -66,13 +64,7 @@ def check_offline(
 
     # GRLLM calls initialize_runtime again before building EngineArgs.
     initialize_runtime()
-    cuda = block_size is not None
-    rows = CUDA_ROWS if cuda else NPU_ROWS
-    cache_kwargs: dict[str, int | float | None] = (
-        {"kv_cache_memory_bytes": KV_CACHE_BYTES, "block_size": block_size}
-        if cuda
-        else {"gpu_memory_utilization": memory_utilization}
-    )
+    rows = CUDA_ROWS
     with GRLLM(
         model=model,
         config=config,
@@ -84,26 +76,23 @@ def check_offline(
         max_num_seqs=16,
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
-        **cache_kwargs,
+        kv_cache_memory_bytes=KV_CACHE_BYTES,
+        block_size=block_size,
     ) as llm:
         prompts = [{"prompt_token_ids": row} for row in rows]
         (ready,) = llm.collective_rpc("get_gr_worker_readiness")
-        expected_runner = ".CudaGRModelRunnerV2" if cuda else ".AscendGRModelRunner"
-        assert ready["ready"] and ready["runner"].endswith(expected_runner), ready
+        assert ready["ready"] and ready["runner"].endswith(".CudaGRModelRunnerV2"), ready
         assert ready["versions"]["vllm"].partition("+")[0] == "0.34.0", ready
-        if cuda:
-            assert llm.llm_engine.vllm_config.cache_config.block_size == block_size
-            print(f"READY: {ready['runner']}, block_size={block_size}", flush=True)
+        assert llm.llm_engine.vllm_config.cache_config.block_size == block_size
+        print(f"READY: {ready['runner']}, block_size={block_size}", flush=True)
 
-            (sampled,) = llm.generate(
-                prompts[:1],
-                SamplingParams(max_tokens=3, temperature=0, ignore_eos=True),
-                use_tqdm=False,
-            )
-            assert sampled.finished and len(sampled.outputs[0].token_ids) == 3
-            print("ORDINARY ADD: generated 3 tokens", flush=True)
-        else:
-            assert ready["versions"]["vllm-ascend"].partition("+")[0] == "0.34.0rc1", ready
+        (sampled,) = llm.generate(
+            prompts[:1],
+            SamplingParams(max_tokens=3, temperature=0, ignore_eos=True),
+            use_tqdm=False,
+        )
+        assert sampled.finished and len(sampled.outputs[0].token_ids) == 3
+        print("ORDINARY ADD: generated 3 tokens", flush=True)
 
         def submit(
             steps: int,
@@ -138,13 +127,12 @@ def check_offline(
         assert [item.prompt_token_ids for item in result] == list(map(tuple, rows))
         assert all(len(item.sequences) == 4 for item in result)
         assert all(len(beam.token_ids) == 3 for item in result for beam in item.sequences)
-        if cuda:
-            single = submit(3, size=1)[0]
-            assert single.prompt_token_ids == tuple(rows[0])
-            assert [beam.token_ids for beam in single.sequences] == [
-                beam.token_ids for beam in result[0].sequences
-            ]
-            print("BEAM: verified B=1 and B=4", flush=True)
+        single = submit(3, size=1)[0]
+        assert single.prompt_token_ids == tuple(rows[0])
+        assert [beam.token_ids for beam in single.sequences] == [
+            beam.token_ids for beam in result[0].sequences
+        ]
+        print("BEAM: verified B=1 and B=4", flush=True)
         assert submit(3) == result
 
 
@@ -376,12 +364,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
     parser.add_argument("config")
-    parser.add_argument("--block-size", type=int)
-    parser.add_argument("--memory-utilization", type=float, default=0.1)
+    parser.add_argument("--block-size", type=int, required=True)
     args = parser.parse_args()
     check_offline(
         args.model,
         args.config,
         block_size=args.block_size,
-        memory_utilization=args.memory_utilization,
     )

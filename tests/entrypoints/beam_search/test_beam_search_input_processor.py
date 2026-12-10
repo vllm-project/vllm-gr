@@ -81,7 +81,11 @@ def _make_engine(
         additional_config=(
             {"vllm_gr": _canonical_gr_config()} if additional_config is None else additional_config
         ),
-        model_config=SimpleNamespace(max_model_len=32, is_encoder_decoder=False),
+        model_config=SimpleNamespace(
+            max_model_len=32,
+            is_encoder_decoder=False,
+            hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, async_scheduling=True),
         watermark_config=None,
         parallel_config=parallel_config
@@ -442,7 +446,7 @@ def test_offline_compact_output_preserves_accepted_prompt_snapshot(
 def test_per_prompt_trie_selection(
     trie_ids: Any, online: bool, independent_k: bool, device: str
 ) -> None:
-    canonical = _canonical_gr_config(backend=device)
+    canonical = _canonical_gr_config(backend="platform" if device == "npu" else device)
     canonical["gr"]["constraint_table"]["format"] = "constraint_table_v2"
     engine = _make_engine(additional_config={"vllm_gr": canonical})
     engine.vllm_config.device_config = SimpleNamespace(device=device)
@@ -721,7 +725,7 @@ def test_request_requires_enabled_canonical_cuda_constraint_table(
 
 @pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
 def test_request_rejects_width_below_fixed_runtime_before_submission(device: str) -> None:
-    canonical = _canonical_gr_config(backend=device)
+    canonical = _canonical_gr_config(backend="platform" if device == "npu" else device)
     canonical["gr"]["beam_width"] = [128, 128, 128]
     canonical["gr"]["candidate_width"] = [128, 128, 128]
     canonical["gr"]["constraint_table"]["max_top_k"] = 128
@@ -739,7 +743,7 @@ def test_request_rejects_width_below_fixed_runtime_before_submission(device: str
 
 
 def test_npu_request_accepts_matching_width_and_canonical_backend() -> None:
-    engine = _make_engine(additional_config={"vllm_gr": _canonical_gr_config(backend="npu")})
+    engine = _make_engine(additional_config={"vllm_gr": _canonical_gr_config(backend="platform")})
     engine.vllm_config.device_config = SimpleNamespace(device="npu")
     publish_test_limits(engine.vllm_config, "npu")
     request = _prepare_request(
@@ -753,7 +757,11 @@ def test_npu_request_accepts_matching_width_and_canonical_backend() -> None:
 def test_stage_widths_and_return_limit_reach_worker_contract(
     device: str, widths: list[int] | None
 ) -> None:
-    engine = _make_engine(additional_config={"vllm_gr": _canonical_gr_config(backend=device)})
+    engine = _make_engine(
+        additional_config={
+            "vllm_gr": _canonical_gr_config(backend="platform" if device == "npu" else device)
+        }
+    )
     engine.vllm_config.device_config = SimpleNamespace(device=device)
     publish_test_limits(engine.vllm_config, device)
     request = _prepare_request(
@@ -775,7 +783,7 @@ def test_stage_widths_and_return_limit_reach_worker_contract(
 @pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 def test_per_parent_beam_widths_reaches_worker_contract(device: str, online: bool) -> None:
-    config = _canonical_gr_config(backend=device)
+    config = _canonical_gr_config(backend="platform" if device == "npu" else device)
     config["gr"]["beam_width"] = [2, 4, 4]
     engine = _make_engine(additional_config={"vllm_gr": config})
     engine.vllm_config.device_config = SimpleNamespace(device=device)
@@ -874,7 +882,7 @@ def test_constrained_length_is_checked_before_native_input_processing(
     begin: str | None,
     end: str | None,
 ) -> None:
-    config = _canonical_gr_config(backend=backend)
+    config = _canonical_gr_config(backend="platform" if backend == "npu" else backend)
     config["gr"]["constraint_table"]["format"] = table_format
     config["gr"]["max_decode_steps"] = 7
     engine = _make_engine(additional_config={"vllm_gr": config})
@@ -942,7 +950,7 @@ def test_core_rechecks_constrained_length_without_frontend_validation(length: in
 def test_npu_unconstrained_request_needs_no_constraint_artifact(
     online: bool, steps: int, widths: list[int] | None
 ) -> None:
-    canonical = _canonical_gr_config(enabled=False, backend="npu")
+    canonical = _canonical_gr_config(enabled=False, backend="platform")
     if widths is not None:
         canonical["gr"]["beam_width"] = widths
         canonical["gr"]["candidate_width"] = widths
@@ -979,12 +987,11 @@ def test_npu_unconstrained_request_needs_no_constraint_artifact(
 def test_npu_unconstrained_request_enforces_supported_generation_length(
     online: bool, steps: int, accepted: bool
 ) -> None:
-    canonical = _canonical_gr_config(enabled=False, backend="npu")
+    canonical = _canonical_gr_config(enabled=False, backend="platform")
     canonical["gr"]["max_decode_steps"] = 6
     engine = _make_engine(additional_config={"vllm_gr": canonical})
     engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    engine.vllm_config.model_config.get_num_kv_heads = lambda parallel: 64
-    engine.vllm_config.model_config.get_head_size = lambda: 128
+    engine.vllm_config.model_config.hf_config.num_key_value_heads = 64
     publish_test_limits(engine.vllm_config, "npu")
     process_inputs = Mock(wraps=engine.input_processor.process_inputs)
     engine.input_processor.process_inputs = process_inputs
@@ -1013,7 +1020,7 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("capacity", [4, 8])  # type: ignore[misc]
 def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capacity: int) -> None:
-    canonical = _canonical_gr_config(backend="npu")
+    canonical = _canonical_gr_config(backend="platform")
     canonical["gr"].update(beam_width=[4, 4, 4], candidate_width=[4, 4, 4], worker_decision=True)
     canonical["gr"]["constraint_table"].update(max_top_k=capacity)
     engine = _make_engine(additional_config={"vllm_gr": canonical})
@@ -1030,60 +1037,6 @@ def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capa
         # The explicit schedule overrides scalar K=4 and fits capacity 8.
         request = _prepare_request(engine, [1, 2], params, online=online)
         assert request.beam_params.per_parent_beam_widths == (4, 8, 1)
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize("sid_stage_vocab", [False, True])  # type: ignore[misc]
-def test_npu_catalog_free_per_parent_widths_are_rejected_before_submission(
-    online: bool, sid_stage_vocab: bool
-) -> None:
-    canonical = _canonical_gr_config(enabled=False, backend="npu")
-    canonical["gr"]["sid_stage_vocab"] = sid_stage_vocab
-    canonical["gr"]["worker_decision"] = True
-    engine = _make_engine(additional_config={"vllm_gr": canonical})
-    engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    publish_test_limits(engine.vllm_config, "npu")
-    with pytest.raises(BeamSearchRequestError, match="per_parent_beam_widths.*canonical NPU"):
-        _prepare_request(
-            engine,
-            [1, 2],
-            BeamSearchParams(
-                beam_width=2, per_parent_beam_widths=[2, 2, 1], max_tokens=3, ignore_eos=True
-            ),
-            online=online,
-        )
-    engine.submit_gr_session.assert_not_called()
-
-
-@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "candidate_width,widths,accepted",
-    [(2, None, True), (2, [2, 2, 2], True), (4, None, False), (2, [1, 2, 1], True)],
-)
-def test_npu_unconstrained_candidate_capacity_matches_retained_stage_widths(
-    online: bool, candidate_width: int, widths: list[int] | None, accepted: bool
-) -> None:
-    canonical = _canonical_gr_config(enabled=False, backend="npu")
-    canonical["gr"]["candidate_width"] = [2, candidate_width, candidate_width]
-    engine = _make_engine(additional_config={"vllm_gr": canonical})
-    engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    publish_test_limits(engine.vllm_config, "npu")
-    params = BeamSearchParams(
-        beam_width=2, max_tokens=3, ignore_eos=True, dynamic_beam_widths=widths
-    )
-    if accepted:
-        request = _prepare_request(engine, [1, 2], params, online=online)
-        # Equal public schedules mean K follows each retained stage width,
-        # including request overrides; the engine maximum is only capacity.
-        assert request.beam_params.candidate_width is None
-        assert request.beam_params.dynamic_beam_widths == (
-            None if widths is None else tuple(widths)
-        )
-    else:
-        with pytest.raises(BeamSearchRequestError, match="candidate_width"):
-            _prepare_request(engine, [1, 2], params, online=online)
-        engine.submit_gr_session.assert_not_called()
 
 
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
@@ -1238,7 +1191,7 @@ def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() ->
 
 
 def _request_defaults_host(**settings: Any) -> Any:
-    return SimpleNamespace(
+    host = SimpleNamespace(
         additional_config={
             "vllm_gr": {
                 "gr": {
@@ -1250,6 +1203,8 @@ def _request_defaults_host(**settings: Any) -> Any:
             }
         }
     )
+    publish_test_limits(host, "cuda")
+    return host
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -1351,7 +1306,7 @@ def test_native_params_reach_offline_preparation() -> None:
 def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     # These host tests construct NPU configs without running platform discovery.
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()

@@ -14,7 +14,6 @@ import pytest
 
 from tests.helpers.gr_config import test_platform
 from tests.helpers.paths import REPO_ROOT
-from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
 from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
 
@@ -251,8 +250,8 @@ class TestCustomBackendMarkerSerialization(unittest.TestCase):
         assert parse_gr_config(restored).attention_backend is GRAttentionBackend.CUSTOM
 
 
-class TestNpuDefaultBlockSize(unittest.TestCase):
-    """Guard the vLLM 16 / vLLM-Ascend 128 default mismatch."""
+class TestCudaDefaultBlockSize(unittest.TestCase):
+    """Preserve the native CUDA block-size default."""
 
     @staticmethod
     def _config(*, user_specified=False, is_hybrid=False):
@@ -263,30 +262,6 @@ class TestNpuDefaultBlockSize(unittest.TestCase):
             ),
             model_config=SimpleNamespace(is_hybrid=is_hybrid),
         )
-
-    def test_npu_uses_128_when_block_size_was_not_explicit(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config()
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 128
-
-    def test_npu_preserves_explicit_block_size(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config(user_specified=True)
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 16
-
-    def test_npu_preserves_hybrid_model_block_size(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config(is_hybrid=True)
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 16
 
     def test_gpu_keeps_vllm_default(self):
         from tests.helpers.cuda_platform import CudaGRPlatform
@@ -384,21 +359,6 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
                 MultipleOf(16)
             ]
         assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes() == [MultipleOf(16)]
-
-    def test_backend_pins_ascend_kv_cache_shape(self):
-        """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""
-        from vllm import envs as vllm_envs
-
-        def shape_for(layout):
-            with mock.patch.object(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout):
-                return AscendBeamAttentionBackend.get_kv_cache_shape(8, 128, 2, 64)
-
-        # Default (unset) and the token-major NHD view.
-        assert shape_for(None) == (2, 8, 128, 2, 64)
-        assert shape_for("NHD") == (2, 8, 128, 2, 64)
-        # Head-major layouts switch the block/head axes, matching vllm-ascend.
-        assert shape_for("HND") == (2, 8, 2, 128, 64)
-        assert shape_for("LBHNC") == (2, 8, 2, 128, 64)
 
     def test_impl_accepts_vllm_sinks_keyword(self):
         """Attention forwards extra implementation arguments as ``sinks``."""

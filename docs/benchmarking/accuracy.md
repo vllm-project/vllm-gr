@@ -9,7 +9,7 @@ with the [common benchmark setup](README.md#setup) before running either workloa
 Follow the [common setup](README.md#prerequisites) through
 [writing the YAML](../../examples/online_serving/catalog/README.md#write-the-server-configuration).
 Use the same tokenizer for the compiled table and evaluation. The generated
-`gr.constraint_table.backend` must match the device (`cuda` or `npu`).
+`gr.constraint_table.backend` must match the runtime (`auto`, `cuda`, or `platform`).
 The command follows the shared
 [ModelRunner selection](../configuration/README.md#modelrunner-selection).
 

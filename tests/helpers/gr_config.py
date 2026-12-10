@@ -25,8 +25,8 @@ from vllm_gr.platforms.interface import GRPlatform
 
 def test_platform(device: str | None) -> GRPlatform:
     """Supply native defaults for the platform simulated by an EngineArgs test."""
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.cuda_platform import CudaGRPlatform
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     if device == "cuda":
         return CudaGRPlatform()
@@ -50,19 +50,40 @@ def publish_test_limits(config: Any, device: str) -> None:
     if not hasattr(config, "additional_config"):
         config.additional_config = {}
     device = device.split(":", 1)[0]
-    limits = test_platform(device).get_beam_limits(config)
+    if device == "npu":
+        hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+        scheduler = getattr(config, "scheduler_config", None)
+        config_for_limits = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    num_key_value_heads=getattr(hf, "num_key_value_heads", 8),
+                    head_dim=getattr(hf, "head_dim", 128),
+                )
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=getattr(scheduler, "max_num_batched_tokens", 8192)
+            ),
+            use_v2_model_runner=True,
+        )
+    else:
+        config_for_limits = config
+    limits = test_platform(device).get_beam_limits(config_for_limits)
     if device not in ("cuda", "npu"):
         limits = replace(limits, constraint_backend=None)
     config.additional_config["vllm_gr_limits"] = asdict(limits)
 
 
-def config_host(additional_config: object | None = None) -> SimpleNamespace:
+def config_host(
+    additional_config: object | None = None, *, device: str = "cuda"
+) -> SimpleNamespace:
     return SimpleNamespace(
         additional_config={} if additional_config is None else additional_config,
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
-        model_config=SimpleNamespace(is_hybrid=False),
-        use_v2_model_runner=False,
+        model_config=SimpleNamespace(
+            is_hybrid=False, hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128)
+        ),
+        use_v2_model_runner=device == "npu",
     )
 
 
@@ -200,10 +221,9 @@ def npu_dynamic_engine_args(
         "beam_graph_enabled": False,
         "decode_graph_batch_size": 2,
         "decode_graph_widths": [8, 16, 32],
-        "npu_decode_execution": "xllm",
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "npu",
+            "backend": "platform",
             "max_top_k": beam_width,
             "path": str(artifact),
             "format": "constraint_table_v1",

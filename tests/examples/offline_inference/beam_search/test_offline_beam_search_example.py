@@ -25,7 +25,7 @@ def _cli_args(tmp_path: Path) -> list[str]:
         "--prompt",
         str(tmp_path / "prompt.txt"),
         "--constraint-backend",
-        "npu",
+        "platform",
         "--beam-width",
         "8",
     ]
@@ -59,7 +59,7 @@ def test_dynamic_beam_cli_rejects_invalid_options(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("backend", ["cuda", "platform"])  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
 def test_constrained_example_rejects_incomplete_sid_at_cli(
@@ -239,7 +239,7 @@ def test_npu_graph_example_requires_replay_only_for_decode(
             "--prompt",
             str(tmp_path / "prompt.txt"),
             "--constraint-backend",
-            "npu",
+            "platform",
             "--execution",
             "graph",
             "--batch-size",
@@ -290,8 +290,8 @@ def test_npu_graph_example_requires_replay_only_for_decode(
         ("cuda", None, None),
         ("cuda", "", ""),
         ("cuda", "0", "0"),
-        ("npu", None, None),
-        ("npu", "1", "1"),
+        ("platform", None, None),
+        ("platform", "1", "1"),
     ],
 )
 def test_offline_example_selects_model_runner(

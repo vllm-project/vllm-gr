@@ -35,9 +35,9 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     )
     parser.add_argument(
         "--constraint-backend",
-        choices=("cuda", "npu"),
+        choices=("cuda", "platform"),
         default="cuda",
-        help="Device backend for the Beam example (CUDA or NPU)",
+        help="Constraint backend for the Beam example (CUDA or native platform)",
     )
     parser.add_argument(
         "--prompt",
@@ -180,7 +180,7 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
             )
         args.dynamic_beam_widths = widths
     if args.dynamic_beam_widths is not None or args.result_width is not None:
-        if args.constraint_backend != "npu":
+        if args.constraint_backend != "platform":
             parser.error("dynamic-beam-widths and result-width currently require the NPU backend")
         final_width = (
             args.dynamic_beam_widths[-1]
@@ -587,7 +587,7 @@ def run_thinking(args: argparse.Namespace) -> None:
         "candidate_width": None,
         "constraint_mode": "none",
     }
-    device_kwargs = {"block_size": 128} if args.constraint_backend == "npu" else {}
+    device_kwargs = {"block_size": 128} if args.constraint_backend == "platform" else {}
     print(
         f"mode=thinking batch_size={args.batch_size} input_tokens={len(prompt_ids)} "
         f"max_tokens={args.max_tokens}; ordinary LLM generation, constraints disabled"
@@ -701,7 +701,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
 
-    is_npu = args.constraint_backend == "npu"
+    is_npu = args.constraint_backend == "platform"
     # Candidate width K is the per-row top-k; None means it follows the beam
     # width (the pre-decoupling behaviour).
     candidate_width = args.candidate_width if args.candidate_width is not None else args.beam_width

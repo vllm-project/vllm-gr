@@ -31,7 +31,7 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 
 ```bash
 python examples/offline_inference/beam_search/quickstart.py \
-  --model "$ONEREC_MODEL" --constraint-backend npu --execution eager
+  --model "$ONEREC_MODEL" --constraint-backend platform --execution eager
 ```
 
 ### Expected output
@@ -56,7 +56,7 @@ with Bash and curl 7.76 or later, run:
 python examples/online_serving/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, append `--constraint-backend npu`. The command starts a local
+On Ascend, append `--constraint-backend platform`. The command starts a local
 server, sends one prompt, prints the returned SIDs, verifies them against the
 two-entry sample catalog, and stops the server. If both SIDs are returned, the
 last verification line reads `SUCCESS: All 2 generated SIDs exist in the catalog.`
@@ -86,7 +86,7 @@ The CUDA examples use ModelRunner V2 with vLLM 0.34.0. See the
 [configuration guide](../docs/configuration/README.md#modelrunner-selection)
 and [Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
 The [Ascend guide](../docs/getting_started/installation/npu.md) covers the
-vLLM-Ascend 0.34.0rc1 vendor stack.
+independent Ascend runtime.
 
 ## Measure performance
 

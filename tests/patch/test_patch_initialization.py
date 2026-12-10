@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from importlib import import_module
 from unittest import mock
 
@@ -66,49 +65,6 @@ def test_flat_logprobs_patch_preserves_offsets_and_optional_columns(
     assert flat.logprobs == [-0.25, -0.5, -1.0]
     assert flat.ranks == [1, 1, None]
     assert flat.decoded_tokens == ["b", "c", None]
-
-
-def test_runtime_patch_order_preserves_ascend_initialization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm_gr.patch as runtime_patch
-    import vllm_gr.platforms as table
-    from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_compat, spawn_patch
-
-    monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
-    call_order: list[str] = []
-
-    def apply_npu_spawn() -> int:
-        call_order.append("npu_spawn")
-        return 1
-
-    def sanitize(cls: object) -> int:
-        call_order.append("sanitize")
-        return 1
-
-    def apply_beam() -> int:
-        call_order.append("beam")
-        return 1
-
-    monkeypatch.setattr(
-        spawn_patch,
-        "apply_npu_spawn_patch",
-        apply_npu_spawn,
-    )
-    monkeypatch.setattr(
-        config_compat,
-        "apply_engine_core_config_sanitizer",
-        sanitize,
-    )
-    monkeypatch.setattr(
-        runtime_patch,
-        "_apply_gr_beam_patches",
-        apply_beam,
-    )
-
-    assert runtime_patch._apply_patches(force=True) == 2
-    assert call_order == ["npu_spawn", "sanitize", "beam"]
 
 
 def test_optional_patch_count_tracks_actual_installation(
@@ -288,65 +244,6 @@ def test_scheduler_plan_repairs_partial_install(
     assert getattr(IsolatedScheduler, missing).__wrapped__ is original[missing]
     assert getattr(IsolatedScheduler, intact) is surviving_wrapper
     assert install() is BeamPatchStatus.ALREADY_APPLIED
-
-
-def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm.utils import system_utils
-    from vllm.v1.executor import multiproc_executor
-
-    from vllm_gr.platforms.ascend import spawn_patch
-
-    upstream_calls: list[str] = []
-
-    def upstream() -> None:
-        upstream_calls.append("upstream")
-
-    monkeypatch.setattr(system_utils, "_maybe_force_spawn", upstream)
-    monkeypatch.setattr(multiproc_executor, "_maybe_force_spawn", upstream)
-
-    assert spawn_patch.apply_npu_spawn_patch() is True
-    wrapped = system_utils._maybe_force_spawn
-    assert multiproc_executor._maybe_force_spawn is wrapped
-    assert hasattr(wrapped, "_vllm_gr_npu_spawn_original")
-
-    monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: False)
-    monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
-    wrapped()
-    assert upstream_calls == ["upstream"]
-    assert "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ
-
-    # Re-applying over the wrapped target must not stack another layer.
-    assert spawn_patch.apply_npu_spawn_patch() is False
-    assert system_utils._maybe_force_spawn is wrapped
-
-    # A later native import can restore the directly imported executor alias.
-    monkeypatch.setattr(multiproc_executor, "_maybe_force_spawn", upstream)
-    assert spawn_patch.apply_npu_spawn_patch() is True
-    assert system_utils._maybe_force_spawn is wrapped
-    assert multiproc_executor._maybe_force_spawn is wrapped
-    assert spawn_patch.apply_npu_spawn_patch() is False
-
-
-def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.platforms.ascend import spawn_patch
-
-    monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: True)
-    monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
-    spawn_patch._force_spawn_if_npu_initialized()
-    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
-
-    # An explicit spawn choice or an uninitialized NPU leaves the env alone.
-    spawn_patch._force_spawn_if_npu_initialized()
-    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
-
-    monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
-    monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: False)
-    spawn_patch._force_spawn_if_npu_initialized()
-    assert "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ
 
 
 @pytest.mark.parametrize(

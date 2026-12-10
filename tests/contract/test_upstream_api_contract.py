@@ -6,53 +6,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 import inspect
 from collections.abc import Callable, Sequence
 
 import pytest
 
 
-def _innermost(target: Callable[..., object]) -> Callable[..., object]:
-    """Follow wrapper chains down to the function that owns the real signature.
-
-    ``inspect.unwrap`` only follows ``__wrapped__``, which well-behaved wrappers
-    set via ``functools.wraps``. Some third-party wrappers installed at import
-    time do not: vllm-ascend's profiling-chunk patch replaces
-    ``EngineCore.__init__`` with a plain closing function
-    (``def _patched_engine_core_init(self, *args, **kwargs)``) that only closes
-    over ``original_init``. Importing ``vllm.entrypoints.launchers.cli_args``
-    installs it as a module-level side effect, so whether these contract checks
-    see the upstream signature depends on what ran earlier in the process.
-    Resolve that shape too, so the contract stays order-independent and still
-    describes the upstream API vllm-gr patches.
-    """
-    current = target
-    for _ in range(10):
-        wrapped = getattr(current, "__wrapped__", None)
-        if wrapped is not None:
-            current = wrapped
-            continue
-        try:
-            nonlocals = inspect.getclosurevars(current).nonlocals
-        except TypeError:
-            break
-        originals = [
-            value
-            for name, value in nonlocals.items()
-            if name.startswith("original") and callable(value)
-        ]
-        if len(originals) != 1:
-            break
-        current = originals[0]
-    return current
-
-
 def _assert_parameter_prefix(
     target: Callable[..., object],
     expected: Sequence[str],
 ) -> None:
-    parameters = list(inspect.signature(_innermost(target)).parameters)
+    parameters = list(inspect.signature(target).parameters)
     assert parameters[: len(expected)] == list(expected)
 
 
@@ -125,31 +89,6 @@ def test_sampling_patch_covers_both_openai_prompt_shapes(monkeypatch) -> None:
 
     assert ChatCompletionRequest.to_beam_search_params is to_beam_search_params
     assert CompletionRequest.to_beam_search_params is to_beam_search_params
-
-
-@pytest.mark.npu_test  # type: ignore[misc]
-def test_vllm_ascend_model_runner_patch_contract() -> None:
-    if importlib.util.find_spec("vllm_ascend") is None:
-        pytest.skip("vllm-ascend is not installed")
-
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.worker import NPUWorker
-
-    # The vendor owns device setup and constructs the runner. GR binds the
-    # Beam subclass to that instance and delegates the ordinary request path.
-    _assert_parameter_prefix(NPUWorker.init_device, ("self",))
-    _assert_parameter_prefix(NPUWorker._make_model_runner, ("self",))
-    _assert_parameter_prefix(NPUWorker.determine_available_memory, ("self",))
-    _assert_parameter_prefix(NPUModelRunner.load_model, ("self", "load_dummy_weights"))
-    _assert_parameter_prefix(
-        NPUModelRunner.initialize_kv_cache,
-        ("self", "kv_cache_config", "kv_cache_allocation_context"),
-    )
-    _assert_parameter_prefix(NPUModelRunner.capture_model, ("self", "profile_only"))
-    _assert_parameter_prefix(
-        NPUModelRunner.execute_model, ("self", "scheduler_output", "intermediate_tensors")
-    )
-    _assert_parameter_prefix(NPUModelRunner.sample_tokens, ("self", "grammar_output"))
 
 
 pytestmark = pytest.mark.cpu_test

@@ -260,3 +260,32 @@ test/python_test/ and their copyright statement:
     (Copyright 2025 and 2026 The xLLM Authors. All Rights Reserved.)
 
 This NOTICE is informational and does not modify any applicable license.
+
+Native Ascend backend
+Copyright contributors to the vLLM-GR project
+
+Native platform, worker and attention contracts follow vLLM v0.34.0
+and were investigated against vLLM-Ascend commit 65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+(Apache License 2.0):
+https://github.com/vllm-project/vllm/tree/v0.34.0
+https://github.com/vllm-project/vllm-ascend/tree/65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+The native runner implements these contracts independently and uses the xLLM
+custom_ops_lib ABI at commit 6bda7623e4b07374e936d91a5b2dde9242c656f8:
+https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8
+
+The A2 QKV split, Q/K RMSNorm and NeoX RoPE SIMD kernel in
+vllm_gr/platforms/npu/ops/qkv_kernel.py is adapted from
+vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+(Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
+https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
+The independent kernel uses the public Triton-Ascend 3.6.0.post2 runtime.
+
+Static/SuperKernel and Ascend 950 capability integration reference:
+vLLM-Ascend v0.34.0rc1 (Apache License 2.0), compilation/compiler_interface.py,
+compilation/static_kernel.py, compilation/acl_graph.py and device/hardware.py:
+https://github.com/vllm-project/vllm-ascend/tree/v0.34.0rc1
+
+The A2 full-head NeoX rotary kernel in vllm_gr/platforms/npu/ops/rope.py
+is adapted from vLLM-Ascend v0.34.0rc1, vllm_ascend/ops/triton/rope.py
+(Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
+https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/vllm_ascend/ops/triton/rope.py

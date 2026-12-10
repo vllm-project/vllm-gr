@@ -112,13 +112,6 @@ def _get_block_table_cols(runner: Any) -> int | None:
     return int((max_model_len + block_size - 1) // block_size)
 
 
-def is_npu_platform() -> bool:
-    """Return True when the active vLLM platform is Ascend NPU."""
-    from vllm.platforms import current_platform
-
-    return str(current_platform.device_type).lower() == "npu"
-
-
 def is_prefill_graph_enabled(runner: Any = None) -> bool:
     return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled
 

@@ -33,8 +33,7 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
     if missing_dependency:
         files.update(
             {
-                "vllm_gr/v1/worker/npu/__init__.py": "",
-                "vllm_gr/v1/worker/npu/beam_decision.py": "import missing_timing_probe_dependency\n",
+                "vllm_gr/v1/beam/decision.py": "import missing_timing_probe_dependency\n",
             }
         )
     for name, source in files.items():

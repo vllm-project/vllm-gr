@@ -7,12 +7,13 @@ from unittest.mock import Mock
 import pytest
 
 import vllm_gr.platforms as table
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.native_platform import native_platform
 from vllm_gr import patch, plugin
 from vllm_gr.engine import startup
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.ascend import config_compat, environment, spawn_patch
+from vllm_gr.platforms.npu import gr_platform, runtime
+from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+from vllm_gr.platforms.npu.ops import xattention
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -48,11 +49,10 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
     cuda_check = hook("cuda_environment", {})
     npu_check = hook("npu_environment", {})
     monkeypatch.setattr(compat, "check_vllm_runtime", cuda_check)
-    monkeypatch.setattr(environment, "check_ascend_environment", npu_check)
-    spawn = hook("spawn", True)
-    worker = hook("sanitize", None)
-    monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
-    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", worker)
+    monkeypatch.setattr(gr_platform, "check_runtime", npu_check)
+    monkeypatch.setattr(xattention, "is_available", lambda: True)
+    allocator = hook("allocator", True)
+    monkeypatch.setattr(runtime, "install_npu_allocator_compat", allocator)
     beam = hook("beam", 1)
     monkeypatch.setattr(patch, "_apply_gr_beam_patches", beam)
     monkeypatch.setattr(patch, "get_last_beam_patch_report", lambda: None)
@@ -64,7 +64,7 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
         activate.reset_mock()
         state = plugin.initialize_runtime()
         activate.assert_called_once_with()
-        backend_events = ["spawn", "sanitize"] if device_type == "npu" else []
+        backend_events = ["allocator"] if device_type == "npu" else []
         assert events == [
             "defaults",
             f"{device_type}_environment",
@@ -78,13 +78,12 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
         beam.assert_called_with()
 
     if device_type == "npu":
-        npu_check.assert_called_with(require_npu_platform=True)
+        npu_check.assert_called_with()
         cuda_check.assert_not_called()
     else:
         cuda_check.assert_called_with()
         npu_check.assert_not_called()
-        spawn.assert_not_called()
-        worker.assert_not_called()
+        allocator.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -133,12 +132,8 @@ def test_partial_platform_failure_stops_common_plan_and_retains_cause(
 
     # Exercise the direct entry used by a fresh worker, before any env dispatch.
     monkeypatch.setattr(vllm.platforms, "current_platform", _synthetic_platform("npu"))
-    spawn = Mock(return_value=True)
-    monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
     failure = RuntimeError("native worker hook failed")
-    monkeypatch.setattr(
-        config_compat, "apply_engine_core_config_sanitizer", Mock(side_effect=failure)
-    )
+    monkeypatch.setattr(runtime, "install_npu_allocator_compat", Mock(side_effect=failure))
     beam = Mock()
     monkeypatch.setattr(patch, "_apply_gr_beam_patches", beam)
 
@@ -146,5 +141,4 @@ def test_partial_platform_failure_stops_common_plan_and_retains_cause(
         patch.re_apply_patches()
     assert raised.value.__cause__ is failure
     assert table.get_current_gr_platform().backend_id == "ascend"
-    spawn.assert_called_once_with()
     beam.assert_not_called()

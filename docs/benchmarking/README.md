@@ -127,7 +127,7 @@ mkdir -p "$ONEREC_WORKDIR"
 Use a fresh work directory when changing the model or dataset. Then build the
 [full catalog from the dataset](../../examples/online_serving/catalog/README.md#build-a-catalog-from-the-onerec-dataset).
 Follow the [remaining table and YAML steps](../../examples/online_serving/catalog/README.md#extract-constraint-triples-from-the-catalog).
-Choose `ONEREC_BACKEND=cuda` or `ONEREC_BACKEND=npu` before generating the
+Choose `ONEREC_BACKEND=cuda` or `ONEREC_BACKEND=platform` before generating the
 configuration. Keep `catalog.json`, `constraint_triples.json`,
 `constraint_table.safetensors` and `vllm_gr_config.yaml` in `ONEREC_WORKDIR`.
 

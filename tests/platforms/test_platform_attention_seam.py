@@ -19,7 +19,7 @@ from vllm_gr.platforms.interface import GRPlatform
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-_BEAM_BACKEND_PATH = "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend"
+_BEAM_BACKEND_PATH = "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
 
 
 class _VendorAnswer:
@@ -106,16 +106,14 @@ def test_gr_attention_resolves_under_its_own_cache_key(seam_host: Any) -> None:
     """Three engines share one process and one selector cache. The plain
     engines run no GR code at all; the GR engine differs only in the native
     backend field its Worker wrote."""
-    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-        AscendBeamAttentionBackend,
-    )
+    from vllm_gr.platforms.npu.attention import AscendAttentionBackend
 
     plain, beam = _plain_config(), _beam_config()
     assert _resolve(plain) is dict  # plain engine first
 
     assert platforms.install_gr_platform_on_worker(beam) is True  # GR Worker starts
     assert beam.attention_config.backend is AttentionBackendEnum.CUSTOM
-    assert _resolve(beam) is AscendBeamAttentionBackend
+    assert _resolve(beam) is AscendAttentionBackend
     assert _resolve(plain) is dict  # plain engine after the GR engine
 
     # A GR engine that does not select Beam attention leaves the field alone.

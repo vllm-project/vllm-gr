@@ -71,7 +71,7 @@ and runs in eager mode.
 
 ```bash
 python examples/offline_inference/beam_search/quickstart.py \
-  --model "$ONEREC_MODEL" --constraint-backend npu --execution eager
+  --model "$ONEREC_MODEL" --constraint-backend platform --execution eager
 ```
 
 ### Expected output

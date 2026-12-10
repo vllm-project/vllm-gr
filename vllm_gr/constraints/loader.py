@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Construct independent CPU/CUDA/NPU Backends from a canonical Artifact."""
+"""Construct independent CPU/CUDA/platform Backends from a canonical Artifact."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import torch
 from numpy.typing import NDArray
 
 from vllm_gr.config.models import (
-    DEFAULT_DEPLOYMENT,
     MAX_CONSTRAINT_CANDIDATE_WIDTH,
     ConstraintBackendKind,
     ConstraintTableSpec,
@@ -27,7 +26,6 @@ from vllm_gr.constraints.backend import (
     ConstraintBackendInfo,
 )
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
-from vllm_gr.constraints.npu_tables import build_npu_stage_vocab, npu_trie_arrays
 from vllm_gr.constraints.readiness import ReadinessCase, readiness_cases
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
@@ -37,8 +35,6 @@ from vllm_gr.constraints.table import (
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
-    from vllm_gr.constraints.npu_backend import NPUConstraintBackend
-    from vllm_gr.ops.npu.rec_constrained_topk import NPUConstraintOp
 
 _LOGIT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -100,24 +96,6 @@ def _load_table(config: ConstraintTableSpec, *, vocab_size: int) -> ConstraintTa
     )
 
 
-def _reject_unsupported_last_vocab_prefix(table: ConstraintTable) -> None:
-    """Fail closed for a known fused-kernel t0 boundary limitation.
-
-    The current kernel rejects ``t0 == vocab_size - 1`` before reading the
-    otherwise-valid final CSR offset. Without retaining a Host fallback, the
-    only semantics-preserving Python behavior is to reject such an Artifact.
-    """
-
-    vocab = table.metadata.vocab_size
-    for trie_id in range(table.metadata.trie_count):
-        last = (trie_id + 1) * vocab - 1
-        if int(table.prefix1_offsets[last]) != int(table.prefix1_offsets[last + 1]):
-            raise RuntimeError(
-                "NPU rec_constrained_topk does not support an active prefix at "
-                "token ID vocab_size - 1; use the CPU Backend or a fixed NPU kernel"
-            )
-
-
 def _upload_table_tensor(array: NDArray[Any], device: torch.device) -> torch.Tensor:
     # Canonical arrays are permanently read-only. Use a writable staging copy
     # so torch.from_numpy never observes a non-writable buffer.
@@ -141,74 +119,6 @@ def _unique_storage_bytes(tensors: dict[str, torch.Tensor]) -> int:
             seen.add(key)
             total += size
     return total
-
-
-def _upload_npu_backend(
-    table: ConstraintTable,
-    *,
-    device: torch.device,
-    op: NPUConstraintOp,
-    max_top_k: int,
-    max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
-) -> tuple[NPUConstraintBackend, tuple[ReadinessCase, ...]]:
-    from vllm_gr.constraints.npu_backend import NPUConstraintBackend
-
-    cases = tuple(
-        case
-        for trie_id in range(table.metadata.trie_count)
-        for case in readiness_cases(table, max_top_k, trie_id)
-    )
-    device_tables: dict[str, torch.Tensor] = {}
-    trie_tables: list[tuple[torch.Tensor, ...]] = []
-    stage_vocab = None
-    backend: NPUConstraintBackend | None = None
-
-    def upload(array: NDArray[Any], target: torch.device) -> torch.Tensor:
-        tensor = _upload_table_tensor(array, target)
-        device_tables[f"owned_{len(device_tables)}"] = tensor
-        return tensor
-
-    try:
-        for trie_id in range(table.metadata.trie_count):
-            trie_tables.append(
-                tuple(upload(array, device) for array in npu_trie_arrays(table, trie_id))
-            )
-        if enable_npu_stage_vocab and stage_lm_head:
-            stage_vocab = build_npu_stage_vocab(table, device, upload)
-            if stage_vocab is not None:
-                device_tables.update(stage_vocab.owned_tensors())
-        constraint_readiness.synchronize(device)
-        info = _backend_info(
-            table,
-            backend=ConstraintBackendKind.NPU,
-            max_top_k=max_top_k,
-            max_rows=max_rows,
-            host_memory_bytes=0,
-            device_memory_bytes=_unique_storage_bytes(device_tables),
-            capabilities=Capabilities(host_routing=True, sliced_logits=stage_vocab is not None),
-        )
-        backend = NPUConstraintBackend(
-            first_token_ids=trie_tables[0][0],
-            prefix1_offsets=trie_tables[0][1],
-            prefix1_values=trie_tables[0][2],
-            prefix1_pair_keys=trie_tables[0][3],
-            prefix2_value_offsets=trie_tables[0][4],
-            prefix2_values=trie_tables[0][5],
-            info=info,
-            op=op,
-            stage_vocab=stage_vocab,
-            trie_tables=tuple(trie_tables),
-        )
-        return backend, cases
-    except BaseException:
-        if backend is not None:
-            backend.close()
-        stage_vocab = None
-        trie_tables.clear()
-        device_tables.clear()
-        raise
 
 
 def _upload_cuda_backend(
@@ -280,10 +190,8 @@ def _load_cpu_backend(
     vocab_size: int,
     dtype: torch.dtype,
     max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> ConstraintBackend:
-    del device, dtype, enable_npu_stage_vocab, stage_lm_head
+    del device, dtype
     table = _load_table(config, vocab_size=vocab_size)
     info = _backend_info(
         table,
@@ -303,10 +211,7 @@ def _load_cuda_backend(
     vocab_size: int,
     dtype: torch.dtype,
     max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> ConstraintBackend:
-    del enable_npu_stage_vocab, stage_lm_head
     max_top_k = _max_top_k(config)
     if max_top_k > MAX_CONSTRAINT_CANDIDATE_WIDTH:
         raise ValueError(
@@ -339,54 +244,6 @@ def _load_cuda_backend(
         raise
 
 
-def _load_npu_backend(
-    config: ConstraintTableSpec,
-    *,
-    device: torch.device,
-    vocab_size: int,
-    dtype: torch.dtype,
-    max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
-) -> ConstraintBackend:
-    from vllm_gr.ops.npu.rec_constrained_topk import resolve_rec_constrained_topk_npu
-
-    max_top_k = _max_top_k(config)
-    if max_top_k > MAX_CONSTRAINT_CANDIDATE_WIDTH:
-        raise ValueError(
-            f"NPU constraint max_top_k must be <= {MAX_CONSTRAINT_CANDIDATE_WIDTH}, got {max_top_k}"
-        )
-    if device.type != "npu":
-        raise RuntimeError(f"NPU constraint backend requires an NPU device, got {device}")
-    op = resolve_rec_constrained_topk_npu()
-    table = _load_table(config, vocab_size=vocab_size)
-    _reject_unsupported_last_vocab_prefix(table)
-    backend, cases = _upload_npu_backend(
-        table,
-        device=device,
-        op=op,
-        max_top_k=max_top_k,
-        max_rows=max_rows,
-        enable_npu_stage_vocab=enable_npu_stage_vocab,
-        stage_lm_head=stage_lm_head,
-    )
-    # Each root's readiness case retains only bounded Python token tuples,
-    # never NumPy views. Drop the full Host table before launching readiness.
-    del table
-    try:
-        backend.verify(
-            cases=cases,
-            device=device,
-            dtype=dtype,
-            max_rows=max_rows,
-        )
-        backend.mark_ready()
-        return backend
-    except BaseException:
-        backend.close()
-        raise
-
-
 def _load_platform_backend(
     config: ConstraintTableSpec,
     *,
@@ -394,10 +251,7 @@ def _load_platform_backend(
     vocab_size: int,
     dtype: torch.dtype,
     max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> ConstraintBackend:
-    del enable_npu_stage_vocab, stage_lm_head
     from vllm_gr.platforms import get_current_gr_platform
 
     platform = get_current_gr_platform()
@@ -431,7 +285,6 @@ _Factories = Callable[..., ConstraintBackend]
 _FACTORIES: dict[ConstraintBackendKind, _Factories] = {
     ConstraintBackendKind.CPU: _load_cpu_backend,
     ConstraintBackendKind.CUDA: _load_cuda_backend,
-    ConstraintBackendKind.NPU: _load_npu_backend,
     ConstraintBackendKind.PLATFORM: _load_platform_backend,
 }
 
@@ -443,8 +296,6 @@ def load_constraint_backend(
     vocab_size: int,
     dtype: torch.dtype,
     max_rows: int,
-    enable_npu_stage_vocab: bool = False,
-    stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> ConstraintBackend | None:
     """Load exactly one independent Backend, or return ``None`` when disabled."""
 
@@ -472,8 +323,6 @@ def load_constraint_backend(
         vocab_size=vocab_size,
         dtype=dtype,
         max_rows=max_rows,
-        enable_npu_stage_vocab=enable_npu_stage_vocab,
-        stage_lm_head=stage_lm_head,
     )
 
 

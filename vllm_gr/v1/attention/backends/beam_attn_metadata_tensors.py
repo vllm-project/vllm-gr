@@ -194,9 +194,8 @@ def pack_int32_to_dev(
     segments = [np.asarray(hl, dtype=np_dtype) for _dst, hl in entries]
     packed = np.concatenate(segments) if len(segments) > 1 else segments[0]
     if non_blocking:
-        # A first NPU Beam geometry must not drain the preceding Prefill and
-        # TopK before the rest of Decode preparation can be submitted. Do not
-        # reuse h2d_host here: a following request could overwrite it before
+        # Do not reuse h2d_host for asynchronous transfers: a following
+        # request could overwrite it before
         # this asynchronous H2D has consumed the payload. The pinned allocator
         # tracks the copy and delays recycling this independent allocation
         # until its transfer has completed.
@@ -300,10 +299,7 @@ def create_std_tensors(
                 std_seqlens_kv_cpu, dtype=torch.int32, device=device
             )
         else:
-            # NPU: npu_fused_infer_attention_score_v2 currently reads CPU lists
-            # (std_cu_seqlens_q_cpu / std_seqlens_kv_cpu).
-            # TODO(ACL-graph): switch NPU to device tensors so this branch
-            # disappears and seqlens handling is unified.
+            # Backends requesting host-side lengths consume the CPU lists.
             std_cu_seqlens_q_device = None
             std_seqlens_kv_device = None
 
@@ -534,10 +530,7 @@ def create_beam_tensors(
             [0] + suffix_cu_seqlens_kv_cpu, dtype=torch.int32, device=device
         )
     else:
-        # NPU: npu_fused_infer_attention_score_v2 currently reads
-        # CPU lists (prefix_cu_seqlens_q_cpu / suffix_cu_seqlens_q_cpu etc.).
-        # TODO(ACL-graph): switch NPU to device tensors so this
-        # branch disappears and seqlens handling is unified.
+        # Backends requesting host-side lengths consume the CPU lists.
         prefix_seqlens_kv_device = None
         prefix_cu_seqlens_q_device = None
         suffix_seqlens_kv_device = None

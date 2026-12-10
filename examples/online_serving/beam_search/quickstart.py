@@ -176,7 +176,9 @@ def main() -> None:
     parser.add_argument(
         "--prompt", type=Path, help='UTF-8 prompt file (default: "Recommend the next video.")'
     )
-    parser.add_argument("--constraint-backend", choices=("cuda", "npu"), default="cuda")
+    parser.add_argument(
+        "--constraint-backend", choices=("auto", "cuda", "platform"), default="cuda"
+    )
     parser.add_argument(
         "--catalog",
         type=Path,

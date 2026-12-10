@@ -139,7 +139,7 @@ def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
     """A catalog-free NPU deployment uses full-vocabulary generation."""
     from vllm_gr.engine.arg_utils_gr import create_engine_config
 
-    vllm_config = config_host()
+    vllm_config = config_host(device="npu")
     vllm_config.device_config = SimpleNamespace(device="npu")
     with (
         mock.patch(
@@ -197,7 +197,7 @@ def test_engine_config_preserves_explicit_decision_controls(
         beam_max_width=32,
         beam_worker_decision=worker_decision,
     )
-    vllm_config = config_host()
+    vllm_config = config_host(device=platform)
     vllm_config.device_config = SimpleNamespace(device=platform)
     engine_args = engine_args_from_file(tmp_path, gr_config_to_mapping(initial))
     with (

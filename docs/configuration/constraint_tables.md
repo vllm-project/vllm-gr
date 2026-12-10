@@ -75,8 +75,9 @@ For the two-Trie example below, use `./regions.safetensors` as the path,
 `constraint_table_v2` as the format, and the digests from the manifest build.
 
 `backend: auto` uses the canonical table implementation selected by the GR
-platform. CUDA and Ascend ship with device implementations. A vendor plugin
-can supply its own table backend. The CPU implementation serves as a
+platform. CUDA and Ascend ship with device implementations. Use
+`backend: platform` to explicitly select the platform-owned backend on Ascend.
+The CPU implementation serves as a
 reference. See the [platform contract](../design/module/platform_backend.md#platform-classes).
 
 ## Requests

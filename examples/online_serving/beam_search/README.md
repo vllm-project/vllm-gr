@@ -20,7 +20,7 @@ Check the installed runtime with `vllm check-env --gr` on CUDA or
 python examples/online_serving/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, append `--constraint-backend npu`. The quickstart builds a
+On Ascend, append `--constraint-backend platform`. The quickstart builds a
 Constraint Table from the [two-SID sample](../catalog/sample_catalog.json),
 starts `vllm serve` on a loopback port, and sends `Recommend the next video.`
 at its natural length. It requests width 128 with three SID components.

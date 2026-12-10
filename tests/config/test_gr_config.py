@@ -25,7 +25,6 @@ from vllm_gr.config import (
     ConstraintTableSpec,
     GRAttentionBackend,
     GRConfig,
-    NPUDecodeExecution,
     gr_config_from_mapping,
     gr_config_to_mapping,
     load_gr_config,
@@ -38,20 +37,11 @@ _TOKENIZER_DIGEST = "sha256:" + "b" * 64
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_npu_decode_execution_defaults_to_unset() -> None:
+def test_gr_config_defaults_to_disabled() -> None:
     # Unset (None): the runtime resolves per platform (xllm on NPU with the
     # operator library, cascade otherwise).
-    assert GRConfig().npu_decode_execution is None
-    assert GRConfig.from_vllm_config(config_host()).npu_decode_execution is None
     # Unset is not an explicit GR configuration; explicit cascade is.
     assert GRConfig().enabled is False
-    assert GRConfig(npu_decode_execution=NPUDecodeExecution.CASCADE).enabled is True
-
-
-@pytest.mark.parametrize("value", [1, True, [], {}, "flash"])  # type: ignore[misc]
-def test_rejects_invalid_npu_decode_execution(value: object) -> None:
-    with pytest.raises(ValueError, match="npu_decode_execution"):
-        GRConfig.from_vllm_config(config_host({"vllm_gr": {"gr": {"npu_decode_execution": value}}}))
 
 
 @pytest.mark.parametrize("value", [1, True, [], "FLASH_ATTN"])  # type: ignore[misc]
@@ -133,18 +123,12 @@ def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> Non
     assert disabled.beam_graph_widths == tuple(range(1, 129))
 
 
-@pytest.mark.parametrize("execution", list(NPUDecodeExecution))  # type: ignore[misc]
-def test_file_overrides_keep_npu_execution_choice(tmp_path: Path, execution: str | None) -> None:
+def test_file_overrides_keep_graph_batch_size(tmp_path: Path) -> None:
     path = tmp_path / "scenario.yaml"
-    path.write_text(
-        json.dumps(
-            gr_config_to_mapping(GRConfig(npu_decode_execution=execution, beam_graph_batch_size=4))
-        )
-    )
+    path.write_text(json.dumps(gr_config_to_mapping(GRConfig(beam_graph_batch_size=4))))
     result = load_gr_config(
         path, overrides={"beam_width": [32, 32, 32], "candidate_width": [32, 32, 32]}
     )
-    assert result.npu_decode_execution is execution
     assert result.beam_graph_batch_size == 4
     assert result.beam_max_width == 32
 
@@ -306,10 +290,10 @@ def test_canonical_mapping_requires_explicit_max_top_k(tmp_path: Path) -> None:
         gr_config_from_mapping(raw)
 
 
-def test_constraint_max_top_k_has_no_npu_upper_bound(tmp_path: Path) -> None:
+def test_constraint_max_top_k_has_no_platform_upper_bound(tmp_path: Path) -> None:
     config = ConstraintTableSpec(
         enabled=True,
-        backend=ConstraintBackendKind.NPU,
+        backend=ConstraintBackendKind.PLATFORM,
         path=str(tmp_path / "table.safetensors"),
         artifact_digest=_ARTIFACT_DIGEST,
         tokenizer_digest=_TOKENIZER_DIGEST,
@@ -470,21 +454,18 @@ def test_python_gr_requires_a_mapping(overrides: Any) -> None:
 
 
 @pytest.mark.parametrize("mode", ["table", "none"])  # type: ignore[misc]
-@pytest.mark.parametrize("execution", [None, "cascade", "xllm"])  # type: ignore[misc]
-def test_python_decode_execution_round_trips_through_mapping(
-    mode: str, execution: str | None
-) -> None:
+def test_constraint_modes_round_trip_through_mapping(mode: str) -> None:
     raw = (
         stepped_table_mapping()
         if mode == "table"
         else {"gr": {"constraint_mode": "none", "constraint_table": None}}
     )
-    config = replace(gr_config_from_mapping(raw), npu_decode_execution=execution)
+    config = gr_config_from_mapping(raw)
     restored = gr_config_from_mapping(gr_config_to_mapping(config))
-    assert restored.npu_decode_execution == config.npu_decode_execution
+    assert restored == config
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "platform"])  # type: ignore[misc]
 def test_auto_backend_remains_unbound_until_driver_selects_device(device: str) -> None:
     from vllm_gr.config.models import resolve_constraint_backend
 

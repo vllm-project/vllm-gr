@@ -10,9 +10,9 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-    AscendBeamAttentionBackend,
-    AscendBeamAttentionImpl,
+from vllm_gr.platforms.npu.attention import (
+    AscendAttentionBackend,
+    AscendAttentionImpl,
 )
 from vllm_gr.v1.engine import worker_readiness as readiness
 
@@ -35,8 +35,8 @@ def config() -> Any:
 
 
 def _impl() -> Any:
-    impl = object.__new__(AscendBeamAttentionImpl)
-    impl.decode_mode = "cascade"
+    impl = object.__new__(AscendAttentionImpl)
+    impl.decode_mode = "xllm"
     return impl
 
 
@@ -48,7 +48,7 @@ def worker(value: Any) -> Any:
             _gr_loaded_config=GRConfig.from_vllm_config(value),
             _gr_attention_layers=(
                 SimpleNamespace(
-                    attn_backend=AscendBeamAttentionBackend,
+                    attn_backend=AscendAttentionBackend,
                     impl=_impl(),
                 ),
             ),
@@ -65,7 +65,7 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
     readiness.validate_worker_readiness(host, [report], expected_workers=1)
     assert report["max_model_len"] == 2048
     assert report["runner"] == "types.SimpleNamespace"
-    assert report["attention_implementations"][0]["impl"].endswith(".AscendBeamAttentionImpl")
+    assert report["attention_implementations"][0]["impl"].endswith(".AscendAttentionImpl")
     assert report["versions"] == readiness._runtime_versions()
 
 
@@ -78,9 +78,9 @@ def test_reports_native_autofit_and_loaded_configuration() -> None:
             "cuda.cascade",
         ),
         (
-            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend",
-            "vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionImpl",
-            None,
+            "vllm_gr.platforms.npu.attention.AscendAttentionBackend",
+            "vllm_gr.platforms.npu.attention.AscendAttentionImpl",
+            "xllm",
         ),
     ],
 )
@@ -103,7 +103,7 @@ def test_builtin_attention_report_preserves_class_paths(
 
 
 def test_external_attention_report_uses_native_class_name_contract() -> None:
-    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+    class VendorBackend(AscendAttentionBackend):  # type: ignore[misc]
         @classmethod
         def full_cls_name(cls) -> tuple[str, str]:
             return "vendor.attention", "BeamBackend"
@@ -136,7 +136,7 @@ def test_external_attention_report_uses_native_class_name_contract() -> None:
     ],
 )
 def test_worker_rejects_malformed_backend_class_name(name: Any) -> None:
-    class VendorBackend(AscendBeamAttentionBackend):  # type: ignore[misc]
+    class VendorBackend(AscendAttentionBackend):  # type: ignore[misc]
         @classmethod
         def full_cls_name(cls) -> Any:
             return name
@@ -187,9 +187,8 @@ def test_every_rank_must_report_same_initialized_implementation() -> None:
 
 def test_auto_decode_rejects_different_resolved_modes_across_ranks() -> None:
     value = config()
-    assert GRConfig.from_vllm_config(value).npu_decode_execution is None
     first, second = worker(value), worker(value)
-    second.model_runner._gr_attention_layers[0].impl.decode_mode = "xllm"
+    second.model_runner._gr_attention_layers[0].impl.decode_mode = "cuda.cascade"
     reports = [readiness.worker_backend_readiness(rank) for rank in (first, second)]
     for report in reports:
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
@@ -208,7 +207,7 @@ def test_readiness_orders_missing_and_empty_decode_modes() -> None:
     value = config()
     instance = worker(value)
     missing, empty = (worker(value).model_runner._gr_attention_layers[0] for _ in range(2))
-    del missing.impl.decode_mode
+    missing.impl.decode_mode = None
     empty.impl.decode_mode = ""
     for layers in ((missing, empty), (empty, missing)):
         instance.model_runner._gr_attention_layers = layers
@@ -217,18 +216,11 @@ def test_readiness_orders_missing_and_empty_decode_modes() -> None:
 
 
 def test_explicit_decode_and_per_kind_attention_are_honored() -> None:
-    from dataclasses import replace
-
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     value = config()
-    gr = GRConfig.from_vllm_config(value)
-    replace(gr, npu_decode_execution="xllm").write_to_vllm_config(value)
     value.attention_config.backend_per_kind = {"full_attention": AttentionBackendEnum.CUSTOM}
     report = readiness.worker_backend_readiness(worker(value))
-    with pytest.raises(RuntimeError, match="requested decode mode"):
-        readiness.validate_worker_readiness(value, [report], expected_workers=1)
-    report["attention_implementations"][0]["decode_mode"] = "xllm"
     report["attention_by_kind"] = {"full_attention": ["FLASH_ATTN"]}
     with pytest.raises(RuntimeError, match="explicit full_attention"):
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
@@ -307,11 +299,12 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
     from dataclasses import asdict
 
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
     from vllm_gr.v1.beam import admission as beam_requests
 
     native = config()
     native.scheduler_config = SimpleNamespace(max_num_batched_tokens=128)
+    native.model_config.hf_config = SimpleNamespace(num_key_value_heads=8, head_dim=128)
     limits = asdict(AscendGRPlatform().get_beam_limits(native))
     limits["platform_class"] = platform_class
     native.additional_config["vllm_gr_limits"] = limits

@@ -43,6 +43,7 @@ class GRPlatform(Platform):
     plugin_distribution: str | None = None
     vendor_distribution: str | None = None
     beam_attention_backend_cls: str | None = None
+    requires_beam_attention = False
     canonical_constraint_backend = "platform"
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
@@ -51,6 +52,7 @@ class GRPlatform(Platform):
     supports_dynamic_width = False
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
+    supports_online_trie_reload = False
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
@@ -82,8 +84,7 @@ class GRPlatform(Platform):
             constraint_backend=self.canonical_constraint_backend,
             runner_generation=(
                 "v2"
-                if self.device_type in ("cuda", "npu")
-                or getattr(config, "use_v2_model_runner", False)
+                if self.device_type == "cuda" or getattr(config, "use_v2_model_runner", False)
                 else "v1"
             ),
             local_kv_heads=None,

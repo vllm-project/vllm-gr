@@ -11,10 +11,8 @@ to choose settings and device-specific starting points.
 
 Set `gr.beam_only: true` for a deployment that exclusively serves GR Beam
 requests. This requires a configured Beam width. The engine rejects ordinary
-generation requests in this mode, and the Ascend V2 worker skips native
-sampler profiling during startup. Beam warmup and KV memory profiling still
-run. The default is `false`, which preserves ordinary generation and native
-sampler profiling.
+generation requests in this mode. The default is `false`; the independent
+Ascend ModelRunner supports GR Beam requests only, regardless of this setting.
 
 ## Load and override a configuration
 
@@ -150,7 +148,7 @@ integration's worker-decision default before that validation.
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
-on CUDA and the vendor ModelRunner V2 on Ascend with vLLM-Ascend 0.34.0rc1.
+on CUDA and the independent ModelRunner V2 under [`platforms/npu/`](../../vllm_gr/platforms/npu/) on Ascend.
 Remove the legacy `VLLM_USE_V2_MODEL_RUNNER` override from launch scripts.
 
 CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
@@ -172,14 +170,12 @@ setting.
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
-Unconstrained generation accepts widths from 1 to 1024. On Ascend,
-unconstrained generation requires equal candidate and retained widths at each
-step. Independent candidate widths are available with a constraint table.
+Unconstrained generation accepts widths from 1 to 1024, subject to the
+deployment's configured Beam and candidate capacities.
 
 A dynamic-width request uses a matching prefix of its configured schedule and
-supports one to three effective steps. Fixed-width unconstrained generation on
-Ascend supports up to six steps, subject to the model's KV reorder capacity.
-CUDA has no corresponding six-step limit. A constraint table requires exactly
+supports one to three effective steps. Fixed-width unconstrained generation
+is bounded by the configured generation capacity. A constraint table requires exactly
 three effective steps on either device. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
 for related features.
@@ -218,18 +214,16 @@ and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size is 1 through 8, subject to
-`max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
-keys its automatic KV budget by the effective Beam batch limit and the GR
-memory budget version. Changing that limit triggers new profiling.
+one. The logical Beam batch must fit the configured batch and decode-row
+capacities. The independent runner owns KV memory profiling.
 
 ### Full-vocabulary generation
 
 Set `gr.constraint_mode: none` and leave `gr.sid_stage_vocab: false` to
 select candidates from the full vocabulary. Omit `gr.constraint_table`; the
 engine rejects a constraint table in this mode. Use `ignore_eos=True` for this
-experimental Ascend path. For requests longer than three tokens, use a fixed
-Beam width and increase `gr.max_decode_steps` up to 6. A request's `max_tokens`
+Ascend path. For requests longer than three tokens, use a fixed
+Beam width and configure `gr.max_decode_steps`. A request's `max_tokens`
 selects its length within that capacity; raising the capacity does not lengthen
 shorter requests.
 
@@ -239,6 +233,11 @@ configured capacity. See
 for the measured model geometry and
 [candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
 for normalization and tie handling.
+
+XAttention implements Ascend Beam Decode. Use `gr.decode_graph_widths`
+and `gr.npu_bsnd_capture_specs` configuration keys for graph shapes. The only
+options in `additional_config.ascend_gr` are the opt-in boolean
+`enable_static_kernel` and `enable_super_kernel`, both disabled by default.
 
 ### SID token families without a catalog
 

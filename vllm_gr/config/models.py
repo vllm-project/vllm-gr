@@ -234,7 +234,6 @@ class ConstraintBackendKind(str, Enum):
     PLATFORM = "platform"
     CPU = "cpu"
     CUDA = "cuda"
-    NPU = "npu"
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,13 +330,6 @@ class ConstraintConfig:
     table: ConstraintTableSpec | None = None
 
 
-class NPUDecodeExecution(str, Enum):
-    """Execution mode for the NPU incremental beam decode branch."""
-
-    CASCADE = "cascade"
-    XLLM = "xllm"
-
-
 @dataclass(frozen=True)
 class GRConfig:
     """Validated vLLM-GR configuration reconstructed in each process."""
@@ -394,22 +386,8 @@ class GRConfig:
         },
     )
     """Maximum Beam decode steps, excluding the SID begin and end tokens."""
-    # None = unset: the runtime picks per-platform defaults (xllm on NPU when
-    # the operator library is present, cascade otherwise and on CUDA).
-    npu_decode_execution: NPUDecodeExecution | None = field(
-        default=None,
-        metadata={
-            "gr": ConfigFieldSpec(
-                "validate_npu_decode_execution",
-                canonical_path=("gr", "npu_decode_execution"),
-            )
-        },
-    )
-    """NPU decode mode; None leaves platform selection to the runtime."""
     # None = unset (the Driver applies platform defaults).  True moves the beam
-    # decision (beam_search_group / beam_search_rec_final_select +
-    # select_unshared_kv) into the V1 stage runner, which owns the result.
-    # CUDA beam deployments default to True; NPU requires xllm execution.
+    # decision into the platform's stage runner, which owns the result.
     # Explicit False is preserved; it does not enable a legacy frontend path.
     beam_worker_decision: bool | None = field(
         default=None,
@@ -610,7 +588,6 @@ class GRConfig:
         return (
             self.constraint is not None
             or self.attention_backend is not None
-            or self.npu_decode_execution is not None
             or self.beam_worker_decision is not None
             or self.beam_sid_stage_vocab
             or self.user_kv.enabled
@@ -697,8 +674,8 @@ def resolve_candidate_width(config: GRConfig) -> int:
     return candidate_width
 
 
-def resolve_constraint_backend(config: GRConfig, device_type: str) -> GRConfig:
-    """Bind AUTO to the driver device before publishing the worker payload."""
+def resolve_constraint_backend(config: GRConfig, canonical_backend: str) -> GRConfig:
+    """Bind AUTO to the selected platform's backend before publishing the worker payload."""
     constraint = config.constraint
     if (
         constraint is None
@@ -706,9 +683,9 @@ def resolve_constraint_backend(config: GRConfig, device_type: str) -> GRConfig:
         or constraint.table.backend is not ConstraintBackendKind.AUTO
     ):
         return config
-    backend = ConstraintBackendKind(device_type)
+    backend = ConstraintBackendKind(canonical_backend)
     if backend is ConstraintBackendKind.AUTO:
-        raise ValueError("auto requires a concrete platform device type")
+        raise ValueError("auto requires a concrete constraint backend")
     return replace(
         config, constraint=replace(constraint, table=replace(constraint.table, backend=backend))
     )

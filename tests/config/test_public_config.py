@@ -49,7 +49,7 @@ def test_decode_gate_configuration_reaches_public_loader(
     overrides = build_gr_overrides(tmp_path / "model", tmp_path / "triples", artifact, backend)
     config = load_gr_config(overrides=overrides)
     assert config.constraint is not None and config.constraint.table is not None
-    assert config.constraint.table.backend.value == backend
+    assert config.constraint.table.backend.value == ("platform" if backend == "npu" else backend)
     assert config.constraint.table.artifact_digest == digests[0]
     assert config.constraint.table.tokenizer_digest == digests[1]
     assert config.beam_max_width == 128
@@ -468,9 +468,7 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """A requested native CUSTOM backend reaches the worker through GR settings.
 
-    The native field is not the carrier: vLLM-Ascend resets it to None while
-    creating the configuration, and the GR Worker writes it back from these
-    settings before building its runner.
+    The GR configuration is the worker's authoritative attention selection.
     """
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 

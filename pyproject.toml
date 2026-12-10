@@ -84,6 +84,9 @@ Issues = "https://github.com/vllm-project/vllm-gr/issues"
 [project.entry-points."vllm.general_plugins"]
 vllm_gr = "vllm_gr.plugin:register"
 
+[project.entry-points."vllm.platform_plugins"]
+vllm_gr_ascend = "vllm_gr.platforms.npu:register"
+
 [project.scripts]
 vllm-gr-sidecar = "vllm_gr.sidecar.__main__:main"
 
@@ -153,4 +156,5 @@ cann = "cann"
 fx_arange = "fx_arange"
 
 [tool.typos.default.extend-words]
+cann = "cann"
 nd = "nd"

@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_constraint_backend(config: GRConfig) -> GRConfig:
-    """Resolve ``constraint.table.backend='auto'`` to the active device."""
+    """Bind auto to the active platform's constraint backend."""
     if (
         config.constraint is None
         or config.constraint.table is None
@@ -43,9 +43,8 @@ def _resolve_constraint_backend(config: GRConfig) -> GRConfig:
         return config
     from vllm_gr.platforms import get_current_gr_platform
 
-    return resolve_constraint_backend(
-        config, get_current_gr_platform().canonical_constraint_backend
-    )
+    platform = get_current_gr_platform()
+    return resolve_constraint_backend(config, platform.canonical_constraint_backend)
 
 
 def _beam_worker_decision_default(
@@ -112,16 +111,12 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
-    # An explicit CUSTOM on the native side selects GR attention as well;
-    # vllm-ascend resets that field during config creation, so the intent
-    # travels in the GR settings from here on.
+    # An explicit CUSTOM on the native side selects GR attention as well.
     service = get_current_gr_platform()
-    # The Ascend V2 runner supplies per-beam metadata that the vendor's plain
-    # backend cannot execute. Its Beam subclass delegates ordinary requests.
     gr_custom = (
         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
         or requested_custom
-        or (service.backend_id == "ascend" and effective_gr_config.beam_max_width is not None)
+        or (service.requires_beam_attention and effective_gr_config.beam_max_width is not None)
     )
     explicit_native = _explicit_native_backends(self)
     if explicit_native and gr_custom:
@@ -157,8 +152,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # Beam attention travels in effective_gr_config: nothing is registered or
     # restored at engine construction. The GR Worker writes the CUSTOM choice
     # into ``attention_config.backend`` (part of vLLM's selector cache key)
-    # right before building its runner; vllm-ascend clears that field during
-    # VllmConfig creation, CUDA configs keep theirs untouched.
+    # right before building its runner.
     config.additional_config.pop("vllm_gr_limits", None)
     if effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_user_kv_startup
