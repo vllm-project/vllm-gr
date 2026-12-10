@@ -181,6 +181,37 @@ def test_musa_write_paged_kv_rejects_quantized_cache() -> None:
         )
 
 
+def test_musa_capture_casts_kv_before_native_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: True), raising=False
+    )
+    key = torch.tensor([[[0.25, -0.5]]], dtype=torch.bfloat16)
+    value = -key
+    key_cache = torch.zeros(1, 1, 1, 2, dtype=torch.float16)
+    value_cache = torch.zeros_like(key_cache)
+    slots = torch.tensor([0])
+    writes: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def native_write(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *_: object,
+    ) -> None:
+        writes.append((k, v))
+        assert k_cache is key_cache and v_cache is value_cache and slot_mapping is slots
+
+    monkeypatch.setattr("vllm._custom_ops.reshape_and_cache_flash", native_write)
+    EAGER_BEAM_ATTENTION.reshape_and_cache(
+        key, value, key_cache, value_cache, slots, "float16", None, None
+    )
+    [(written_key, written_value)] = writes
+    torch.testing.assert_close(written_key, key.to(key_cache.dtype))
+    torch.testing.assert_close(written_value, value.to(value_cache.dtype))
+
+
 @pytest.mark.parametrize("has_cpu_metadata", [True, False])
 def test_musa_eager_prefill_ignores_padded_requests(
     has_cpu_metadata: bool, monkeypatch: pytest.MonkeyPatch

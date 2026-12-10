@@ -136,8 +136,8 @@ def write_paged_kv(
         from vllm._custom_ops import reshape_and_cache_flash
 
         reshape_and_cache_flash(
-            key,
-            value,
+            key.to(key_cache.dtype),
+            value.to(value_cache.dtype),
             key_cache,
             value_cache,
             slot_mapping,
