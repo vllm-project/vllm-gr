@@ -1289,6 +1289,11 @@ def test_explicit_schedule_is_validated_after_defaults_are_merged() -> None:
     assert result.dynamic_beam_widths == [8, 2, 1] and result.result_width == 1
     result.dynamic_beam_widths[1] = 1
     assert original.dynamic_beam_widths == [8, 2, 1]
+    for widths in ([8, 8, 8], [4, 2, 1]):
+        params = BeamSearchParams(beam_width=8, max_tokens=3, dynamic_beam_widths=widths)
+        result = apply_beam_request_defaults(_request_defaults_host(), params)
+        assert result.dynamic_beam_widths == widths
+        assert result.per_parent_beam_widths is None
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -1326,6 +1331,9 @@ def test_reserved_tokens_independent_candidates_and_result_width() -> None:
         _request_defaults_host(candidate_width=[8, 3, 1], result_width=2), params
     )
     assert result.dynamic_beam_widths == [8, 4, 2]
+    assert result.per_parent_beam_widths == [8, 3, 1]
+    params = BeamSearchParams(beam_width=8, max_tokens=3, dynamic_beam_widths=[8, 8, 8])
+    result = apply_beam_request_defaults(_request_defaults_host(candidate_width=[8, 3, 1]), params)
     assert result.per_parent_beam_widths == [8, 3, 1]
     from vllm.exceptions import VLLMValidationError
 
