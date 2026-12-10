@@ -20,6 +20,12 @@ from vllm_gr.ops.cuda.topk_sort_key import unpack_score
 LOCAL_TILE_SIZE = 256
 MAX_REQUESTS = 48
 
+# Older Triton releases may not provide these optional operations. Keep the
+# callables out of the kernel's constexpr arguments so their object identities
+# do not enter its compilation cache key.
+_TL_TOPK = getattr(tl, "topk", None)
+_TL_GATHER = getattr(tl, "gather", None)
+
 
 @triton.jit
 def _pack_score_flat(score, flat_index, valid):
@@ -102,7 +108,7 @@ def _local_beam_topk_kernel(
             # cannot handle.  The smallest packed key preserves the same order.
             ranked = tl.min(packed, axis=0, keep_dims=True)
         else:
-            ranked = ~tl.topk(~packed, SELECT_BLOCK)
+            ranked = ~_TL_TOPK(~packed, SELECT_BLOCK)
         output_mask = retained < select_width
         output = request * scratch_stride + tile * select_width + retained
         tl.store(local_scores + output, unpack_score(ranked), mask=output_mask)
@@ -276,7 +282,7 @@ def _bootstrap_beam_outputs_kernel(
     if REUSE_ORDERED_CANDIDATES:
         # Compare the same packed keys as the fallback sort. Unordered
         # candidates or valid lanes following a stop/masked lane still sort.
-        previous = tl.gather(packed, tl.maximum(rank - 1, 0), axis=0)
+        previous = _TL_GATHER(packed, tl.maximum(rank - 1, 0), axis=0)
         if tl.sum(((rank > 0) & (packed < previous)).to(tl.int32), axis=0) != 0:
             selected = tl.sort(packed, descending=False)
         else:
@@ -656,7 +662,7 @@ def _hierarchical_topk_out(
         # When a list is wider than the selection, keep only the winners
         # (bitonic Top-K) instead of sorting every lane.  0 keeps the plain
         # sort for the square W == K case.
-        SELECT_BLOCK=select_block if select_block < local_block else 0,
+        SELECT_BLOCK=select_block if select_block < local_block and _TL_TOPK is not None else 0,
         # A wider selection (a beam width above 256) makes one local list span
         # more than 256 lanes; add a tier so the per-thread register load of
         # the in-block sort does not explode.  Widths <= 256 are unchanged.
@@ -728,7 +734,7 @@ def bootstrap_beam_outputs_out(
         COMPACT_INPUT=compact_input,
         WRITE_FLAT_INDICES=out_grouped_flat_indices is not None,
         BLOCK=triton.next_power_of_2(max(beam_width, candidate_width)),
-        REUSE_ORDERED_CANDIDATES=reuse_ordered_candidates,
+        REUSE_ORDERED_CANDIDATES=reuse_ordered_candidates and _TL_GATHER is not None,
         num_warps=num_warps,
     )
 
