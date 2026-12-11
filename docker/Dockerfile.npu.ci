@@ -66,4 +66,14 @@ RUN python3 -c "from importlib.util import find_spec; \
     assert all(find_spec(name) is not None for name in \
     ('torch', 'torch_npu', 'fla_npu', 'custom_ops_lib'))"
 
+# Keep plotting dependencies, including NumPy, outside the inference environment.
+# Use the distro interpreter matching python3-venv, independent of inference PATH.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
+    && /opt/vllm-gr-cpu-monitor/bin/python -I -m pip install --no-cache-dir \
+       -r requirements/ci-cpu-monitor.txt \
+    && /opt/vllm-gr-cpu-monitor/bin/python -I -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot"
+
 ENTRYPOINT []

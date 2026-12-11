@@ -1,0 +1,3 @@
+# Plotting only: install into /opt/vllm-gr-cpu-monitor, never the inference environment.
+# Pin the renderer for consistent CI charts; its NumPy is isolated from Torch/NPU.
+matplotlib==3.10.8
