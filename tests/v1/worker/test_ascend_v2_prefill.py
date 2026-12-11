@@ -3,6 +3,7 @@
 """Replay real V2 FIA graphs at the padded prefix-cache boundary."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -168,6 +169,30 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd(max_model_len: int, enable_bs
                 before[layout] += 1
                 key = f"replay:{batch}"
                 dispatches[key] = dispatches.get(key, 0) + 1
+                if layout == "TND" and managed and cached == 0:
+                    # Change the physical pages and prompt while keeping the
+                    # query and KV lengths in this captured bucket unchanged.
+                    moved = AscendAttentionMetadata(
+                        meta.query_start_loc,
+                        meta.seq_lens,
+                        table + 64,
+                        slots + 64 * block_size,
+                        mask,
+                    )
+                    next_ids = ids + 1
+                    expected = forward(next_ids, positions, moved)
+                    with patch.object(
+                        torch.npu,
+                        "graph_task_update_begin",
+                        wraps=torch.npu.graph_task_update_begin,
+                    ) as begin:
+                        actual = manager.replay(
+                            next_ids, positions, moved, user_kv_prefill_tokens=moved.seq_lens[0]
+                        )
+                    begin.assert_not_called()
+                    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+                    before[layout] += 1
+                    dispatches[key] += 1
                 assert manager.misses == misses
             assert manager.replays == before
             assert manager.status()["gr_prefill_dispatches"] == dispatches
