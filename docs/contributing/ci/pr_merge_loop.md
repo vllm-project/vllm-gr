@@ -34,8 +34,9 @@ changes, an unresolved diff, and pushes to `main`.
 The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
 parity case on their respective devices. Both start separate engines with
 separate compile caches and compare ordered beam tokens and scores for one
-prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
-default capture batch sizes. The NPU case uses the vendor ModelRunner V2 with Ascend
+prompt. The CUDA case uses constrained Beam Search with ModelRunner V2.
+It runs the prompt at batch size 1 with the test's capture grid
+`[1, 2, 3, 4, 8]`. The NPU case uses the vendor ModelRunner V2 with Ascend
 graph replay. Broader OneRec coverage runs in L3 Merge.
 
 ### Buildkite nightly tests
@@ -79,8 +80,9 @@ not give you that option, ask a maintainer in the PR.
    [baseline and measurements](benchmark_acceptance.md).
 3. Verify that the PR meets the target branch's required checks and review requirements.
 
-After merge, [Buildkite Merge](../../../.buildkite/ci-steps.yml) covers L3
-on pushes to `main`. The CUDA and NPU nightly pipelines cover L4 using
-the triggers described above. Use those runs to follow up on regressions.
+[Buildkite Merge](../../../.buildkite/ci-steps.yml) covers L3 on pushes to
+`main` and on non-draft PRs targeting `main` with the `merge-test` label,
+when `NIGHTLY` is unset or differs from `1`. A push to `main` with
+`NIGHTLY=1` selects the L4 Nightly pipelines. Use those runs to follow up on regressions.
 See [test levels](test_levels.md#running-by-level) for device coverage and
 how to reproduce a run.

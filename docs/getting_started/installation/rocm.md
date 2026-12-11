@@ -22,11 +22,16 @@ with PyTorch 2.12 (`rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2
 - Python 3.12 with a ROCm build of PyTorch and Triton. Keep the existing ROCm
   PyTorch stack: pass a constraints file that pins `torch`, `torchvision`,
   `torchaudio` and `triton` to every `pip install` below. Neither vLLM nor
-  vLLM-GR ships one; create it from the stack that is already installed, in the
-  directory where you run the commands below:
+  vLLM-GR ships one. Start in the GR checkout and create an absolute path for
+  the constraints so the same file is available in each source directory.
 
   ```bash
-  pip list --format=freeze | grep -iE '^(torch|torchvision|torchaudio|triton)==' > constraints.txt
+  GR_CHECKOUT="$(pwd -P)"
+  ROCM_BUILD_DIR="$GR_CHECKOUT/../rocm-build"
+  mkdir -p "$ROCM_BUILD_DIR"
+  ROCM_CONSTRAINTS="$ROCM_BUILD_DIR/constraints.txt"
+  python -m pip list --format=freeze | \
+    grep -iE '^(torch|torchvision|torchaudio|triton)==' > "$ROCM_CONSTRAINTS"
   ```
 
   Add `apex` to the pattern if your ROCm image provides it.
@@ -52,11 +57,14 @@ echo "$ROCM_PATH/share/amd_smi" > "$(python -c 'import sysconfig; print(sysconfi
 vLLM-GR requires vLLM 0.34.0. Build a wheel and install it without dependencies:
 
 ```bash
-git clone --branch v0.34.0 https://github.com/vllm-project/vllm.git
-cd vllm
-pip install -r requirements/rocm.txt -c constraints.txt
-VLLM_TARGET_DEVICE=rocm python setup.py bdist_wheel --dist-dir=dist
-pip install --no-deps dist/vllm-*.whl
+git clone --branch v0.34.0 https://github.com/vllm-project/vllm.git "$ROCM_BUILD_DIR/vllm"
+(
+  set -e
+  cd "$ROCM_BUILD_DIR/vllm"
+  python -m pip install -r requirements/rocm.txt -c "$ROCM_CONSTRAINTS"
+  VLLM_TARGET_DEVICE=rocm python setup.py bdist_wheel --dist-dir=dist
+  python -m pip install -c "$ROCM_CONSTRAINTS" --no-deps dist/vllm-*.whl
+)
 ```
 
 !!! warning "Install vLLM as a wheel"
@@ -74,12 +82,15 @@ Beam attention uses the upstream `flash_attn` package that vLLM loads on ROCm.
     Use the revision pinned by vLLM's `docker/Dockerfile.rocm_base`:
 
     ```bash
-    git clone https://github.com/Dao-AILab/flash-attention.git
-    cd flash-attention
-    git checkout 0e60e394
-    git submodule update --init
-    GPU_ARCHS=gfx950 python setup.py bdist_wheel --dist-dir=dist
-    pip install --no-deps dist/flash_attn-*.whl
+    git clone https://github.com/Dao-AILab/flash-attention.git "$ROCM_BUILD_DIR/flash-attention"
+    (
+      set -e
+      cd "$ROCM_BUILD_DIR/flash-attention"
+      git checkout 0e60e394
+      git submodule update --init
+      GPU_ARCHS="$PYTORCH_ROCM_ARCH" python setup.py bdist_wheel --dist-dir=dist
+      python -m pip install -c "$ROCM_CONSTRAINTS" --no-deps dist/flash_attn-*.whl
+    )
     ```
 
 === "Radeon (Triton)"
@@ -89,12 +100,15 @@ Beam attention uses the upstream `flash_attn` package that vLLM loads on ROCm.
     `b038b49`, and enable it at run time:
 
     ```bash
-    git clone https://github.com/Dao-AILab/flash-attention.git
-    cd flash-attention
-    git checkout b038b49
-    git submodule update --init third_party/aiter
-    FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE AITER_USE_SYSTEM_TRITON=1 AITER_TRITON_ONLY=1 \
-      pip install --no-build-isolation --no-deps .
+    git clone https://github.com/Dao-AILab/flash-attention.git "$ROCM_BUILD_DIR/flash-attention"
+    (
+      set -e
+      cd "$ROCM_BUILD_DIR/flash-attention"
+      git checkout b038b49
+      git submodule update --init third_party/aiter
+      FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE AITER_USE_SYSTEM_TRITON=1 AITER_TRITON_ONLY=1 \
+        python -m pip install -c "$ROCM_CONSTRAINTS" --no-build-isolation --no-deps .
+    )
     export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE AITER_TRITON_ONLY=1
     ```
 
@@ -117,8 +131,9 @@ Install the shared requirements, then vLLM-GR without dependencies.
 CUDA wheel.
 
 ```bash
-pip install -r requirements/common.txt -c constraints.txt
-VLLM_GR_TARGET_DEVICE=cuda pip install --no-deps --no-build-isolation -e .
+cd "$GR_CHECKOUT"
+python -m pip install -r requirements/common.txt -c "$ROCM_CONSTRAINTS"
+VLLM_GR_TARGET_DEVICE=cuda python -m pip install -c "$ROCM_CONSTRAINTS" --no-deps --no-build-isolation -e .
 ```
 
 `VLLM_GR_TARGET_DEVICE=cuda` selects the GPU packaging path; ROCm PyTorch

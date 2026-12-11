@@ -1,18 +1,18 @@
 # Ascend Beam Decode execution
 
-Each Ascend Decode step reads the shared prompt KV and each beam's own suffix
-KV. The worker chooses one of two attention paths, then chooses how to reorder
-the surviving suffix histories. Both choices are made per step and can differ
-between steps of the same request.
+Each Ascend ModelRunner V2 Decode step reads shared prompt KV and each
+beam's suffix KV. The engine selects its Beam attention backend at startup.
+After selection, the worker reorders the suffix histories for the surviving
+parents.
 
-![Two decision flows: attention chooses xllm or cascade, then KV reorder chooses fused or cascade using the selected parent indices.](../../assets/npu_decode_dispatch.svg)
+![The engine selects xllm or cascade attention. After parent selection, the worker gathers suffix KV through scratch or into a different-width bank.](../../assets/npu_decode_dispatch.svg)
 
 | Color or shape | Meaning |
 | --- | --- |
 | Green | Decode rows and session KV. |
 | Yellow diamond | Independent dispatch check. |
-| Cyan | Fused xllm path. |
-| Orange | Cascade path. |
+| Cyan | xllm attention or a same-width KV gather. |
+| Orange | Cascade attention or a different-width KV gather. |
 | Pink | Candidate selection between the two decisions. |
 
 ## How it works
@@ -33,42 +33,29 @@ and the winning tokens.
 
 ### Attention backend selection
 
-| Path | When it runs | What it does |
-| --- | --- | --- |
-| xllm XAttention | A homogeneous incremental Beam batch on a build with xllm-ops. | Computes prefix and suffix attention in one operator. |
-| Cascade | Every other valid batch, including a mixed standard/Beam batch. | Runs separate prefix and suffix attention, then merges the results. |
+The [V2 attention backend](../../../vllm_gr/v1/attention/backends/ascend_v2.py)
+binds xllm or cascade when the engine starts. Ordinary work uses the native
+Ascend attention path. For Beam Decode, both modes read the session's paged
+prompt and its packed suffix KV.
 
-The fused path additionally requires `softmax_scale` to equal
-`1 / sqrt(head_dim)` and the batch's beam rows to be divisible by the request
-Beam width; it raises on either mismatch. Missing sessions and invalid Decode
-metadata raise before attention runs. Ascend CUSTOM attention rejects sliding
-windows, ALiBi, nonzero logits softcap, attention sinks and FP8 KV caches.
+| Engine mode | What it does |
+| --- | --- |
+| xllm | Appends the new suffix KV and computes prefix and suffix attention with XAttention. |
+| Cascade | Appends the new suffix KV, runs separate prefix and suffix attention, and merges the results. |
+
+Invalid Decode geometry or an unavailable configured backend raises an error.
+Ascend CUSTOM attention rejects sliding windows, ALiBi, nonzero logits
+softcap, attention sinks and FP8 KV caches.
 
 ### KV reorder
 
-After selection, the worker reorders the surviving suffix histories from the
-old beam order to the new one.
-
-| Reorder path | Requirements |
-| --- | --- |
-| Fused `select_unshared_kv` | Decode mode is `xllm`; the pool's beam dimension is full width (`beam_max_width`); parent indices are grouped by ascending source beam index. |
-| Cascade reorder | Any other case, including unsorted parents or a shrinking retained width. |
-
-The two decisions are independent. A step can use XAttention, shrink the
-retained width and then use cascade reorder. Two winners with the same parent
-inherit the same suffix so far and can append distinct tokens at the next
-step; both still read the request's paged prompt KV.
-
-If the same-step fast path is unavailable before dispatch, the worker delegates
-to the session's reorder dispatcher. In `xllm` mode, the dispatcher still calls
-`select_unshared_kv` for full-width parents sorted by source beam. It uses
-cascade reorder for sub-width or unsorted parents.
-
-If a native reorder raises, the worker propagates the error without retrying or
-advancing the affected sessions' `decode_step`. The call may already have
-modified KV in some requests or layers. Decision buffers and the worker-side
-step counter have already been updated, so the affected execution cannot safely
-resume.
+For a nonterminal Decode stage, the worker gathers the selected parents' KV
+across all layers of its packed suffix bank. A same-width selection gathers
+through a separate scratch buffer before copying back into the active bank.
+A width change gathers into the destination bank for the new width. The
+parent offsets keep each request's histories separate in both cases. Two
+winners with the same parent can append different tokens at the next step.
+The shared prompt KV stays in its native paged cache.
 
 ### Candidate selection
 
@@ -78,10 +65,9 @@ of zero uses unscaled logits. Positive temperatures scale the logits before
 normalization. A token's log probability stays the same when only the
 requested candidate count changes.
 
-The initial selector is a native PyTorch baseline that sorts the complete
-vocabulary. Its purpose is functional support; no performance improvement over
-constrained selection is implied. Large vocabularies and wide Beam batches can
-make this selection step substantial.
+On Ascend, the V2 runner uses the device candidate selector. The host
+reference sorts the complete vocabulary in FP32. Large vocabularies and wide
+Beam batches can make unconstrained selection substantial.
 
 NaN and infinite logits are excluded. When fewer than K finite tokens are
 available, remaining slots have `valid_mask=False` and a score of negative
@@ -98,9 +84,10 @@ family sizes and ID continuity are not hardcoded. A checkpoint with 8192
 tokens per family projects to 8192 columns per stage. This path constructs no
 catalog artifact or fully connected triples and does not call constrained TopK.
 
-The NPU stage projection owns three weight caches and refreshes them through
-the weight-update lifecycle. Ordinary generation and startup dummy calls use
-the full LM head.
+Where the direct Qwen logits path is eligible, the NPU stage projection
+owns three weight caches and refreshes them during weight updates. Other
+models retain their native `compute_logits()` behavior. Ordinary generation
+and startup dummy calls use the full LM head.
 
 Each parent is normalized across the complete current SID family before Top-K.
 This matches a full projection with other families masked before softmax;
@@ -109,16 +96,15 @@ full heads with the same stage domain when checking correctness.
 
 ### Caller-owned XAttention output
 
-A homogeneous incremental Beam batch can write directly to a caller-supplied
-ND-format output buffer. The leading view `output[:num_prefix_indices]` must
-match the gathered beam query's shape, dtype (BF16 or FP16) and device, the
-buffer must be contiguous and have storage separate from every input, and the
-view may start at a nonzero storage offset.
+The V2 xllm path passes the caller's output buffer to `x_attention`. It
+must match the query shape, dtype and device, be contiguous, and have
+storage separate from every input. With the compatible optional binding,
+the kernel writes to this buffer directly.
 
 | Binding and destination | Action |
 | --- | --- |
 | Compatible | Invoke XAttention with the caller's buffer. |
-| Binding absent or incompatible, or the output needs scatter | Use the allocating API and copy or scatter the result. |
+| Binding absent or incompatible | Use the allocating API and copy the result. |
 | The native call fails after it starts | Propagate the error; the destination may already hold partial output. |
 
 The loader verifies the build receipt, Python ABI, runtime versions and the
@@ -126,24 +112,21 @@ identities of the binding, operator library and ACLNN provider.
 
 ### Decode graph capture
 
-FULL Beam Decode replay requires all of the following:
+The Ascend V2 graph manager captures FULL xllm Decode for the configured
+logical batch size and eligible input beam widths at startup. Replay needs
+an exact `(batch, width)` entry, that entry's captured suffix bank, a block
+table within the captured column limit, and a Decode step within capacity.
+Dynamic width schedules can use separate captured banks for their input
+widths. Admission and eager workspace capacity are independent of the
+captured shapes.
 
-- An active Beam session whose pool slot is zero, so the graph's captured
-  addresses match the session's buffers.
-- Fused xllm Decode and a batch that contains only Beam Decode work.
-- Each request mapped to exactly `width` identity rows with a complete prefix.
-- Zero active LoRA adapters.
-- Tensor parallelism of 1, no data-parallel ubatching, and
-  `max_model_len > W`.
-
-Startup captures use an exact logical request count; scheduler capacity is
-configured separately. Dynamic Beam schedules can capture additional exact
-Decode input widths. Replay checks the batch size, input width and physical
-token bucket against the capture. When a condition is unmet, dispatch keeps
-native PIECEWISE or eager execution as applicable. See the
-[Ascend GR ModelRunner](../../../vllm_gr/v1/worker/npu/model_runner.py) and its
-[dispatch helpers](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py)
-for the exact checks.
+With GR FULL Decode disabled, the xllm path can replay vendor PIECEWISE
+subgraphs if the compilation config, model and exact physical row count meet
+the capture requirements. Other valid shape misses use eager execution.
+User-history KV requests require a live xllm FULL Decode graph for batch
+size 1 and reject the request if that replay is unavailable. See the
+[V2 graph manager](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py) for the
+capture and binding checks.
 
 ## Configuration
 
@@ -165,13 +148,16 @@ show how to compare outputs on an Ascend device and check graph replay.
 
 ## Validation
 
-The 0.30 experimental full-vocabulary path has five- and six-token model validation
-for Qwen3-0.6B-OneRecVocab BF16, B=1/W=128, eight KV heads, head dimension 128,
-ModelRunner V1, and eager and FULL Decode Graph execution. This does not
-establish support for other model geometries or arbitrary generation horizons.
-Six-token generation uses one output-producing Prefill and five Decode
-forwards. [Startup admission](../../configuration/README.md#full-vocabulary-generation)
-checks capacity independently of a request's length.
+The [V2 public API tests](../../../tests/e2e/test_onerec_public_api_npu.py) cover
+OneRec eager and FULL Decode replay, repeated shape switches, and eager
+execution at B=5 and B=8. The [dynamic Beam test](../../../tests/e2e/test_dynamic_beam_npu.py)
+checks output parity and exercises ordinary generation in the same engine.
+
+The historical 0.30 full-vocabulary validation used ModelRunner V1 and
+Qwen3-0.6B-OneRecVocab BF16 at B=1/W=128 with eight KV heads and head
+dimension 128. Those runs covered five and six generated tokens in eager
+and FULL Decode Graph modes. Current generation limits are in
+[Ascend admission](../../configuration/README.md#full-vocabulary-generation).
 
 Run the focused regressions in the complete Ascend environment:
 
@@ -183,7 +169,7 @@ python -m pytest tests/v1/engine/test_unconstrained_beam_npu.py \
   tests/v1/worker/test_sid_stage_loading_npu.py \
   tests/ops/test_stage_logits_npu.py \
   tests/entrypoints/beam_search/test_beam_search_input_processor.py \
-  tests/v1/worker/test_model_runner_patch_npu.py \
+  tests/v1/worker/test_ascend_v2_execution_capacity.py \
   tests/kernels/test_unconstrained_topk_npu.py \
   tests/kernels/test_sid_stage_topk_npu.py
 ```
@@ -246,7 +232,7 @@ intended request geometry and catalog.
 
 | File | Responsibility |
 | --- | --- |
-| [xllm attention](../../../vllm_gr/v1/attention/backends/beam_attn_npu_xllm.py) | Implements fused Decode, its dispatch checks and the caller-owned output path. |
-| [Cascade attention](../../../vllm_gr/v1/attention/backends/beam_attn_npu.py) | Computes separate prefix and suffix contributions. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Expands requests into beam rows and selects candidates. |
-| [KV reorder dispatcher](../../../vllm_gr/v1/beam/reorder.py) | Checks the decode mode and parent layout to choose fused or cascade reorder. |
+| [xllm attention](../../../vllm_gr/v1/worker/npu/v2/ops/xattention.py) | Appends suffix KV and invokes fused Decode. |
+| [Cascade attention](../../../vllm_gr/v1/worker/npu/v2/ops/cascade.py) | Computes separate prefix and suffix contributions. |
+| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Expands requests into beam rows and selects candidates. |
+| [Packed Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | Gathers selected parents' suffix KV. |

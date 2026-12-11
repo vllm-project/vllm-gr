@@ -51,7 +51,8 @@ uses its own stream.
 | Orange | Host layout preparation and the next Decode. |
 | Cyan | Status copy on its own stream. |
 
-The two model runners hand off host buffers differently:
+The built-in CUDA worker uses ModelRunner V2. The legacy V1 hooks
+retain a different buffer handoff for integrations that use them.
 
 | First Decode after Prefill | When the worker can update native request state |
 | --- | --- |
@@ -60,11 +61,12 @@ The two model runners hand off host buffers differently:
 
 ## Ascend stage execution
 
-One Ascend runner handles every stage of the batch. It samples its pending
-forward before accepting another stage, returns a receipt to EngineCore and
-keeps the selected token IDs on the NPU. Two prompts with input width three
-advance one position each in the scheduler and produce six physical Decode
-rows. See [Ascend Decode execution](npu_decode_execution.md).
+The GR Beam runner binds to vendor ModelRunner V2 after native Worker
+initialization. It samples its pending forward before accepting another
+stage, returns a receipt to EngineCore and keeps selected token IDs on
+the NPU. Two prompts with input width three advance one position each in
+the scheduler and produce six physical Decode rows. Ordinary frames use
+the vendor runner. See [Ascend Decode execution](npu_decode_execution.md).
 
 ## Completion and cancellation
 
@@ -121,7 +123,8 @@ counts, failure recovery and eager or graph execution.
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
 | [V1 hooks](../../../vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py) | Implements the pinned-host-buffer fence after Prefill. |
 | [V2 hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Reuses no host buffers, so its fence is a no-op. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Executes and samples a pending stage. |
+| [Ascend V2 runner](../../../vllm_gr/v1/worker/npu/v2/runner.py) | Binds GR stage hooks to the vendor runner. |
+| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Executes and samples a pending Beam stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
 admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows

@@ -39,8 +39,10 @@ range before allocating a native request or worker session. The selection stays
 with the request across all generation stages and parent-beam reordering. A
 mixed-Trie batch can therefore share one model forward while applying different
 catalog constraints to its rows. The selector identifies a Trie within the
-table. [Online catalog reload](../feature/weight_update.md#update-lifecycle)
-can change which table version serves a later lookup.
+table. In the CUDA [online reload path](../feature/weight_update.md#online-catalog-replacement),
+a later lookup can see a different table version. Ascend V2 keeps a
+version lease for the active Beam session until its device work
+finishes.
 
 ## Device execution
 

@@ -48,13 +48,14 @@ buffers is replaced, replay raises a `RuntimeError` with `recapture is required`
 Every attention group must use the Beam/CUSTOM metadata builder for Beam
 Prefill capture; native or mixed-backend models skip these captures. BSND
 rejects KV sharing, sliding windows, softcap, sinks, ALiBi and FP8 KV. FIA
-workspace and log-sum-exp buffers are cached per BSND shape in the capture
-metadata (`bsnd_resources`), so their addresses are baked into the graph and
-reused on every replay.
+workspace and log-sum-exp buffers belong to each captured BSND shape.
+Replay reuses their fixed addresses.
 
-**TND capture with BSND enabled.** A TND capture failure is fatal when a
-BSND spec is configured. The runner captures BSND first, and the TND capture
-loop re-raises while that spec is active.
+The V2 runner captures BSND first, then eligible TND buckets from largest
+to smallest so later captures can reuse fixed-address FIA workspace. TND
+padding uses scratch slots and private pages outside scheduler KV. A capture
+error propagates during startup. A shape or capacity miss at replay can
+use native Prefill. User-history KV requests require exact TND geometry.
 
 ## Configuration
 
@@ -75,6 +76,13 @@ BSND trades per-layer parameter updates for padding. The longest prompt in the
 batch determines how much sequence space every request needs: four prompts of
 length 128 fit a 512-slot capture, but moving one token from the second prompt
 to the first keeps the total at 512 while requiring a 1024-slot capture.
+
+When KV memory is sized automatically, the Worker includes GR workspace,
+private pages and graph capture cost before allocating scheduler KV. The
+graph probe uses temporary cache storage. With an explicit KV memory
+budget, account for GR resources and graph memory when sizing the instance.
+The [Ascend limits](../../configuration/README.md#ascend-npu-execution-limits)
+describe the startup-plan key used for automatic sizing.
 
 ## Validation
 

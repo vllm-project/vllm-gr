@@ -135,10 +135,12 @@ sequenceDiagram
 
 The scheduler is not paused and no request is rejected, but the reload is a
 synchronous utility call on the EngineCore event loop: the engine does not
-advance requests until every worker returns. Because each lookup resolves the
-table's current version, a later lookup by the same request can observe the
-new table even if an earlier one used the old table. The request keeps its
-Trie selector; it does not pin a table version.
+advance requests until every worker returns. In this CUDA serving path, each lookup resolves the current table. The
+request keeps its Trie selector and can observe a replacement on a later
+lookup. The Ascend V2 worker's internal execution uses a version lease
+for an active Beam session and releases it after its device consumers
+finish. See [device behavior](../../configuration/constraint_tables.md#device-behavior-and-updates)
+for the supported deployment procedures.
 
 Publishers must keep the contents of each version immutable and reserve
 `__initial__` for the initial table. A request for the already committed

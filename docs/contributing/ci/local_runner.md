@@ -75,15 +75,18 @@ masks with the available devices and skip devices whose telemetry is missing
 or invalid. CUDA locks verify the physical device UUID. Ascend locks use
 sleep processes as advisory markers.
 
-Buildkite runs L1 CPU and L2 CUDA and Ascend tests in the Ready pipelines,
-and L3 CUDA and Ascend tests in the Merge pipelines. Former L1 Ascend tests
-run as L2 in Buildkite Ready. The GitHub Actions device job prepares and
-checks the accelerator and runs the isolated resource probe for automatic
-runs. CUDA Recall and performance A/B gates remain in GitHub Actions;
-the NPU Video-100 workload runs in Buildkite nightly. See
-[benchmark acceptance](benchmark_acceptance.md).
-The separate Pre-commit checks workflow runs static hooks on Ubuntu for
-non-draft PRs without waiting for the `ready` label.
+Buildkite runs the L1 CPU job and L2 device tests in Ready, L3 tests in
+Merge, and L4 tests in Nightly. [CUDA Ready](../../../.buildkite/test-cuda-ready.yml)
+also runs Beam latency and five-task Decode Recall on NVIDIA L4.
+[CUDA Nightly](../../../.buildkite/test-cuda-nightly.yml) and
+[NPU Nightly](../../../.buildkite/test-npu-nightly.yml) run Video-100.
+Use [benchmark acceptance](benchmark_acceptance.md) for local commands,
+effective settings and artifact locations.
+
+GitHub Actions runs the separate static and packaging checks. Pre-commit
+checks run static hooks on Ubuntu for non-draft PRs without waiting for
+the `ready` label.
+
 By default the local test hook runs the full pytest suite with `--run-slow`
 and `--strict-test-levels`. Set
 `VLLM_GR_TEST_LEVEL=pr` to select L1 and L2. For a CUDA level run, set

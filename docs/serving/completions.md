@@ -86,13 +86,17 @@ results per prompt.
 }
 ```
 
-The prompt count must be in the configured `gr.beam_batch_sizes`.
-The list must fit the active sequence limit (`max_num_active_seqs` when set,
-`max_num_seqs` otherwise) and the engine token budget, including the begin token
-appended to each prompt. Every prompt must have the same effective generation
-budget. The engine still validates KV capacity when it admits the session.
+The prompt count must be in `gr.beam_batch_sizes` and fit the active sequence
+limit (`max_num_active_seqs` when set, `max_num_seqs` otherwise). Every prompt
+must have the same effective generation budget. With Prefix Cache disabled,
+the full Prefill token count includes a begin token for each prompt that uses
+one. It must fit `max_num_batched_tokens` and `max_num_scheduled_tokens`
+when the latter is set. With Prefix Cache enabled, the scheduler checks the
+uncached Prefill tokens and still validates KV capacity. On Ascend, a batch
+with Decode work must also fit the physical Decode row budget.
 
-Prompt lists that fail the batching conditions use independent Beam sessions.
+When the batched route declines a prompt list, the original route runs
+independent Beam sessions and preserves prompt order and per-prompt Trie IDs.
 Look for `Beam batch declined` in the server log when diagnosing this path.
 See [Beam settings](../configuration/README.md#beam-settings) for capacity
 and graph configuration.

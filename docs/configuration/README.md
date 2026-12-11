@@ -199,11 +199,14 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
   the maximum size. Separate HTTP requests are not combined to fill a batch.
   Both CUDA model runners use this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
-- `max-num-seqs` must cover the number of prompts in the Beam batch. For
-  example, two prompts at width 128 count as two requests for this check.
-- `max-num-batched-tokens` must cover the total prompt tokens at Prefill.
-  With chunked prefill disabled, an omitted budget grows to cover
-  `max-model-len`. An explicit budget goes through native validation.
+- The active sequence limit must cover the logical prompt count. Set
+  `max-num-active-seqs` to override `max-num-seqs` for this limit. Two
+  prompts at width 128 count as two requests.
+- Prefill must fit `max-num-batched-tokens` and `max-num-scheduled-tokens`
+  when the latter is set. Prompt tokens include any appended begin token.
+  With Prefix Cache enabled, the scheduler counts only uncached Prefill
+  tokens against this budget. With chunked Prefill disabled, an omitted
+  batch token budget grows to cover `max-model-len`.
   On Ascend, a request with a Decode stage must also fit the batch size times
   the peak input beam width for those stages. Two prompts at fixed width 128
   therefore require capacity for at least 256 Decode rows.

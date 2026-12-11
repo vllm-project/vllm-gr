@@ -13,10 +13,11 @@ and vendor runtime you will use.
 
 ## Runtime compatibility
 
-The built-in CUDA and Ascend platforms require **vLLM 0.34.0**. The
-runtime check compares the public package version and accepts a local build
-suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
-uses vLLM and its companion packages from the vendor image.
+CUDA, ROCm and Ascend use **vLLM 0.34.0**. The runtime check compares
+the public package version and accepts a local build suffix. CUDA resolves
+the published CUDA wheel. ROCm uses a wheel built from source in the
+prepared ROCm environment. Ascend uses vLLM and its companion packages
+from the vendor image.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
@@ -30,17 +31,18 @@ validated vendor stack.
 
 ## Shared steps
 
-Both guides assume a checkout of this repository:
+The installation guides assume a checkout of this repository.
 
 ```bash
 git clone https://github.com/vllm-project/vllm-gr.git
 cd vllm-gr
 ```
 
-Set `VLLM_GR_TARGET_DEVICE` to `cuda` or `npu` when installing. When the
+Set `VLLM_GR_TARGET_DEVICE` explicitly. Use `cuda` for NVIDIA, `npu` for
+Ascend, and the `cuda` packaging target with `--no-deps` in the
+[ROCm installation](installation/rocm.md#install-vllm-gr). When the
 variable is unset, `setup.py` tries to detect the Torch backend. An isolated
-build may have no Torch installation, in which case the build defaults to
-CUDA.
+build may have no Torch installation, in which case it defaults to CUDA.
 
 After installing in the target environment, check the active interpreter and
 the installed distribution metadata. A missing distribution raises

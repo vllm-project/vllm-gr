@@ -10,13 +10,14 @@ workflow.
 | [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
+| [NPU offline benchmark matrix](#npu-offline-benchmark-matrix) | Buildkite [NPU Nightly](../../../.buildkite/test-npu-nightly.yml) | Per-scenario offline benchmark results for the dashboard |
 
 For CUDA Ready validation, the Buildkite Decode benchmark must pass.
 CUDA and NPU Video-100 run in their Buildkite nightly pipelines.
 
 ## Benchmark gates
 
-Each Buildkite benchmark reads its accepted baseline from the tested checkout.
+Each Buildkite benchmark gate reads its accepted baseline from the tested checkout.
 Beam latency uses a fixed JSON measurement, Recall uses the calibrated
 per-task baseline, and Video-100 uses the board-specific JSON thresholds.
 Benchmark changes and baseline updates must retain input identity and the
@@ -225,13 +226,17 @@ must be regenerated before comparison.
 #### Reproduce the CUDA gate
 
 The checked-in baseline records the model revision, dataset and artifact
-identities, runtime versions and each GPU model's calibration measurements.
-Reproduce the check with the recorded runtime, pinned snapshot and prepared
-data on CUDA.
+identities, historical runtime versions and each GPU model's calibration
+measurements. For a reproduction of the current gate, use the checkout's
+supported CUDA runtime and the pinned model and dataset. On NVIDIA L4, use
+the settings in [CUDA Ready](../../../.buildkite/test-cuda-ready.yml).
 
 ```bash
 V1_RECALL_OUTPUT_DIR=v1_recall_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_recall_gpu.py
+V1_RECALL_GPU_MEMORY_UTILIZATION=0.6 \
+V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808" \
+  python -m pytest --run-slow --strict-test-levels -sv \
+  tests/e2e/test_beam_v1_recall_gpu.py
 ```
 
 The pytest case prepares the pinned model and constraints, starts each task
@@ -366,11 +371,24 @@ beam sizes, runner, graph settings, commands, and raw output locations. Hold
 the workload constant and report latency, graph replay and Recall separately.
 Use [benchmark setup](../../benchmarking/README.md) for data preparation.
 
+## NPU offline benchmark matrix
+
+[NPU Nightly](../../../.buildkite/test-npu-nightly.yml) also runs the
+[offline benchmark matrix](../../../tests/e2e/test_npu_offline_benchmark.py)
+on an Ascend 910B3. Each scenario selects a batch size, beam width and
+input length. The job uploads `vllm-gr-npu-e2e.json` under
+`generated_data/benchmark_e2e/` for each scenario. Video-100 has the separate
+accuracy and latency policy described above.
+
 ## Local validation
+
+Validate the policy used by the Video-100 pytest case. The historical
+[YAML policy](../../../.github/benchmark-gate.yaml) is available for
+the standalone multi-batch benchmark.
 
 ```bash
 python tools/ci/resolve_benchmark_policy.py \
-  --policy-file .github/benchmark-gate.yaml --validate-only
+  --policy-file tests/baseline/onerec_video_benchmark.json --validate-only
 python -m pytest -q tests/benchmarks/open_one_rec/test_benchmark_policy_cli.py \
   tests/benchmarks/open_one_rec/test_benchmark_branch_policy.py \
   tests/benchmarks/open_one_rec/test_benchmark_metrics.py \

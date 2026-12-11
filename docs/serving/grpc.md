@@ -38,18 +38,28 @@ for catalog verification. The wire formats are defined below.
 
 ## Token inputs
 
-Choose one input encoding per prompt.
+Choose one input encoding per prompt. Both accept token IDs from 0 to
+2,147,483,647. GR keeps the prompt in `int64` internally through the wire
+validation. EngineCore gives the native vLLM request an owned `int32` copy.
 
 | Encoding | Representation |
 | --- | --- |
 | Repeated token IDs | Unsigned 32-bit integers |
-| `input_ids_i64_le` | Nonempty, contiguous little-endian signed 64-bit integers with nonnegative values. Encode one prompt with no shape or length prefix. The byte length is divisible by eight. |
+| `input_ids_i64_le` | Nonempty, contiguous little-endian signed 64-bit integers. Encode one prompt with no shape or length prefix. The byte length is divisible by eight. |
 
 Omitting `trie_id` selects Trie 0. With a multi-Trie table, different inputs
 can select different Tries. A single-Trie or unconstrained deployment accepts
 only ID 0. See [constraint tables](../configuration/constraint_tables.md).
 The [service schema](../../vllm_gr/entrypoints/grpc/proto/vllm_engine.proto)
 defines field types and optional metadata.
+
+## Errors and shutdown
+
+Invalid request parameters, admission rejection and a Prefill budget error
+return `INVALID_ARGUMENT`. A paused engine returns `UNAVAILABLE`. When
+the server stops with a grace period, gRPC shutdown and pending Beam
+cancellation cleanup share one deadline. An immediate stop has no
+additional drain interval.
 
 ## Binary Beam results
 
