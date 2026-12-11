@@ -159,23 +159,10 @@ can resolve.
 
 ### Paired CUDA Beam decode runs
 
-Use the same model, samples and FA version for both implementations. For example,
-run the official five-task Recall gate twice on an A100 with FA2:
-
-```bash
-python tools/run_beam_gate.py recall --impl native --fa-version 2
-python tools/run_beam_gate.py recall --impl fused --fa-version 2
-```
-
-Use `performance` instead of `recall` for the official offline request latency
-workload. On Hopper, run each pair with `--fa-version 2` and again with
-`--fa-version 3` when the runtime supports both. The launcher sets the startup
-configuration in a temporary checkout. It saves the configuration and gate log,
-checks the observed prefill and decode FA versions, and flags explicit fused
-runs that reported native fallback during pure Beam decode. Verify actual GPU
-launch counts separately with a trace outside the latency timer.
-
-The gates select a reference by GPU model. This revision provides fixed Recall
-floors for L4 and A100 PCIe 40 GB, and a fixed latency reference for L4.
-A device without a matching reference can produce measurements for a same-device
-pair; the official gate cannot assign a passing baseline comparison to that pair.
+Run the [five-task Recall gate](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)
+and [Beam V1 latency gate](../contributing/ci/benchmark_acceptance.md#beam-v1-latency)
+with `gr.enable_fused_beam_decode` set to `false` for native and `true` for fused
+in the [startup configuration](../../vllm_gr/config/default_config.yaml).
+Use separate output directories and keep the model, samples, generation settings
+and FlashAttention version fixed. Check the logs for native fallback and verify
+the launch count with a GPU trace outside the timed run.

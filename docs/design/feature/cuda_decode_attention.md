@@ -123,6 +123,9 @@ packed FA2 and an independent dense reference.
 | --- | --- |
 | [CUDA attention backend](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Dispatches prefix and suffix work and checks fusion eligibility. |
 | [Fused decode tiles](../../../vllm_gr/v1/attention/backends/cuda/beam_decode_tiles.py) | Checks device and shape support and selects the launch configuration. |
+| [Fused decode launcher](../../../vllm_gr/v1/attention/backends/beam_fused_decode.py) | Builds the launch grid and selects the kernel for the resolved FA version. |
+| [SM80 fused decode](../../../vllm_gr/v1/attention/backends/beam_fused_decode_sm80.py) | Implements the FA2 path in Triton on supported devices. |
+| [SM90 fused decode](../../../vllm_gr/v1/attention/backends/beam_fused_decode_sm90.py) | Implements the Hopper FA3 path with Gluon and WGMMA. |
 | [Prefix planner](../../../vllm_gr/v1/attention/backends/beam_prefix_policy.py) | Selects native or segmented prefix attention. |
 | [Short-suffix kernels](../../../vllm_gr/v1/attention/backends/beam_short_suffix.py) | Dispatch to the fused Gluon kernel or the generic Triton merge. |
 | [FA2-aligned suffix kernel](../../../vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py) | Implements the Gluon path for eligible shapes. |
