@@ -55,6 +55,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers, bind_device_inputs
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
@@ -108,6 +109,91 @@ def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
     done = torch.Event()
     done.record()
     owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.mark.l2
+@pytest.mark.cuda_merge
+@pytest.mark.parametrize("hooks_type", [CudaStageHooksV1, CudaStageHooksV2], ids=["v1", "v2"])
+@torch.inference_mode()
+def test_metrics_rebind_when_reused_adapter_replaces_beam_runners(monkeypatch, hooks_type):
+    from vllm_gr.v1.metrics.telemetry import metrics_config
+
+    monkeypatch.setenv("VLLM_GR_METRICS_ENABLED", "1")
+    monkeypatch.setenv("VLLM_GR_METRICS_SAMPLE_EVERY", "1")
+    metrics_config.cache_clear()
+    owner = None
+    try:
+        worker = admission_worker()
+        if hooks_type is CudaStageHooksV2:
+            worker.finish_requests = Mock()
+            worker.free_states = Mock()
+            worker.add_requests = Mock()
+            worker.update_requests = Mock()
+            worker.block_tables = SimpleNamespace(apply_staged_writes=Mock())
+        owner = get_stage_runner(
+            worker, dispatch(metadata(n=2)), hooks_type=hooks_type, for_startup_capture=True
+        )
+        original_runners = owner.beam.runners
+        original_metrics = owner.metrics
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+
+        reused = get_stage_runner(worker, dispatch(metadata(n=3)), hooks_type=hooks_type)
+        assert reused is owner
+        assert owner.beam.state.max_new_tokens == 3
+        assert all(new is not old for new, old in zip(owner.beam.runners, original_runners))
+        assert all(runner._gr_metrics is original_metrics for runner in owner.beam.runners)
+        # This component test supplies logits directly, so prime the Decode
+        # metadata normally installed by the native forward preparation.
+        owner.metadata = SimpleNamespace(
+            suffix_cu_seqlens_q_device=torch.arange(5, device="cuda", dtype=torch.int32),
+            suffix_seqlens_kv_device=torch.empty(4, device="cuda", dtype=torch.int32),
+            suffix_cu_seqlens_k_device=torch.empty(5, device="cuda", dtype=torch.int32),
+        )
+        owner.temperatures.fill_(1)
+        reference_start, reference_end = (
+            torch.Event(enable_timing=True),
+            torch.Event(enable_timing=True),
+        )
+        original_enqueue = owner.metrics.enqueue_copy
+
+        def enqueue_with_reference(slot):
+            original_enqueue(slot)
+            # The native copy fence also completes this outer reference;
+            # reading it adds no synchronization to the output path.
+            reference_end.record(torch.cuda.current_stream())
+
+        monkeypatch.setattr(owner.metrics, "enqueue_copy", enqueue_with_reference)
+
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage=stage, n=3)))
+            reference_start.record()
+            owner.metrics.begin(owner.pending[1], execution.entries[0].metadata, owner)
+            owner.metrics.stop("forward")
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            rows = 1 if stage == 0 else 4
+            owner.logits = torch.zeros(
+                (rows, current_backend(owner.backend).info.table_metadata.vocab_size),
+                device="cuda",
+                dtype=torch.float16,
+            )
+            result = getattr(owner.sample().get_output(), GR_WORKER_RESULT_ATTR)["session-0"]
+            timings = result.metrics["timings"]
+            assert result.metrics["sampled"]
+            assert {"beam_select", "lineage_kv"} <= timings.keys()
+            assert timings["beam_select"] >= 0 and timings["lineage_kv"] >= 0
+            seconds = result.metrics["stage_seconds"]
+            assert 0 < seconds <= reference_start.elapsed_time(reference_end) / 1000 + 1e-5
+            assert timings["forward"] <= seconds + 1e-5
+        assert result.finished and result.resources_released
+    finally:
+        if owner is not None and not owner.closed:
+            done = torch.Event()
+            done.record()
+            owner.release(owner.binding, consumer_done=done)
+        metrics_config.cache_clear()
 
 
 @pytest.mark.l2

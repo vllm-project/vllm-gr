@@ -486,6 +486,7 @@ def test_prefix_cache_hit_reuses_only_full_prompt_blocks(scheduler):
 @pytest.mark.parametrize("n", [1, 2, 3])
 def test_native_progress_retains_request_and_suppresses_placeholders(scheduler, n):
     from tests.v1.engine.test_gr_admission_queue import worker_receipt
+    from vllm_gr.v1.metrics.hooks import TELEMETRY_ONLY_KEY
 
     session = add(scheduler, "A", prompt=17, n=n)
     native = scheduler.requests["A"]
@@ -510,6 +511,7 @@ def test_native_progress_retains_request_and_suppresses_placeholders(scheduler, 
     assert stages == list(range(n))
     assert len(terminal) == 1
     assert terminal[0].kv_transfer_params["gr_batch_result"].failure is None
+    assert TELEMETRY_ONLY_KEY not in terminal[0].kv_transfer_params
     assert session.resource_status is GRResourceStatus.CLOSED
     assert not session._kv_dispatch_leases
 
@@ -531,6 +533,38 @@ def _successful_stage_receipt(scheduled):
     results = getattr(output, GR_WORKER_RESULT_ATTR)
     results[stage.session_id] = replace(results[stage.session_id], terminal_result=terminal)
     return output
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("name, value", [("ENABLED", "true"), ("SAMPLE_EVERY", "0")])
+def test_invalid_metrics_config_preserves_native_result_and_retirement(
+    scheduler, monkeypatch, name, value
+):
+    from vllm_gr.v1.metrics.telemetry import TELEMETRY_KEY, metrics_config
+
+    monkeypatch.setenv(f"VLLM_GR_METRICS_{name}", value)
+    metrics_config.cache_clear()
+    try:
+        session = add(scheduler, "A", n=1)
+        stage = scheduler.schedule()
+        assert stage.num_scheduled_tokens == {"A": 7}
+        pending = scheduler.update_from_output(stage, _successful_stage_receipt(stage))
+        assert all(not out.finished for group in pending.values() for out in group.outputs)
+        assert not session._metrics_dispatch_timers
+
+        cleanup = scheduler.schedule()
+        assert cleanup.total_num_scheduled_tokens == 0
+        published = scheduler.update_from_output(cleanup, release_receipt(cleanup))
+        (out,) = [out for group in published.values() for out in group.outputs]
+        assert out.request_id == "A" and out.finish_reason == FinishReason.LENGTH
+        assert TELEMETRY_KEY not in out.kv_transfer_params
+        result = out.kv_transfer_params["gr_batch_result"]
+        assert result.failure is None
+        assert result.output.items[0].sequences[0].token_ids == (4,)
+        assert session.resource_status is GRResourceStatus.CLOSED
+        assert not session._kv_dispatch_leases and not scheduler.has_requests()
+    finally:
+        metrics_config.cache_clear()
 
 
 @pytest.mark.l2
@@ -561,6 +595,55 @@ def test_spawned_worker_round_trips_dispatch_and_retirement(scheduler):
     ]
     assert session._terminal_emitted
     assert session.resource_status is GRResourceStatus.CLOSED
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("metrics_mode", [True], indirect=True)
+@pytest.mark.parametrize(
+    "hook, malformed",
+    [
+        ("stage_started", False),
+        ("stage_finished", False),
+        ("terminal_metrics", False),
+        ("stage_finished", True),
+        ("terminal_metrics", True),
+    ],
+)
+def test_scheduler_telemetry_failure_does_not_block_terminal_cleanup(
+    scheduler, monkeypatch, metrics_mode, hook, malformed
+):
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.metrics import telemetry
+
+    failing_hook = (
+        Mock(return_value={"bad_payload": object()})
+        if malformed
+        else Mock(side_effect=RuntimeError("injected telemetry failure"))
+    )
+    monkeypatch.setattr(telemetry, hook, failing_hook)
+    session = add(scheduler, "A", n=1)
+    stage = scheduler.schedule()
+    pending = scheduler.update_from_output(stage, _successful_stage_receipt(stage))
+    for group in pending.values():
+        for out in group.outputs:
+            assert all(
+                "bad_payload" not in record
+                for record in (out.kv_transfer_params or {}).get("gr_metrics", ())
+            )
+    cleanup = scheduler.schedule()
+    published = scheduler.update_from_output(cleanup, release_receipt(cleanup))
+    failing_hook.assert_called_once()
+
+    (out,) = [out for group in published.values() for out in group.outputs]
+    assert out.finish_reason == FinishReason.LENGTH
+    assert out.kv_transfer_params["gr_batch_result"].output.items[0].sequences[0].token_ids == (4,)
+    assert all(
+        "bad_payload" not in record
+        for record in (out.kv_transfer_params or {}).get("gr_metrics", ())
+    )
+    assert session.resource_status is GRResourceStatus.CLOSED
+    assert not session._kv_dispatch_leases and not scheduler.has_requests()
 
 
 def test_duplicate_and_old_generation_do_not_consume_new_placeholders(scheduler):
@@ -604,12 +687,24 @@ def test_duplicate_and_old_generation_do_not_consume_new_placeholders(scheduler)
     )
 
 
+@pytest.fixture
+def metrics_mode(request, monkeypatch):
+    from vllm_gr.v1.metrics.telemetry import metrics_config
+
+    monkeypatch.setenv("VLLM_GR_METRICS_ENABLED", "1" if request.param else "0")
+    metrics_config.cache_clear()
+    yield request.param
+    metrics_config.cache_clear()
+
+
+@pytest.mark.parametrize("metrics_mode", [False, True], indirect=True)
 @pytest.mark.parametrize("fault", ["missing", "generation", "dispatch", "prefill_budget"])
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_active_receipt_failure_requires_retirement_and_preserves_cancel(
-    scheduler, fault, cancelled
+    scheduler, fault, cancelled, metrics_mode
 ):
     from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
+    from vllm_gr.v1.metrics.hooks import TELEMETRY_ONLY_KEY
 
     session = add(scheduler, "A", n=1)
     scheduled = scheduler.schedule()
@@ -628,7 +723,19 @@ def test_active_receipt_failure_requires_retirement_and_preserves_cancel(
     native = scheduler.requests["A"]
     if cancelled:
         scheduler.finish_requests("A", RequestStatus.FINISHED_ABORTED)
-    assert scheduler.update_from_output(scheduled, out) == {}
+    outputs = scheduler.update_from_output(scheduled, out)
+    if metrics_mode:
+        # Timing frames can precede retirement, but contain no native tokens
+        # or terminal result and must not finish the failed/cancelled request.
+        assert set(outputs) == {0}
+        frame = outputs[0].outputs[0]
+        assert frame.request_id == "A" and frame.new_token_ids == []
+        assert frame.finish_reason is None and not outputs[0].finished_requests
+        assert "gr_metrics" in frame.kv_transfer_params
+        assert frame.kv_transfer_params[TELEMETRY_ONLY_KEY] is True
+        assert "gr_batch_result" not in frame.kv_transfer_params
+    else:
+        assert outputs == {}
     assert native.num_output_tokens == 0
     if not cancelled:
         assert native.num_in_flight_tokens == 0

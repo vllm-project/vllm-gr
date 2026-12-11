@@ -31,6 +31,55 @@ def context(batch, device):
     )
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("failure", [False, True])
+def test_dynamic_metrics_preserve_results_and_cover_kv(monkeypatch, failure):
+    from vllm_gr.v1.beam import dynamic_width
+
+    initial = ConstraintOutput(
+        torch.tensor([[11, 12, 13, 14]], dtype=torch.int32),
+        torch.tensor([[-1.0, -2.0, -3.0, -4.0]]),
+        torch.ones((1, 4), dtype=torch.bool),
+    )
+    candidates = ConstraintOutput(
+        torch.tensor([[15, 16], [17, 18]], dtype=torch.int32),
+        torch.tensor([[-0.1, -0.2], [-0.3, -0.4]]),
+        torch.ones((2, 2), dtype=torch.bool),
+    )
+    reference = DynamicBeamState(context(1, "cpu"), 1, 3)
+    measured = DynamicBeamState(context(1, "cpu"), 1, 3)
+    reference.initialize(initial, 2)
+    measured.initialize(initial, 2)
+    expected = reference.select(candidates, 2, 2, 1)
+    trace = []
+
+    def record(action, name):
+        trace.append((action, name))
+        if failure:
+            raise RuntimeError("metrics hook failed")
+
+    measured.metrics = SimpleNamespace(
+        start=lambda name: record("start", name),
+        stop=lambda name: record("stop", name),
+    )
+    original = dynamic_width.reorder_stage_kv
+
+    def measured_reorder(*args, **kwargs):
+        assert trace[-1] == ("start", "lineage_kv")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dynamic_width, "reorder_stage_kv", measured_reorder)
+    actual = measured.select(candidates, 2, 2, 1)
+    assert trace == [
+        ("stop", "beam_select"),
+        ("start", "lineage_kv"),
+        ("stop", "lineage_kv"),
+        ("start", "beam_select"),
+    ]
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu_test)])
 @pytest.mark.parametrize("batch", [1, 2, 4])
 @pytest.mark.parametrize("source,target", [(4, 2), (2, 4), (3, 3)])

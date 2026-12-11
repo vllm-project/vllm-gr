@@ -13,10 +13,11 @@ by this runner for the complete session.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from copy import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -57,6 +58,7 @@ from vllm_gr.v1.beam.execution_batch import (
     BeamExecutionContractError,
 )
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.metrics.hooks import check_metric_payload, record_metric
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.npu.beam_decision import run_beam_decision_candidates
 from vllm_gr.v1.worker.npu.beam_execution_batch import NPUBeamExecutionBatch
@@ -64,6 +66,12 @@ from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
     NPUEagerStagePlan,
     validate_npu_eager_capabilities,
 )
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.metrics.npu import NPUStageMetrics
+
+logger = logging.getLogger(__name__)
+_UNINITIALIZED_METRICS = object()
 
 
 class NPUEagerBeamStageRunner:
@@ -92,6 +100,23 @@ class NPUEagerBeamStageRunner:
     def _metadata(self, scheduler_output: Any) -> Any:
         mapping = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR)
         return next(iter(mapping.values()))
+
+    @property
+    def metrics(self) -> NPUStageMetrics | None:
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return None
+        metrics = getattr(worker, "_gr_npu_stage_metrics", _UNINITIALIZED_METRICS)
+        if metrics is _UNINITIALIZED_METRICS:
+            try:
+                from vllm_gr.v1.metrics.npu import NPUStageMetrics
+
+                metrics = NPUStageMetrics(getattr(worker, "device", "cpu"))
+            except Exception:
+                logger.exception("NPU metrics initialization failed; inference continues")
+                metrics = None
+            worker._gr_npu_stage_metrics = metrics
+        return metrics
 
     def _uses_dynamic_state(self, plan: NPUEagerStagePlan) -> bool:
         metadata = self._metadata(self.worker._current_scheduler_output)
@@ -328,9 +353,10 @@ class NPUEagerBeamStageRunner:
         self._validate_sequence(plan)
         metadata = self._metadata(scheduler_output)
         session_init = getattr(metadata, "session_init", None)
-        if session_init is not None:
-            if plan.execution.kind != "prefill" or self.session_request is not None:
-                raise ValueError("NPU session_init must appear once on Prefill")
+        if session_init is not None and (
+            plan.execution.kind != "prefill" or self.session_request is not None
+        ):
+            raise ValueError("NPU session_init must appear once on Prefill")
         if plan.execution.kind == "prefill":
             trie_ids = self._validate_session_trie_ids(plan, session_init)
             self._session_trie_ids = trie_ids
@@ -345,6 +371,7 @@ class NPUEagerBeamStageRunner:
             # EngineCore may already have issued another stage of this owner.
             # Acknowledge it through sample() without running model code.
             return None
+        record_metric(self.metrics, "begin", metadata)
         token = None
         try:
             runtime_output = self._runtime_scheduler_output(scheduler_output, plan)
@@ -390,10 +417,12 @@ class NPUEagerBeamStageRunner:
             if logits is None:
                 logits = getattr(result, "logits", None)
             if not isinstance(logits, torch.Tensor):
-                raise RuntimeError("NPU GR stage did not publish model logits")
+                raise RuntimeError("NPU GR stage did not publish model logits")  # noqa: TRY004
             self.logits = logits
             return result
         except UserKVGraphReplayRejected as error:
+            record_metric(self.metrics, "stop", "forward")
+            record_metric(self.metrics, "finish_stage")
             self._rejected_stage = (
                 plan.execution.dispatch_id,
                 BeamBatchResult(
@@ -527,6 +556,8 @@ class NPUEagerBeamStageRunner:
         )
 
         stage_metadata = self._metadata(self.worker._current_scheduler_output)
+        record_metric(self.metrics, "stop", "forward")
+        record_metric(self.metrics, "start", "constraint_select")
         if configured_constraint_mode(_get_gr_config(self.worker)) is ConstraintMode.NONE:
             candidates = self._select_unconstrained_candidates(
                 self.logits.contiguous(), stage_metadata
@@ -558,6 +589,8 @@ class NPUEagerBeamStageRunner:
         )
         if tuple(candidates.token_ids.shape) != expected:
             raise RuntimeError("NPU candidate selection returned an invalid candidate shape")
+        record_metric(self.metrics, "stop", "constraint_select")
+        record_metric(self.metrics, "start", "beam_select")
         is_last = bool(stage_metadata.is_last_stage)
         terminal_result = None
         execution = plan.execution
@@ -629,6 +662,8 @@ class NPUEagerBeamStageRunner:
             if terminal_result is None:
                 raise RuntimeError("terminal NPU Beam stage produced no result")
             self._release()
+        else:
+            record_metric(self.metrics, "finish_stage")
         return self._complete_stage(execution, stage_metadata, terminal_result)
 
     def _complete_stage(
@@ -648,6 +683,19 @@ class NPUEagerBeamStageRunner:
             req_ids=request_ids,
             sampled_token_ids=[[0] * produced for _ in request_ids],
         )
+        measurement = None
+        if not rejected:
+            try:
+                metrics = self.metrics
+                if metrics is not None and metrics.config.enabled:
+                    measurement = {
+                        "backend": "npu",
+                        **((metrics.consume() or {}) if is_last else {}),
+                    }
+                    check_metric_payload(measurement)
+            except Exception:
+                measurement = None
+                logger.exception("NPU output metrics unavailable; inference continues")
         worker_result = GRWorkerResult(
             session_id=execution.session_id,
             dispatch_id=execution.dispatch_id,
@@ -658,6 +706,7 @@ class NPUEagerBeamStageRunner:
             terminal_result=terminal_result,
             resources_released=is_last and not rejected,
             owner_generation=execution.owner_generation,
+            metrics=measurement,
         )
         setattr(output, GR_WORKER_RESULT_ATTR, {execution.session_id: worker_result})
         self.previous = execution
@@ -838,11 +887,16 @@ class NPUEagerBeamStageRunner:
             raise RuntimeError("terminal NPU Beam tensors have inconsistent shapes")
         history_words = batch * width * steps
         score_words = batch * width
+        record_metric(self.metrics, "stop", "beam_select")
+        record_metric(self.metrics, "start", "final_pack")
         pieces = [sequences.to(torch.int32).contiguous().reshape(-1)]
         if include_parents and parents is not None:
             pieces.append(parents[:, :, :steps].to(torch.int32).contiguous().reshape(-1))
         pieces.append(scores.to(torch.float32).contiguous().reshape(-1).view(torch.int32))
-        packed = torch.cat(pieces).to("cpu")
+        device_packed = torch.cat(pieces)
+        # End timing before the existing blocking D2H, so it covers all events.
+        record_metric(self.metrics, "finish_stage")
+        packed = device_packed.to("cpu")
         params = request.beam_params
         stop_ids = set(params.stop_token_ids) if not params.ignore_stop_tokens else set()
         # Reuse the existing wire protocol after the existing packed D2H. Small
