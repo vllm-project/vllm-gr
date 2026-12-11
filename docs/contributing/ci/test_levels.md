@@ -92,3 +92,12 @@ python -m pytest --strict-test-levels -m 'l1 and cpu_test' tests/ci/test_level_p
 
 To run a level across the suite on CUDA or Ascend, use the
 [local runner guide](local_runner.md) and the [level runner](../../../tools/ci/run_test_level.sh).
+
+## PR static marker check
+
+Static checks inspect changed test declarations with
+`python tools/ci/check_test_markers.py --base <base-sha>` without importing
+test modules. Module, class, function and literal parameter marks are supported,
+as are directory GPU defaults and level inventory entries. Computed marks,
+dynamic test generation, and parameter-rule evaluation still require pytest
+collection with `--strict-test-levels`; the static check does not replace it.

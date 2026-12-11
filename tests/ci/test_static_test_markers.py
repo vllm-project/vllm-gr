@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Exercise static policy without importing the test sources."""
+
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from tools.ci.check_test_markers import check_file
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+def source(
+    tmp_path: Path,
+    text: str,
+    name: str = "test_case.py",
+    inventory: dict[str, Any] | None = None,
+) -> list[str]:
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return cast(list[str], check_file(path, inventory or {}, tmp_path))
+
+
+def test_missing_level_and_device(tmp_path: Path) -> None:
+    assert len(source(tmp_path, "def test_new(): pass")) == 2
+
+
+def test_inherited_markers_and_class(tmp_path: Path) -> None:
+    assert not source(
+        tmp_path,
+        "pytestmark = pytest.mark.cpu_test\n@pytest.mark.l2\nclass TestX:\n def test_new(self): pass",
+    )
+
+
+def test_directory_default_and_inventory(tmp_path: Path) -> None:
+    assert not source(
+        tmp_path,
+        "def test_new(): pass",
+        "tests/kernels/test_case.py",
+        {"tests/kernels/test_case.py::test_new": "l2"},
+    )
+
+
+def test_conflicting_inventory(tmp_path: Path) -> None:
+    assert source(
+        tmp_path,
+        "pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]\ndef test_new(): pass",
+        inventory={"test_case.py::test_new": "l2"},
+    )
+
+
+def test_parameter_marks_do_not_hide_unmarked_case(tmp_path: Path) -> None:
+    text = "pytestmark = pytest.mark.cpu_test\n@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.l1), 2])\ndef test_new(x): pass"
+    assert len(source(tmp_path, text)) == 1
+
+
+def test_no_import_execution(tmp_path: Path) -> None:
+    assert not source(
+        tmp_path,
+        "raise RuntimeError('never execute')\npytestmark = [pytest.mark.cpu_test, pytest.mark.l1]\ndef test_new(): pass",
+    )
