@@ -117,14 +117,23 @@ def test_graph_diagnostics_delegate_to_the_runner_without_device_selection() -> 
 
 
 def test_ascend_diagnostics_keep_existing_report_fields() -> None:
-    from vllm_gr.v1.worker.npu.npu_model_runner_patch import graph_runtime_stats
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("vllm_ascend")
 
-    instance = runner()
-    instance._gr_npu_beam_graph_shapes = {(2, 4), (1, 4)}
-    instance._beam_graph_fallback_count = 2
-    instance._beam_graph_fallback_reasons = {"unsupported_shape": 2}
-    instance.gr_graph_runtime_stats = lambda: graph_runtime_stats(instance)
-    stats = get_beam_graph_runtime_stats(SimpleNamespace(model_runner=instance))
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    graph_status = {
+        "decode_shapes": [(1, 4), (2, 4)],
+        "replays": {"decode": 3},
+        "decode_fallbacks": {"shape_miss": 2},
+    }
+    runtime = SimpleNamespace(
+        native=runner(),
+        graph_manager=SimpleNamespace(status=lambda: graph_status),
+        gr=GRConfig(beam_max_width=4),
+    )
+    stats = AscendBeamRuntime.graph_statistics(runtime)
     assert stats["captured_shapes"] == [(1, 4), (2, 4)]
+    assert stats["full_dispatches"] == 3
     assert stats["fallbacks"] == 2
-    assert stats["fallback_reasons"] == {"unsupported_shape": 2}
+    assert stats["fallback_reasons"] == {"shape_miss": 2}

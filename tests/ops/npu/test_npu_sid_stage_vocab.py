@@ -13,15 +13,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.helpers.gr_config import worker_config
-from vllm_gr.config import ConstraintConfig, GRConfig
 from vllm_gr.ops.npu.sid_stage_vocab import (
     NPUSIDStageVocab,
     build_sid_stage_vocab,
     select_sid_stage_candidates,
 )
 from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
-from vllm_gr.v1.worker.npu.npu_beam_stage_runner import NPUEagerBeamStageRunner
 
 
 def _tokenizer(vocabulary: Any) -> Any:
@@ -267,77 +264,6 @@ def test_unexpected_sid_logits_shapes_fail(
         select_sid_stage_candidates(
             torch.zeros(shape), torch.ones(1), 2, 0, stage_vocab, compact_logits=compact
         )
-
-
-def _runner(
-    stage_vocab: NPUSIDStageVocab | None, *, enabled: bool = True, projection: Any = None
-) -> Any:
-    runner = object.__new__(NPUEagerBeamStageRunner)
-    runner.worker = SimpleNamespace(
-        vllm_config=worker_config(
-            GRConfig(
-                beam_sid_stage_vocab=enabled,
-                constraint=ConstraintConfig(),
-                beam_worker_decision=True,
-            )
-        ),
-        _gr_npu_sid_stage_vocab=stage_vocab,
-        _gr_npu_stage_projection=projection,
-    )
-    runner.pending_plan = SimpleNamespace(
-        execution=SimpleNamespace(num_execution_rows=1, candidate_top_k=3, stage_index=1)
-    )
-    return runner
-
-
-def test_runner_applies_sid_semantics_with_full_head_when_projection_is_disabled(
-    stage_vocab: NPUSIDStageVocab,
-) -> None:
-    runner = _runner(stage_vocab)
-    logits = torch.zeros(1, 19)
-    logits[:, 0] = 1000  # Unrelated text token must never enter SID selection.
-    result = runner._select_unconstrained_candidates(
-        logits, SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-    )
-    assert result.token_ids.tolist() == [[11, 0, 0]]
-    assert result.valid_mask.tolist() == [[True, False, False]]
-    assert result.logprobs[0, 0] == 0
-
-
-def test_runner_requires_loaded_sid_maps() -> None:
-    with pytest.raises(RuntimeError, match="loaded tokenizer stage maps"):
-        _runner(None)._select_unconstrained_candidates(
-            torch.zeros(1, 19), SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-        )
-
-
-@pytest.mark.parametrize("projection", [None, SimpleNamespace(closed=True)])
-def test_runner_rejects_narrow_logits_without_active_projection(
-    stage_vocab: NPUSIDStageVocab, projection: Any
-) -> None:
-    with pytest.raises(RuntimeError, match="unsupported compact logits"):
-        _runner(stage_vocab, projection=projection)._select_unconstrained_candidates(
-            torch.zeros(1, 3), SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-        )
-
-
-def test_runner_accepts_known_compact_projection(stage_vocab: NPUSIDStageVocab) -> None:
-    runner = _runner(stage_vocab, projection=SimpleNamespace(closed=False))
-    result = runner._select_unconstrained_candidates(
-        torch.tensor([[1.0, 9999.0, 9999.0]]),
-        SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0)),
-    )
-    assert result.token_ids.tolist() == [[11, 0, 0]]
-    assert result.logprobs[0, 0] == 0
-
-
-def test_sid_maps_do_not_change_generic_unconstrained_mode(stage_vocab: NPUSIDStageVocab) -> None:
-    logits = torch.zeros(1, 19)
-    logits[:, 0] = 1000
-    result = _runner(stage_vocab, enabled=False)._select_unconstrained_candidates(
-        logits, SimpleNamespace(beam_params=SimpleNamespace(temperature=0.0))
-    )
-    assert result.token_ids[0, 0] == 0 and result.valid_mask[0, 0]
 
 
 pytestmark = pytest.mark.cpu_test

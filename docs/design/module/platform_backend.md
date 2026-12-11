@@ -77,7 +77,7 @@ only runner it supports.
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
-| `get_v1_prefill_graph_runner_cls()` | Supply the ModelRunner V1 Prefill graph runner; V2 owns its native graph integration. |
+| `get_v1_prefill_graph_runner_cls()` | Supply a ModelRunner V1 Prefill graph runner for a platform plugin that uses one. Ascend V2 owns its graph integration. |
 
 CUDA and Ascend reuse the canonical constraint loader and select its existing
 `cuda` or `npu` implementation. A vendor may reuse these algorithms or implement

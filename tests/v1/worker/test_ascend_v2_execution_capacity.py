@@ -11,6 +11,7 @@ import torch
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
@@ -436,3 +437,160 @@ def test_ascend_user_kv_rejection_drains_already_issued_stages() -> None:
     assert getattr(output, GR_RETIRE_RESULT_ATTR).released
     runner.synchronize.assert_called_once()
     execution.assert_drained()
+
+
+def _prefill_frame(request: BeamBatchRequest, generation: int) -> SimpleNamespace:
+    from vllm_gr.v1.beam.dispatch import (
+        GR_STAGE_OUTPUT_ATTR,
+        GRDeviceStateRef,
+        GRStageKind,
+        GRStageMetadata,
+    )
+
+    request_ids = tuple(item.request.request_id for item in request.items)
+    lengths = []
+    for item in request.items:
+        tokens = item.request.prompt_token_ids
+        assert tokens is not None
+        lengths.append(len(tokens))
+    metadata = GRStageMetadata(
+        session_id=request.batch_id,
+        dispatch_id=0,
+        stage_index=0,
+        kind=GRStageKind.PREFILL,
+        decode_step=None,
+        is_last_stage=False,
+        input_device_state=None,
+        output_device_state=GRDeviceStateRef(request.batch_id, 0),
+        beam_params=request.beam_params,
+        output_options=request.output_options,
+        num_prompt_tokens=sum(lengths),
+        num_prompt_tokens_by_request=tuple(lengths),
+        request_ids=request_ids,
+        owner_generation=generation,
+        session_init=request,
+    )
+    frame = SimpleNamespace(
+        num_scheduled_tokens=dict(zip(request_ids, lengths, strict=True)),
+        total_num_scheduled_tokens=sum(lengths),
+    )
+    setattr(frame, GR_STAGE_OUTPUT_ATTR, {request.batch_id: metadata})
+    return frame
+
+
+def test_ascend_stage_failure_retires_and_allows_reuse() -> None:
+    pytest.importorskip("vllm_ascend")
+    from tests.helpers.beam_requests import make_batch_request
+    from vllm_gr.v1.beam.dispatch import (
+        GR_RETIRE_OUTPUT_ATTR,
+        GR_RETIRE_RESULT_ATTR,
+        GRRetireMetadata,
+    )
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+
+    first = make_batch_request(max_tokens=2)
+    session = first.batch_id
+    fault = RuntimeError("fault after native request allocation")
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        requests={session: object()},
+        synchronize=Mock(),
+        execute_step=Mock(side_effect=[fault, SimpleNamespace(logits=torch.ones(1, 4))]),
+        candidate_workspace=None,
+        beam_workspace=None,
+    )
+    execution = AscendBeamExecution(runner, GRConfig(), {})
+    frame = _prefill_frame(first, 1)
+    with pytest.raises(RuntimeError, match="fault after native") as error:
+        execution.execute(frame)
+    assert error.value is fault
+    with pytest.raises(RuntimeError, match="requires retirement"):
+        execution.execute(frame)
+    stale = SimpleNamespace(total_num_scheduled_tokens=0)
+    setattr(stale, GR_RETIRE_OUTPUT_ATTR, GRRetireMetadata(session, 2, 0))
+    with pytest.raises(ValueError, match="owner generation"):
+        execution.retire(stale)
+    assert tuple(runner.requests) == (session,)
+    runner.synchronize.assert_not_called()
+    setattr(stale, GR_RETIRE_OUTPUT_ATTR, GRRetireMetadata(session, 1, 0))
+    assert getattr(execution.retire(stale), GR_RETIRE_RESULT_ATTR).released
+    assert not runner.requests
+    runner.synchronize.assert_called_once()
+    execution.assert_drained()
+
+    next_request = make_batch_request(max_tokens=2, request_id="next")
+    frame = _prefill_frame(next_request, 2)
+    assert execution.execute(frame) is None
+    with pytest.raises(RuntimeError, match="sample must consume"):
+        execution.execute(frame)
+    execution.sample()
+    setattr(stale, GR_RETIRE_OUTPUT_ATTR, GRRetireMetadata("next", 2, 1))
+    assert getattr(execution.retire(stale), GR_RETIRE_RESULT_ATTR).released
+    execution.assert_drained()
+
+
+@pytest.mark.parametrize("mode", ["none", "sid", "table"])  # type: ignore[misc]
+def test_ascend_v2_selects_candidates_by_session_mode(mode: str) -> None:
+    pytest.importorskip("vllm_ascend")
+    import msgspec
+
+    from tests.helpers.beam_requests import make_multi_batch_request
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+
+    request = make_multi_batch_request(max_tokens=2)
+    request = msgspec.structs.replace(
+        request,
+        items=tuple(
+            msgspec.structs.replace(item, trie_id=1 - index) if mode == "table" else item
+            for index, item in enumerate(request.items)
+        ),
+    )
+    logits = torch.tensor([[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]])
+    tokenizer = SimpleNamespace(
+        get_vocab=lambda: {
+            "<s_a_0>": 1,
+            "<s_a_1>": 3,
+            "<s_b_0>": 2,
+            "<s_c_0>": 4,
+        }
+    )
+    backend = Mock()
+    backend.select_for_rows.return_value = ConstraintOutput(
+        token_ids=torch.tensor([[3, 2, 1, 0], [0, 1, 2, 3]]),
+        logprobs=torch.tensor([[-1.0, -2.0, -3.0, -4.0], [-1.0, -2.0, -3.0, -4.0]]),
+        valid_mask=torch.ones((2, 4), dtype=torch.bool),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        requests={},
+        synchronize=Mock(),
+        execute_step=Mock(return_value=SimpleNamespace(logits=logits)),
+        candidate_workspace=None,
+        beam_workspace=None,
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(vocab_size=6))
+        ),
+    )
+    execution = AscendBeamExecution(
+        runner,
+        GRConfig(),
+        {"sid_stage_vocab": mode == "sid"},
+        constraint_backend=backend if mode == "table" else None,
+        tokenizer=tokenizer,
+    )
+    execution.execute(_prefill_frame(request, 1))
+    execution.sample()
+    assert execution.beams is not None
+    if mode == "table":
+        routed_logits, meta, roots = backend.select_for_rows.call_args.args
+        torch.testing.assert_close(routed_logits, logits)
+        assert meta.current_step == 0
+        assert roots == (1, 0)
+        assert execution.beams.latest_token_ids.tolist() == [[3, 2, 1, 0], [0, 1, 2, 3]]
+    elif mode == "sid":
+        assert execution.beams.latest_token_ids.tolist() == [[3, 1, 0, 0], [1, 3, 0, 0]]
+        assert execution.beams.valid_mask.tolist() == [[True, True, False, False]] * 2
+    else:
+        assert execution.beams.latest_token_ids.tolist() == [[5, 4, 3, 2], [0, 1, 2, 3]]
+    execution.close()

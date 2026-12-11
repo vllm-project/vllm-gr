@@ -15,10 +15,8 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "instrumentation"
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "missing_dependency", [False, True], ids=["legacy-parent-absent", "dependency-absent"]
-)
-def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) -> None:
+@pytest.mark.parametrize("layout", ["legacy", "v2", "missing", "broken"])  # type: ignore[misc]
+def test_beam_worker_decision_probe(tmp_path: Path, layout: str) -> None:
     checkout = tmp_path / "checkout"
     files = {
         "vllm/__init__.py": "",
@@ -26,16 +24,25 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
         "vllm_gr/v1/__init__.py": "",
         "vllm_gr/v1/beam/__init__.py": "",
         "vllm_gr/v1/worker/__init__.py": "",
-        "vllm_gr/v1/beam/beam_decision.py": (
-            "def run_beam_decision_candidates():\n    return 'legacy'\n"
-        ),
     }
-    if missing_dependency:
-        files.update(
-            {
-                "vllm_gr/v1/worker/npu/__init__.py": "",
-                "vllm_gr/v1/worker/npu/beam_decision.py": "import missing_timing_probe_dependency\n",
-            }
+    decision_call = ""
+    if layout in ("legacy", "broken"):
+        files["vllm_gr/v1/beam/beam_decision.py"] = (
+            "def run_beam_decision_candidates():\n    return 'legacy'\n"
+        )
+        decision_call = (
+            "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
+            "assert run_beam_decision_candidates() == 'legacy'\n"
+        )
+    if layout == "v2":
+        files["vllm_gr/v1/worker/npu/v2/beam_runner.py"] = "def advance_beams():\n    return 'v2'\n"
+        decision_call = (
+            "from vllm_gr.v1.worker.npu.v2.beam_runner import advance_beams\n"
+            "assert advance_beams() == 'v2'\n"
+        )
+    if layout == "broken":
+        files["vllm_gr/v1/worker/npu/v2/beam_runner.py"] = (
+            "import missing_timing_probe_dependency\n"
         )
     for name, source in files.items():
         path = checkout / name
@@ -50,9 +57,8 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
             "-c",
             "from os import getpid\n"
             "import sitecustomize\n"
-            "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
-            "assert run_beam_decision_candidates() == 'legacy'\n"
-            "print(getpid())\n",
+            "from vllm_gr_lightweight_timing import install\n"
+            "install()\n" + decision_call + "print(getpid())\n",
         ],
         cwd=tmp_path,
         env={
@@ -65,10 +71,11 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
         text=True,
         timeout=10,
     )
-    assert not completed.stderr
     receipt = output / f"cpu-timing-{int(completed.stdout)}.json"
-    if missing_dependency:
+    if layout in ("missing", "broken"):
+        assert "Beam decision timing unavailable:" in completed.stderr
         assert not receipt.exists()
     else:
+        assert not completed.stderr
         timing = json.loads(receipt.read_text(encoding="utf-8"))
         assert timing["metrics"]["beam_worker_decision"]["count"] == 1

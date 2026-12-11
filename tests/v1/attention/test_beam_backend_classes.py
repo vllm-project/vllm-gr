@@ -149,33 +149,6 @@ def test_plugin_can_choose_its_own_attention_family(monkeypatch: pytest.MonkeyPa
     assert not PluginBuilder.slice_identity_block_rows
 
 
-def test_contiguous_kv_policy_recognizes_real_ascend_implementation() -> None:
-    from vllm.v1.attention.backend import AttentionType
-
-    from vllm_gr.v1.attention.backends.ascend import beam_attn
-    from vllm_gr.v1.worker.npu.kv_layout_patch import _plain_beam_impl
-
-    class ExtendedAscendImpl(AscendBeamAttentionImpl):  # type: ignore[misc]
-        pass
-
-    for impl_cls, expected in (
-        (AscendBeamAttentionImpl, True),
-        (CudaBeamAttentionImpl, False),
-        (ExtendedAscendImpl, False),
-    ):
-        impl = object.__new__(impl_cls)
-        impl.__dict__.update(
-            attn_type=AttentionType.DECODER,
-            sliding_window=(-1, -1),
-            kv_sharing_target_layer_name=None,
-            alibi_slopes=None,
-            sinks=None,
-            logits_soft_cap=0,
-            kv_cache_dtype="auto",
-        )
-        assert _plain_beam_impl(SimpleNamespace(impl=impl), beam_attn) is expected
-
-
 def _metadata_config() -> Any:
     return SimpleNamespace(
         model_config=SimpleNamespace(

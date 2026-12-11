@@ -93,7 +93,7 @@ for module in (
     "cuda.gpu_stage_hooks",
     "cuda.v2.gpu_model_runner_v2_patch",
     "cuda.v2.gpu_model_runner_v2_resources",
-    "npu.npu_model_runner_patch",
+    "npu.v2.runner",
 ):
     spec = find_spec(f"{worker_package}.{module}")
     if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):

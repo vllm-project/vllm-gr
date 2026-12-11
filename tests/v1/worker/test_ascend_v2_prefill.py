@@ -10,7 +10,7 @@ import torch
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 
-def test_prefill_graph_cached_kv_boundary_and_bsnd() -> None:
+def test_prefill_graph_cached_kv_boundary_and_bsnd(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU is unavailable")
@@ -75,6 +75,7 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd() -> None:
         assert (128, 1) in status["gr_prefill_captures"]
         assert status["gr_prefill_kv_bounds"]["128:1"] == 8192
         assert status["gr_prefill_dispatches"] == {}
+        first_tnd = None
         for queries, cached, layout, managed in (
             ((116,), 8064, "TND", False),  # 8180 + 12 = 8192
             ((116,) * 4, 8064, None, False),  # 8180 + 48 > 8192
@@ -103,6 +104,8 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd() -> None:
             meta = AscendAttentionMetadata(
                 tuple(starts), tuple(cached + n for n in queries), table, slots, mask
             )
+            if first_tnd is None:
+                first_tnd = (ids, positions, meta)
             expected = forward(ids, positions, meta)
             before = dict(manager.replays)
             dispatches = manager.status()["gr_prefill_dispatches"]
@@ -141,5 +144,20 @@ def test_prefill_graph_cached_kv_boundary_and_bsnd() -> None:
                 assert manager.misses == misses
             assert manager.replays == before
             assert manager.status()["gr_prefill_dispatches"] == dispatches
+        assert first_tnd is not None
+        failure = RuntimeError("partial FIA task update")
+
+        def fail_update(*args: object) -> None:
+            raise failure
+
+        monkeypatch.setattr(type(manager.prefill[("TND", 128, 0)]), "update", fail_update)
+        replays = dict(manager.replays)
+        with pytest.raises(RuntimeError, match="partial FIA") as error:
+            manager.replay(*first_tnd)
+        assert error.value is failure
+        with pytest.raises(RuntimeError, match="restart the worker") as error:
+            manager.replay(*first_tnd)
+        assert error.value.__cause__ is failure
+        assert manager.replays == replays
     finally:
         manager.close()

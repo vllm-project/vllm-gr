@@ -142,7 +142,7 @@ Decode input widths. Replay checks the batch size, input width and physical
 token bucket against the capture. When a condition is unmet, dispatch keeps
 native PIECEWISE or eager execution as applicable. See the
 [Ascend GR ModelRunner](../../../vllm_gr/v1/worker/npu/model_runner.py) and its
-[dispatch helpers](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py)
+[dispatch helpers](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py)
 for the exact checks.
 
 ## Configuration
@@ -183,7 +183,7 @@ python -m pytest tests/v1/engine/test_unconstrained_beam_npu.py \
   tests/v1/worker/test_sid_stage_loading_npu.py \
   tests/ops/test_stage_logits_npu.py \
   tests/entrypoints/beam_search/test_beam_search_input_processor.py \
-  tests/v1/worker/test_model_runner_patch_npu.py \
+  tests/v1/worker/test_ascend_v2_execution_capacity.py \
   tests/kernels/test_unconstrained_topk_npu.py \
   tests/kernels/test_sid_stage_topk_npu.py
 ```
@@ -248,5 +248,5 @@ intended request geometry and catalog.
 | --- | --- |
 | [xllm attention](../../../vllm_gr/v1/attention/backends/beam_attn_npu_xllm.py) | Implements fused Decode, its dispatch checks and the caller-owned output path. |
 | [Cascade attention](../../../vllm_gr/v1/attention/backends/beam_attn_npu.py) | Computes separate prefix and suffix contributions. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Expands requests into beam rows and selects candidates. |
+| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Expands requests into beam rows and selects candidates. |
 | [KV reorder dispatcher](../../../vllm_gr/v1/beam/reorder.py) | Checks the decode mode and parent layout to choose fused or cascade reorder. |
