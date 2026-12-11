@@ -25,6 +25,13 @@ against the configured server. It tokenizes locally, appends the SID begin
 token, and decodes the three generated SID components with boundary markers
 for catalog verification. The wire formats are defined below.
 
+Set `beam_search.per_parent_beam_widths` to limit how many candidates each
+parent contributes at each stage. For example, a table-constrained Ascend
+deployment can retain 128 beams at each stage while a request uses
+`[128, 4, 1]` candidates per parent. Omit the field to use the deployment
+defaults. All members of one `GenerateBatch` request must resolve to the
+same Beam options.
+
 ## RPC methods
 
 | RPC | Use |
