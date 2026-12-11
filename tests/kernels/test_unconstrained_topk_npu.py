@@ -44,6 +44,7 @@ def test_npu_topk_matches_independent_host_enumeration(
     logits = storage[:, :vocab]
     logits.copy_(host)
     actual = select_unconstrained_candidates(logits, temperatures.to(npu_device), top_k)
+    assert all(t.is_contiguous() for t in (actual.token_ids, actual.logprobs, actual.valid_mask))
     ids, scores, masks = (
         actual.token_ids.cpu(),
         actual.logprobs.cpu(),
