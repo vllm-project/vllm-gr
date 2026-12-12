@@ -88,3 +88,13 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-nightly.yml
+
+  - wait: ~
+    continue_on_failure: true
+
+  - label: "Summarize CI failures and retries"
+    key: summarize-ci-attempts
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 tools/ci/job_diagnostics.py --summary
+    artifact_paths: ci-attempts.md
