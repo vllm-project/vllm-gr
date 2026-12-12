@@ -4,6 +4,7 @@
 """Keep failures visible even when a later attempt passes."""
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 import yaml
 
 from tests.helpers.paths import REPO_ROOT
-from tools.ci.job_diagnostics import category, summarize
+from tools.ci.job_diagnostics import summarize
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -22,24 +23,10 @@ def test_npu_retries_only_explicit_agent_failures() -> None:
     ]
     rules = presets["a2b3_npu_1"]["retry"]["automatic"]
     assert rules == [
-        {"exit_status": -1, "limit": 1},
+        {"exit_status": -1, "signal_reason": "none", "limit": 1},
         {"signal_reason": "agent_stop", "limit": 1},
         {"signal_reason": "agent_refused", "limit": 1},
     ]
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "status,text,expected",
-    [
-        (0, "out of memory", "passed"),
-        (1, "OutOfMemoryError", "oom evidence"),
-        (1, "Recall gate failed", "recall gate"),
-        (1, "AssertionError", "assertion evidence"),
-        (1, "timed out", "timeout evidence"),
-    ],
-)
-def test_failure_categories(status: int, text: str, expected: str) -> None:
-    assert category(status, text) == expected
 
 
 def test_summary_preserves_first_failure_and_retry_pass(tmp_path: Path) -> None:
@@ -52,7 +39,7 @@ def test_summary_preserves_first_failure_and_retry_pass(tmp_path: Path) -> None:
             "category": outcome,
             "url": "https://buildkite.com/job",
         }
-        for name in ("started", "finished"):
+        for name in ("finished",) if retry == 0 else ("started", "finished"):
             (directory / f"{name}.json").write_text(json.dumps(data))
     report = summarize(tmp_path)
     assert "first failure [assertion evidence]" in report
@@ -68,7 +55,7 @@ def test_missing_finish_is_not_reported_as_success(tmp_path: Path) -> None:
     assert "incomplete attempt" in summarize(tmp_path)
 
 
-def test_wrapper_preserves_nonzero_status_and_log(
+def test_wrapper_preserves_status_without_raw_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
@@ -80,15 +67,60 @@ def test_wrapper_preserves_nonzero_status_and_log(
     monkeypatch.setattr(job_diagnostics, "agent", lambda *args: 1)
     original = subprocess.Popen
 
-    def launch(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
-        import os
+    uploads = []
+    monkeypatch.setattr(job_diagnostics, "agent", lambda *args: uploads.append(args) or 1)
 
-        if os.name == "nt":
-            args[0] = "C:/Program Files/Git/bin/bash.exe"
-        return original(args, **kwargs)
+    def launch(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+        assert args == ["bash", "-e", "-o", "pipefail", "-c", "test command"]
+        return original(
+            [sys.executable, "-c", "print('fake-hf-secret'); raise SystemExit(7)"], **kwargs
+        )
 
     monkeypatch.setattr(job_diagnostics.subprocess, "Popen", launch)
-    assert job_diagnostics.run_command("echo AssertionError; exit 7") == 7
-    finished = json.loads((tmp_path / "ci-diagnostics/test-job/finished.json").read_text())
+    assert job_diagnostics.run_command("test command") == 7
+    directory = tmp_path / "ci-diagnostics/test-job"
+    finished = json.loads((directory / "finished.json").read_text())
     assert finished["exit_status"] == 7
-    assert finished["category"] == "assertion evidence"
+    assert finished["category"] == "command failure; inspect Buildkite job log"
+    assert {p.name for p in directory.iterdir()} == {"started.json", "finished.json"}
+    assert all("fake-hf-secret" not in p.read_text() for p in directory.iterdir())
+    assert len(uploads) == 2
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "started.json", "finished.json"])  # type: ignore[misc]
+@pytest.mark.parametrize("status", [0, 7])  # type: ignore[misc]
+def test_diagnostic_io_failure_preserves_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, status: int
+) -> None:
+    import subprocess
+
+    from tools.ci import job_diagnostics
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "test-job")
+    monkeypatch.setattr(job_diagnostics, "agent", lambda *args: 1)
+    original = subprocess.Popen
+    launched = []
+
+    def launch(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
+        launched.append(args)
+        return original([sys.executable, "-c", f"raise SystemExit({status})"], **kwargs)
+
+    write = Path.write_text
+    mkdir = Path.mkdir
+
+    def write_text(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path.name == failure:
+            raise OSError("disk full")
+        return write(path, *args, **kwargs)
+
+    def make_directory(path: Path, *args: Any, **kwargs: Any) -> None:
+        if failure == "mkdir":
+            raise OSError("disk full")
+        mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(Path, "mkdir", make_directory)
+    monkeypatch.setattr(job_diagnostics.subprocess, "Popen", launch)
+    assert job_diagnostics.run_command("test command") == status
+    assert len(launched) == 1

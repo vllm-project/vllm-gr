@@ -6,6 +6,7 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections import defaultdict
@@ -20,25 +21,19 @@ def agent(*args):
         return 1
 
 
-def category(status, text):
-    if status == 0:
-        return "passed"
-    text = text.lower()
-    if "out of memory" in text or "outofmemoryerror" in text:
-        return "oom evidence"
-    if "timeout" in text or "timed out" in text:
-        return "timeout evidence"
-    if "recall gate failed" in text:
-        return "recall gate"
-    if "assertionerror" in text or "assert " in text:
-        return "assertion evidence"
-    return "command failure; inspect log"
+def write_record(path, metadata):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+    except OSError as error:
+        print(f"Diagnostic record unavailable: {error}", file=sys.stderr)
+        return
+    agent("artifact", "upload", str(path))
 
 
 def run_command(command):
     job = os.environ["BUILDKITE_JOB_ID"]
     directory = Path("ci-diagnostics") / job
-    directory.mkdir(parents=True, exist_ok=True)
     metadata = {
         "job": job,
         "step": os.environ.get("BUILDKITE_STEP_KEY", job),
@@ -46,41 +41,54 @@ def run_command(command):
         "commit": os.environ.get("BUILDKITE_COMMIT"),
         "url": os.environ.get("BUILDKITE_BUILD_URL", "") + "#" + job,
     }
-    # Separate immutable start/finish files avoid duplicate artifact paths.
-    (directory / "started.json").write_text(json.dumps(metadata), encoding="utf-8")
-    agent("artifact", "upload", str(directory / "started.json"))
-    log_path = directory / "command.log"
-    with log_path.open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(
+    # Never persist command output: Buildkite redacts its job log, not artifacts.
+    write_record(directory / "started.json", metadata)
+    child = None
+    pending = []
+
+    def forward(signum, _frame):
+        if child is None:
+            pending.append(signum)
+            return
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    for sig in handlers:
+        signal.signal(sig, forward)
+    try:
+        child = subprocess.Popen(
             ["bash", "-e", "-o", "pipefail", "-c", command],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
+            start_new_session=True,
         )
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log.write(line)
-            log.flush()
-        status = process.wait()
+        for sig in pending:
+            forward(sig, None)
+        status = child.wait()
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
     status = status if status >= 0 else 128 - status
     metadata.update(
-        exit_status=status, category=category(status, log_path.read_text(encoding="utf-8"))
+        exit_status=status,
+        category="passed" if status == 0 else "command failure; inspect Buildkite job log",
     )
-    (directory / "finished.json").write_text(json.dumps(metadata), encoding="utf-8")
-    agent("artifact", "upload", str(directory / "finished.json"))
-    agent("artifact", "upload", str(log_path))
+    write_record(directory / "finished.json", metadata)
     return status
 
 
 def summarize(directory):
     groups = defaultdict(list)
-    for start in directory.glob("*/started.json"):
-        data = json.loads(start.read_text(encoding="utf-8"))
-        finish = start.with_name("finished.json")
+    attempts = {
+        p.parent for name in ("started.json", "finished.json") for p in directory.glob(f"*/{name}")
+    }
+    for attempt in sorted(attempts):
+        finish = attempt / "finished.json"
         if finish.exists():
             data = json.loads(finish.read_text(encoding="utf-8"))
         else:
+            data = json.loads((attempt / "started.json").read_text(encoding="utf-8"))
             data["category"] = (
                 "incomplete attempt; inspect Buildkite agent/timeout/cancellation reason"
             )
@@ -88,7 +96,7 @@ def summarize(directory):
     lines = [
         "### CI attempts and retry outcomes",
         "",
-        "Categories describe log evidence, not a root-cause diagnosis.",
+        "Use the redacted Buildkite job log to investigate command failures.",
         "",
     ]
     for step, attempts in sorted(groups.items()):
