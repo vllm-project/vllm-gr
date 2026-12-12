@@ -335,3 +335,17 @@ retired_patches:
   reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
   replacement_coverage:
   - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order
+- id: GR-PATCH-001
+  historical_target: vllm.v1.attention.selector._cached_get_attn_backend
+  reason: Native platform inheritance publishes the Beam backend through GRPlatform.get_attn_backend_cls,
+    so the Worker no longer patches the native selector cache.
+  replacement_coverage:
+  - tests/platforms/test_platform_plugins.py::test_forked_worker_resolves_its_own_platform
+  - tests/platforms/test_platform_attention_seam.py::test_worker_install_selects_beam_attention_in_the_native_field
+- id: GR-PATCH-013
+  historical_target: vllm.v1.attention.backends.registry.AttentionBackendEnum.CUSTOM
+  reason: Beam attention resolves through the native platform attention seam instead of
+    registering under the shared CUSTOM slot of the native backend registry.
+  replacement_coverage:
+  - tests/platforms/test_platform_attention_seam.py::test_native_custom_and_gr_custom_never_share_cached_selections
+  - tests/v1/attention/test_beam_attention_platform_execution.py
