@@ -149,7 +149,6 @@ def server(
     env = os.environ.copy()
     env.update(
         PYTHONPATH=str(ROOT),
-        VLLM_USE_V2_MODEL_RUNNER="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         HF_HUB_OFFLINE="1",
     )

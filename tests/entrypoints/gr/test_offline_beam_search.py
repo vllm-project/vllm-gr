@@ -32,6 +32,8 @@ def _run_offline_beam_search(
     evidence: Path | None = None,
     full_prefill: bool = False,
 ) -> None:
+    # B1 schedules 1024 tokens. B4 schedules 4102 and pads to 4224.
+    config = {**config, "prefill_token_buckets": [1024, 4224]}
     beam_width = gr_config_from_mapping({"gr": config}).beam_max_width
     assert beam_width is not None
     params = BeamSearchParams(
@@ -52,7 +54,7 @@ def _run_offline_beam_search(
     )
     if full_prefill:
         # Cover B1=1024 tokens and the non-aligned B4 total=4102, including
-        # padding to 4224. V2 consumes this native grid; V1 uses its GR grid.
+        # padding to 4224 in the native capture grid.
         probe["compilation_config"] = {"cudagraph_capture_sizes": [1, 4, 128, 512, 1024, 4224]}
     rows = []
     with (
@@ -84,12 +86,7 @@ def _run_offline_beam_search(
 
             processes = list(llm.llm_engine.engine_core.resources.engine_manager.processes)
             runner = llm.collective_rpc("onerec_scheduler_runner")[0]
-            expected_runner = (
-                "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2"
-                if os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "0") == "1"
-                else "vllm_gr.v1.worker.cuda.v1.model_runner.CudaGRModelRunnerV1"
-            )
-            assert runner == expected_runner, runner
+            assert runner == "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2", runner
             llm.collective_rpc("onerec_scheduler_observe")
         start = time.perf_counter()
         for _ in range(max(1, loops)):
@@ -119,7 +116,7 @@ def _run_offline_beam_search(
                 assert not llm.llm_engine.has_unfinished_requests()
                 if evidence is not None:
                     snapshot = llm.collective_rpc("onerec_scheduler_snapshot")[0]
-                    assert snapshot["runner"] == expected_runner
+                    assert snapshot["runner"] == runner
                     _check_runner_idle(snapshot)
                     assert snapshot["retired"] and not snapshot["active_sessions"]
                     assert snapshot["registry_size"] == 0 and snapshot["context_released"]
@@ -226,7 +223,7 @@ def _run_offline_gr_beam_search_target(loops: int) -> None:
 @pytest.mark.slow  # type: ignore
 @pytest.mark.timeout(600)  # spawn subprocess compiles + loads engine twice
 def test_offline_gr_beam_search(loops: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     ctx = multiprocessing.get_context("spawn")
     p = ctx.Process(
         target=_run_offline_gr_beam_search_target,
@@ -243,9 +240,6 @@ def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> Non
     model, _, config, source, newline, _ = _inputs(work_dir)
     config.pop("constraint_table")
     config["constraint_mode"] = "none"
-    # B1 schedules 1024 tokens; B4 schedules 4102 and pads to 4224.
-    # Keep V2 from capturing the default 128..8192 grid on single-L4 CI.
-    config["prefill_token_buckets"] = [1024, 4224]
     _run_offline_beam_search(
         1,
         model,
@@ -259,16 +253,15 @@ def _run_unconstrained_target(work_dir: Path, full_prefill: bool = False) -> Non
 
 @pytest.mark.slow
 @pytest.mark.timeout(660)
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize(
     ("eager", "full_prefill"),
     [(True, False), (False, False), (False, True)],
     ids=["eager", "graph", "full-graph"],
 )
 def test_offline_unconstrained_beam_search(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: str, eager: bool, full_prefill: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, eager: bool, full_prefill: bool
 ) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(runner == "v2")))
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setenv("VLLM_GR_TEST_EAGER", str(int(eager)))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     process = multiprocessing.get_context("spawn").Process(
@@ -277,7 +270,7 @@ def test_offline_unconstrained_beam_search(
     process.start()
     try:
         process.join(timeout=600)
-        assert process.exitcode == 0, f"Unconstrained Beam {runner.upper()} subprocess failed"
+        assert process.exitcode == 0, "Unconstrained Beam subprocess failed"
     finally:
         if process.is_alive():
             process.kill()

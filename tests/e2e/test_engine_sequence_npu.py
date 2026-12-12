@@ -57,10 +57,10 @@ def _attention_report(model: Any) -> list[str]:
     """
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendBeamAttentionBackend
 
     def family(backend: type) -> str:
-        if issubclass(backend, BeamAttentionBackend):
+        if issubclass(backend, AscendBeamAttentionBackend):
             return "beam"
         if issubclass(backend, AscendAttentionBackend):
             return "ascend"
@@ -85,9 +85,14 @@ def _make_probe(index: int) -> tuple[str, str]:
 
     method = f"probe_attention_layers_{index}"
     class_name = f"AttentionProbeWorkerExtension{index}"
-    extension = type(
-        class_name, (), {method: lambda self: _attention_report(self.model_runner.get_model())}
-    )
+
+    def probe(worker: Any) -> list[str]:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        assert isinstance(worker.model_runner, NPUModelRunner), type(worker.model_runner)
+        return _attention_report(worker.model_runner.get_model())
+
+    extension = type(class_name, (), {method: probe})
     setattr(importlib.import_module(_MODULE), class_name, extension)
     return f"{_MODULE}.{class_name}", method
 
@@ -227,7 +232,6 @@ def test_npu_gr_and_ordinary_engines_in_one_process(tmp_path: Path) -> None:
     env = dict(os.environ)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="0",
     )
     command = [sys.executable, "-m", "tests.e2e.test_engine_sequence_npu", str(tmp_path)]

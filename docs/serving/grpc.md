@@ -34,6 +34,12 @@ for catalog verification. The wire formats are defined below.
 | `Abort` | Cancel an in-flight request. Aborting a member cancels its entire Beam batch. |
 | `HealthCheck`, `GetModelInfo`, `GetServerInfo` | Inspect the running service. |
 
+The server checks [`gr.beam_batch_sizes`](../configuration/README.md#batch-sizes-and-token-budgets)
+on every backend. `Generate` requires 1. `GenerateBatch` requires the exact
+number of inputs, including the last partial batch. An unlisted count returns
+`INVALID_ARGUMENT` before submission. The default `[1, 2, 4]` rejects five
+inputs even when the scheduler can fit eight.
+
 <a id="protocol-and-input-handling"></a>
 
 ## Token inputs

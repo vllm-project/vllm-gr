@@ -11,7 +11,11 @@ from benchmarks.beam_search.compare_recall_baseline import TASKS
 
 
 def make_repeated_results(
-    root: Path, monkeypatch: pytest.MonkeyPatch, *, accelerator: str = "test GPU"
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accelerator: str = "test GPU",
+    native_v2: bool = False,
 ) -> None:
     for name, value in {
         "VLLM_GR_PREFILL_GRAPH_BUCKETS": "16,24,32,48",
@@ -54,6 +58,7 @@ def make_repeated_results(
                 "prompt_workload_digest": "sha256:" + "b" * 64,
                 "interactive_tailcut_count": 0,
                 "model_revision": "test-revision",
+                "commit": "test-commit",
                 "engine_config": {
                     "max_model_len": 8192,
                     "max_num_batched_tokens": 10000,
@@ -91,6 +96,12 @@ def make_repeated_results(
                 "prefill_graph_capture_num_reqs": "4",
                 "v1_startup_capture_batch_size": "4",
             }
+            if native_v2:
+                metrics["batch_counts"] = {"4": 250}
+                metrics["graph_runtime"]["stats_api"] = "native_v2"
+                metrics["effective_max_num_batched_tokens"] = metrics["engine_config"][
+                    "max_num_batched_tokens"
+                ]
             (task_dir / f"model_{task}_bw128_bs4_1000.json").write_text(
                 json.dumps(metrics), encoding="utf-8"
             )

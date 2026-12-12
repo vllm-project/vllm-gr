@@ -251,10 +251,10 @@ design/runtime_patch_inventory.md:
     design/runtime_patch_inventory.md#active-patches: [runtime-patch-and-upstream-dependency-inventory, risk-levels]
     design/runtime_patch_inventory.md#gr-patch-000-runtime-plugin-activation: [gr-patch-001-custom-attention-selector-compatibility,
       gr-patch-013-custom-attention-backend-registration]
-    design/runtime_patch_inventory.md#retired-patches: [gr-patch-002-npuworker-initialization-hook]
-    design/runtime_patch_inventory.md#gr-patch-011-cuda-array-staging: [gr-patch-011-gpu-modelrunner-v1v2-overrides,
-      gr-patch-011-cuda-modelrunner-v1v2-overrides]
-    design/runtime_patch_inventory.md#gr-patch-012-ascend-stage-projection-updates: [gr-patch-012-npu-modelrunner-override]
+    design/runtime_patch_inventory.md#retired-patches: [gr-patch-002-npuworker-initialization-hook,
+      gr-patch-011-gpu-modelrunner-v1v2-overrides, gr-patch-011-cuda-modelrunner-v1v2-overrides,
+      gr-patch-012-npu-modelrunner-override, gr-patch-012-ascend-stage-projection-updates,
+      gr-patch-018-ascend-penalties-warmup-oom-guard]
     contributing/dependency_policy.md#runtime-compatibility-and-package-versions: [supported-runtime]
     design/runtime_patch_inventory.md#activation-and-maintenance: [benchmark-only-runtime-mutations, shared-implicit-contracts,
       dynamic-attributes, maintenance-rules]
@@ -360,17 +360,15 @@ design/module/runtime_patches.md:
     design/runtime_patch_inventory.md#gr-patch-008-enginecorerequesttype-extension: [gr-patch-008-enginecorerequesttype-extension]
     design/runtime_patch_inventory.md#gr-patch-009-enginecore-lifecycle-and-socket-processing: [gr-patch-009-enginecore-lifecycle-and-socket-processing]
     design/runtime_patch_inventory.md#gr-patch-010-scheduler-beam-override: [gr-patch-010-scheduler-beam-override]
-    design/runtime_patch_inventory.md#gr-patch-022-prefix-cache-hash-memoization: [gr-patch-022-prefix-cache-hash-memoization]
-    design/runtime_patch_inventory.md#gr-patch-011-cuda-array-staging: [gr-patch-011-gpu-modelrunner-v1v2-overrides,
-      gr-patch-011-cuda-modelrunner-v1v2-overrides, gr-patch-011-cuda-array-staging]
-    design/runtime_patch_inventory.md#gr-patch-012-ascend-stage-projection-updates: [gr-patch-012-npu-modelrunner-override,
-      gr-patch-012-ascend-stage-projection-updates]
     design/runtime_patch_inventory.md#gr-patch-015-sliced-vocabulary-projection: [gr-patch-015-sliced-vocabulary-projection]
     design/runtime_patch_inventory.md#gr-patch-016-npu-aware-spawn-start-method: [gr-patch-016-npu-aware-spawn-start-method]
-    design/runtime_patch_inventory.md#gr-patch-018-ascend-penalties-warmup-oom-guard: [gr-patch-018-ascend-penalties-warmup-oom-guard]
     design/runtime_patch_inventory.md#gr-patch-019-ascend-additional_config-sanitizer: [gr-patch-019-ascend-additional_config-sanitizer]
     design/runtime_patch_inventory.md#gr-patch-021-contiguous-beam-prefix-kv: [gr-patch-021-contiguous-beam-prefix-kv]
-    design/runtime_patch_inventory.md#retired-patches: [retired-patches, gr-patch-002-npuworker-initialization-hook]
+    design/runtime_patch_inventory.md#retired-patches: [retired-patches, gr-patch-002-npuworker-initialization-hook,
+      gr-patch-011-gpu-modelrunner-v1v2-overrides, gr-patch-011-cuda-modelrunner-v1v2-overrides,
+      gr-patch-011-cuda-array-staging,
+      gr-patch-012-npu-modelrunner-override, gr-patch-012-ascend-stage-projection-updates,
+      gr-patch-018-ascend-penalties-warmup-oom-guard, gr-patch-022-prefix-cache-hash-memoization]
 models/supported_models.md:
   page: user_guide/README.md
   sections:

@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class _PayloadLayout:
-    """Fixed compact wire layout: count followed by one row per returned Beam."""
+    """Per-request count followed by general rows or fixed-length ID and score columns."""
 
     width: int
     steps: int
@@ -51,12 +51,15 @@ class _PayloadLayout:
     batch_size: int
     member_stride: int
     size: int
+    fixed_columns: bool = False
 
     @classmethod
-    def create(cls, width: int, steps: int, batch_size: int = 1) -> _PayloadLayout:
+    def create(
+        cls, width: int, steps: int, batch_size: int = 1, *, fixed_columns: bool = False
+    ) -> _PayloadLayout:
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("terminal payload batch_size must be positive")
-        row_stride = 2 * steps + 4
+        row_stride = steps + 1 if fixed_columns else 2 * steps + 4
         member_stride = 1 + width * row_stride
         return cls(
             width,
@@ -65,6 +68,7 @@ class _PayloadLayout:
             batch_size,
             member_stride,
             _CONTROL_WORDS + batch_size * member_stride,
+            fixed_columns,
         )
 
 
@@ -84,6 +88,35 @@ def _build_batch_result(
     for request_index, binding in enumerate(bindings):
         start = _CONTROL_WORDS + request_index * layout.member_stride
         count = int(values[start])
+        if count == 0:
+            return BeamBatchResult(
+                protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
+                batch_id=session_id,
+                output=None,
+                failure=BeamBatchFailure(
+                    "no_valid_beams",
+                    "No valid final Beam candidates",
+                    binding.item_index,
+                ),
+            )
+        if layout.fixed_columns:
+            if not 0 < count <= layout.width:
+                raise ValueError("invalid fixed-length Beam result count")
+            scores = start + 1 + layout.width * steps
+            outputs.append(
+                BeamRequestOutput(
+                    binding.item_index,
+                    binding.native_request_id,
+                    BeamSequenceColumns(
+                        count,
+                        steps,
+                        values[start + 1 : start + 1 + count * steps].tobytes(),
+                        values[scores : scores + count].tobytes(),
+                        None,
+                    ),
+                )
+            )
+            continue
         rows = values[start + 1 : start + layout.member_stride].reshape(layout.width, stride)
         valid_rows = rows[:count]
         if (
@@ -128,17 +161,6 @@ def _build_batch_result(
                     stop_token if stopped else None,
                 )
             )
-        if not sequences:
-            return BeamBatchResult(
-                protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
-                batch_id=session_id,
-                output=None,
-                failure=BeamBatchFailure(
-                    "no_valid_beams",
-                    "No valid final Beam candidates",
-                    binding.item_index,
-                ),
-            )
         outputs.append(
             BeamRequestOutput(
                 binding.item_index,
@@ -175,10 +197,14 @@ class GPUBeamFinalOutput:
             state.device,
             len(bindings),
         )
-        self.layout = _PayloadLayout.create(state.beam_width, state.max_new_tokens, len(bindings))
+        self._full_layout = _PayloadLayout.create(
+            state.beam_width, state.max_new_tokens, len(bindings)
+        )
         with torch.inference_mode(False):
-            self.device = torch.empty(self.layout.size, dtype=torch.int32, device=state.device)
-            self.host = torch.empty(self.layout.size, dtype=torch.int32, pin_memory=True)
+            self.device = torch.empty(
+                self._full_layout.size, dtype=torch.int32, device=state.device
+            )
+            self.host = torch.empty(self._full_layout.size, dtype=torch.int32, pin_memory=True)
             self._zero_score = torch.zeros((1, 1), dtype=torch.float32, device=state.device)
             self._ranking_scores = torch.empty(
                 (1, state.completed_capacity), dtype=torch.float32, device=state.device
@@ -211,6 +237,22 @@ class GPUBeamFinalOutput:
             self.binding = self.bindings[0]
             self.options = options
             self.length_penalty = params.length_penalty
+            self.layout = self._full_layout
+            if (
+                getattr(owner, "dynamic", None) is None
+                and params.dynamic_beam_widths is None
+                and params.per_parent_beam_widths is None
+                and (params.ignore_stop_tokens or not params.stop_token_ids)
+                and options.include_cumulative_logprob
+                and not options.include_parent_beam_indices
+                and options.num_return_sequences >= 64
+            ):
+                self.layout = _PayloadLayout.create(
+                    options.num_return_sequences,
+                    params.max_tokens,
+                    len(self.bindings),
+                    fixed_columns=True,
+                )
             self.prompt_lengths = tuple(
                 runner.session._state.prefix_len
                 for runner in getattr(owner.beam, "runners", (owner.beam,))
@@ -262,7 +304,12 @@ class GPUBeamFinalOutput:
             for request_index, binding in enumerate(self.bindings):
                 row = binding.state_row
                 ranking_scores = state.completed_scores[row : row + 1]
-                if self.length_penalty != 0:
+                capacity = state.completed_capacity
+                if self.layout.fixed_columns:
+                    # Nothing finished before the last step. Its maximum fanout
+                    # bounds the pool, and the full-length penalty ratio is one.
+                    capacity = min(capacity, state.beam_width * state.candidate_width)
+                elif self.length_penalty != 0:
                     beam_state_ops._rank_final_beams_kernel[
                         (triton.cdiv(state.completed_capacity, 256),)
                     ](
@@ -283,7 +330,7 @@ class GPUBeamFinalOutput:
                     None,
                     1,
                     1,
-                    state.completed_capacity,
+                    capacity,
                     result_width,
                     self._selection,
                 )
@@ -304,6 +351,7 @@ class GPUBeamFinalOutput:
                     RESULT_WIDTH=result_width,
                     ROW_STRIDE=self.layout.row_stride,
                     ROW_BLOCK=triton.next_power_of_2(2 * state.max_new_tokens),
+                    FIXED_COLUMNS=self.layout.fixed_columns,
                 )
         self.pack_ready.record(produced)
         copy_words = (

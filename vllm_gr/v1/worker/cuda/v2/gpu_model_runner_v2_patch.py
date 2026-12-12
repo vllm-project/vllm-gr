@@ -2,28 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """ModelRunner V2 GPU wrappers for beam_search (persistent GR stage path).
 
-The V2 runner (``vllm.v1.worker.gpu.model_runner.GPUModelRunner``) replaces the
-V1 ``_prepare_inputs``/``_bookkeeping_sync``/``_sample`` trio with
-``prepare_inputs``/``sample``/``sample_tokens`` and a mutable ``InputBatch``
-dataclass.  Under V2 the beam surface is the beam_search persistent GR
-stage path; the LEGACY ``beam_data`` frame stack has
-been removed, so this module installs only the slim hook set:
-
-- ``execute_model``: the local slim wrapper (retirement/stage dispatch and
-  legacy beam_data rejection), preserving ordinary native execution.
-- ``sample_tokens``: stage bypass (``stage_runner.pending`` → the stage
-  runner's own constraint sampling); ordinary frames fall through to the
-  native sampler.
-- ``prepare_inputs``: guarded single- and multi-request GR Prefill specialization;
-  unsupported inputs fall through to the native V2 InputBatch builder.
-- ``add_requests``: guarded GR Prefill registration without unused native
-  sampler initialization/refresh; other dispatches retain native behavior.
-- ``load_model``/``shutdown``: canonical Constraint Backend + shared CUDA
-  postprocess workspace wiring.
-
-This module owns graph patch installation and native Prefill profiling/capture
-orchestration. V2 resource support owns multi-batch Decode capture; the native
-Prefill graph manager retains FULL/PIECEWISE planning and replay.
+GR specializes execution, sampling and capture. Request registration and input
+preparation use the native ModelRunner V2. Ordinary generate dispatches and
+sampling also stay on the native path.
 """
 
 from __future__ import annotations
@@ -38,17 +19,11 @@ from vllm.logger import init_logger
 
 from vllm_gr.v1.worker import gr_execution, gr_gc
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as v2_resources
-from vllm_gr.v1.worker.cuda.v2.gpu_prefill_v2 import (
-    try_add_gr_prefill_requests,
-    try_prepare_gr_prefill_inputs_v2,
-)
 from vllm_gr.v1.worker.gr_context import (
     _get_gr_config,
 )
 from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_EXECUTE_PATCH_MARKER,
-    _WORKER_V2_ADD_REQUESTS_PATCH_MARKER,
-    _WORKER_V2_PREPARE_PATCH_MARKER,
     _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER,
 )
 
@@ -81,9 +56,9 @@ def make_patched_execute_model_v2(
 
     - dispatches retirement and stage control frames (shared helpers);
     - FAILS FAST on a ``beam_data`` frame — the historical alternative was a
-      silent wrong-beam-results mode when the V1/V2 flag resolved differently
-      than the patch layer assumed (ISSUES §1.1); a loud error names both
-      remediations (configure gr.beam_width or explicitly select V1);
+      silent wrong-beam-results mode when the retired V1/V2 flag resolved
+      differently than the patch layer assumed (ISSUES §1.1); a loud error
+      names the remediation (configure gr.beam_width);
 
     Everything else is the untouched native ``execute_model``.
     """
@@ -111,7 +86,7 @@ def make_patched_execute_model_v2(
         if getattr(scheduler_output, "beam_data", {}):
             raise ValueError(
                 "legacy beam_data frames are not supported under ModelRunnerV2; "
-                "configure gr.beam_width or set VLLM_USE_V2_MODEL_RUNNER=0"
+                "configure gr.beam_width and submit through beam_search()"
             )
 
         finished = getattr(scheduler_output, "finished_req_ids", ())
@@ -158,45 +133,6 @@ def make_patched_sample_tokens_v2(
 
     setattr(patched_sample_tokens, _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER, True)
     return patched_sample_tokens
-
-
-def make_patched_prepare_inputs_v2(
-    _orig_prepare_inputs: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Preserve native V2 input preparation outside the supported GR Prefill."""
-    if getattr(_orig_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, False):
-        return _orig_prepare_inputs
-
-    @wraps(_orig_prepare_inputs)
-    def patched_prepare_inputs(
-        self: Any, scheduler_output: Any, batch_req_state: Any, batch_desc: Any
-    ) -> Any:
-        batch = try_prepare_gr_prefill_inputs_v2(
-            self, scheduler_output, batch_req_state, batch_desc
-        )
-        if batch is not None:
-            return batch
-        return _orig_prepare_inputs(self, scheduler_output, batch_req_state, batch_desc)
-
-    setattr(patched_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, True)
-    return patched_prepare_inputs
-
-
-def make_patched_add_requests_v2(
-    _orig_add_requests: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Keep native registration outside an admitted, supported GR Prefill."""
-    if getattr(_orig_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, False):
-        return _orig_add_requests
-
-    @wraps(_orig_add_requests)
-    def patched_add_requests(self: Any, scheduler_output: Any) -> Any:
-        if try_add_gr_prefill_requests(self, scheduler_output):
-            return None
-        return _orig_add_requests(self, scheduler_output)
-
-    setattr(patched_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, True)
-    return patched_add_requests
 
 
 def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
@@ -279,16 +215,7 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
             res = _orig_capture_model(self, *args, **kwargs)
 
             before_decode = torch.accelerator.get_memory_info()[0]
-            from vllm.compilation import monitor
-
-            capturing_enabled = monitor.cudagraph_capturing_enabled
-            try:
-                self.capture_gr_startup(True, profile_only=profile_only)
-            finally:
-                # Beam's local capture closes its window. Profiling runs
-                # inside native startup, which still needs to capture later.
-                if profile_only:
-                    monitor.set_cudagraph_capturing_enabled(capturing_enabled)
+            self.capture_gr_startup(True, profile_only=profile_only)
             decode_bytes = before_decode - torch.accelerator.get_memory_info()[0]
             res += decode_bytes
             logger.info(

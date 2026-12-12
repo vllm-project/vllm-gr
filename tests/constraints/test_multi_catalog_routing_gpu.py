@@ -4,7 +4,6 @@
 
 import gc
 from dataclasses import replace
-from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -18,12 +17,14 @@ from tests.kernels.beam_stage_test_utils import (
     dispatch,
     install_decode_model,
     metadata,
+    v2_prefill_state,
 )
+from vllm_gr.config import GRConfig
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = [
     pytest.mark.gpu_test,
@@ -64,6 +65,7 @@ def root_dispatch(stage, roots, widths=None, factors=None):
     return scheduled
 
 
+@torch.inference_mode()
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("widths", [None, (2, 3, 4)])
 @pytest.mark.parametrize("independent_k", [False, True])
@@ -79,6 +81,22 @@ def test_mixed_roots_beam_selection_and_reuse(graph, widths, independent_k):
     update_worker_config(worker, beam_graph_enabled=graph)
     base = torch.tensor([0.1, 0.7, -0.3, 0.2, 0.5, -0.9], device=worker.device, dtype=torch.float16)
     install_decode_model(worker, lambda ids, positions: base.expand(ids.numel(), -1).contiguous())
+    if graph and widths is None and not independent_k:
+        # V2 publishes fixed-width Decode graphs only through startup capture.
+        from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+            capture_multibatch_forward,
+        )
+
+        # Startup capture must fit the backend capacity: B * 4 <= max_rows (8).
+        update_worker_config(
+            worker,
+            deployment=replace(
+                GRConfig.from_vllm_config(worker.vllm_config).deployment,
+                beam_batch_sizes=(2,),
+            ),
+        )
+        update_worker_config(worker, beam_worker_decision=True)
+        assert capture_multibatch_forward(worker, allow_eager_fallback=False)
     owner_before = None
     pointers = None
     factors = ((4, 2, 1) if widths is None else (2, 2, 2)) if independent_k else None
@@ -86,7 +104,7 @@ def test_mixed_roots_beam_selection_and_reuse(graph, widths, independent_k):
         expected: list[list[tuple[tuple[int, ...], float]]] = [[((), 0.0)] for _ in roots]
         for stage in range(3):
             scheduled = root_dispatch(stage, roots, widths, factors)
-            owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV1)
+            owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
             if owner_before is None:
                 owner_before = owner
                 pointers = {w: tensor.data_ptr() for w, tensor in owner.trie_ids_by_width.items()}
@@ -96,7 +114,7 @@ def test_mixed_roots_beam_selection_and_reuse(graph, widths, independent_k):
             } == pointers
 
             def prefill(w, scheduled):
-                w.execute_model_state = SimpleNamespace(logits=base.repeat(2, 1))
+                w.execute_model_state = v2_prefill_state(scheduled, base.repeat(2, 1))
 
             owner.execute(scheduled, prefill)
             scores = base.float().log_softmax(-1).cpu().tolist()
@@ -129,7 +147,7 @@ def test_mixed_roots_beam_selection_and_reuse(graph, widths, independent_k):
 def test_unknown_root_is_rejected_before_registry_allocation():
     worker = admission_worker(max_rows=8)
     with pytest.raises(ValueError, match="trie_id"):
-        get_stage_runner(worker, root_dispatch(0, (0, 1)), hooks_type=CudaStageHooksV1)
+        get_stage_runner(worker, root_dispatch(0, (0, 1)), hooks_type=CudaStageHooksV2)
     assert not getattr(worker, "_beam_sessions", {})
     assert getattr(worker, "_beam_context", None) is None
 
@@ -141,7 +159,7 @@ def test_multi_trie_expansion_capacity_is_checked_before_allocation():
     worker.constraint_backend = VersionedConstraintTable(backend, loader=lambda _: backend)
     with pytest.raises(ValueError, match="constraint backend capacity"):
         get_stage_runner(
-            worker, root_dispatch(0, (0, 1), factors=(4, 8, 1)), hooks_type=CudaStageHooksV1
+            worker, root_dispatch(0, (0, 1), factors=(4, 8, 1)), hooks_type=CudaStageHooksV2
         )
     assert not getattr(worker, "_beam_sessions", {})
     assert getattr(worker, "_beam_context", None) is None
@@ -160,7 +178,7 @@ def test_multi_trie_startup_capture_and_request_reuse():
     base = torch.arange(6, device=worker.device, dtype=torch.float16)
     install_decode_model(worker, lambda ids, positions: base.expand(ids.numel(), -1).contiguous())
     assert (
-        _capture_batch(worker, 2, hooks_type=CudaStageHooksV1, allow_eager_fallback=False) is None
+        _capture_batch(worker, 2, hooks_type=CudaStageHooksV2, allow_eager_fallback=False) is None
     )
     owner = worker._gr_gpu_stage_runner
     assert owner.closed and owner.graph.ready
@@ -170,7 +188,7 @@ def test_multi_trie_startup_capture_and_request_reuse():
         assert not ids.any()
     # Real mixed-Trie requests replace capture's default selectors in place.
     scheduled = root_dispatch(0, (1, 0))
-    assert get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV1) is owner
+    assert get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2) is owner
     for w, ids in owner.trie_ids_by_width.items():
         assert ids.data_ptr() == pointers[w]
         assert ids.tolist() == [1] * w + [0] * w

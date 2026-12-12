@@ -37,6 +37,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamOutputOptions,
     BeamOutputSequence,
     BeamRequestOutput,
+    BeamSequenceColumns,
+    materialize_beam_result,
 )
 
 
@@ -268,6 +270,31 @@ def test_compact_matches_full_tail_scores_and_stop_metadata(
     # Compact values are owned, immutable CPU data, independent of accepted input mutation.
     request.items[0].request.prompt_token_ids[0] = 999
     assert compact.prompt_token_ids == (1, 2)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("boundary", [False, True])  # type: ignore[misc]
+def test_compact_columns_match_materialized_sequences(boundary: bool) -> None:
+    processor, call, request, _, tokenizer = _case(
+        "begin" if boundary else None, "end" if boundary else None
+    )
+    call = replace(call, output_mode="compact")
+    columns = BeamSequenceColumns(
+        2,
+        3,
+        np.asarray([[3, 4, 5], [6, 7, 8]], dtype="<i4").tobytes(),
+        np.asarray([-1.25, -2.5], dtype="<f4").tobytes(),
+        None,
+    )
+    result = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        "request-1",
+        BeamBatchOutput((BeamRequestOutput(0, "request-1", columns),)),
+        None,
+    )
+    expected = processor.process_outputs(call, request, materialize_beam_result(result))
+    assert processor.process_outputs(call, request, result) == expected
+    assert tokenizer.decode_calls == 0
 
 
 def test_compact_does_not_copy_prompt_or_decode_text_per_beam() -> None:

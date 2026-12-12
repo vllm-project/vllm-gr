@@ -11,7 +11,11 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import (
+    GracefulHTTPError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_gr.entrypoints.beam_search.exceptions import failure_exception
@@ -142,12 +146,14 @@ class BeamSearchClient:
         self.engine = llm.llm_engine
         self._boundary_tokens: tuple[str, tuple[int | None, int | None]] | None = None
         self._original_prompt_token_ids: tuple[tuple[int, ...], ...] | None = None
+        self._compact_batch_id: str | None = None
 
     def prepare_request(self, call: OfflineBeamSearchRequest) -> BeamBatchRequest:
         processor = BeamSearchInputProcessor(self.engine)
         request = processor.process_offline_inputs(self.llm, call)
         self._boundary_tokens = (request.batch_id, processor.boundary_token_ids)
         self._original_prompt_token_ids = processor.original_prompt_token_ids
+        self._compact_batch_id = request.batch_id if call.output_mode == "compact" else None
         return request
 
     def submit_once(self, request: BeamBatchRequest) -> BeamSearchSession:
@@ -177,6 +183,9 @@ class BeamSearchClient:
                 raise TypeError("EngineCore returned a non-BeamBatchResult terminal value")
             session.terminal = True
             session.failed = result.failure is not None
+            if session.batch_id == self._compact_batch_id:
+                # The compact converter consumes validated columns directly.
+                return result
             return materialize_beam_result(result)
         except EngineDeadError:
             raise
@@ -259,7 +268,7 @@ class AsyncBeamSearchClient:
         except asyncio.CancelledError:
             await self._rollback_submission(request.batch_id, submission)
             raise
-        except EngineDeadError:
+        except (EngineDeadError, GracefulHTTPError):
             raise
         except Exception as exc:
             await self._rollback_submission(request.batch_id, submission)
@@ -313,6 +322,10 @@ class AsyncBeamSearchClient:
                 return materialize_beam_result(result)
             return result
         except EngineDeadError:
+            raise
+        except (RetryableRequestError, VLLMValidationError):
+            session.terminal = True
+            session.failed = True
             raise
         except Exception as exc:  # noqa: BLE001 - EngineCore failure boundary
             session.failed = True

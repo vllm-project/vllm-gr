@@ -68,7 +68,7 @@ def test_prepare_serving_config_reuses_inputs_and_publishes_loadable_tables(
     assert constraint is not None
     spec = constraint.table
     assert spec is not None and spec.path is not None
-    assert spec.backend.value == "npu"
+    assert spec.backend.value == "platform"
     assert Path(spec.path).is_absolute()
     assert spec.artifact_digest and spec.artifact_digest == current["digests"]["artifact"]
     assert spec.tokenizer_digest and spec.tokenizer_digest == current["digests"]["tokenizer"]

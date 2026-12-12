@@ -267,13 +267,18 @@ def shutdown_sync_engine(engine: Any) -> None:
     if engine_core is not None:
         core_shutdown = getattr(engine_core, "shutdown", None)
         if callable(core_shutdown):
-            # vLLM 0.30 enforces the drain deadline in the parent process
-            # manager. Omitting it silently uses the five-second cleanup
-            # default, even when EngineCore was configured to drain longer.
-            # Zero means abort requests, not eliminate the existing sync
-            # frontend's best-effort resource-cleanup window.
+            # An explicit drain deadline also bounds the parent process wait.
+            # After aborting requests, Ascend can need more than the default
+            # five seconds to release graph storage and HCCL on process exit.
             config = getattr(engine, "vllm_config", None)
             timeout = getattr(config, "shutdown_timeout", 0) or None
+            if (
+                timeout is None
+                and getattr(getattr(config, "device_config", None), "device_type", None) == "npu"
+            ):
+                from vllm import envs
+
+                timeout = envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
             core_shutdown(timeout=timeout)
             return
 

@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Native async Beam terminal output, transfer slot ownership and columns."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+
+
+def _execution(device: str) -> tuple[Any, list[bool]]:
+    pytest.importorskip("vllm")
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+
+    sync = []
+    runner = SimpleNamespace(
+        device=torch.device(device), requests={}, synchronize=lambda: sync.append(True)
+    )
+    return AscendBeamExecution(runner, SimpleNamespace(beam_sid_stage_vocab=False), {}), sync
+
+
+def _enqueue(
+    execution: Any,
+    *,
+    name: str = "batch",
+    generation: int = 1,
+    offset: int = 0,
+    include_parents: bool = True,
+) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from vllm_gr.platforms.npu.beam_runner import _logical_output
+    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
+    from vllm_gr.v1.beam.dispatch import GRDeviceStateRef
+
+    width, steps = 128, 3
+    tokens = (
+        torch.arange(width * steps, dtype=torch.int32).reshape(1, width, steps) + 16777217 + offset
+    )
+    scores = -torch.arange(width, dtype=torch.float32).reshape(1, width) / 16
+    parents = (
+        torch.arange(width, dtype=torch.long).reshape(1, width, 1).expand(1, width, steps).clone()
+    )
+    valid = torch.ones((1, width), dtype=torch.bool)
+    valid[0, -1] = False
+    device = execution.runner.device
+    execution.session = SimpleNamespace(session_id=name)
+    execution.owner_generation = generation
+    execution.request_ids = (name,)
+    execution.runner.requests[name] = object()
+    execution.beams = BeamState(
+        tokens.to(device), scores.to(device), parents.to(device), valid.to(device)
+    )
+    metadata = SimpleNamespace(
+        session_id=name,
+        dispatch_id=2,
+        stage_index=2,
+        owner_generation=generation,
+        is_last_stage=True,
+        output_device_state=GRDeviceStateRef(name, 2),
+        beam_params=SimpleNamespace(max_tokens=steps, ignore_stop_tokens=True, stop_token_ids=()),
+        output_options=BeamOutputOptions(width, False, True, include_parents),
+    )
+    view = SimpleNamespace(request_ids=(name,))
+    output = execution._terminal(metadata, view, _logical_output((name,)))
+    return output, tokens[0, :-1], scores[0, :-1], parents[0, :-1]
+
+
+def _assert_output(
+    output: Any, name: str, expected: Sequence[torch.Tensor], include_parents: bool = True
+) -> Any:
+    from vllm_gr.v1.beam.batch_contracts import BeamSequenceColumns, sequence_columns
+
+    receipt = output.gr_worker_results[name]
+    assert receipt.finished and receipt.resources_released
+    terminal = receipt.terminal_result
+    assert terminal.failure is None
+    columns = terminal.output.items[0].sequences
+    assert isinstance(columns, BeamSequenceColumns)
+    assert (columns.count, columns.steps) == (127, 3)
+    tokens, scores, parents = sequence_columns(columns)
+    assert tokens.tolist() == expected[0].tolist()
+    assert scores.tolist() == expected[1].tolist()
+    if include_parents:
+        assert parents.tolist() == expected[2].tolist()
+    else:
+        assert parents is None
+    return columns
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_terminal_receipt_waits_for_event_and_owns_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.outputs import AsyncModelRunnerOutput
+
+    execution, sync = _execution("cpu")
+    waited = []
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: waited.append(True))),
+    )
+    pending, *expected = _enqueue(execution, include_parents=False)
+    assert isinstance(pending, AsyncModelRunnerOutput)
+    assert pending.get_kv_connector_output() is None
+    assert not waited and not sync and execution.session is not None
+    assert not hasattr(pending._model_output, "gr_worker_results")
+    with pytest.raises(RuntimeError, match="terminal output must be consumed"):
+        execution.execute(SimpleNamespace())
+    with pytest.raises(RuntimeError, match="retirement frame"):
+        execution.cancel_finished(["batch"])
+    with pytest.raises(RuntimeError, match="drained"):
+        execution.assert_drained()
+    output = pending.get_output()
+    _assert_output(output, "batch", expected, include_parents=False)
+    assert pending.get_output() is output
+    assert waited == [True] and not sync
+    execution.assert_drained()
+    assert not execution.runner.requests
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_retirement_drains_async_owner_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.beam.dispatch import GRRetireMetadata
+
+    execution, sync = _execution("cpu")
+    waited = []
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: waited.append(True))),
+    )
+    pending, *expected = _enqueue(execution)
+
+    def frame(generation: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            total_num_scheduled_tokens=0,
+            gr_retire_metadata=GRRetireMetadata("batch", generation, 5),
+        )
+
+    with pytest.raises(ValueError, match="owner generation"):
+        execution.retire(frame(2))
+    assert not waited and execution.session is not None
+    assert execution.retire(frame(1)).gr_retire_result.released
+    _assert_output(pending.get_output(), "batch", expected)
+    assert waited == [True] and not sync
+    execution.assert_drained()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_failed_async_event_does_not_report_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    execution, sync = _execution("cpu")
+
+    def fail() -> None:
+        raise RuntimeError("injected D2H event failure")
+
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=fail)),
+    )
+    pending, *_ = _enqueue(execution)
+    with pytest.raises(RuntimeError, match="D2H event failure"):
+        pending.get_output()
+    assert execution._failed and execution._terminal_pending is pending
+    assert execution.session is not None and execution.runner.requests
+    assert pending._source is not None and not sync
+    assert not hasattr(pending._model_output, "gr_worker_results")
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.platforms.npu import async_output
+
+    execution, sync = _execution("cpu")
+    waited = []
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: waited.append(True))),
+    )
+
+    def fail(*args: Any) -> None:
+        raise ValueError("injected host conversion failure")
+
+    monkeypatch.setattr(async_output, "format_terminal", fail)
+    pending, *_ = _enqueue(execution)
+    with pytest.raises(ValueError, match="host conversion failure"):
+        pending.get_output()
+    assert waited == [True] and not sync
+    assert not hasattr(pending._model_output, "gr_worker_results")
+    execution.assert_drained()
+    assert pending._source is None
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_real_npu_pinned_copy_event_and_slot_reuse() -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    execution, sync = _execution("npu:0")
+    pending, *expected = _enqueue(execution)
+    host = execution._terminal_host_buffer
+    assert host.device.type == "cpu" and host.is_pinned()
+    assert execution._terminal_pending is pending
+    pointer = host.data_ptr()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(pending.get_output).result(timeout=30)
+        columns = _assert_output(first, "batch", expected)
+        immutable = columns.token_ids
+        pending2, *expected2 = _enqueue(execution, name="next", generation=2, offset=1000)
+        assert execution._terminal_host_buffer.data_ptr() == pointer
+        second = pool.submit(pending2.get_output).result(timeout=30)
+        _assert_output(second, "next", expected2)
+    assert (
+        columns.token_ids == immutable
+        and columns.token_ids
+        != second.gr_worker_results["next"].terminal_result.output.items[0].sequences.token_ids
+    )
+    assert not sync
+    execution.assert_drained()
+    execution.close()

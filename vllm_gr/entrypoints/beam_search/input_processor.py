@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from copy import copy
 from typing import Any
 
 import numpy as np
@@ -25,8 +26,9 @@ from vllm_gr.entrypoints.beam_search.protocol import (
 from vllm_gr.entrypoints.beam_search.request_params import (
     apply_beam_request_defaults,
 )
-from vllm_gr.platforms.admission import beam_limits
-from vllm_gr.platforms.beam_requests import (
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
+from vllm_gr.v1.beam.admission import (
+    beam_limits,
     validate_dynamic_width_support,
     validate_frontend_constraint_mode,
 )
@@ -211,7 +213,11 @@ def _validate_request(request: BeamBatchRequest, vllm_config: Any) -> None:
     if len(request.items) > getattr(scheduler_config, "max_num_seqs", len(request.items)):
         raise BeamSearchRequestError("Beam batch size exceeds max_num_seqs")
     total_prompt_tokens = sum(prompt_lengths)
-    if total_prompt_tokens > scheduler_config.max_num_batched_tokens:
+    cache = getattr(vllm_config, "cache_config", None)
+    if (
+        not getattr(cache, "enable_prefix_caching", False)
+        and total_prompt_tokens > scheduler_config.max_num_batched_tokens
+    ):
         raise BeamSearchRequestError(
             f"Prefill length {total_prompt_tokens} exceeds max_num_batched_tokens "
             f"{scheduler_config.max_num_batched_tokens}"
@@ -329,22 +335,46 @@ class BeamSearchInputProcessor:
             raise BeamSearchRequestError("beam_search requires at least one prompt")
         if call.concurrency_limit is not None and call.concurrency_limit <= 0:
             raise BeamSearchRequestError("concurrency_limit must be positive or None")
+        refs = call.user_kv_refs
+        if refs is not None and (
+            len(refs) != len(call.prompts)
+            or any(ref is not None and not isinstance(ref, UserKVRef) for ref in refs)
+        ):
+            raise BeamSearchRequestError("user_kv_refs requires one UserKVRef or None per prompt")
         tokenizer = llm.get_tokenizer()
         params = apply_beam_request_defaults(self.engine.vllm_config, call.params)
         sampling_params, begin_token_id, end_token_id = _create_request_params(
             params, tokenizer, vllm_config=self.engine.vllm_config
         )
+        extra_args = sampling_params.extra_args
+        if (
+            refs is not None
+            and extra_args is not None
+            and USER_KV_EXTRA_ARG in extra_args
+            and any(ref is not None for ref in refs)
+        ):
+            raise BeamSearchRequestError("user_kv_refs conflicts with extra_args['user_kv']")
         engine_inputs = llm._preprocess_cmpl(call.prompts)
         lora_requests = llm._lora_request_to_seq(call.lora_request, len(engine_inputs))
         engine_requests = []
         original_prompts = []
         arrival_time = time.time()
         supported_tasks = self.engine.get_supported_tasks()
-        for engine_input, lora_request in zip(engine_inputs, lora_requests, strict=True):
+        for index, (engine_input, lora_request) in enumerate(
+            zip(engine_inputs, lora_requests, strict=True)
+        ):
+            ref = refs[index] if refs is not None else None
+            item_params = sampling_params
+            if ref is not None:
+                item_params = copy(sampling_params)
+                item_params.extra_args = {
+                    **(extra_args or {}),
+                    USER_KV_EXTRA_ARG: ref.to_wire(),
+                }
             engine_request = self.engine.input_processor.process_inputs(
                 _generate_request_id(),
                 engine_input,
-                sampling_params,
+                item_params,
                 supported_tasks=supported_tasks,
                 arrival_time=arrival_time,
                 lora_request=lora_request,

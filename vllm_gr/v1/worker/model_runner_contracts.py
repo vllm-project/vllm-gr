@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Lightweight installation markers and native runner completeness checks."""
+"""Lightweight ModelRunner execution and patch contracts."""
 
 from typing import Any
 
@@ -18,16 +18,18 @@ _WORKER_MODEL_FORWARD_PATCH_MARKER = "_vllm_gr_prefill_model_forward_patch"
 # ``_prepare_inputs``/``_bookkeeping_sync``/``_sample``), so the V2 wrappers
 # stamp their own markers. Independent V1/V2 execute wrappers share the
 # execute installation marker.
-_WORKER_V2_PREPARE_PATCH_MARKER = "_vllm_gr_beam_prepare_v2_patch"
 _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER = "_vllm_gr_beam_sample_tokens_v2_patch"
 # Optional GR Prefill registration specialization.
-_WORKER_V2_ADD_REQUESTS_PATCH_MARKER = "_vllm_gr_beam_add_requests_v2_patch"
 
 # Canonical Constraint Backend load/shutdown markers.  Defined here (the shared
 # home) so both the V1 dispatcher and the V2-aware validation gate can read the
 # same constants without a circular import.
 _CONSTRAINT_LOAD_PATCH_MARKER = "_vllm_gr_constraint_load_patched"
 _CONSTRAINT_SHUTDOWN_PATCH_MARKER = "_vllm_gr_constraint_shutdown_patched"
+
+
+class UserKVGraphReplayRejected(RuntimeError):
+    """A managed stage failed a replay check before submitting graph work."""
 
 
 def is_worker_runner_v2_patched(runner_class: Any) -> bool:

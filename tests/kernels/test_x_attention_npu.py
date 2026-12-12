@@ -143,6 +143,29 @@ def _run_x_attention(
         (2, 128, [256, 128], 4, 6),
         (1, 128, [256], 5, 6),
         (2, 128, [256, 128], 5, 6),
+        # Narrow beam widths and non-block-aligned shared lengths: the pool
+        # rows and the shared prefix are cut at token, not block, granularity.
+        # The vendor coverage starts at width 128. x_attention diverges from
+        # the fp32 reference at width 1 on some CANN builds, while other
+        # environments pass it, so keep the geometry visible with a non-strict
+        # xfail instead of failing on either behavior.
+        pytest.param(
+            1,
+            1,
+            [128],
+            1,
+            2,
+            marks=pytest.mark.xfail(
+                strict=False,
+                reason="xllm-ops x_attention diverges from the reference at Beam width 1; "
+                "vendor coverage starts at width 128",
+            ),
+        ),
+        (1, 2, [37], 1, 3),
+        (1, 4, [37], 1, 3),
+        (1, 7, [129], 2, 3),
+        (2, 3, [37, 200], 1, 3),
+        (2, 4, [255, 1], 3, 4),
     ],
 )
 def test_x_attention_npu_matches_reference(
@@ -244,3 +267,52 @@ def test_x_attention_npu_explicit_scale_matches_default() -> None:
     explicit = _run_x_attention(*common, 1.0 / math.sqrt(HEAD_DIM)).cpu()
 
     torch.testing.assert_close(auto, explicit, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["cascade", "xllm"])
+def test_vendor_v2_decode_writes_suffix_and_output(mode: str) -> None:
+    from vllm_gr.v1.attention.backends.ascend import cascade, xattention
+    from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
+
+    execution = {"cascade": cascade, "xllm": xattention}[mode]
+    assert execution.DECODE_MODE == mode
+    batch, width, step = 2, 8, 1
+    prefix = [127, 135]
+    table = torch.tensor([[2, 0], [0, 1]], dtype=torch.int32)
+    gen = torch.Generator().manual_seed(203)
+
+    def samples(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, dtype=torch.bfloat16, generator=gen)
+
+    query = samples(batch * width, NUM_HEADS, HEAD_DIM)
+    paged = [samples(3, BLOCK_SIZE, KV_HEADS, HEAD_DIM) for _ in range(2)]
+    suffix = [samples(batch * width, KV_HEADS, 3, HEAD_DIM) for _ in range(2)]
+    current = [samples(batch * width, KV_HEADS, HEAD_DIM) for _ in range(2)]
+    device_suffix = [bank.to(DEVICE).view(batch, width, KV_HEADS, 3, HEAD_DIM) for bank in suffix]
+    for bank, tokens in zip(suffix, current, strict=True):
+        bank[:, :, step].copy_(tokens)
+    expected = _reference_x_attention(
+        query, paged[0], paged[1], suffix[0], suffix[1], table, prefix, step + 1
+    )
+    metadata = BeamDecodeMetadata(
+        block_table=table.to(DEVICE),
+        prefix_lens=torch.tensor(prefix, dtype=torch.int32, device=DEVICE),
+        prefix_lens_cpu=tuple(prefix),
+        suffix_caches={},
+        decode_step=step,
+    )
+    output = torch.empty_like(query, device=DEVICE)
+    result = execution.decode(
+        query.to(DEVICE),
+        current[0].to(DEVICE),
+        current[1].to(DEVICE),
+        tuple(plane.to(DEVICE) for plane in paged),
+        *device_suffix,
+        metadata,
+        1 / math.sqrt(HEAD_DIM),
+        output,
+    )
+    assert result.data_ptr() == output.data_ptr()
+    torch.testing.assert_close(output.cpu().float(), expected, rtol=2e-2, atol=2e-2)
+    for actual, wanted in zip(device_suffix, suffix, strict=True):
+        torch.testing.assert_close(actual.cpu().view_as(wanted), wanted, rtol=0, atol=0)

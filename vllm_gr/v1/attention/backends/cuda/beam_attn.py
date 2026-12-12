@@ -11,7 +11,7 @@ from vllm import envs
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_gr.v1.attention.backends.beam_attn import (
@@ -36,9 +36,21 @@ def _resolve_dense_prefill_mode() -> str | None:
         # The paged path pins num_splits=1; cuDNN-vs-FA2 selection by request
         # count would make results depend on batch composition.
         return None
-    from vllm_gr.platforms.cuda.config import dense_prefill_mode
+    from vllm.config import get_current_vllm_config_or_none
 
-    return dense_prefill_mode()
+    from vllm_gr.config.models import deployment_for
+
+    config = get_current_vllm_config_or_none()
+    if (
+        config is None
+        or config.cache_config.enable_prefix_caching
+        or config.scheduler_config.enable_chunked_prefill
+        # A KV connector can load earlier prompt tokens into the paged cache.
+        or getattr(config, "kv_transfer_config", None) is not None
+    ):
+        return None
+    mode = deployment_for(config).dense_prefill
+    return mode if mode != "off" else None
 
 
 def _dense_prefill_kwargs(
@@ -90,10 +102,16 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         return key_cache, value_cache
 
+    @property
+    def _backend_cls(self) -> "type[CudaBeamAttentionBackend]":
+        """The Backend whose capability checks this Impl enforces when a layer is built."""
+        return CudaBeamAttentionBackend
+
     def _validate_kv_cache_dtype(self):
-        if not CudaBeamAttentionBackend.supports_kv_cache_dtype(self.kv_cache_dtype):
+        backend = self._backend_cls
+        if not backend.supports_kv_cache_dtype(self.kv_cache_dtype):
             raise NotImplementedError(
-                f"CUDA BeamAttention does not support kv-cache dtype {self.kv_cache_dtype!r} "
+                f"{backend.__name__} does not support kv-cache dtype {self.kv_cache_dtype!r} "
                 "on this device."
             )
 
@@ -108,8 +126,12 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
         self._dense_prefill_mode = _resolve_dense_prefill_mode()
         num_heads, num_kv_heads, head_size = self.num_heads, self.num_kv_heads, self.head_size
         kv_cache_dtype = self.kv_cache_dtype
+        from vllm_gr.platforms import get_current_gr_platform
+
         short_suffix_attention = (
-            config.beam_max_width is not None and config.enable_short_suffix_attention
+            config.beam_max_width is not None
+            and config.enable_short_suffix_attention
+            and get_current_gr_platform().supports_short_suffix_attention
         )
         if short_suffix_attention:
             self._ops.validate_short_suffix_attention(
@@ -294,13 +316,17 @@ class CudaBeamAttentionBackend(BeamAttentionBackend):
         return beam_attn_gpu.is_available() and beam_attn_gpu.supports_sinks()
 
     @classmethod
-    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability >= DeviceCapability(8, 0)
+    def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
+        return capability is not None and capability >= DeviceCapability(8, 0)
 
     @classmethod
     def supports_combination(cls, *args, **kwargs):
-        from vllm_gr.v1.attention.backends import beam_attn_gpu
-
-        if not beam_attn_gpu.is_available():
+        if not cls._varlen_available():
             return "No FlashAttention varlen support."
         return super().supports_combination(*args, **kwargs)
+
+    @classmethod
+    def _varlen_available(cls) -> bool:
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+        return beam_attn_gpu.is_available()

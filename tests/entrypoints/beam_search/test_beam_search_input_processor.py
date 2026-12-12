@@ -15,10 +15,12 @@ import torch
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TextPrompt, TokensPrompt, embeds_input, tokens_input
 from vllm.renderers.params import TokenizeParams
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
 
 from tests.helpers.gr_config import publish_test_limits
+from vllm_gr.entrypoints.beam_search import input_processor as input_module
 from vllm_gr.entrypoints.beam_search.client import (
     AsyncBeamSearchClient,
     BeamSearchClient,
@@ -30,6 +32,7 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OnlineBeamSearchRequest,
 )
 from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchOutput,
     BeamBatchRequest,
@@ -50,7 +53,7 @@ def _canonical_gr_config(
         constraint["mode"] = "none"
     if enabled:
         constraint["table"] = {
-            "backend": backend,
+            "backend": "platform" if backend == "npu" else backend,
             "path": "/tmp/test-constraint-table.safetensors",
             "format": "constraint_table_v1",
             "digests": {
@@ -78,8 +81,13 @@ def _make_engine(
         additional_config=(
             {"vllm_gr": _canonical_gr_config()} if additional_config is None else additional_config
         ),
-        model_config=SimpleNamespace(max_model_len=32, is_encoder_decoder=False),
+        model_config=SimpleNamespace(
+            max_model_len=32,
+            is_encoder_decoder=False,
+            hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, async_scheduling=True),
+        watermark_config=None,
         parallel_config=parallel_config
         or SimpleNamespace(
             data_parallel_size=1, data_parallel_size_local=1, local_engines_only=False
@@ -91,16 +99,15 @@ def _make_engine(
     native.vllm_config = config
     native.model_config = config.model_config
     native.generation_config_fields = {}
-    # 0.30 renders raw prompts through Renderer, not InputPreprocessor.
-    # Keep native prompt parsing and request construction; only token rendering
-    # is stubbed so these metadata/routing tests need no model or tokenizer.
+    # Keep native prompt parsing and request construction. Stub the rendering
+    # and model-specific validation so no model or tokenizer is needed.
     native.renderer = SimpleNamespace(
         tokenizer=None,
         get_eos_token_id=lambda: 2,
         default_cmpl_tok_params=TokenizeParams(max_total_tokens=32),
         render_cmpl=lambda prompts, params: [tokens_input(p["prompt_token_ids"]) for p in prompts],
     )
-    native._validate_params = lambda *args: None
+    native._validate_params = lambda *args: False
     native._validate_lora = lambda *args: None
     native._validate_model_inputs = lambda *args: None
     return SimpleNamespace(
@@ -309,7 +316,9 @@ def test_public_result_keeps_the_accepted_boundary_ids(
 
 @pytest.mark.parametrize("batch_size", range(1, 9))  # type: ignore[misc]
 def test_offline_inputs_preserve_caller_formed_batch_order(batch_size: int) -> None:
-    engine = _make_engine()
+    config = _canonical_gr_config()
+    config["gr"]["beam_batch_sizes"] = [batch_size]
+    engine = _make_engine(additional_config={"vllm_gr": config})
     engine.get_supported_tasks = lambda: ("generate",)
     tokenizer = SimpleNamespace(
         eos_token_id=2,
@@ -335,6 +344,50 @@ def test_offline_inputs_preserve_caller_formed_batch_order(batch_size: int) -> N
     assert [item.request.prompt_token_ids.tolist() for item in request.items] == prompts
     assert request.batch_id == request.items[0].request.request_id
     assert len({item.request.request_id for item in request.items}) == batch_size
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_offline_user_kv_ref_copies_extra_args_and_rejects_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _make_engine()
+    engine.get_supported_tasks = lambda: ("generate",)
+    process_inputs = Mock(wraps=engine.input_processor.process_inputs)
+    engine.input_processor.process_inputs = process_inputs
+    llm = SimpleNamespace(
+        get_tokenizer=lambda: SimpleNamespace(eos_token_id=2),
+        _preprocess_cmpl=lambda prompts: prompts,
+        _lora_request_to_seq=lambda lora, size: [lora] * size,
+    )
+    args: dict[str, Any] = {"trace": "keep"}
+    prepared: list[SamplingParams] = []
+    create_params = input_module._create_request_params
+
+    def prepare(*params: Any, **kwargs: Any) -> tuple[SamplingParams, int | None, int | None]:
+        sampling, begin, end = create_params(*params, **kwargs)
+        sampling.extra_args = args
+        prepared.append(sampling)
+        return sampling, begin, end
+
+    monkeypatch.setattr(input_module, "_create_request_params", prepare)
+    ref = UserKVRef("a", "v1", 1, history_token_digest([1]), "populate")
+    call = OfflineBeamSearchRequest(
+        prompts=[[1, 2]],
+        params=BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
+        user_kv_refs=[ref],
+    )
+    processor = BeamSearchInputProcessor(engine)
+    processor.process_offline_inputs(llm, call)
+    sampling = prepared[0]
+    item_params = process_inputs.call_args.args[2]
+    assert item_params is not sampling and item_params.extra_args is not args
+    assert item_params.extra_args == {"trace": "keep", USER_KV_EXTRA_ARG: ref.to_wire()}
+    assert sampling.extra_args is args and args == {"trace": "keep"}
+
+    args[USER_KV_EXTRA_ARG] = ref.to_wire()
+    with pytest.raises(BeamSearchRequestError, match="user_kv_refs conflicts"):
+        processor.process_offline_inputs(llm, call)
+    assert process_inputs.call_count == 1
 
 
 @pytest.mark.parametrize("text_input", [False, True])  # type: ignore[misc]
@@ -629,7 +682,18 @@ def test_request_k_schedule_overrides_startup_candidate_width(
         assert view.output_width == (widths or [4, 4, 4])[stage]
 
 
-def test_offline_inputs_reject_unsupported_batch_size_before_admission() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "size, message",
+    [
+        (3, "beam_batch_sizes"),
+        (5, "beam_batch_sizes"),
+        (8, "beam_batch_sizes"),
+        (9, "supports batch sizes"),
+    ],
+)
+def test_offline_inputs_reject_unsupported_batch_size_before_admission(
+    size: int, message: str
+) -> None:
     engine = _make_engine()
     engine.get_supported_tasks = lambda: ("generate",)
     tokenizer = SimpleNamespace(eos_token_id=2, convert_tokens_to_ids=lambda token: None)
@@ -639,11 +703,11 @@ def test_offline_inputs_reject_unsupported_batch_size_before_admission() -> None
         _lora_request_to_seq=lambda lora, size: [lora] * size,
     )
 
-    with pytest.raises(BeamSearchRequestError, match="supports batch sizes"):
+    with pytest.raises(BeamSearchRequestError, match=message):
         BeamSearchInputProcessor(engine).process_offline_inputs(
             llm,
             OfflineBeamSearchRequest(
-                prompts=[[10 * i] for i in range(1, 10)],
+                prompts=[[10 * i] for i in range(1, size + 1)],
                 params=BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
             ),
         )
@@ -936,8 +1000,7 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
     canonical["gr"]["max_decode_steps"] = 6
     engine = _make_engine(additional_config={"vllm_gr": canonical})
     engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    engine.vllm_config.model_config.get_num_kv_heads = lambda parallel: 8
-    engine.vllm_config.model_config.get_head_size = lambda: 128
+    engine.vllm_config.model_config.hf_config.num_key_value_heads = 64
     publish_test_limits(engine.vllm_config, "npu")
     process_inputs = Mock(wraps=engine.input_processor.process_inputs)
     engine.input_processor.process_inputs = process_inputs
@@ -964,27 +1027,6 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
-def test_npu_extended_capacity_rejects_unsafe_kv_geometry_before_submission(online: bool) -> None:
-    canonical = _canonical_gr_config(enabled=False, backend="npu")
-    canonical["gr"]["max_decode_steps"] = 6
-    engine = _make_engine(additional_config={"vllm_gr": canonical})
-    engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    engine.vllm_config.model_config.get_num_kv_heads = lambda parallel: 64
-    engine.vllm_config.model_config.get_head_size = lambda: 128
-    publish_test_limits(engine.vllm_config, "npu")
-
-    with pytest.raises(BeamSearchRequestError, match="SelectUnsharedKV 95 KiB buffer"):
-        _prepare_request(
-            engine,
-            [1, 2],
-            BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
-            online=online,
-        )
-    engine.submit_gr_session.assert_not_called()
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("capacity", [4, 8])  # type: ignore[misc]
 def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capacity: int) -> None:
     canonical = _canonical_gr_config(backend="npu")
@@ -997,7 +1039,7 @@ def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capa
         beam_width=4, per_parent_beam_widths=[4, 8, 1], max_tokens=3, ignore_eos=True
     )
     if capacity == 4:
-        with pytest.raises(BeamSearchRequestError, match="per_parent_beam_widths.*max_top_k=4"):
+        with pytest.raises(BeamSearchRequestError, match="candidate_width=8.*max_top_k=4"):
             _prepare_request(engine, [1, 2], params, online=online)
         engine.submit_gr_session.assert_not_called()
     else:
@@ -1009,7 +1051,7 @@ def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capa
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("sid_stage_vocab", [False, True])  # type: ignore[misc]
-def test_npu_catalog_free_per_parent_widths_are_rejected_before_submission(
+def test_npu_catalog_free_per_parent_widths_reach_native_beam(
     online: bool, sid_stage_vocab: bool
 ) -> None:
     canonical = _canonical_gr_config(enabled=False, backend="npu")
@@ -1018,25 +1060,24 @@ def test_npu_catalog_free_per_parent_widths_are_rejected_before_submission(
     engine = _make_engine(additional_config={"vllm_gr": canonical})
     engine.vllm_config.device_config = SimpleNamespace(device="npu")
     publish_test_limits(engine.vllm_config, "npu")
-    with pytest.raises(BeamSearchRequestError, match="per_parent_beam_widths.*canonical NPU"):
-        _prepare_request(
-            engine,
-            [1, 2],
-            BeamSearchParams(
-                beam_width=2, per_parent_beam_widths=[2, 2, 1], max_tokens=3, ignore_eos=True
-            ),
-            online=online,
-        )
-    engine.submit_gr_session.assert_not_called()
+    request = _prepare_request(
+        engine,
+        [1, 2],
+        BeamSearchParams(
+            beam_width=2, per_parent_beam_widths=[2, 2, 1], max_tokens=3, ignore_eos=True
+        ),
+        online=online,
+    )
+    assert request.beam_params.per_parent_beam_widths == (2, 2, 1)
 
 
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "candidate_width,widths,accepted",
-    [(2, None, True), (2, [2, 2, 2], True), (4, None, False), (2, [1, 2, 1], True)],
+    "candidate_width,widths",
+    [(2, None), (2, [2, 2, 2]), (4, None), (2, [1, 2, 1])],
 )
 def test_npu_unconstrained_candidate_capacity_matches_retained_stage_widths(
-    online: bool, candidate_width: int, widths: list[int] | None, accepted: bool
+    online: bool, candidate_width: int, widths: list[int] | None
 ) -> None:
     canonical = _canonical_gr_config(enabled=False, backend="npu")
     canonical["gr"]["candidate_width"] = [2, candidate_width, candidate_width]
@@ -1046,18 +1087,13 @@ def test_npu_unconstrained_candidate_capacity_matches_retained_stage_widths(
     params = BeamSearchParams(
         beam_width=2, max_tokens=3, ignore_eos=True, dynamic_beam_widths=widths
     )
-    if accepted:
-        request = _prepare_request(engine, [1, 2], params, online=online)
-        # Equal public schedules mean K follows each retained stage width,
-        # including request overrides; the engine maximum is only capacity.
+    request = _prepare_request(engine, [1, 2], params, online=online)
+    if candidate_width == 2:
+        # Equal public schedules let K follow each retained stage width.
         assert request.beam_params.candidate_width is None
-        assert request.beam_params.dynamic_beam_widths == (
-            None if widths is None else tuple(widths)
-        )
     else:
-        with pytest.raises(BeamSearchRequestError, match="candidate_width"):
-            _prepare_request(engine, [1, 2], params, online=online)
-        engine.submit_gr_session.assert_not_called()
+        assert request.beam_params.per_parent_beam_widths == (2, 4, 4)
+    assert request.beam_params.dynamic_beam_widths == (None if widths is None else tuple(widths))
 
 
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
@@ -1212,7 +1248,7 @@ def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() ->
 
 
 def _request_defaults_host(**settings: Any) -> Any:
-    return SimpleNamespace(
+    host = SimpleNamespace(
         additional_config={
             "vllm_gr": {
                 "gr": {
@@ -1224,6 +1260,8 @@ def _request_defaults_host(**settings: Any) -> Any:
             }
         }
     )
+    publish_test_limits(host, "cuda")
+    return host
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -1325,7 +1363,7 @@ def test_native_params_reach_offline_preparation() -> None:
 def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     # These host tests construct NPU configs without running platform discovery.
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()

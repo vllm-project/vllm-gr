@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
 import msgspec
 import numpy as np
@@ -63,14 +63,20 @@ def test_decode_whole_gr_batch(batch_size: int) -> None:
 
 def test_native_add_payload() -> None:
     source = make_batch_request().items[0].request
-    values = {name: getattr(source, name) for name in EngineCoreRequest.__struct_fields__}
-    values["prompt_token_ids"] = source.prompt_token_ids.tolist()
-    request = EngineCoreRequest(**values)
+    native_types = get_args(get_type_hints(EngineCoreRequest)["prompt_token_ids"])
+    tokens = np.asarray(source.prompt_token_ids, dtype=np.int32)
+    request = msgspec.structs.replace(
+        source, prompt_token_ids=tokens if np.ndarray in native_types else tokens.tolist()
+    )
+    frames = _frames(request)
     decoded = decode_engine_core_payload(
-        build_engine_core_decoders(None), EngineCoreRequestType.ADD, _frames(request)
+        build_engine_core_decoders(None), EngineCoreRequestType.ADD, frames
     )
     assert isinstance(decoded, EngineCoreRequest)
-    assert decoded == request
+    assert type(decoded.prompt_token_ids) is type(request.prompt_token_ids)
+    if isinstance(decoded.prompt_token_ids, np.ndarray):
+        assert decoded.prompt_token_ids.dtype == np.int32
+    assert [bytes(frame) for frame in _frames(decoded)] == [bytes(frame) for frame in frames]
 
 
 def test_native_abort_payload() -> None:

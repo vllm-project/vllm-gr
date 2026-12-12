@@ -73,7 +73,6 @@ import os
 import tarfile
 from email.parser import BytesParser, Parser
 from importlib import metadata
-from importlib.util import find_spec
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -86,19 +85,22 @@ origin = Path(vllm_gr.__file__).resolve()
 if not origin.is_relative_to(install_dir):
     raise SystemExit(f"vllm_gr imported outside wheel target: {origin}")
 
-# Probe installed module locations without importing hardware implementations.
-worker_package = "vllm_gr.v1.worker"
+# Resolving dotted module specs imports parent packages, which can require PyTorch.
 for module in (
-    "model_runner_patch",
-    "cuda.gpu_stage_hooks",
-    "cuda.v1.gpu_model_runner_patch",
-    "cuda.v2.gpu_model_runner_v2_patch",
-    "cuda.v2.gpu_model_runner_v2_resources",
-    "npu.npu_model_runner_patch",
+    "v1.worker.model_runner_patch",
+    "v1.worker.cuda.gpu_stage_hooks",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_patch",
+    "v1.worker.cuda.v2.gpu_model_runner_v2_resources",
+    "platforms.npu.platform",
+    "platforms.npu.gr_platform",
+    "platforms.npu.worker",
+    "platforms.npu.model_runner",
+    "platforms.npu.acl_graph",
+    "platforms.npu.ops.xllm",
+    "platforms.npu.ops.xattention",
 ):
-    spec = find_spec(f"{worker_package}.{module}")
-    if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):
-        raise SystemExit(f"worker module missing from installed wheel: {module}")
+    if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
+        raise SystemExit(f"module missing from installed wheel: {module}")
 
 version = metadata.version("vllm-gr")
 (sdist,) = (Path(os.environ["SOURCE_DIR"]) / "dist").glob("*.tar.gz")
@@ -139,9 +141,25 @@ elif not overridden:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
-if target == "cuda" and requirements.get("vllm") != "==0.30.0":
-    raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
-if target in {"cpu", "npu"} and "vllm" in requirements:
+if target in {"cuda", "npu"}:
+    pin = next(
+        line.split("#", 1)[0].strip()
+        for line in (Path(os.environ["SOURCE_DIR"]) / f"requirements/{target}.txt").read_text().splitlines()
+        if line.startswith("vllm==")
+    )
+    if requirements.get("vllm") != pin.removeprefix("vllm"):
+        raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
+if target == "npu":
+    for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
+        if requirements.get(name) != pin:
+            raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
+    if "vllm-ascend" in requirements or "triton-ascend" in requirements:
+        raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
+    if not any(ep.group == "vllm.platform_plugins" and ep.name == "vllm_gr_ascend"
+               and ep.value == "vllm_gr.platforms.npu:register"
+               for ep in metadata.distribution("vllm-gr").entry_points):
+        raise SystemExit("native Ascend platform entry point missing from installed wheel")
+if target == "cpu" and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
 print(f"vllm-gr {version} from {origin}")
 PY

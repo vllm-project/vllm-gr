@@ -78,23 +78,19 @@ client flags configure the request. Library defaults can differ.
 | Parameter | Example value | Server YAML and client CLI |
 | --- | --- | --- |
 | `gr.beam_graph_enabled` | `true` | Set in YAML to enable Beam graphs. |
+| `gr.beam_batch_sizes` | `[1, 2, 4]` | List each allowed prompt count on the server. The single-prompt example requires 1. |
 | `gr.worker_decision` | `true` | Set in YAML to enable Beam selection on the Worker. |
 | `gr.beam_width` | `[128, 128, 128]` | Pass the maximum width with the client flag `-b`. |
 | `gr.max_decode_steps` | `3` | Set the effective token capacity in YAML. The client sends `max_tokens: 5`, which includes two SID markers and three generated tokens. |
 
 ## Start the server
 
-CUDA uses automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
-The command forces ModelRunner V1 on Ascend.
+CUDA uses ModelRunner V2. For Ascend A2, use the
+[matching vendor stack](../../../docs/getting_started/installation/npu.md).
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec
-runner_env=()
-if [ "$ONEREC_BACKEND" = npu ]; then
-  runner_env=(VLLM_USE_V2_MODEL_RUNNER=0)
-fi
-env "${runner_env[@]}" vllm serve "$ONEREC_MODEL" --gr \
+vllm serve "$ONEREC_MODEL" --gr \
   --host 127.0.0.1 --port 8000 \
   --served-model-name "$ONEREC_SERVED_MODEL_NAME" \
   --config "$ONEREC_WORKDIR/vllm_gr_config.yaml" \

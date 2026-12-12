@@ -8,10 +8,13 @@ from msgspec.structs import asdict
 from vllm.sampling_params import BeamSearchParams as NativeBeamSearchParams
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
+from vllm_gr.config.beam_widths import (
+    SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS,
+    request_width_schedules,
+)
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
-from vllm_gr.platforms.admission import BeamLimits, beam_limits
 from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.v1.beam.admission import BeamLimits, beam_limits
 
 
 def resolve_request_widths(
@@ -32,13 +35,8 @@ def resolve_request_widths(
         - int(values.get("begin_token") is not None)
         - int(values.get("end_token") is not None)
     )
-    retained = options.beam_width
-    expanded = options.candidate_width
-    retained_default = retained if retained and len(set(retained)) > 1 else None
-    expanded_default = (
-        expanded
-        if expanded and (len(set(expanded)) > 1 or retained and max(retained) > max(expanded))
-        else None
+    retained_default, expanded_default = request_width_schedules(
+        options.beam_width, options.candidate_width
     )
     updates: dict[str, Any] = {}
     for name, default in (

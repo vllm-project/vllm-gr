@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 import asyncio
-import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from copy import copy
 from typing import TYPE_CHECKING
@@ -43,6 +42,7 @@ async def beam_search(
     lora_request: LoRARequest | None = None,
     trace_headers: Mapping[str, str] | None = None,
     session_id: str | None = None,
+    priority: int = 0,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
@@ -82,7 +82,6 @@ async def beam_search(
     params = copy(params)
     params.ignore_eos = True
 
-    priority = int(time.perf_counter() * 1_000_000)
     rank = await _next_data_parallel_rank(self.engine_client)
 
     call = OnlineBeamSearchRequest(

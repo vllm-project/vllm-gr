@@ -63,10 +63,11 @@ step.
 
 | Boundary | Checks |
 | --- | --- |
-| Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt is a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. |
+| Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt travels as a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. EngineCore verifies every token fits signed `int32` before constructing native requests. |
 | Request form | Rejects `prompt_embeds`, `mm_features`, empty prompts and LoRA. Requires `ignore_eos=true`, `sampling_params.max_tokens` equal to `beam_params.max_tokens`, and `n=1`. EngineCore also clears native stop tokens. |
-| Engine capacity | Dispatch accepts one to eight prompts within native request, Prefill token, context and KV limits. The request beam width must equal the engine's fixed startup beam width. |
-| Dynamic widths | `dynamic_beam_widths` and `per_parent_beam_widths` must be tuples of length `max_tokens`; `max_tokens` must be 1 to 3 when either is set. Entries must be positive and at most the beam width, the first per-parent width must equal the first retained width, and each stage must satisfy `input_width * per_parent >= output_width`. |
+| Batch admission | The wire protocol represents 1 to 8 prompts. Each request must match an exact count in `gr.beam_batch_sizes` (default `[1, 2, 4]`) on every backend, including eager execution. |
+| Engine capacity | Listed batches must fit native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
+| Dynamic widths | Each supplied schedule is a tuple of length `max_tokens` (1 to 3). Entries in `dynamic_beam_widths` range from 1 to `beam_width`. Entries in `per_parent_beam_widths` range from 1 to `MAX_CANDIDATE_WIDTH`, subject to backend capacity. The first widths must match. Later stages require `input_width * per_parent >= output_width`. |
 | Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
 
@@ -100,8 +101,8 @@ finish reason `length` with no stop token; it does not validate
 ## Configuration
 
 The [configuration reference](../../configuration/README.md#batch-sizes-and-token-budgets)
-owns batch eligibility and capacity settings. An explicit Beam batch outside
-the CUDA capture list can still pass admission; its Prefill dispatch follows
+owns batch eligibility and capacity settings. Frontends and EngineCore check
+each Beam batch against `gr.beam_batch_sizes` before dispatch. CUDA Prefill follows
 the [FULL and PIECEWISE selection rules](cuda_prefill_graph.md#capture-shape-selection).
 
 ## Performance

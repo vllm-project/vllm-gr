@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
@@ -164,6 +165,18 @@ def close_v2_runtime(runner: Any) -> None:
             delattr(runner, name)
 
 
+def startup_decode_batches(worker: Any) -> tuple[int, ...]:
+    """Use the same Decode shapes during graph profiling and final capture."""
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.gr_startup import _capture_enabled
+
+    cfg = _get_gr_config(worker)
+    if cfg.beam_max_width is None or not _capture_enabled(worker):
+        return ()
+    max_reqs = beam_execution_batch_limit(worker.vllm_config.scheduler_config)
+    return tuple(batch for batch in cfg.deployment.beam_batch_sizes if batch <= max_reqs)
+
+
 def capture_multibatch_forward(
     worker: Any, *, allow_eager_fallback: bool = True, profile_only: bool = False
 ) -> bool:
@@ -172,18 +185,14 @@ def capture_multibatch_forward(
     from vllm_gr.v1.worker.cuda.stage_capture import _capture_batches
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
     from vllm_gr.v1.worker.gr_context import _get_gr_config
-    from vllm_gr.v1.worker.gr_startup import _capture_enabled
 
     with torch.inference_mode():
-        if not _capture_enabled(worker):
-            return False
-        cfg = _get_gr_config(worker)
-        max_reqs = worker.vllm_config.scheduler_config.max_num_seqs
-        batches = tuple(b for b in cfg.deployment.beam_batch_sizes if b <= max_reqs)
+        batches = startup_decode_batches(worker)
         if not batches:
             return False
         runtime = get_v2_runtime(worker)
         if runtime.startup_failures is not None:
+            width = _get_gr_config(worker).beam_max_width
             owner = getattr(worker, "_gr_gpu_stage_runner", None)
             if owner is None or not owner.closed:
                 raise RuntimeError(
@@ -193,7 +202,7 @@ def capture_multibatch_forward(
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in runtime.startup_failures and (
-                    graph is None or not graph.startup_ready(batch, cfg.beam_max_width)
+                    graph is None or not graph.startup_ready(batch, width)
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(runtime.startup_failures) < len(batches)

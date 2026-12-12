@@ -27,8 +27,8 @@ from vllm_gr.v1.beam import BEAM_DATA_VAR
 
 @dataclass
 class CudaBeamAttentionMetadata(BeamAttentionMetadata):
-    scheduler_metadata: dict | None = None
-    prefix_scheduler_metadata: dict | None = None
+    scheduler_metadata: torch.Tensor | None = None
+    prefix_scheduler_metadata: torch.Tensor | None = None
     max_num_splits: int = 0
     prefix_length_bucket: int = 0
     prefix_policy: str = DEFAULT_DEPLOYMENT.prefix_policy
@@ -56,8 +56,8 @@ def get_schedule(
     max_seq_len: int,
     causal: bool,
     max_num_splits: int,
-    scheduler: Callable[..., dict | None] | None,
-) -> dict | None:
+    scheduler: Callable[..., torch.Tensor | None],
+) -> torch.Tensor | None:
     if not ctx.aot_schedule:
         return None
 
@@ -67,7 +67,6 @@ def get_schedule(
     else:
         qkv_dtype = ctx.kv_cache_dtype
 
-    assert scheduler is not None
     return scheduler(
         batch_size=batch_size,
         max_seqlen_q=max_query_len,
@@ -85,7 +84,7 @@ def get_schedule(
     )
 
 
-def get_scheduler_metadata(*args, **kwargs):
+def get_scheduler_metadata(*args, **kwargs) -> torch.Tensor | None:
     from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
 
     if not is_flash_attn_varlen_func_available():
@@ -270,10 +269,7 @@ class CudaBeamAttentionMetadataBuilder(BeamAttentionMetadataBuilder):
                     vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
                 )
 
-        self._v2_gr_prefill_capture = bool(
-            vllm_config.use_v2_model_runner
-            and GRConfig.from_vllm_config(vllm_config).beam_worker_decision
-        )
+        self._v2_gr_prefill_capture = GRConfig.from_vllm_config(vllm_config).beam_worker_decision
 
     def _get_max_num_splits(self, num_actual_tokens: int) -> int:
         if envs.VLLM_BATCH_INVARIANT:

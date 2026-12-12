@@ -13,9 +13,14 @@ from vllm.v1.worker.gpu import cudagraph_utils as native
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from tests.helpers.gr_config import set_deployment
+from vllm_gr.config import GRConfig
+from vllm_gr.v1.worker import gr_startup
 from vllm_gr.v1.worker import prefill_graph_common as common
 from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as pg2
-from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import close_v2_runtime
+from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    close_v2_runtime,
+    startup_decode_batches,
+)
 from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
     make_shutdown_with_constraint_backend,
@@ -31,8 +36,11 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         use_ubatching=False,
     )
     compilation = SimpleNamespace(
-        cudagraph_capture_sizes=[1, 2],
+        prefill_cudagraph_capture_token_sizes=[1, 2],
         max_cudagraph_capture_size=2,
+        decode_cudagraph_capture_request_sizes=[1, 2],
+        max_decode_cudagraph_capture_tokens=4,
+        use_breakable_cudagraph=False,
         adjust_cudagraph_sizes_for_spec_decode=lambda *args: None,
     )
     config = SimpleNamespace(
@@ -41,6 +49,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         compilation_config=compilation,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
         speculative_config=None,
+        uniform_decode_query_len=1,
         cache_config=SimpleNamespace(use_kda_recoverssm=False),
     )
     monkeypatch.setattr(
@@ -52,7 +61,9 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
     )
     monkeypatch.setattr(native.current_platform, "get_global_graph_pool", lambda: None)
-    manager = native.ModelCudaGraphManager(config, torch.device("cpu"), Mode.FULL_AND_PIECEWISE, 1)
+    manager = native.ModelCudaGraphManager(
+        config, torch.device("cpu"), Mode.FULL_AND_PIECEWISE, {1: 4}
+    )
     return SimpleNamespace(
         cudagraph_manager=manager,
         vllm_config=config,
@@ -121,7 +132,7 @@ def test_capture_policy_is_not_engine_capacity(
     runner: SimpleNamespace, sizes: tuple[int, ...] | None, max_seqs: int, expected: set[int]
 ) -> None:
     runner.scheduler_config.max_num_seqs = max_seqs
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = [128]
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = [128]
     if sizes is not None:
         runner.vllm_config.additional_config = {
             "vllm_gr": {
@@ -133,11 +144,26 @@ def test_capture_policy_is_not_engine_capacity(
     assert {d.num_reqs for d in plan.descriptors()[Mode.FULL]} == expected
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_startup_graph_plans_follow_active_sequence_limit(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    GRConfig(beam_max_width=128).write_to_vllm_config(runner.vllm_config)
+    runner.scheduler_config.max_num_seqs = 8
+    runner.scheduler_config.max_num_active_seqs = 1
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = [128]
+    monkeypatch.setattr(gr_startup, "_capture_enabled", lambda _: True)
+
+    plan = pg2.PrefillCapturePlan.for_runner(runner)
+    assert plan.batch_sizes == startup_decode_batches(runner) == (1,)
+    assert {desc.num_reqs for desc in plan.descriptors()[Mode.FULL]} == {1}
+
+
 @pytest.mark.parametrize("override", ["1,2,4", "3,7", "8"])  # type: ignore[misc]
 def test_prefill_capture_respects_configured_prompt_counts(
     runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, override: str
 ) -> None:
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = [128]
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = [128]
     set_deployment(runner.vllm_config, beam_batch_sizes=list(map(int, override.split(","))))
     plan = pg2.PrefillCapturePlan.for_runner(runner)
     expected = {int(b) for b in override.split(",") if int(b) <= 4}
@@ -151,7 +177,12 @@ def test_plan_preserves_native_capture_budget(
 ) -> None:
     monkeypatch.setattr(common, "get_default_buckets", lambda config=None: [128, 256, 1024])
     set_deployment(runner.vllm_config, prefill_kv_bound=2048)
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = [1, 2, 384, 2048]
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = [
+        1,
+        2,
+        384,
+        2048,
+    ]
     plan = pg2.PrefillCapturePlan.for_runner(runner)
     assert plan.buckets == (1, 2, 384)
     descs = plan.descriptors()
@@ -177,7 +208,7 @@ def test_full_capture_admits_native_dummy_lengths_and_preserves_fallback(
 ) -> None:
     sizes = [8187, 8189, 8190, 8191, 8192]
     runner.scheduler_config.max_num_batched_tokens = 8192
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = sizes
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = sizes
     runner.cudagraph_manager.cudagraph_mode = Mode.FULL_AND_PIECEWISE if piecewise else Mode.FULL
     plan = pg2.PrefillCapturePlan.for_runner(runner)
     assert plan.buckets == tuple(sizes)
@@ -209,45 +240,12 @@ def test_full_capture_admits_native_dummy_lengths_and_preserves_fallback(
             assert desc.num_tokens == size
 
 
-@pytest.mark.parametrize("sizes", [[], [1, 2, 16, 128, 1024, 2048, 4096]])  # type: ignore[misc]
-def test_v2_native_capture_sizes_do_not_change_v1_grid(
-    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, sizes: list[int]
-) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
-
-    monkeypatch.setattr(
-        GRConfig,
-        "from_vllm_config",
-        lambda _: SimpleNamespace(
-            beam_max_width=128,
-            deployment=DeploymentOptions(prefill_token_buckets=None),
-        ),
-    )
-    runner.device = torch.device("cpu")
-    runner.model_config.max_model_len = 1000
-    runner.scheduler_config.max_num_batched_tokens = 4096
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = sizes
-    v1 = GPUPrefillGraphRunner(runner)
-    v2 = pg2.PrefillCapturePlan.for_runner(runner)
-    assert v1.buckets == [128, 256, 384, 512, 640, 768, 896, 1000]
-    assert v1.match_bucket(900) == 1000
-    assert v1.match_bucket(1001) is None
-    assert v2.buckets == tuple(t for t in sizes if t <= 4000)
-    shapes = {(d.num_reqs, d.num_tokens) for d in v2.descriptors().get(Mode.FULL, [])}
-    assert (1, 1024) not in shapes
-    assert (2, 2048) not in shapes
-    assert ((2, 1024) in shapes) == (1024 in sizes)
-    assert ((4, 2048) in shapes) == (2048 in sizes)
-
-
 @pytest.mark.l1  # type: ignore[misc]
 def test_explicit_token_buckets_override_native_capture_sizes(
     runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     set_deployment(runner.vllm_config, prefill_token_buckets=[128, 256])
-    runner.cudagraph_manager.compilation_config.cudagraph_capture_sizes = [1, 2, 512]
+    runner.cudagraph_manager.compilation_config.prefill_cudagraph_capture_token_sizes = [1, 2, 512]
     assert pg2.PrefillCapturePlan.for_runner(runner).buckets == (128, 256)
 
 

@@ -24,19 +24,43 @@ ROOT = REPO_ROOT
 
 
 class TestRuntimeResolution(unittest.TestCase):
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_npu_editable_source_matches_distribution_metadata(self) -> None:
+        root = Path(self.temp.name).resolve()
+        prefix, source = root / "base", root / "upstream"
+        origin = source / "vllm/__init__.py"
+        with patch.object(runtime.metadata, "distribution") as distribution:
+            dist = distribution.return_value
+            dist.locate_file.return_value = prefix / "site-packages"
+            dist.read_text.return_value = json.dumps(
+                {"url": source.as_uri(), "dir_info": {"editable": True}}
+            )
+            self.assertIsNone(runtime.check_origin("vllm", origin, root, [prefix], npu=True))
+            self.assertIsNotNone(runtime.check_origin("vllm", origin, root, [prefix]))
+            shadow = root / "foreign/vllm/__init__.py"
+            self.assertIsNotNone(runtime.check_origin("vllm", shadow, root, [prefix], npu=True))
+            self.assertIsNotNone(
+                runtime.check_origin(
+                    "vllm_ascend", source / "vllm_ascend/__init__.py", root, [prefix], npu=True
+                )
+            )
+
     def test_shipped_runtime_declarations_match_both_platforms(self) -> None:
-        gr_version = runtime.package_version(ROOT, "0.30.0")
+        gr_version = runtime.package_version(ROOT, "0.34.0")
         self.assertEqual(
             runtime.declarations(ROOT, "cuda"),
-            {"vllm": "0.30.0", "vllm-gr": gr_version},
+            {"vllm": "0.34.0", "vllm-gr": gr_version},
         )
         self.assertEqual(
             runtime.declarations(ROOT, "npu"),
             {
-                "vllm": "0.30.0",
+                "vllm": "0.34.0",
                 "vllm-gr": gr_version,
-                "vllm-ascend": "0.30.0rc2",
-                "triton-ascend": "3.6.0",
+                "torch": "2.10.0",
+                "torch-npu": "2.10.0.post7",
+                "triton": "3.6.0",
+                "triton-ascend": "3.6.0.post2",
+                "numpy": "2.2.6",
             },
         )
 
@@ -54,7 +78,11 @@ class TestRuntimeResolution(unittest.TestCase):
                 '_SUPPORTED_TRITON_ASCEND_VERSION = "3.2.1"\n'
             ),
             "requirements/cuda.txt": "-r common.txt\nvllm==0.29.0\n",
+            "requirements/npu.txt": "vllm==0.29.0\ntorch==2.11.0\ntorch-npu==2.11.0\n",
             "requirements/common.txt": "numpy==2.2.6\n",
+            "docker/ascend/runtime-constraints.txt": (
+                "triton==3.2.0\ntriton-ascend==3.2.1\nnumpy==2.2.6\n"
+            ),
         }
         for name, content in files.items():
             target = self.repo / name
@@ -88,7 +116,7 @@ class TestRuntimeResolution(unittest.TestCase):
         setup = self.repo / "setup.py"
         setup.write_text(
             setup.read_text().replace(
-                'VLLM_GR_BASE_VERSION = "0.30.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
+                'VLLM_GR_BASE_VERSION = "0.34.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
             )
         )
         (self.repo / "pyproject.toml").write_text("[tool.setuptools_scm]\n")
@@ -260,16 +288,22 @@ class TestRuntimeResolution(unittest.TestCase):
 
     def test_npu_requires_and_fingerprints_vendor_image(self) -> None:
         packages = {
-            "vllm": "0.29.0+npu",
-            "vllm-ascend": "0.29.0rc1",
+            "vllm": "0.29.0+empty",
+            "torch": "2.11.0+cpu",
+            "triton": "3.2.0",
             "triton-ascend": "3.2.1",
             "torch-npu": "2.11.0",
+            "numpy": "2.2.6",
         }
         with patch.object(runtime, "inventory", return_value=packages):
             npu = runtime.resolve(self.repo, "npu")
             self.assertNotEqual(npu["cache_key"], runtime.resolve(self.repo, "cuda")["cache_key"])
             packages["torch-npu"] = "2.11.0+vendor2"
             self.assertNotEqual(npu["cache_key"], runtime.resolve(self.repo, "npu")["cache_key"])
+            packages["vllm-ascend"] = "0.29.0rc1"
+            with self.assertRaisesRegex(ValueError, "must not install vllm-ascend"):
+                runtime.resolve(self.repo, "npu")
+            packages.pop("vllm-ascend")
             packages.pop("triton-ascend")
             with self.assertRaisesRegex(ValueError, "NPU runner image is not ready"):
                 runtime.resolve(self.repo, "npu")
@@ -349,6 +383,7 @@ class TestRuntimeResolution(unittest.TestCase):
         self.assertFalse(json.loads(output.read_text())["ok"])
 
     def test_missing_vendor_declaration_does_not_prevent_cuda_resolution(self) -> None:
+        expected_npu = runtime.declarations(self.repo, "npu")
         path = self.repo / "vllm_gr/_env_check.py"
         path.write_text(
             path.read_text().replace(
@@ -357,8 +392,7 @@ class TestRuntimeResolution(unittest.TestCase):
             )
         )
         self.assertEqual(runtime.resolve(self.repo, "cuda")["expected"]["vllm"], "0.29.0")
-        with self.assertRaisesRegex(ValueError, "_SUPPORTED_TRITON_ASCEND_VERSION"):
-            runtime.resolve(self.repo, "npu")
+        self.assertEqual(runtime.declarations(self.repo, "npu"), expected_npu)
 
 
 if __name__ == "__main__":

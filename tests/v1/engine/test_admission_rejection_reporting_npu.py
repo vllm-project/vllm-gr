@@ -63,7 +63,6 @@ def _config(
         additional_config={},
         device_config=SimpleNamespace(device=device),
         scheduler_config=SimpleNamespace(async_scheduling=True),
-        use_v2_model_runner=False,
     )
     table = ConstraintTableSpec(
         max_top_k=capacity,
@@ -233,6 +232,29 @@ def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("catalog", [False, True])
+def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, catalog: bool) -> None:
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.v1.beam.admission import engine_request_validator
+
+    config = _config(catalog=catalog, capacity=8)
+    core = _core(config)
+    del core.output_queue
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
+    core._gr_validate_platform_request = engine_request_validator(config)
+    widths = (2, 4, 2)
+    # A larger table K must not enlarge the worker's four-column workspace.
+    with pytest.raises(
+        GRAdmissionError, match="candidate_width=8 exceeds Beam workspace capacity 4"
+    ):
+        _admit_gr_session(core, _request(8, widths))
+    _assert_no_allocation(core)
+
+    _admit_gr_session(core, _request(None, widths, per_parent=widths))
+    core.add_request.assert_called_once()
+
+
+@pytest.mark.l1
 @pytest.mark.parametrize("path", ["submit", "socket", "inproc"])
 @pytest.mark.parametrize("sid", [False, True])
 def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, sid: bool) -> None:
@@ -319,18 +341,13 @@ def test_npu_per_parent_capacity_refusal_does_not_change_cuda_admission() -> Non
 
 
 @pytest.mark.parametrize("path", ["submit", "socket"])
-@pytest.mark.parametrize("fault", ["runner-v2", "startup-width", "runtime", "preprocessing"])
+@pytest.mark.parametrize("fault", ["startup-width", "runtime", "preprocessing"])
 def test_deployment_and_preprocessing_faults_keep_the_real_error_path(
     path: str, fault: str
 ) -> None:
     core = _core(_config(configured_width=2 if fault == "startup-width" else None))
     request = _request(4, (2, 2, 2))
-    if fault == "runner-v2":
-        core.vllm_config.use_v2_model_runner = True
-        from tests.helpers.gr_config import publish_test_limits
-
-        publish_test_limits(core.vllm_config, "npu")
-    elif fault == "runtime":
+    if fault == "runtime":
         core.vllm_config.scheduler_config.async_scheduling = False
     elif fault == "preprocessing":
         request = _request(4, (4, 4, 4))

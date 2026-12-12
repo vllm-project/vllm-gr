@@ -132,6 +132,7 @@ cat > "$ONEREC_WORKDIR/vllm_gr_config.yaml" <<EOF
 attention-config:
   backend: CUSTOM
 gr:
+  beam_batch_sizes: [1, 2, 4]
   beam_graph_enabled: true
   worker_decision: true
   beam_width: [128, 128, 128]
@@ -148,6 +149,10 @@ gr:
       tokenizer: "${TOKENIZER_DIGEST:?Build the Constraint Table first}"
 EOF
 ```
+
+HTTP and gRPC share [the same allowed prompt counts](../../../docs/configuration/README.md#batch-sizes-and-token-budgets).
+For five prompts, set `gr.beam_batch_sizes` to `[1, 2, 4, 5]` before starting
+the server. Increasing `--max-num-seqs` alone cannot enable a new count.
 
 ## Change the beam width
 

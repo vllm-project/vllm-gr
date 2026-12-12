@@ -86,15 +86,19 @@ results per prompt.
 }
 ```
 
-The prompt count must be in the configured `gr.beam_batch_sizes`.
-The list must fit `max_num_seqs` and the engine token budget, including
-the begin token appended to each prompt. Every prompt must have the same
-effective generation budget. The engine still validates KV capacity when it
-admits the session.
+The original prompt count must be in the server's `gr.beam_batch_sizes`.
+With the default `[1, 2, 4]`, five prompts return HTTP 400 before rendering
+or splitting the list. Include `1` for single-prompt requests.
+The list must fit the active sequence limit (`max_num_active_seqs` when set,
+`max_num_seqs` otherwise) and the engine token budget, including the begin token
+appended to each prompt. Every prompt must have the same effective generation
+budget. The engine still validates KV capacity when it admits the session.
 
-Prompt lists that fail the batching conditions use independent Beam sessions.
+If a listed batch cannot run together, per-prompt fallback requires `1` in
+the same list. Otherwise the server returns HTTP 400 without submitting
+individual prompts.
 Look for `Beam batch declined` in the server log when diagnosing this path.
-See [Beam settings](../configuration/README.md#beam-settings) for capacity
+See [batch sizes](../configuration/README.md#batch-sizes-and-token-budgets) for capacity
 and graph configuration.
 
 ### Match results to inputs

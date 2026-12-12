@@ -12,7 +12,7 @@ from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     runtime_constraint_table,
 )
-from vllm_gr.platforms.beam_requests import (
+from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
     validate_gr_device_config,
 )
@@ -69,19 +69,31 @@ def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
         )
 
 
+def validate_gr_batch_size(gr_config: GRConfig, count: int) -> None:
+    """Apply the engine's exact prompt counts on every backend, even with graphs off."""
+    sizes = gr_config.deployment.beam_batch_sizes
+    if count not in sizes:
+        raise ValueError(
+            f"Beam batch size {count} is not in gr.beam_batch_sizes={list(sizes)}. "
+            "List every required prompt count explicitly at startup."
+        )
+
+
 def validate_gr_request(
     request: BeamBatchRequest, *, config: Any = None, trie_count: int | None = None
 ) -> None:
-    """Validate shared V1 semantics before native ADD or Worker allocation."""
+    """Enforce the same deployment limits at the frontend and on direct Core submissions."""
     validate_dispatch_request(request, trie_count=trie_count)
     if config is not None:
         gr_config = GRConfig.from_vllm_config(config)
+        validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
         validate_decode_token_budget(request, config)
 
 
 __all__ = [
+    "validate_gr_batch_size",
     "validate_gr_device_config",
     "validate_gr_generation_budget",
     "validate_gr_request",

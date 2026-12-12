@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 
 from vllm_gr.config.models import deployment_for
+from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.forward_context import fresh_prefill_capture
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 from vllm_gr.v1.worker.prefill_graph_common import (
@@ -42,7 +43,8 @@ def get_gpu_prefill_buckets(runner: Any) -> list[int]:
     Native config has already resolved its default/list/maximum precedence.
     Do not union in extra sizes or capacity endpoints: capacity is not a
     capture budget. An empty native list must stay empty. The KV-bound knob
-    changes attention coverage, not an explicitly configured native list.
+    only opts the small buckets into a GR list; it does not change a native
+    list or the attention coverage of a capture.
     """
     from vllm_gr.config import GRConfig
 
@@ -57,7 +59,7 @@ def get_gpu_prefill_buckets(runner: Any) -> list[int]:
         compilation = getattr(
             getattr(runner, "cudagraph_manager", None), "compilation_config", None
         )
-    sizes = getattr(compilation, "cudagraph_capture_sizes", None)
+    sizes = getattr(compilation, "prefill_cudagraph_capture_token_sizes", None)
     return list(sizes) if sizes is not None else get_default_buckets(host)
 
 
@@ -120,17 +122,16 @@ class PrefillCapturePlan:
     @classmethod
     def for_runner(cls, runner: Any) -> PrefillCapturePlan:
         manager = runner.cudagraph_manager
+        batch_limit = beam_execution_batch_limit(runner.scheduler_config)
         batch_sizes = tuple(
-            b
-            for b in get_prefill_graph_capture_num_reqs(runner.vllm_config)
-            if b <= runner.scheduler_config.max_num_seqs
+            b for b in get_prefill_graph_capture_num_reqs(runner.vllm_config) if b <= batch_limit
         )
         context = get_max_context_len(runner)
         token_limit = runner.scheduler_config.max_num_batched_tokens
         limit = (
             min(
                 token_limit,
-                max(batch_sizes, default=runner.scheduler_config.max_num_seqs) * context,
+                max(batch_sizes, default=batch_limit) * context,
             )
             if context
             else token_limit
@@ -173,6 +174,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
 
     def __init__(self, runner: Any, plan: PrefillCapturePlan) -> None:
         native = runner.cudagraph_manager
+        self._native_manager = native
         self.plan = plan
         self.runner = runner
         self._require_fresh = deployment_for(runner.vllm_config).dense_prefill != "off"
@@ -185,7 +187,13 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE)
         }
         super().__init__(
-            native.vllm_config, native.device, native.cudagraph_mode, native.decode_query_len
+            native.vllm_config,
+            native.device,
+            native.cudagraph_mode,
+            native.decode_max_reqs,
+            lora_capture_cases=native.lora_capture_cases,
+            varlen_decode=native.varlen_decode,
+            ubatch_runner=native.ubatch_runner,
         )
 
     def _init_candidates(self) -> None:
@@ -241,6 +249,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 full = full[: self._max_full_descs_to_capture]
             for desc in full:
                 self._capture_descs = {CUDAGraphMode.FULL: [desc]}
+                logger.info(
+                    "Capturing GR Prefill FULL graph: %d tokens, %d requests",
+                    desc.num_tokens,
+                    desc.num_reqs,
+                )
                 try:
                     # These graphs replay only for fresh prompts when dense
                     # Prefill is requested (see beam_dense_prefill).
@@ -263,6 +276,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                         str(error),
                     )
                 else:
+                    # Surface an asynchronous device fault at the graph that
+                    # caused it. Otherwise it is reported by the next graph's
+                    # capture_begin synchronize (or much later), which names an
+                    # unrelated shape and hides the failing capture.
+                    torch.accelerator.synchronize(self.device)
                     self._successful.add(desc)
             self._capture_finished = True
         finally:
@@ -326,9 +344,7 @@ def uninstall_prefill_graph_manager_v2(runner: Any) -> None:
     manager.clear()
     # Keep native capture usable if the next model does not enable GR Prefill.
     # Otherwise installation will build a fresh plan from the reloaded runner.
-    runner.cudagraph_manager = ModelCudaGraphManager(
-        manager.vllm_config, manager.device, manager.cudagraph_mode, manager.decode_query_len
-    )
+    runner.cudagraph_manager = manager._native_manager
 
 
 def install_prefill_graph_manager_v2(runner: Any) -> None:

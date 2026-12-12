@@ -15,19 +15,12 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
-from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-    AscendBeamAttentionBackend,
-    AscendBeamAttentionImpl,
-)
-from vllm_gr.v1.attention.backends.ascend.metadata import (
-    AscendBeamAttentionMetadata,
-    AscendBeamAttentionMetadataBuilder,
-)
 from vllm_gr.v1.attention.backends.beam_attn import (
     BeamAttentionBackend,
     BeamAttentionImpl,
@@ -48,11 +41,36 @@ from vllm_gr.v1.attention.backends.cuda.metadata import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+@pytest.fixture(autouse=True)  # type: ignore[misc]
+def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CUDA tests here need the CUDA GR platform on any host (ROCm included)."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
+def _attention_configuration(**overrides: Any) -> dict[str, Any]:
+    configuration = {
+        "head_size": 64,
+        "dtype": torch.float16,
+        "kv_cache_dtype": "auto",
+        "block_size": 16,
+        "use_mla": False,
+        "has_sink": False,
+        "use_sparse": False,
+        "use_mm_prefix": False,
+        "use_per_head_quant_scales": False,
+        "device_capability": DeviceCapability(8, 0),
+        "attn_type": "decoder",
+    }
+    configuration.update(overrides)
+    return configuration
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     "backend,impl,builder",
     [
         (CudaBeamAttentionBackend, CudaBeamAttentionImpl, CudaBeamAttentionMetadataBuilder),
-        (AscendBeamAttentionBackend, AscendBeamAttentionImpl, AscendBeamAttentionMetadataBuilder),
     ],
 )
 def test_backend_supplies_matching_classes(backend: Any, impl: Any, builder: Any) -> None:
@@ -65,27 +83,20 @@ def test_backend_supplies_matching_classes(backend: Any, impl: Any, builder: Any
 def test_layout_and_capabilities_are_per_class() -> None:
     cuda = object.__new__(CudaBeamAttentionImpl)
     cuda.head_size = 8
-    ascend = object.__new__(AscendBeamAttentionImpl)
     key = torch.arange(2 * 16 * 2 * 8).reshape(2, 16, 2, 8)
     value = key + 1024
     cuda_cache = torch.cat((key, value), dim=-1).transpose(1, 2)
-    ascend_cache = torch.stack((key, value))
-    # Interleave both implementations in one process, preserving cache views.
-    for impl, cache in [(cuda, cuda_cache), (ascend, ascend_cache), (cuda, cuda_cache)]:
-        k, v = impl._kv_cache_views(cache)
-        torch.testing.assert_close(k, key)
-        torch.testing.assert_close(v, value)
-        assert k.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert v.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
+    impl, cache = cuda, cuda_cache
+    k, v = impl._kv_cache_views(cache)
+    torch.testing.assert_close(k, key)
+    torch.testing.assert_close(v, value)
+    assert k.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
+    assert v.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
     assert CudaBeamAttentionBackend.supports_batch_invariance()
-    assert not AscendBeamAttentionBackend.supports_batch_invariance()
-    assert not AscendBeamAttentionBackend.supports_kv_cache_dtype("fp8")
-    assert not AscendBeamAttentionBackend.supports_sink()
-    assert hasattr(ascend, "update_graph_params")
     assert not hasattr(cuda, "update_graph_params")
 
 
-def test_plugin_can_choose_its_own_attention_family() -> None:
+def test_plugin_can_choose_its_own_attention_family(monkeypatch: pytest.MonkeyPatch) -> None:
     class PluginImpl(BeamAttentionImpl):  # type: ignore[misc]
         pass
 
@@ -102,14 +113,16 @@ def test_plugin_can_choose_its_own_attention_family() -> None:
             return PluginBuilder
 
     class PluginPlatform(GRPlatform):  # type: ignore[misc]
-        beam_attention_backend_cls = "vendor_plugin.attention.PluginBackend"
+        beam_attention_backend_cls = f"{__name__}._PluginBackend"
 
+    monkeypatch.setattr(sys.modules[__name__], "_PluginBackend", PluginBackend, raising=False)
     config = VllmConfig()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
     with set_current_vllm_config(config):
-        assert PluginPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object()) == (
-            "vendor_plugin.attention.PluginBackend"
-        )
+        assert PluginPlatform.get_attn_backend_cls(
+            AttentionBackendEnum.CUSTOM,
+            AttentionSelectorConfig(64, torch.float16, "auto", 16),
+        ) == (PluginPlatform.beam_attention_backend_cls)
     impl = object.__new__(PluginBackend.get_impl_cls())
     key, value = torch.zeros(2, 1, 8), torch.ones(2, 1, 8)
     assert impl._kv_cache_views((key, value)) == (key, value)
@@ -120,36 +133,8 @@ def test_plugin_can_choose_its_own_attention_family() -> None:
     assert not PluginBuilder.slice_identity_block_rows
 
 
-def test_contiguous_kv_policy_recognizes_real_ascend_implementation() -> None:
-    from vllm.v1.attention.backend import AttentionType
-
-    from vllm_gr.v1.attention.backends.ascend import beam_attn
-    from vllm_gr.v1.worker.npu.kv_layout_patch import _plain_beam_impl
-
-    class ExtendedAscendImpl(AscendBeamAttentionImpl):  # type: ignore[misc]
-        pass
-
-    for impl_cls, expected in (
-        (AscendBeamAttentionImpl, True),
-        (CudaBeamAttentionImpl, False),
-        (ExtendedAscendImpl, False),
-    ):
-        impl = object.__new__(impl_cls)
-        impl.__dict__.update(
-            attn_type=AttentionType.DECODER,
-            sliding_window=(-1, -1),
-            kv_sharing_target_layer_name=None,
-            alibi_slopes=None,
-            sinks=None,
-            logits_soft_cap=0,
-            kv_cache_dtype="auto",
-        )
-        assert _plain_beam_impl(SimpleNamespace(impl=impl), beam_attn) is expected
-
-
 def _metadata_config() -> Any:
     return SimpleNamespace(
-        use_v2_model_runner=False,
         model_config=SimpleNamespace(
             get_num_attention_heads=lambda _: 2,
             get_num_kv_heads=lambda _: 1,
@@ -185,12 +170,6 @@ def _common_metadata() -> CommonAttentionMetadata:
     "backend,metadata_cls,private_field,foreign_field",
     [
         (CudaBeamAttentionBackend, CudaBeamAttentionMetadata, "max_num_splits", "bsnd_resources"),
-        (
-            AscendBeamAttentionBackend,
-            AscendBeamAttentionMetadata,
-            "bsnd_resources",
-            "explicit_fa_version",
-        ),
     ],
 )
 def test_native_group_preserves_metadata_family_and_resource_ownership(
@@ -214,11 +193,6 @@ def test_native_group_preserves_metadata_family_and_resource_ownership(
     assert updated.block_table is blocks
     assert updated.slot_mapping is slots
     assert live.block_table is common.block_table_tensor
-    if isinstance(live, AscendBeamAttentionMetadata):
-        assert live.npu_causal_atten_mask is captured.npu_causal_atten_mask
-        assert live.npu_causal_atten_mask is not other.npu_causal_atten_mask
-        live.bsnd_resources["workspace"] = object()
-        assert captured.bsnd_resources == other.bsnd_resources == {}
 
 
 def test_plugin_can_build_and_execute_without_flash_attention() -> None:
@@ -315,7 +289,7 @@ def test_plugin_can_build_and_execute_without_flash_attention() -> None:
 
 
 @pytest.mark.parametrize("block_size", [None, 8, 12, 16, 24, 32])  # type: ignore[misc]
-def test_combination_respects_native_block_size_declaration(
+def test_validation_respects_native_block_size_declaration(
     monkeypatch: pytest.MonkeyPatch, block_size: int | None
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
@@ -324,24 +298,118 @@ def test_combination_respects_native_block_size_declaration(
 
     class PluginBackend(BeamAttentionBackend):  # type: ignore[misc]
         @staticmethod
-        def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+        def get_supported_kernel_block_sizes(
+            kv_cache_spec: KVCacheSpec | None = None,
+        ) -> list[int | MultipleOf]:
             return [MultipleOf(8)]
 
-    for backend in (PluginBackend, CudaBeamAttentionBackend, AscendBeamAttentionBackend):
-        reason = backend.supports_combination(
-            head_size=64,
-            dtype=torch.float16,
-            kv_cache_dtype="auto",
-            block_size=block_size,
-            use_mla=False,
-            has_sink=False,
-            use_sparse=False,
-            use_mm_prefix=False,
-            device_capability=DeviceCapability(8, 0),
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    assert (
+        select_common_block_size(
+            16,
+            [PluginBackend, CudaBeamAttentionBackend],
+            [spec, spec],
         )
-        assert (reason is None) == backend.supports_block_size(block_size)
-        if reason is not None:
-            assert "block_size" in reason
+        == 16
+    )
+
+    for backend, multiple in (
+        (PluginBackend, 8),
+        (CudaBeamAttentionBackend, 16),
+    ):
+        reasons = backend.validate_configuration(**_attention_configuration(block_size=block_size))
+        expected = (
+            [] if block_size is None or block_size % multiple == 0 else ["block_size not supported"]
+        )
+        assert reasons == expected
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend", [BeamAttentionBackend, CudaBeamAttentionBackend]
+)
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "options,expected",
+    [
+        ({}, []),
+        ({"dtype": torch.float32}, ["dtype not supported"]),
+        ({"head_size": 0}, ["head_size not supported"]),
+        ({"head_size": 63}, ["head_size not supported"]),
+        ({"head_size": 264}, ["head_size not supported"]),
+        ({"kv_cache_dtype": "int8"}, ["kv_cache_dtype not supported"]),
+        ({"block_size": 12}, ["block_size not supported"]),
+        ({"use_mla": True}, ["MLA not supported"]),
+        ({"has_sink": True}, ["attention sinks not supported"]),
+        ({"use_sparse": True}, ["sparse not supported"]),
+        ({"use_mm_prefix": True}, ["partial multimodal token full attention not supported"]),
+        ({"attn_type": "encoder"}, ["attention type encoder not supported"]),
+        (
+            {"dtype": torch.float32, "head_size": 63},
+            ["head_size not supported", "dtype not supported"],
+        ),
+    ],
+)
+def test_native_validation_reports_unsupported_capabilities_once(
+    monkeypatch: pytest.MonkeyPatch, backend: Any, options: dict[str, Any], expected: list[str]
+) -> None:
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    monkeypatch.setattr(beam_attn_gpu, "supports_sinks", lambda: False)
+    assert backend.validate_configuration(**_attention_configuration(**options)) == expected
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "dtype,block_size,expected",
+    [
+        (torch.float32, 16, []),
+        (torch.float64, 16, ["dtype not supported"]),
+        (torch.float32, 32, ["Plugin float32 requires block_size=16."]),
+    ],
+)
+def test_plugin_capability_overrides_and_combination_restrictions(
+    dtype: torch.dtype, block_size: int, expected: list[str]
+) -> None:
+    class PluginBackend(BeamAttentionBackend):  # type: ignore[misc]
+        @classmethod
+        def supports_dtype(cls, dtype: torch.dtype) -> bool:
+            return dtype == torch.float32 or bool(super().supports_dtype(dtype))
+
+        @classmethod
+        def supports_combination(
+            cls,
+            head_size: int,
+            dtype: torch.dtype,
+            kv_cache_dtype: str | None,
+            block_size: int | None,
+            use_mla: bool,
+            has_sink: bool,
+            use_sparse: bool,
+            use_mm_prefix: bool,
+            device_capability: DeviceCapability | None,
+        ) -> str | None:
+            reason: str | None = super().supports_combination(
+                head_size=head_size,
+                dtype=dtype,
+                kv_cache_dtype=kv_cache_dtype,
+                block_size=block_size,
+                use_mla=use_mla,
+                has_sink=has_sink,
+                use_sparse=use_sparse,
+                use_mm_prefix=use_mm_prefix,
+                device_capability=device_capability,
+            )
+            if reason is not None:
+                return reason
+            if dtype == torch.float32 and block_size != 16:
+                return "Plugin float32 requires block_size=16."
+            return None
+
+    assert (
+        PluginBackend.validate_configuration(
+            **_attention_configuration(dtype=dtype, block_size=block_size)
+        )
+        == expected
+    )
 
 
 def test_cuda_impl_supplies_real_kernel_signature_arguments(
@@ -505,16 +573,6 @@ def test_cuda_capabilities_do_not_resolve_gr_platform(
     monkeypatch.setattr(current_platform, "is_device_capability_family", lambda _: True)
     assert CudaBeamAttentionBackend.supports_kv_cache_dtype("fp8")
     assert CudaBeamAttentionBackend.supports_sink() is available
-    reason = CudaBeamAttentionBackend.supports_combination(
-        head_size=64,
-        dtype=torch.float16,
-        kv_cache_dtype="auto",
-        block_size=16,
-        use_mla=False,
-        has_sink=False,
-        use_sparse=False,
-        use_mm_prefix=False,
-        device_capability=DeviceCapability(8, 0),
-    )
-    assert reason == (None if available else "No FlashAttention varlen support.")
+    reasons = CudaBeamAttentionBackend.validate_configuration(**_attention_configuration())
+    assert reasons == ([] if available else ["No FlashAttention varlen support."])
     resolve_platform.assert_not_called()

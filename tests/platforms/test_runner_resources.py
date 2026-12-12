@@ -10,11 +10,11 @@ import pytest
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
 from vllm_gr.config import GRAttentionBackend, GRConfig
-from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
 from vllm_gr.v1.attention.backends.beam_attn import (
     BeamAttentionBackend,
     BeamAttentionImpl,
 )
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
 from vllm_gr.v1.worker import runner as lifecycle
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -26,8 +26,8 @@ def runner() -> tuple[Any, Any]:
         config
     )
     layer = SimpleNamespace(
-        attn_backend=AscendBeamAttentionBackend,
-        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
+        attn_backend=CudaBeamAttentionBackend,
+        impl=object.__new__(CudaBeamAttentionBackend.get_impl_cls()),
     )
     return SimpleNamespace(
         vllm_config=config, model=SimpleNamespace(modules=lambda: [layer])
@@ -66,6 +66,25 @@ def test_native_non_decoder_layer_is_excluded_from_beam_readiness(attn_type: Att
     instance.model.modules = lambda: [native]
     with pytest.raises(RuntimeError, match="no Beam attention layers"):
         lifecycle.initialize_gr_attention(instance)
+
+
+def test_platform_selected_vendor_backend_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr import platforms
+
+    class VendorBackend(AttentionBackend):  # type: ignore[misc]
+        @staticmethod
+        def get_impl_cls() -> type[SimpleNamespace]:
+            return SimpleNamespace
+
+    instance, layer = runner()
+    layer.attn_backend = VendorBackend
+    layer.impl = SimpleNamespace()
+    platform = SimpleNamespace(beam_attention_backend_cls=".".join(VendorBackend.full_cls_name()))
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda *, required: platform)
+
+    lifecycle.initialize_gr_attention(instance)
+
+    assert instance._gr_ready and instance._gr_attention_layers == (layer,)
 
 
 def test_shared_implementation_is_rejected_before_serving() -> None:
@@ -108,8 +127,8 @@ def test_reload_closes_runtime_before_loading_replacement() -> None:
     lifecycle.initialize_gr_attention(instance)
     events = []
     replacement = SimpleNamespace(
-        attn_backend=AscendBeamAttentionBackend,
-        impl=object.__new__(AscendBeamAttentionBackend.get_impl_cls()),
+        attn_backend=CudaBeamAttentionBackend,
+        impl=object.__new__(CudaBeamAttentionBackend.get_impl_cls()),
     )
 
     def close_runtime(owner: Any) -> None:

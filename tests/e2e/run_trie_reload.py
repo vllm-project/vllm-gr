@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from examples.online_serving.grpc.prepare_model import prepare_model
 from tests.e2e.run_checkpoint_reload import outputs, request, server
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
@@ -23,7 +25,8 @@ B: set[tuple[int, ...]] = {(0, 10, 126), (0, 11, 127), (1, 10, 127), (1, 11, 126
 def prepare(output: Path) -> tuple[Path, dict[str, Any], Path, Path]:
     from transformers import AutoTokenizer
 
-    model, config = prepare_model(output, context_length=128)
+    model, config_path = prepare_model(output, context_length=128)
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["gr"]
     tokenizer = AutoTokenizer.from_pretrained(model)
     digest = compute_tokenizer_digest(tokenizer)
     compiler = ConstraintTableArtifactCompiler(tokenizer, 128, tokenizer_digest=digest)

@@ -10,8 +10,8 @@ VLLM_GR_TARGET_DEVICE=cuda python -m pip install -e ".[grpc]"
 ## Check the gRPC installation
 
 Run the smoke test to exercise the local gRPC server and client on CUDA. It
-creates a local test checkpoint, so you can run it before downloading OneRec
-or preparing a catalog.
+creates a tiny random Llama locally and uses ModelRunner V2. You can run it
+before downloading OneRec or preparing a catalog.
 
 ```bash
 python examples/online_serving/grpc/run_smoke.py --output results/grpc-smoke
@@ -39,14 +39,14 @@ The values below apply to that configuration. Library defaults can differ.
 | Parameter | Example value | Server YAML and client CLI |
 | --- | --- | --- |
 | `gr.beam_graph_enabled` | `true` | Set in YAML to enable Beam graphs. |
+| `gr.beam_batch_sizes` | `[1, 2, 4]` | The server must list the client's exact `--batch-size` for `GenerateBatch`. Include 1 for `Generate`. |
 | `gr.worker_decision` | `true` | Set in YAML to enable Beam selection on the Worker. |
 | `gr.beam_width` | `[128, 128, 128]` | Pass the maximum width with the client flag `--width 128`. |
 | `gr.max_decode_steps` | `3` | Set the effective token capacity in YAML. Use `--max-new-tokens 3` for the three-layer Constraint Table. The client handles the boundary markers separately. |
 
 ### Start the server
 
-CUDA uses automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
+CUDA on vLLM 0.34.0 uses ModelRunner V2.
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec

@@ -6,9 +6,8 @@
 Covers all six operators used by the asynchronous Decode pipeline. ``cache_unshared_kv``,
 ``x_attention`` and ``select_unshared_kv`` form the execution path ported by the
 NPU decode migration plan; ``beam_search_group`` and ``beam_search_rec_final_select``
-are the worker-side beam-decision operators kept as building blocks for a future
-migration (their precision contracts are locked down by the
-``tests/kernels/test_*_npu.py`` suite).  ``rec_constrained_topk`` lives in its
+are used by the Ascend V2 runner for eligible Decode shapes (see
+``docs/design/feature/npu_decode_execution.md``).  ``rec_constrained_topk`` lives in its
 own module and is intentionally not re-exported here.
 
 ABI notes (verified on device, 2026-08-22; recorded in the workspace
@@ -244,6 +243,17 @@ def beam_search_group(
         out_beam_count_prefix_sums, out_sequence)``; the index and prefix
         outputs carry global ``request * beam_width`` offsets.
     """
+    if top_k <= 0:
+        raise ValueError("top_k must be positive")
+    # The initializer forces one survivor. Decode broadcasts eight survivors
+    # per group and copies top_k histories from a beam_width-sized buffer.
+    if current_step == 0 or top_k % 8 or top_k > sequence.shape[1]:
+        from vllm_gr.ops.onerec_decode import _beam_search_group_torch
+
+        return _beam_search_group_torch(
+            log_probs, top_tokens, top_probs, sequence, current_step, top_k
+        )
+
     custom_ops = _custom_ops()
     if custom_ops is None or not callable(getattr(custom_ops, "beam_search_group", None)):
         raise RuntimeError(
@@ -273,7 +283,7 @@ def beam_search_rec_final_select(
     Args:
         log_probs: fp32 ``[request_num * beam_width, 1]``.
         top_tokens / top_probs: ``[request_num * beam_width, candidate_top_k]``
-            with ``candidate_top_k`` a multiple of 8 (tiling constraint).
+            with ``candidate_top_k`` a multiple of 8 and at most twice ``result_width``.
         sequence: int32 ``[request_num, beam_width, current_step + 1]``.
         current_step: 1-based step of the final decode round.
         result_width: number of output sequences; must be a multiple of 32.
@@ -299,6 +309,11 @@ def beam_search_rec_final_select(
     if candidate_top_k and candidate_top_k % 8 != 0:
         raise ValueError(
             f"candidate_top_k must be a multiple of 8 for the NPU kernel, got {candidate_top_k}"
+        )
+    if candidate_top_k > 2 * result_width:
+        raise ValueError(
+            f"candidate_top_k={candidate_top_k} exceeds the final-select merge buffer capacity "
+            f"of {2 * result_width} for result_width={result_width}"
         )
     return custom_ops.beam_search_rec_final_select(
         log_probs,

@@ -296,10 +296,12 @@ def test_native_logits_forward(
     skip_gather: bool,
     slice_mode: str,
 ) -> None:
-    """Exercise the real 0.30 forward, projection and dtype handling."""
+    """Exercise native forward, projection and dtype handling."""
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
+
+    from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
     if device == "cuda" and not is_cuda_available():
         pytest.skip("CUDA is not available")
@@ -317,7 +319,8 @@ def test_native_logits_forward(
     if window is not None:
         processor._gr_vocab_slice = window
 
-    output = processor(head, hidden, head.bias, skip_gather)
+    with gr_vocab_slice():
+        output = processor(head, hidden, head.bias, skip_gather)
     expected_dtype = head_dtype or dtype
     expected = F.linear(
         hidden.to(expected_dtype), head.weight.to(expected_dtype), head.bias.to(expected_dtype)
@@ -339,7 +342,8 @@ def test_native_logits_forward(
         assert not hasattr(head, "_sliced_weight")
     else:
         cached = head._sliced_weight
-        processor(head, hidden, head.bias, skip_gather)
+        with gr_vocab_slice():
+            processor(head, hidden, head.bias, skip_gather)
         assert head._sliced_weight is cached
 
 
@@ -357,6 +361,8 @@ def test_native_logits_tp_contract(
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
+
+    from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
     torch.manual_seed(44)
     weight = torch.randn(512, 32)
@@ -381,7 +387,8 @@ def test_native_logits_tp_contract(
         return full
 
     processor._gather_logits = gather
-    output = processor(head, hidden, None, skip_gather)
+    with gr_vocab_slice():
+        output = processor(head, hidden, None, skip_gather)
     start, end = window[0], window[0] + window[1]
     if skip_gather:
         start = max(start, rank * 256)
@@ -401,6 +408,8 @@ def test_native_logits_non_receiver_preserves_none(quantized: bool) -> None:
         UnquantizedEmbeddingMethod,
     )
 
+    from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
+
     head = MockTPHead(torch.randn(512, 32), rank=1, tp_size=2)
 
     class DummyQuantMethod:
@@ -416,11 +425,14 @@ def test_native_logits_non_receiver_preserves_none(quantized: bool) -> None:
         calls.append(local.shape[-1])
 
     processor._gather_logits = gather
-    assert processor(head, torch.randn(2, 32)) is None
+    with gr_vocab_slice():
+        assert processor(head, torch.randn(2, 32)) is None
     assert calls == [256]
 
 
 def test_native_quantized_head_dtype_rejection() -> None:
+    from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
+
     class DummyQuantMethod:
         def apply(self, layer: Any, x: torch.Tensor, bias: Any = None) -> torch.Tensor:
             return F.linear(x, layer.weight, bias)
@@ -430,8 +442,35 @@ def test_native_quantized_head_dtype_rejection() -> None:
     head.tp_size = 1
     processor = _native_processor(350, torch.float64)
     processor._gr_vocab_slice = (129, 157)
-    with pytest.raises(ValueError, match="only supported for an unquantized lm_head"):
+    with (
+        pytest.raises(ValueError, match="only supported for an unquantized lm_head"),
+        gr_vocab_slice(),
+    ):
         processor(head, torch.randn(2, 32))
+
+
+def test_gr_projection_scope_restores_full_vocab_after_exception() -> None:
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
+
+    head = MockLMHead(384, 32)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    head.tp_size = 1
+    hidden = torch.randn(2, 32)
+    processor = _native_processor(350)
+    expected = processor(head, hidden, head.bias)
+    processor._gr_vocab_slice = (129, 57)
+    torch.testing.assert_close(processor(head, hidden, head.bias), expected)
+
+    with pytest.raises(RuntimeError, match="projection failed"):
+        with gr_vocab_slice():
+            sliced = processor(head, hidden, head.bias)
+            torch.testing.assert_close(sliced, expected[:, 129:186])
+            raise RuntimeError("projection failed")
+    torch.testing.assert_close(processor(head, hidden, head.bias), expected)
 
 
 def test_v2_topk_clamp_reuses_an_already_wrapped_import() -> None:
@@ -461,7 +500,7 @@ def test_v2_compute_topk_scores_clamped_to_sliced_width(
     width: int,
     num_logprobs: int,
 ) -> None:
-    """Check all 0.30 importer bindings and score modes against dense results."""
+    """Check all ModelRunner V2 importer bindings and score modes against dense results."""
     import importlib
 
     from vllm_gr.v1.worker import sliced_logits_patch

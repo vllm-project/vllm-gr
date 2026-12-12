@@ -28,6 +28,7 @@ def process_input_sockets(
 
     import msgspec
     import zmq
+    from vllm.exceptions import VLLMValidationError
     from vllm.multimodal.cache import MultiModalCacheMissError
     from vllm.utils.network_utils import make_zmq_socket
     from vllm.v1.engine import EngineCoreRequest
@@ -97,6 +98,9 @@ def process_input_sockets(
                         request = self.preprocess_add_request(req)
                     except MultiModalCacheMissError as error:
                         self._handle_mm_cache_miss(req, error)
+                        continue
+                    except VLLMValidationError as error:
+                        self._handle_request_validation_error(req, error)
                         continue
                     except Exception:
                         self._handle_request_preproc_error(req)

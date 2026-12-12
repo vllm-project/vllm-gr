@@ -30,12 +30,15 @@ def normalize_flash_attn_state(
     num_kv_heads: int,
     max_query_len: int,
     paged_kv: bool = False,
+    swaps_single_query_gqa_lse: bool = True,
 ) -> AttentionState:
     """Adapt vLLM's FA2/3/4 varlen results without reading device data on CPU.
 
     FA3/FA4 and FA2 paged KV already return canonical head-major LSE. FA2's
-    non-paged single-query GQA specialization needs a layout conversion.
-    Ordinary multi-query prefix calls reuse their tensors without GPU work.
+    non-paged single-query GQA specialization needs a layout conversion, unless
+    the FlashAttention in use does not pack the LSE (``swaps_single_query_gqa_lse``
+    is False, as with ROCm). Ordinary multi-query prefix calls reuse their tensors
+    without GPU work.
     """
     if fa_version not in (2, 3, 4):
         raise ValueError(f"Unsupported FlashAttention state version: {fa_version}")
@@ -50,7 +53,13 @@ def normalize_flash_attn_state(
         raise ValueError("Attention output and LSE must be on the same device")
 
     group_size = heads // num_kv_heads
-    if fa_version == 2 and not paged_kv and max_query_len == 1 and group_size > 1:
+    if (
+        fa_version == 2
+        and swaps_single_query_gqa_lse
+        and not paged_kv
+        and max_query_len == 1
+        and group_size > 1
+    ):
         lse = (
             lse.reshape(num_kv_heads, group_size, tokens)
             .transpose(1, 2)

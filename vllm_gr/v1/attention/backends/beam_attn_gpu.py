@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 from copy import copy
+from dataclasses import dataclass
 from typing import Any, NoReturn, cast
 
 import torch
@@ -54,6 +56,28 @@ else:
     reshape_and_cache_flash = _flash_attn_varlen_unavailable
     merge_attn_states = _flash_attn_varlen_unavailable
     flash_attn_supports_sinks = _flash_attn_varlen_unavailable
+
+
+@dataclass(frozen=True)
+class FlashAttnOps:
+    """The FlashAttention entry points a platform supplies to the GPU primitives below.
+
+    ``varlen`` follows vLLM's ``flash_attn_varlen_func`` contract. A platform whose
+    FlashAttention differs (for example ROCm, through its own adapter) passes its
+    own instance to ``prefill_attention`` and ``cascade_attention``.
+    """
+
+    varlen: Callable[..., Any]
+    #: vLLM's CUDA FA2 packs single-query GQA heads in the LSE of a non-paged call.
+    swaps_single_query_gqa_lse: bool = True
+
+
+def _vllm_flash_varlen(*args: Any, **kwargs: Any) -> Any:
+    # Looked up at call time, so the module-level function stays the one seam.
+    return flash_attn_varlen_func(*args, **kwargs)
+
+
+VLLM_FLASH_ATTN = FlashAttnOps(varlen=_vllm_flash_varlen)
 
 
 class GPUBeamAttentionBatch:
@@ -256,6 +280,7 @@ def _dense_prefill_attention(
     logits_soft_cap: float,
     s_aux: torch.Tensor | None,
     alibi_slopes: torch.Tensor | None,
+    ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> bool:
     """Attend over the contiguous fresh K/V instead of the paged cache.
 
@@ -311,7 +336,7 @@ def _dense_prefill_attention(
             return True
     cu_seqlens_q = attn_metadata.query_start_loc
     max_q_len = attn_metadata.max_query_len
-    output[:tokens] = flash_attn_varlen_func(
+    output[:tokens] = ops.varlen(
         q=query,
         k=key,
         v=value,
@@ -341,6 +366,7 @@ def prefill_attention(
     dense_key: torch.Tensor | None = None,
     dense_value: torch.Tensor | None = None,
     dense_mode: str | None = None,
+    ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> None:
     """Dedicated pure prefill attention execution for the prefill graph path.
 
@@ -381,10 +407,11 @@ def prefill_attention(
             logits_soft_cap=logits_soft_cap,
             s_aux=s_aux,
             alibi_slopes=alibi_slopes,
+            ops=ops,
         ):
             return
 
-    std_out = flash_attn_varlen_func(
+    std_out = ops.varlen(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -645,6 +672,7 @@ def prefix_attention(
     alibi_slopes: torch.Tensor | None = None,
     s_aux: torch.Tensor | None = None,
     plan: Any = None,
+    ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> AttentionState:
     """Compute a canonical state; suffix fusion is independent of the plan."""
     from vllm_gr.v1.attention.backends.beam_prefix_policy import (
@@ -741,9 +769,9 @@ def prefix_attention(
                 scale=scale,
                 fa_version=fa_version,
                 segments=plan.segments,
-                flash=flash_attn_varlen_func,
+                flash=ops.varlen,
             )
-    out, lse = flash_attn_varlen_func(
+    out, lse = ops.varlen(
         q=query,
         k=key_cache,
         v=value_cache,
@@ -771,6 +799,7 @@ def prefix_attention(
         num_kv_heads=key_cache.shape[-2],
         max_query_len=attn_metadata.prefix_max_q_len,
         paged_kv=attn_metadata.prefix_block_table is not None,
+        swaps_single_query_gqa_lse=ops.swaps_single_query_gqa_lse,
     )
     if attn_metadata.prefix_block_table is not None:
         state = clear_empty_prefix_states(
@@ -795,6 +824,7 @@ def cascade_attention(
     alibi_slopes: torch.Tensor | None = None,
     beam_pool: object = None,  # Per-layer pool, passed explicitly by forward()
     prefill_flash_attn_version: int | None = None,
+    ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> None:
     if attn_metadata.is_beam_decode or attn_metadata.prefix_indices is not None:
         beam_session = require_beam_decode_session(attn_metadata)
@@ -813,7 +843,7 @@ def cascade_attention(
             if prefill_flash_attn_version is not None and attn_metadata.std_max_q_len > 1
             else vllm_flash_attn_version
         )
-        std_out = flash_attn_varlen_func(
+        std_out = ops.varlen(
             q=std_query,
             k=key_cache,
             v=value_cache,
@@ -877,6 +907,7 @@ def cascade_attention(
             logits_soft_cap=logits_soft_cap,
             alibi_slopes=alibi_slopes,
             s_aux=s_aux,
+            ops=ops,
         )
 
         slot = beam_session.slot
@@ -951,7 +982,7 @@ def cascade_attention(
         # max_seqlen_k is set to max_steps (fixed upper bound).
         # Verified: FA2 produces identical output with over-set max_seqlen_k
         # when cu_seqlens_k correctly delimits each batch element's KV.
-        suffix_out, suffix_lse = flash_attn_varlen_func(
+        suffix_out, suffix_lse = ops.varlen(
             q=beam_query,
             k=suffix_k_buf,
             v=suffix_v_buf,
@@ -977,6 +1008,7 @@ def cascade_attention(
             fa_version=vllm_flash_attn_version,
             num_kv_heads=attn_metadata.num_kv_heads,
             max_query_len=attn_metadata.suffix_max_q_len,
+            swaps_single_query_gqa_lse=ops.swaps_single_query_gqa_lse,
         )
 
         out = torch.empty_like(beam_query)

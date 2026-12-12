@@ -45,5 +45,10 @@ def checkout_version(repo: Path, base: str) -> str:
         node = "g" + parts[0]
         distance = git("rev-list", "--count", "HEAD")
         next_release = base
+    # An upgrade can target a new release before its first tag.
+    if tuple(map(int, base.partition("rc")[0].split("."))) > tuple(
+        map(int, next_release.partition("rc")[0].split("."))
+    ):
+        next_release = base
     local = f"{node}.dirty" if dirty else node
     return f"{next_release}.dev{distance}+{local}"

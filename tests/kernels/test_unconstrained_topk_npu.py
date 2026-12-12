@@ -10,7 +10,10 @@ import math
 import pytest
 import torch
 
-from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
+from tests.helpers.npu_candidate_reference import (
+    select_unconstrained_candidates as reference_select,
+)
+from vllm_gr.v1.worker.npu.v2.candidates import select_unconstrained_candidates
 
 pytestmark = pytest.mark.npu_test
 
@@ -44,6 +47,10 @@ def test_npu_topk_matches_independent_host_enumeration(
     logits = storage[:, :vocab]
     logits.copy_(host)
     actual = select_unconstrained_candidates(logits, temperatures.to(npu_device), top_k)
+    reference = reference_select(logits, temperatures.to(npu_device), top_k)
+    torch.testing.assert_close(actual.token_ids, reference.token_ids)
+    torch.testing.assert_close(actual.valid_mask, reference.valid_mask)
+    torch.testing.assert_close(actual.logprobs, reference.logprobs, rtol=1e-5, atol=2e-5)
     ids, scores, masks = (
         actual.token_ids.cpu(),
         actual.logprobs.cpu(),
@@ -135,3 +142,48 @@ def test_npu_extreme_temperatures_preserve_finite_probability_mass(
         )
         assert torch.isneginf(scores[row, count:]).all()
     assert not torch.isnan(scores).any()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "rows,top_k,dtype",
+    [(16, 256, torch.bfloat16), (4, 1024, torch.float32), (1, 1, torch.float16)],
+)
+def test_npu_topk_matches_host_enumeration_at_production_vocabulary(
+    npu_device: torch.device, rows: int, top_k: int, dtype: torch.dtype
+) -> None:
+    """The deployed full vocabulary (~176k rows) keeps order, ties and masks."""
+    vocab = 176256
+    host = torch.randn((rows, vocab), generator=torch.Generator().manual_seed(131)).to(dtype)
+    host[0].zero_()  # Every score ties; token IDs must come out ascending.
+    if rows > 1:
+        host[1].fill_(float("-inf"))
+        host[1, 17], host[1, 30], host[1, 5000], host[1, 6000] = 1.0, 0.0, -0.0, 0.0
+        host[1, 1], host[1, 2] = float("nan"), float("inf")
+        host[2].fill_(float("-inf"))
+        host[2, 0] = float("nan")
+    temperatures = torch.tensor(([0.0, 0.5, 1.0, 2.0] * 64)[:rows])
+    actual = select_unconstrained_candidates(
+        host.to(npu_device), temperatures.to(npu_device), top_k
+    )
+    torch.npu.synchronize()
+    ids, scores, masks = actual.token_ids.cpu(), actual.logprobs.cpu(), actual.valid_mask.cpu()
+    assert ids.shape == scores.shape == masks.shape == (rows, top_k)
+    for row, values in enumerate(host.float().tolist()):
+        temperature = temperatures[row].item() or 1.0
+        finite = [
+            (index, value / temperature)
+            for index, value in enumerate(values)
+            if math.isfinite(value)
+        ]
+        ordered = sorted(finite, key=lambda pair: (-pair[1], pair[0]))[:top_k]
+        count = len(ordered)
+        assert ids[row, :count].tolist() == [index for index, _ in ordered]
+        assert masks[row].tolist() == [True] * count + [False] * (top_k - count)
+        if count:
+            maximum = max(value for _, value in finite)
+            denominator = math.log(math.fsum(math.exp(value - maximum) for _, value in finite))
+            expected = torch.tensor([(value - maximum) - denominator for _, value in ordered])
+            torch.testing.assert_close(scores[row, :count], expected, rtol=1e-5, atol=2e-5)
+        assert torch.isneginf(scores[row, count:]).all()
+        assert not torch.isnan(scores[row]).any()

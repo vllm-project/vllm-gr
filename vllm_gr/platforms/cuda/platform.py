@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms.cuda import CudaPlatform, CudaPlatformBase
 
-from .. import cuda_platform_plugin
+from .. import cuda_family, cuda_platform_plugin
 from ..interface import GRPlatform
 
 if TYPE_CHECKING:
-    from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
+    from vllm.config import VllmConfig
 
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -21,39 +21,17 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     beam_attention_backend_cls = (
         "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend"
     )
-    canonical_constraint_backend = "cuda"
-    # Let native vLLM select V2 and fall back to V1 for unsupported configurations.
-    default_use_v2_model_runner = None
-    default_worker_decision = True
-    supports_unconstrained = True
-    supports_dynamic_width = True
+    canonical_constraint_backend = cuda_family.CANONICAL_CONSTRAINT_BACKEND
+    default_worker_decision = cuda_family.DEFAULT_WORKER_DECISION
+    supports_unconstrained = cuda_family.SUPPORTS_UNCONSTRAINED
+    supports_dynamic_width = cuda_family.SUPPORTS_DYNAMIC_WIDTH
+    supports_short_suffix_attention = True
 
     def get_gr_worker_cls(self) -> str:
-        return "vllm_gr.v1.worker.cuda.worker.CudaGRWorker"
+        return cuda_family.WORKER_CLS
 
-    def check_and_update_gr_config(self, config) -> None:
-        from vllm_gr.config import GRAttentionBackend, GRConfig
-
-        gr = GRConfig.from_vllm_config(config)
-        if gr.enable_fused_beam_decode and (
-            gr.attention_backend is not GRAttentionBackend.CUSTOM or gr.beam_max_width is None
-        ):
-            raise ValueError(
-                "Fused Beam decode requires the CUSTOM attention backend "
-                "and a configured Beam width"
-            )
-        if gr.npu_decode_execution == "xllm":
-            raise ValueError("CUDA does not support npu_decode_execution='xllm'")
-        if gr.beam_sid_stage_vocab:
-            raise ValueError("beam.sid_stage_vocab requires NPU ModelRunner V1")
-        compilation = getattr(config, "compilation_config", None)
-        if (
-            gr.beam_max_width is not None
-            and not getattr(config, "use_v2_model_runner", False)
-            and compilation is not None
-            and compilation.backend == "inductor"
-        ):
-            compilation.inductor_compile_config.setdefault("dynamic_scale_rblock", False)
+    def check_and_update_gr_config(self, config: VllmConfig) -> None:
+        cuda_family.check_and_update_gr_config(config, "CUDA")
 
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime
@@ -64,10 +42,3 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
-
-    def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
-        from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-            GPUPrefillGraphRunner,
-        )
-
-        return GPUPrefillGraphRunner

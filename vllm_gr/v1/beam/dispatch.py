@@ -36,14 +36,15 @@ GR_RETIRE_RESULT_ATTR = "gr_retire_result"
 
 
 def validate_dispatch_request(request: BeamBatchRequest, *, trie_count: int | None = None) -> None:
-    """Validate shared V1 semantics before native ADD or Worker allocation."""
+    """Check the wire contract. Deployment admission additionally checks gr.beam_batch_sizes."""
     validate_beam_batch_request(request)
     if trie_count is not None and any(item.trie_id >= trie_count for item in request.items):
         raise ValueError("trie_id is outside the loaded constraint table")
     if len(request.items) not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
-            "beam_search supports batch sizes "
-            f"{SUPPORTED_BEAM_BATCH_SIZES}, got {len(request.items)}"
+            "The Beam protocol supports batch sizes "
+            f"{SUPPORTED_BEAM_BATCH_SIZES}, got {len(request.items)}. "
+            "The requested size must also be listed in gr.beam_batch_sizes."
         )
     if request.items[0].request.request_id != request.batch_id:
         raise ValueError("batch_id and the first native request_id must match")
@@ -179,6 +180,9 @@ class GRStageMetadata:
     # the complete session. B=1 keeps the original representation.
     request_ids: tuple[str, ...] = ()
     num_prompt_tokens_by_request: tuple[int, ...] = ()
+    # Number of history tokens adopted by Prefill, including zero on a managed miss.
+    user_kv_cached_tokens: int | None = None
+    user_kv_managed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +225,8 @@ SESSION_FIELDS = (
     "num_prompt_tokens",
     "request_ids",
     "num_prompt_tokens_by_request",
+    "user_kv_cached_tokens",
+    "user_kv_managed",
 )
 STAGE_FIELDS = (
     "dispatch_id",
@@ -273,7 +279,9 @@ class GRDispatchSession:
     capacity: GRExecutionCapacity
 
 
-def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
+def validate_dispatch_session(
+    scheduler_output: Any, *, trie_count: int | None = None
+) -> GRDispatchSession:
     """Validate the stage-invariant half of a GR dispatch.
 
     These facts cannot change between the Prefill and Decode stages of one
@@ -289,6 +297,10 @@ def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
     key, m = next(iter(mapping.items()))
     if not isinstance(m, GRStageMetadata) or key != m.session_id:
         raise ValueError("invalid GR metadata identity")
+    if type(m.user_kv_managed) is not bool or m.user_kv_managed != (
+        m.user_kv_cached_tokens is not None
+    ):
+        raise ValueError("GR user KV managed flag disagrees with cached token metadata")
     view = BeamBatchExecutionView.from_stage_metadata(m)
     if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
@@ -316,7 +328,7 @@ def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
         raise ValueError(f"GR requires W in [1, {MAX_BEAM_WIDTH}] and valid generation params")
     if m.session_init is not None:
         request = m.session_init
-        validate_dispatch_request(request)
+        validate_dispatch_request(request, trie_count=trie_count)
         if (
             m.kind is not GRStageKind.PREFILL
             or request.protocol_version != BEAM_BATCH_PROTOCOL_VERSION
@@ -356,6 +368,8 @@ def validate_dispatch_step(
     ((map_key, m),) = mapping.items()
     if not isinstance(m, GRStageMetadata) or map_key != key or m.session_id != key:
         raise ValueError("invalid GR metadata identity")
+    if type(m.user_kv_managed) is not bool:
+        raise ValueError("invalid GR user KV managed flag")
     params = m.beam_params
     # ``msgspec`` struct equality compares values, so it cannot tell ``3.0`` from
     # ``3`` or ``1`` from ``True``, while the uncached path rejects both.  Repeat
@@ -413,16 +427,15 @@ def validate_dispatch_step(
         computed = None
         if request_id in new_requests:
             native = new_requests[request_id]
+            if m.kind is GRStageKind.DECODE:
+                # Native resume recreates the request and its block table.
+                raise ValueError("GR rejects recompute after generation")
             if (
-                m.kind is GRStageKind.DECODE
-                or (len(native.prompt_token_ids) if native.prompt_token_ids is not None else 0)
-                != prompt_tokens
-            ):
+                len(native.prompt_token_ids) if native.prompt_token_ids is not None else 0
+            ) != prompt_tokens:
                 raise ValueError("GR native request identity or prompt geometry changed")
             computed = native.num_computed_tokens
         elif cached is not None and request_id in cached.req_ids:
-            if request_id in cached.resumed_req_ids and m.stage_index > 0:
-                raise ValueError("GR rejects recompute after generation")
             computed = cached.num_computed_tokens[cached.req_ids.index(request_id)]
         if computed is None and (new_requests or cached is not None):
             raise ValueError("GR metadata has no matching native request")

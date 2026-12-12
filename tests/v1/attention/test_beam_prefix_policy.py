@@ -66,8 +66,11 @@ def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_
             graph.mark_startup_ready()
     for variant in reversed(variants):
         graph.select(1, 128, *variant)
-        assert graph.startup_ready(1, 128)
         assert graph.wrapper.concrete_cudagraph_entries[graph.descriptor].cudagraph == variant
+        assert graph.startup_ready(1, 128)
+        assert (
+            graph.wrapper.concrete_cudagraph_entries[graph.descriptor].cudagraph == startup_variant
+        )
     graph.select(1, 128, *startup_variant).discard_selected()
     assert not graph.startup_ready(1, 128)
     assert graph.select(1, 128).ready
@@ -76,12 +79,10 @@ def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_
     assert all(not entries for entries in graph._registries.values())
 
 
-@pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("variant", [(1024,), (0, *FUSED_CONFIG.graph_key)])
-def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v2, variant):
+def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, variant):
     from unittest.mock import Mock
 
-    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
     worker = SimpleNamespace(
@@ -93,7 +94,7 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
     )
     graph = Mock(ready=False)
     graph.capture.side_effect = lambda *args, **kwargs: setattr(graph, "ready", True)
-    hooks = (CudaStageHooksV2 if v2 else CudaStageHooksV1)(worker)
+    hooks = CudaStageHooksV2(worker)
     monkeypatch.setattr(hooks, "decode_graph", Mock(return_value=graph))
     owner = SimpleNamespace(
         bindings=(None,),
@@ -114,7 +115,7 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
     assert hooks.decode_logits(owner) == "logits"
     assert hooks.decode_logits(owner) == "logits"
     graph.select.assert_called_with(1, 128, *variant)
-    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=not v2)
+    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=False)
     assert graph.replay.call_count == 2
     owner._forward.assert_not_called()
 

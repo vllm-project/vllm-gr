@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import torch
@@ -13,6 +13,7 @@ import torch
 __all__ = [
     "BeamTensorBuffers",
     "BeamTensorContext",
+    "BeamTensorResult",
     "allocate_tensor_buffers",
     "cached_seqlens_views",
     "create_beam_tensors",
@@ -49,6 +50,39 @@ class BeamTensorContext:
     slice_identity_block_rows: bool
     cache: dict
     buffers: BeamTensorBuffers
+
+
+class BeamTensorResult(NamedTuple):
+    """Named field contract returned by ``create_beam_tensors``."""
+
+    prefix_indices: torch.Tensor | None
+    prefix_seqlens_kv: torch.Tensor | None
+    prefix_max_seq_len: int
+    prefix_cu_seqlens_q: torch.Tensor | None
+    prefix_max_q_len: int
+    prefix_block_table: torch.Tensor | None
+    suffix_seqlens_kv: torch.Tensor | None
+    suffix_max_seq_len: int
+    suffix_cu_seqlens_q: torch.Tensor | None
+    suffix_cu_seqlens_k: torch.Tensor | None
+    suffix_max_q_len: int
+
+    @classmethod
+    def empty(cls) -> BeamTensorResult:
+        """Return the empty result used by profiling warm-up model passes."""
+        return cls(
+            prefix_indices=None,
+            prefix_seqlens_kv=None,
+            prefix_max_seq_len=0,
+            prefix_cu_seqlens_q=None,
+            prefix_max_q_len=0,
+            prefix_block_table=None,
+            suffix_seqlens_kv=None,
+            suffix_max_seq_len=0,
+            suffix_cu_seqlens_q=None,
+            suffix_cu_seqlens_k=None,
+            suffix_max_q_len=0,
+        )
 
 
 def cached_seqlens_views(
@@ -338,28 +372,10 @@ def create_beam_tensors(
     prefix_max_q_len: int | None = None,
     suffix_max_q_len: int | None = None,
     suffix_max_seq_len: int | None = None,
-):
+) -> BeamTensorResult:
     if not prefix_seqlens_q_cpu:
         # Full structured initializations for profiling warm-up model passes
-        prefix_indices_tensor = prefix_seqlens_kv_device = prefix_cu_seqlens_q_device = (
-            prefix_block_table
-        ) = None
-        prefix_max_q_len = prefix_max_seq_len = 0
-        suffix_cu_seqlens_q_device = suffix_cu_seqlens_k_device = suffix_seqlens_kv_device = None
-        suffix_max_q_len = suffix_max_seq_len = 0
-        return (
-            prefix_indices_tensor,
-            prefix_seqlens_kv_device,
-            prefix_max_seq_len,
-            prefix_cu_seqlens_q_device,
-            prefix_max_q_len,
-            prefix_block_table,
-            suffix_seqlens_kv_device,
-            suffix_max_seq_len,
-            suffix_cu_seqlens_q_device,
-            suffix_cu_seqlens_k_device,
-            suffix_max_q_len,
-        )
+        return BeamTensorResult.empty()
 
     num_prefix = len(prefix_indices)
     # Scalar reductions may arrive precomputed from _build_beam_mappings
@@ -544,16 +560,16 @@ def create_beam_tensors(
         suffix_cu_seqlens_q_device = None
         suffix_cu_seqlens_k_device = None
 
-    return (
-        prefix_indices_tensor,
-        prefix_seqlens_kv_device,
-        prefix_max_seq_len,
-        prefix_cu_seqlens_q_device,
-        prefix_max_q_len,
-        prefix_block_table,
-        suffix_seqlens_kv_device,
-        suffix_max_seq_len,
-        suffix_cu_seqlens_q_device,
-        suffix_cu_seqlens_k_device,
-        suffix_max_q_len,
+    return BeamTensorResult(
+        prefix_indices=prefix_indices_tensor,
+        prefix_seqlens_kv=prefix_seqlens_kv_device,
+        prefix_max_seq_len=prefix_max_seq_len,
+        prefix_cu_seqlens_q=prefix_cu_seqlens_q_device,
+        prefix_max_q_len=prefix_max_q_len,
+        prefix_block_table=prefix_block_table,
+        suffix_seqlens_kv=suffix_seqlens_kv_device,
+        suffix_max_seq_len=suffix_max_seq_len,
+        suffix_cu_seqlens_q=suffix_cu_seqlens_q_device,
+        suffix_cu_seqlens_k=suffix_cu_seqlens_k_device,
+        suffix_max_q_len=suffix_max_q_len,
     )

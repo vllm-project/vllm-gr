@@ -41,6 +41,16 @@ that must skip when its device is unavailable. In `tests/kernels/` and
 and Ascend cases there explicitly. Add `model_test` when weights are
 required. The `slow` and `slow_test` markers require `--run-slow`.
 
+Platform-specific test modules use a filename suffix rather than a platform
+word in the stem: `test_<function>_<platform>.py`, where `<platform>` is
+`_cpu`, `_gpu` or `_npu`. CUDA modules use `_gpu`. A module that contains
+only accelerator cases declares that platform marker at module level (for
+example `pytestmark = pytest.mark.npu_test`); mixed host-and-device modules
+keep `cpu_test` at module level and mark each device case individually.
+Modules that run on both accelerator platforms keep no platform suffix. A
+directory that already carries the platform word, such as `tests/ops/npu/`,
+is exempt from the filename suffix.
+
 ### Host test example
 
 This L1 test checks invalid configuration.
@@ -82,3 +92,12 @@ python -m pytest --strict-test-levels -m 'l1 and cpu_test' tests/ci/test_level_p
 
 To run a level across the suite on CUDA or Ascend, use the
 [local runner guide](local_runner.md) and the [level runner](../../../tools/ci/run_test_level.sh).
+
+## PR static marker check
+
+Static checks inspect changed test declarations with
+`python tools/ci/check_test_markers.py --base <base-sha>` without importing
+test modules. Module, class, function and literal parameter marks are supported,
+as are directory GPU defaults and level inventory entries. Computed marks,
+dynamic test generation, and parameter-rule evaluation still require pytest
+collection with `--strict-test-levels`; the static check does not replace it.

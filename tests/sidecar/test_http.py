@@ -25,6 +25,24 @@ from vllm_gr.sidecar import (
 )
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("timeout", [float("inf"), float("-inf"), float("nan")])  # type: ignore[misc]
+def test_control_client_rejects_non_finite_timeout(timeout: float) -> None:
+    """Non-finite timeouts fail inside socket.settimeout at request time.
+
+    urlopen converts the timeout to a platform time_t; inf raises OverflowError
+    and NaN raises ValueError, both outside ControlClient's UpdateError
+    contract. Reject them at construction instead.
+    """
+    with pytest.raises(ValueError, match="finite positive"):
+        ControlClient(timeout_seconds=timeout)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_control_client_accepts_finite_timeout() -> None:
+    assert ControlClient(timeout_seconds=120).timeout_seconds == 120
+
+
 @pytest.fixture  # type: ignore[misc]
 def server() -> Iterator[tuple[Instance, list[tuple[str, dict[str, Any]]], dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []

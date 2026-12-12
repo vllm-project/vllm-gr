@@ -20,7 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.entrypoint_drivers import check_grpc, check_http, check_offline
+from tests.helpers import entrypoint_drivers
+from tests.helpers.entrypoint_drivers import NPU_ROWS, check_grpc, check_http
 from tests.helpers.npu import require_npu
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.processes import stop_process_group
@@ -65,18 +66,25 @@ def test_engine_entrypoint_startup_npu(tmp_path: Path, entrypoint: str) -> None:
     env = dict(
         os.environ,
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER="0",
+        VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         HF_HUB_OFFLINE="1",
         PYTHONPATH=os.pathsep.join([str(REPO_ROOT), os.environ.get("PYTHONPATH", "")]),
-        **{_MEMORY_UTILIZATION: str(utilization)},
     )
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     address = f"127.0.0.1:{port}"
     if entrypoint == "offline":
-        cmd = [sys.executable, __file__, str(model), str(config)]
+        cmd = [
+            sys.executable,
+            str(entrypoint_drivers.__file__),
+            str(model),
+            str(config),
+            "--memory-utilization",
+            str(utilization),
+        ]
     else:
         cmd = [
             sys.executable,
@@ -134,12 +142,8 @@ def test_engine_entrypoint_startup_npu(tmp_path: Path, entrypoint: str) -> None:
             else:
                 pytest.fail(f"Server startup timed out: {log.read_text()[-8000:]}")
             if entrypoint == "http":
-                check_http(address, model)
+                check_http(address, model, NPU_ROWS)
             else:
-                check_grpc(address)
+                check_grpc(address, NPU_ROWS)
         finally:
             stop_process_group(child)
-
-
-if __name__ == "__main__":
-    check_offline(sys.argv[1], sys.argv[2], memory_utilization=_memory_utilization())

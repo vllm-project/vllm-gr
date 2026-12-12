@@ -74,6 +74,7 @@ def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any) -> None:
                 "lora_request": "lora",
                 "trace_headers": {"trace": "id"},
                 "session_id": None,
+                "priority": 0,
             },
         )
     ]

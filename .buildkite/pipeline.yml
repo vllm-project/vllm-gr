@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
-  - label: "Check for docs-only PR"
+  - label: "Check docs-only changes and select Ready E2E tests"
     key: select-ci-steps
     agents:
       queue: medium_cpu_queue_premerge

@@ -103,14 +103,6 @@ def test_replay_checks_captured_storage_and_model_before_launch(
         entry.cudagraph.replay.assert_called_once_with()
 
 
-def test_native_model_discovery_unwraps_beam_wrapper() -> None:
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-    model = object.__new__(shared._BeamDecodeModel)
-    model.runnable = object()
-    assert GPUModelRunner.get_model(SimpleNamespace(model=model)) is model.runnable
-
-
 def test_install_is_idempotent_and_uninstall_is_idempotent() -> None:
     original = object()
     wrapper = object()
@@ -146,7 +138,7 @@ def test_install_conflicts_with_foreign_model_owner() -> None:
 
 
 @pytest.fixture  # type: ignore[misc]
-def capture_graph(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock, Mock]:
+def capture_graph(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock]:
     graph = object.__new__(shared.BeamDecodeGraph)
     graph.width = 4
     graph.signature = shared.BeamDecodeGraphSignature(1, 4, 4)
@@ -165,20 +157,19 @@ def capture_graph(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock, Mock]:
         concrete_cudagraph_entries=entries, clear_graphs=Mock(side_effect=entries.clear)
     )
     graph.installed = graph.capturing = False
-    stream, capturing = Mock(), Mock()
+    stream = Mock()
     monkeypatch.setattr(shared.torch.cuda, "current_stream", lambda _: stream)
     monkeypatch.setattr(shared.torch.cuda, "Stream", lambda **kw: Mock())
     monkeypatch.setattr(shared.torch.cuda, "stream", lambda _: nullcontext())
     monkeypatch.setattr(shared.torch.cuda, "graph_pool_handle", lambda: (0, 123))
-    monkeypatch.setattr(shared, "set_cudagraph_capturing_enabled", capturing)
-    return graph, stream, capturing
+    return graph, stream
 
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_capture_rotates_private_pool_only_after_last_graph_is_discarded(
-    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock, Mock]
+    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock]
 ) -> None:
-    graph, _stream, _capturing = capture_graph
+    graph, _stream = capture_graph
     new_pool = Mock(side_effect=[(0, 101), (0, 102)])
     monkeypatch.setattr(shared.torch.cuda, "graph_pool_handle", new_pool)
 
@@ -209,9 +200,9 @@ def test_capture_rotates_private_pool_only_after_last_graph_is_discarded(
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_failed_first_capture_uses_a_fresh_pool_on_retry(
-    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock, Mock]
+    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock]
 ) -> None:
-    graph, _stream, _capturing = capture_graph
+    graph, _stream = capture_graph
     new_pool = Mock(side_effect=[(0, 201), (0, 202)])
     monkeypatch.setattr(shared.torch.cuda, "graph_pool_handle", new_pool)
     graph.select(1, 4)
@@ -239,13 +230,13 @@ def test_failed_first_capture_uses_a_fresh_pool_on_retry(
 @pytest.mark.parametrize("fail_capture", [False, True])  # type: ignore[misc]
 def test_capture_model_install_policy_is_explicit(
     monkeypatch: pytest.MonkeyPatch,
-    capture_graph: tuple[Any, Mock, Mock],
+    capture_graph: tuple[Any, Mock],
     persistent_install: bool,
     fail_capture: bool,
 ) -> None:
     # An opposite environment setting must not affect the caller's policy.
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1" if persistent_install else "0")
-    graph, _stream, capturing = capture_graph
+    graph, _stream = capture_graph
     entries = graph.wrapper.concrete_cudagraph_entries
     calls = []
 
@@ -268,7 +259,6 @@ def test_capture_model_install_policy_is_explicit(
     assert graph.worker.model is (graph.wrapper if persistent_install else graph.original_model)
     assert graph.installed is persistent_install
     assert not graph.capturing
-    assert [call.args[0] for call in capturing.call_args_list] == [True, False]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -286,12 +276,12 @@ def test_capture_model_install_policy_is_explicit(
 )
 def test_only_supported_capture_phase_errors_can_request_recovery(
     monkeypatch: pytest.MonkeyPatch,
-    capture_graph: tuple[Any, Mock, Mock],
+    capture_graph: tuple[Any, Mock],
     phase: str,
     message: str,
     recoverable: bool,
 ) -> None:
-    graph, stream, _capturing = capture_graph
+    graph, stream = capture_graph
     entries = graph.wrapper.concrete_cudagraph_entries
     error = RuntimeError(message)
     if phase == "sync":

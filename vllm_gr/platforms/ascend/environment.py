@@ -15,7 +15,7 @@ from ..compat import (
 
 
 def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str, str]:
-    """Validate the complete Ascend runtime used by vllm-gr.
+    """Check pinned package versions and the active Triton-Ascend backend.
 
     Checking the ``triton-ascend`` distribution alone is insufficient because
     the standard Triton wheel installs the same top-level ``triton`` package
@@ -60,3 +60,20 @@ def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str,
         report["platform"] = current_platform.device_type
 
     return report
+
+
+def check_fla_runtime() -> dict[str, str]:
+    """Validate the FLA wheel built for this vendor runtime and its GDN operators."""
+    family = import_module("vllm_ascend.device.device_config").get_ascend_device_type().name
+    distribution = f"flash-linear-attention-npu-{family.lower()}"
+    version = require_runtime_version(distribution, "26.11.0.dev20261126")
+    module = "fla_npu.ops.ascendc"
+    try:
+        ops = import_module(module)
+        for name in ("causal_conv1d_fn", "causal_conv1d_update", "recurrent_gated_delta_rule"):
+            getattr(ops, name)
+    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"Cannot load the Ascend GDN operators from {module} ({distribution} {version}): {exc}"
+        ) from exc
+    return {distribution: version, module: "available"}

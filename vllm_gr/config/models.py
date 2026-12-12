@@ -31,9 +31,8 @@ MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
 # Conservative startup resource policy, including the implicit max-width bank.
 # This bounds retained width count; it is not a guarantee that graphs fit memory.
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
+# Protocol range. Each engine admits only the exact counts in gr.beam_batch_sizes.
 SUPPORTED_BEAM_BATCH_SIZES = tuple(range(1, 9))
-
-
 DEFAULT_BEAM_BATCH_SIZES = (1, 2, 4)
 DEFAULT_PREFILL_TOKEN_BUCKETS = tuple(range(128, 8193, 128))
 
@@ -48,16 +47,40 @@ def absolute_config_path(value: str, name: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class UserKVConfig:
+    """Capacity and trusted namespace for the offline history directory."""
+
+    enabled: bool = False
+    namespace: str | None = None
+    max_users: int | None = None
+    max_blocks: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("gr.user_kv.enabled must be a boolean")
+        if (self.enabled or self.namespace is not None) and (
+            not isinstance(self.namespace, str) or not self.namespace.strip()
+        ):
+            raise ValueError("gr.user_kv.namespace must be a nonempty string")
+        for name in ("max_users", "max_blocks"):
+            value = getattr(self, name)
+            if (self.enabled or value is not None) and (type(value) is not int or value < 1):
+                raise ValueError(f"gr.user_kv.{name} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
 class DeploymentOptions:
     """Settings serialized with the engine, including request/worker defaults."""
 
     beam_width: tuple[int, ...] | None = None
     candidate_width: tuple[int, ...] | None = None
     result_width: int | None = None
+    beam_only: bool = False
     prefill_graph_enabled: bool = True
     dense_prefill: str = "off"
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
+    """Allowed prompt counts per Beam request across all backends, including eager mode."""
     prefill_kv_bound: int | None = None
     npu_bsnd_capture_specs: str = ""
     npu_stage_lm_head: bool = True
@@ -115,13 +138,18 @@ class DeploymentOptions:
                 continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"gr.{key} requires a positive integer")
-        if any(v > 8 for v in self.beam_batch_sizes):
-            raise ValueError("GR beam batch sizes must be in 1..8")
+        if any(v not in SUPPORTED_BEAM_BATCH_SIZES for v in self.beam_batch_sizes):
+            raise ValueError("gr.beam_batch_sizes entries must be in 1..8")
         if self.topk_keep > 256 or self.topk_select not in ("i32", "i64", "flash"):
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
             )
-        for key in ("prefill_graph_enabled", "npu_stage_lm_head", "prefix_calibration"):
+        for key in (
+            "beam_only",
+            "prefill_graph_enabled",
+            "npu_stage_lm_head",
+            "prefix_calibration",
+        ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
@@ -378,6 +406,17 @@ class GRConfig:
         },
     )
     """NPU decode mode; None leaves platform selection to the runtime."""
+    npu_xllm_beam_decision: bool = field(
+        default=True,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_npu_xllm_beam_decision",
+                canonical_path=("gr", "npu_xllm_beam_decision"),
+            )
+        },
+    )
+    """Enable xLLM's fixed-width Beam decision and grouped suffix KV reorder."""
+
     # None = unset (the Driver applies platform defaults).  True moves the beam
     # decision (beam_search_group / beam_search_rec_final_select +
     # select_unshared_kv) into the V1 stage runner, which owns the result.
@@ -393,9 +432,6 @@ class GRConfig:
         },
     )
     """Worker decision override; None defers selection and False opts out."""
-    # Exact logical B captured by the NPU Beam graph adapter. This is a graph
-    # signature dimension, not a scheduler capacity: other B values do not use
-    # the Beam FULL graph (native PIECEWISE/NONE dispatch remains available).
     beam_graph_batch_size: int = field(
         default=1,
         metadata={
@@ -405,7 +441,7 @@ class GRConfig:
             )
         },
     )
-    """Exact logical batch size captured by the Beam graph adapter."""
+    """NPU Decode graph shape hint. Only gr.beam_batch_sizes controls allowed prompt counts."""
 
     # Like beam_graph_enabled, this flag is dormant without a Beam pool.
     enable_short_suffix_attention: bool = field(
@@ -506,11 +542,19 @@ class GRConfig:
     )
     """Opt in to single-kernel paged-prefix and per-beam suffix CUDA attention."""
 
+    user_kv: UserKVConfig = field(
+        default_factory=UserKVConfig,
+        metadata={"gr": ConfigFieldSpec("validate_user_kv", canonical_path=("gr", "user_kv"))},
+    )
+    """Opt-in history residency for single-prompt offline Ascend requests."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
         self._resolve_beam_widths()
+        if self.deployment.beam_only and self.beam_max_width is None:
+            raise ValueError("gr.beam_only requires a configured Beam width")
         if self.beam_graph_widths is not None and (
             self.beam_max_width is None or max(self.beam_graph_widths) > self.beam_max_width
         ):
@@ -588,6 +632,7 @@ class GRConfig:
             or self.npu_decode_execution is not None
             or self.beam_worker_decision is not None
             or self.beam_sid_stage_vocab
+            or self.user_kv.enabled
         )
 
     @property

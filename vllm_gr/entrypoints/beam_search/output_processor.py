@@ -17,6 +17,7 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OnlineBeamSearchRequest,
 )
 from vllm_gr.entrypoints.common.detokenization import fast_batch_decode, fast_decode
+from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
     BeamBatchOutput,
@@ -24,6 +25,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    BeamSequenceColumns,
+    sequence_columns,
 )
 
 
@@ -42,6 +45,30 @@ def _materialized_sequences(item: BeamRequestOutput) -> tuple[BeamOutputSequence
     if not isinstance(sequences, tuple):
         raise TypeError("public Beam output conversion requires materialized sequences")
     return sequences
+
+
+def _compact_sequences(
+    item: BeamRequestOutput, begin: tuple[int, ...], end: tuple[int, ...]
+) -> tuple[CompactBeamSearchSequence, ...]:
+    sequences = item.sequences
+    if isinstance(sequences, BeamSequenceColumns):
+        # Only complete, length-terminated paths use the columnar representation.
+        tokens, scores, _ = sequence_columns(sequences)
+        if scores is None:
+            raise ValueError("compact Beam output requires cumulative logprobs")
+        return tuple(
+            CompactBeamSearchSequence(begin + tuple(row) + end, score, "length")
+            for row, score in zip(tokens.tolist(), scores.tolist(), strict=True)
+        )
+    return tuple(
+        CompactBeamSearchSequence(
+            begin + sequence.token_ids + (end if sequence.finish_reason == "length" else ()),
+            float(cast(float, sequence.cumulative_logprob)),
+            sequence.finish_reason,
+            sequence.stop_token_id,
+        )
+        for sequence in _materialized_sequences(item)
+    )
 
 
 def _token_id(tokenizer: Any, token: str | None, name: str) -> int | None:
@@ -193,28 +220,11 @@ class BeamSearchOutputProcessor:
             )
 
             if call.output_mode == "compact":
-                from vllm_gr.outputs import (
-                    CompactBeamSearchOutput,
-                    CompactBeamSearchSequence,
-                )
-
                 begin = () if begin_token_id is None else (begin_token_id,)
                 end = () if end_token_id is None else (end_token_id,)
-                # The trusted terminal result already owns immutable CPU tails.
-                # Do not instantiate lazy full-output objects just to slice them.
                 return [
                     CompactBeamSearchOutput(
-                        sequences=tuple(
-                            CompactBeamSearchSequence(
-                                token_ids=begin
-                                + sequence.token_ids
-                                + (end if sequence.finish_reason == "length" else ()),
-                                cumulative_logprob=float(cast(float, sequence.cumulative_logprob)),
-                                finish_reason=sequence.finish_reason,
-                                stop_reason=sequence.stop_token_id,
-                            )
-                            for sequence in _materialized_sequences(item)
-                        ),
+                        sequences=_compact_sequences(item, begin, end),
                         prompt_token_ids=self._accepted_prompt(
                             request, item.item_index, begin_token_id
                         ),

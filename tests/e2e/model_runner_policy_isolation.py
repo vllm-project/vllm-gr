@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""OneRec V1/V2 execution regression; run each runner/mode in a fresh process.
+"""OneRec V2 execution regression; run each mode in a fresh process.
 
 This is an explicit real-model probe, not a pytest-collected test or benchmark.
-Copy this file into a baseline checkout to compare V1 with --reference.
+Copy this file into a baseline checkout to compare outputs with --reference.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ class PolicyWorkerExtension:
     def policy_observe(self) -> None:
         from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
         from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
-        from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
         from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
         self._policy_counts = {"capture": 0, "replay": 0, "eager": 0}
@@ -50,7 +49,7 @@ class PolicyWorkerExtension:
                 return _fn(obj, *args, **kwargs)
 
             self._policy_probes.enter_context(patch.object(cls, method, observe))
-        hooks = CudaStageHooksV2 if hasattr(self.model_runner, "req_states") else CudaStageHooksV1
+        hooks = CudaStageHooksV2
         original_prefill = hooks.prefill_logits
 
         @wraps(original_prefill)
@@ -60,24 +59,6 @@ class PolicyWorkerExtension:
             return original_prefill(hook, original, scheduled, *args, **kwargs)
 
         self._policy_probes.enter_context(patch.object(hooks, "prefill_logits", prefill))
-        if hooks is CudaStageHooksV1:
-            from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-                GPUPrefillGraphRunner,
-            )
-
-            original_execute = GPUPrefillGraphRunner.execute_model_prefill
-            self._policy_counts["prefill_replay"] = 0
-
-            @wraps(original_execute)
-            def execute(obj: Any, *args: Any, **kwargs: Any) -> Any:
-                result = original_execute(obj, *args, **kwargs)
-                if obj.model_runner is self.model_runner and obj.last_replay_reason == "replay":
-                    self._policy_counts["prefill_replay"] += 1
-                return result
-
-            self._policy_probes.enter_context(
-                patch.object(GPUPrefillGraphRunner, "execute_model_prefill", execute)
-            )
 
     def policy_stop(self) -> None:
         self._policy_probes.close()
@@ -139,18 +120,14 @@ def startup_expectations(
     *, runner: str, config: dict[str, Any], max_num_seqs: int, enforce_eager: bool
 ) -> tuple[int, list[int]]:
     """Keep persistent Backend capacity separate from the selected graph set."""
+    from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
     from vllm_gr.config.parser import load_gr_config
 
     cfg = load_gr_config(overrides=config)
     assert cfg.beam_max_width is not None
-    if runner == "v2":
-        from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
+    assert runner == "v2", runner
 
-        max_batch = max(SUPPORTED_BEAM_BATCH_SIZES)
-    else:
-        assert runner == "v1", runner
-
-        max_batch = 1
+    max_batch = max(SUPPORTED_BEAM_BATCH_SIZES)
     batches = [b for b in cfg.deployment.beam_batch_sizes if b <= max_num_seqs]
     if enforce_eager or not cfg.beam_graph_enabled:
         batches = []
@@ -158,8 +135,9 @@ def startup_expectations(
 
 
 def run(args: argparse.Namespace) -> None:
+    # vLLM 0.34+ selects ModelRunner V2 natively; the retired flag must stay unset.
+    os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     os.environ.update(
-        VLLM_USE_V2_MODEL_RUNNER=str(int(args.runner == "v2")),
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
@@ -213,18 +191,13 @@ def run(args: argparse.Namespace) -> None:
         check_idle(value)
         if args.expected_source:
             assert Path(value["source"]).parents[3] == args.expected_source.resolve()
-        assert any(".gpu.model_runner." in cls for cls in value["runner_mro"]) == (
-            args.runner == "v2"
-        )
+        assert any(".gpu.model_runner." in cls for cls in value["runner_mro"])
         assert value["backend_rows"] == expected_rows
-        if args.runner == "v1":
-            assert not value["addresses"]
-        else:
-            if value["addresses"]:
-                if addresses is None:
-                    addresses = value["addresses"]
-                assert value["addresses"] == addresses
-            assert value["counts"].get("capture", 0) == 0
+        if value["addresses"]:
+            if addresses is None:
+                addresses = value["addresses"]
+            assert value["addresses"] == addresses
+        assert value["counts"].get("capture", 0) == 0
         return value
 
     def generate(ids_list: list[list[int]], steps: int) -> list[list[dict[str, Any]]]:
@@ -261,7 +234,7 @@ def run(args: argparse.Namespace) -> None:
         counts = {k: v - before["counts"].get(k, 0) for k, v in after["counts"].items()}
         assert counts["replay"] == (steps - 1 if args.mode == "graph" else 0)
         assert counts["eager"] == (steps - 1 if args.mode == "eager" else 0)
-        if args.runner == "v2" and args.mode == "graph":
+        if args.mode == "graph":
             assert (
                 after["graphs"]["prefill_graph_full_dispatches"]
                 - before["graphs"]["prefill_graph_full_dispatches"]
@@ -327,7 +300,7 @@ def run(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runner", choices=("v1", "v2"), required=True)
+    parser.add_argument("--runner", choices=("v2",), required=True)
     parser.add_argument("--mode", choices=("graph", "eager"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-source", type=Path)

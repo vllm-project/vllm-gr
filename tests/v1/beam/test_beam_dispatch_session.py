@@ -80,13 +80,17 @@ def test_session_record_matches_the_unrecorded_validation_path() -> None:
     assert validate_dispatch_step(output, session) == (m,)
 
 
-def test_decode_stage_validates_against_the_stage_zero_record() -> None:
-    first = metadata()
-    session = validate_dispatch_session(dispatch(first))
-    decode = metadata(1)
+@pytest.mark.parametrize("cached_tokens", [None, 0, 4])  # type: ignore[misc]
+def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int | None) -> None:
+    managed = cached_tokens is not None
+    first = replace(metadata(), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
+    session = validate_dispatch_session(dispatch(first, count=7 - (cached_tokens or 0)))
+    decode = replace(metadata(1), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
     output = dispatch(decode)
     assert validate_dispatch(output, previous=first, session=session) == (decode,)
     assert validate_dispatch(output, previous=first) == (decode,)
+    with pytest.raises(ValueError, match="logical Beam batch identity changed across stages"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_managed=not managed)), session)
 
 
 def test_step_rejects_a_record_from_another_logical_batch() -> None:
@@ -119,8 +123,44 @@ def test_step_still_checks_native_token_extent() -> None:
     session = validate_dispatch_session(dispatch(first))
     decode = metadata(1)
     output = dispatch(decode)
-    output.scheduled_cached_reqs = SimpleNamespace(req_ids=[], resumed_req_ids=set())
+    output.scheduled_cached_reqs = SimpleNamespace(req_ids=[])
     with pytest.raises(ValueError, match="no matching native request"):
+        validate_dispatch_step(output, session, previous=first)
+
+
+def test_native_cached_decode_accepts_continuation_and_rejects_resume() -> None:
+    from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
+
+    first = metadata()
+    session = validate_dispatch_session(dispatch(first))
+    decode = metadata(1)
+    output = dispatch(decode)
+    request_id = decode.request_ids[0]
+    prompt_tokens = list(range(first.num_prompt_tokens))
+    output.scheduled_cached_reqs = CachedRequestData(
+        req_ids=[request_id],
+        new_token_ids=[],
+        new_block_ids=[None],
+        num_computed_tokens=[len(prompt_tokens)],
+        num_output_tokens=[1],
+    )
+    assert validate_dispatch_step(output, session, previous=first) == (decode,)
+
+    output.scheduled_cached_reqs = CachedRequestData.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=request_id,
+            prompt_token_ids=prompt_tokens,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([1],),
+            num_computed_tokens=len(prompt_tokens),
+            lora_request=None,
+            prefill_token_ids=prompt_tokens + [10],
+        )
+    ]
+    with pytest.raises(ValueError, match="rejects recompute after generation"):
         validate_dispatch_step(output, session, previous=first)
 
 

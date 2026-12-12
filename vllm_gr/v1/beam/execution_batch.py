@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, NoReturn, TypeGuard, TypeVar, cast
 
+from vllm_gr.config.beam_widths import stage_candidate_width
+
 BeamExecutionStage = Literal["prefill", "decode"]
 
 _T = TypeVar("_T")
@@ -269,17 +271,9 @@ class BeamBatchExecutionView:
         schedule expands after an earlier pruning step.
         """
 
-        if self.per_parent_beam_widths is not None:
-            # A parent can contribute at most ``output_width`` survivors, so a
-            # wider per-parent request only buys work whose result can never be
-            # selected.  Clamping keeps the full-vocabulary Top-K proportional
-            # to the width that is actually retained.
-            return min(self.per_parent_beam_widths[self.stage_index], self.output_width)
-        if self.candidate_width is not None:
-            return self.candidate_width
-        # Taking fewer than the target width per parent can lose global Top-K
-        # winners when a schedule expands after an earlier pruning step.
-        return self.output_width
+        return stage_candidate_width(
+            self.output_width, self.candidate_width, self.per_parent_beam_widths, self.stage_index
+        )
 
     @property
     def num_execution_rows(self) -> int:

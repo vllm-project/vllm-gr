@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "enum, device", [("ROCM", "cuda"), ("CPU", "cpu"), ("OOT", "foreign")]
+    "enum, device", [("TPU", "tpu"), ("CPU", "cpu"), ("OOT", "foreign")]
 )
 def test_only_supported_native_platforms_match(
     monkeypatch: pytest.MonkeyPatch, enum: str, device: str

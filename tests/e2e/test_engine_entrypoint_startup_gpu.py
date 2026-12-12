@@ -12,42 +12,65 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.entrypoint_drivers import check_grpc, check_http, check_offline
-from tests.helpers.paths import REPO_ROOT
+from tests.helpers import entrypoint_drivers
+from tests.helpers.entrypoint_drivers import (
+    CUDA_ROWS,
+    KV_CACHE_BYTES,
+    PREFIX_CACHE_QUEUE_TOKENS,
+    check_grpc,
+    check_http,
+)
 from tests.helpers.processes import stop_process_group
 
 
 @pytest.mark.slow
 @pytest.mark.model_test
+@pytest.mark.cuda_ready
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize("entrypoint", ["offline", "http", "grpc"])
-def test_engine_entrypoint_startup(tmp_path: Path, entrypoint: str) -> None:
+@pytest.mark.parametrize(
+    ("entrypoint", "block_size"),
+    [("offline", 16), ("offline", 64), ("http", 16), ("grpc", 64), ("grpc-prefill-budget", 64)],
+)
+def test_engine_entrypoint_startup(tmp_path: Path, entrypoint: str, block_size: int) -> None:
     import torch
 
     from examples.online_serving.grpc.prepare_model import prepare_model
 
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    if entrypoint == "grpc":
+    prefill_budget_case = entrypoint == "grpc-prefill-budget"
+    grpc_entrypoint = entrypoint == "grpc" or prefill_budget_case
+    prefix_caching = entrypoint == "http" or prefill_budget_case
+    if grpc_entrypoint:
         pytest.importorskip("smg_grpc_servicer", reason="install vllm-gr[grpc]")
 
     model, config = prepare_model(tmp_path)
     env = dict(
         os.environ,
-        VLLM_USE_V2_MODEL_RUNNER="0",
+        VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         HF_HUB_OFFLINE="1",
-        PYTHONPATH=os.pathsep.join([str(REPO_ROOT), os.environ.get("PYTHONPATH", "")]),
     )
+    env.pop("PYTHONPATH", None)
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     address = f"127.0.0.1:{port}"
     if entrypoint == "offline":
-        cmd = [sys.executable, __file__, str(model), str(config)]
+        cmd = [
+            sys.executable,
+            "-I",
+            str(entrypoint_drivers.__file__),
+            str(model),
+            str(config),
+            "--block-size",
+            str(block_size),
+        ]
     else:
         cmd = [
             sys.executable,
+            "-I",
             "-m",
             "vllm_gr.entrypoints.cli.main",
             "serve",
@@ -63,25 +86,34 @@ def test_engine_entrypoint_startup(tmp_path: Path, entrypoint: str) -> None:
             str(port),
             "--async-scheduling",
             "--no-enable-chunked-prefill",
-            "--no-enable-prefix-caching",
+            "--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching",
             "--max-model-len",
             "64",
             "--max-num-batched-tokens",
-            "128",
+            "64" if prefix_caching else "128",
             "--max-num-seqs",
             "16",
-            "--gpu-memory-utilization",
-            "0.1",
+            "--max-num-queued-reqs",
+            str(len(CUDA_ROWS)),
+            "--max-num-queued-tokens",
+            str(PREFIX_CACHE_QUEUE_TOKENS if prefix_caching else sum(map(len, CUDA_ROWS))),
+            "--kv-cache-memory-bytes",
+            str(KV_CACHE_BYTES),
+            "--block-size",
+            str(block_size),
             "--enforce-eager",
         ]
-        if entrypoint == "grpc":
+        if grpc_entrypoint:
             cmd.append("--grpc")
+        else:
+            env["VLLM_SERVER_DEV_MODE"] = "1"
+            env["VLLM_LOGGING_LEVEL"] = "INFO"
 
     log = tmp_path / "engine.log"
     with log.open("w") as stream:
         child = subprocess.Popen(
             cmd,
-            cwd=REPO_ROOT,
+            cwd=tmp_path,
             env=env,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -102,12 +134,13 @@ def test_engine_entrypoint_startup(tmp_path: Path, entrypoint: str) -> None:
             else:
                 pytest.fail(f"Server startup timed out: {log.read_text()[-8000:]}")
             if entrypoint == "http":
-                check_http(address, model)
+                check_http(address, model, CUDA_ROWS, log=log)
             else:
-                check_grpc(address)
+                check_grpc(
+                    address,
+                    CUDA_ROWS,
+                    prefill_budget_case=prefill_budget_case,
+                    check_queue_limit=True,
+                )
         finally:
             stop_process_group(child)
-
-
-if __name__ == "__main__":
-    check_offline(*sys.argv[1:])

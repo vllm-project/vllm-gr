@@ -7,12 +7,9 @@ The completions route expands a prompt list into one engine request per prompt,
 so k prompts become k beam sessions the engine runs one after another, even
 though the V1 engine runs the members of one logical batch in a single forward.
 
-This module claims that case for the batch sizes the engine supports. Every
-other request -- non-beam, streaming, embedded prompts, a single prompt, an
-unsupported count, insufficient capacity, mismatched budgets, an engine without Beam capacity --
-delegates to the original handler. Each such decline is logged with its reason,
-because a list that did not batch is otherwise indistinguishable from one that
-did: the response shape is identical either way.
+Check the caller's prompt count against gr.beam_batch_sizes before routing.
+An unlisted count is a client error. An admitted list can use upstream's
+per-prompt fallback only when the deployment also allows singletons.
 
 Explicit per-prompt Trie selectors use the same path for a single prompt.
 On a batch decline, selectors follow upstream's per-prompt Beam calls.
@@ -32,14 +29,23 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.renderers.inputs.preprocess import prompt_to_seq
 
 from vllm_gr.config import GRConfig
+from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchPrefillBudgetError
+from vllm_gr.entrypoints.beam_search.request_params import resolve_request_widths
 from vllm_gr.logger import init_logger
-from vllm_gr.platforms.beam_requests import decode_batch_capacity
+from vllm_gr.v1.beam.admission import (
+    active_sequence_limit,
+    beam_limits,
+    decode_budget_error,
+)
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.v1.engine.beam_admission import validate_gr_batch_size
 
 if TYPE_CHECKING:
     from fastapi import Request
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
     from vllm.outputs import RequestOutput
+
+    from vllm_gr.sampling_params import BeamSearchParams
 
 logger = init_logger(__name__)
 
@@ -52,16 +58,8 @@ _original_create_completion = None
 
 
 def _batch_size(serving, request: CompletionRequest) -> int | None:
-    """Return the prompt count the caller asked to batch, or None to ignore.
-
-    None is the common answer: delegating is how this patch stays inert on
-    every request it does not exist to serve, so each condition below is a
-    reason to run the upstream body rather than an error to report. The gates
-    need nothing but the request, so they run before the renderer. A count
-    above one comes back even when this route cannot form it, so the route can
-    still say why it declined.
-    """
-    if not request.use_beam_search or request.stream:
+    """Count GR Beam prompts before upstream can split a list into singletons."""
+    if not request.use_beam_search:
         return None
     # Bytes prompts carry their own embeddings and are rejected deeper in as
     # unsupported; count them as unclaimed rather than as a batch.
@@ -75,12 +73,7 @@ def _batch_size(serving, request: CompletionRequest) -> int | None:
         count = len(prompt_to_seq(request.prompt))
     except (AttributeError, TypeError):
         return None
-    # Explicit selectors must stay with their prompts instead of being lost
-    # when the upstream handler creates its per-prompt Beam calls.
-    trie_ids = (getattr(request, "vllm_xargs", None) or {}).get("trie_ids")
-    if count == 0 or (count == 1 and trie_ids is None):
-        return None
-    return count
+    return count or None
 
 
 def _internal_error_response(serving, message: str) -> ErrorResponse:
@@ -89,17 +82,6 @@ def _internal_error_response(serving, message: str) -> ErrorResponse:
     return serving.create_error_response(
         message, err_type="InternalServerError", status_code=HTTPStatus.INTERNAL_SERVER_ERROR
     )
-
-
-def _reserved_prompt_tokens(request: CompletionRequest) -> int:
-    """Tokens the engine appends to each prompt before it measures the Prefill.
-
-    ``_prepare_prompt`` appends the begin token, so a request carrying one is a
-    token longer per prompt than the renderer reports; the end token is a
-    decode-side stop, not prompt length.
-    """
-    extra_args = getattr(request, "vllm_xargs", None) or {}
-    return 1 if extra_args.get("begin_token") is not None else 0
 
 
 def _effective_budgets(serving, request: CompletionRequest, engine_inputs: list) -> list[int]:
@@ -118,68 +100,40 @@ def _effective_budgets(serving, request: CompletionRequest, engine_inputs: list)
     ]
 
 
-def _output_boundary_tokens(request: CompletionRequest) -> int:
-    """Public budget positions the engine produces outside the Decode steps.
-
-    ``_create_request_params`` subtracts the begin and end tokens from
-    ``max_tokens`` before the engine sees the budget, so neither position costs
-    a Decode step. Both are read from the same ``vllm_xargs`` mapping the beam
-    adapter uses.
-    """
-    extra_args = getattr(request, "vllm_xargs", None) or {}
-    return int(extra_args.get("begin_token") is not None) + int(
-        extra_args.get("end_token") is not None
-    )
-
-
-def _needs_decode_stage(request: CompletionRequest, budget: int) -> bool:
-    """Whether a budget leaves work after the Prefill forward.
-
-    The engine runs ``budget - boundary tokens - 1`` Decode steps and accepts
-    zero, so an adjusted budget of one is Prefill-only and never occupies a
-    Decode row.
-    """
-    return budget - _output_boundary_tokens(request) > 1
-
-
 def _batch_decline_reason(
-    serving, request: CompletionRequest, engine_inputs: list, budgets: list[int]
+    serving, engine_inputs: list, batch_params: BeamSearchParams
 ) -> str | None:
     """Why this rendered list cannot run as one session, or None if it can.
 
-    All conditions are checked before the first session is submitted, so a
-    list that cannot batch never runs partially.
+    The scheduler checks the uncached Prefill footprint before dispatching
+    a batch whose cold prompt lengths exceed the budget.
     """
-    if len(set(budgets)) != 1:
-        # One session runs one budget. Reducing every prompt to the smallest
-        # would silently shorten the generation the caller asked for.
-        return f"generation budgets differ across prompts: {budgets}"
-    scheduler = serving.engine_client.vllm_config.scheduler_config
+    config = serving.engine_client.vllm_config
+    scheduler = config.scheduler_config
     token_budget = scheduler.max_num_batched_tokens
     scheduled_limit = getattr(scheduler, "max_num_scheduled_tokens", None)
     if scheduled_limit is not None:
         token_budget = min(token_budget, scheduled_limit)
-    reserved = _reserved_prompt_tokens(request)
+    # Only the begin token is appended to the prompt before Prefill.
+    reserved = int(batch_params.begin_token is not None)
     total = sum(
         serving._extract_prompt_len(engine_input) + reserved for engine_input in engine_inputs
     )
-    if total > token_budget:
+    cache = getattr(config, "cache_config", None)
+    if not getattr(cache, "enable_prefix_caching", False) and total > token_budget:
         return f"Prefill tokens {total} exceed the scheduling budget {token_budget}"
-    # The OpenAI Beam adapter maps n to beam_width, defaulting to one.
-    width = getattr(request, "n", None)
-    decode_capacity = decode_batch_capacity(
-        serving.engine_client.vllm_config, width if width is not None else 1
+
+    limits = beam_limits(config)
+    if limits.max_decode_rows is None:
+        return None
+    params = resolve_request_widths(GRConfig.from_vllm_config(config), batch_params, limits=limits)
+    return decode_budget_error(
+        limits,
+        batch_size=len(engine_inputs),
+        steps=params.max_tokens - reserved - int(params.end_token is not None),
+        beam_width=params.beam_width,
+        dynamic_beam_widths=params.dynamic_beam_widths,
     )
-    if (
-        _needs_decode_stage(request, budgets[0])
-        and decode_capacity is not None
-        and len(engine_inputs) > decode_capacity
-    ):
-        return (
-            f"Beam Decode batch size {len(engine_inputs)} exceeds the physical input "
-            f"capacity of {decode_capacity} prompts at the requested beam width"
-        )
-    return None
 
 
 async def _create_completion_batched(
@@ -187,10 +141,9 @@ async def _create_completion_batched(
     request: CompletionRequest,
     raw_request: Request | None,
     engine_inputs: list,
-    max_tokens: int,
+    batch_params: BeamSearchParams,
 ) -> object:
     """Run one session holding every input and convert the result once."""
-    batch_params = request.to_beam_search_params(max_tokens, self.default_sampling_params)
     request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
     logger.info(
         "Beam batch session request_id=%s prompts=%d",
@@ -224,6 +177,7 @@ async def _create_completion_batched(
         lora_request=lora_request,
         trace_headers=trace_headers,
         session_id=self._get_session_id(request, raw_request),
+        priority=self._get_priority(request, raw_request),
         trie_ids=(getattr(request, "vllm_xargs", None) or {}).get("trie_ids"),
     )
     try:
@@ -259,6 +213,13 @@ async def _decline(
     serving, request: CompletionRequest, raw_request: Request | None, count: int, reason: str
 ) -> object:
     """Delegate a declined batch while preserving per-prompt selectors."""
+    sizes = GRConfig.from_vllm_config(serving.engine_client.vllm_config).deployment.beam_batch_sizes
+    if 1 not in sizes:
+        return serving.create_error_response(
+            f"{reason}. Per-prompt fallback requires 1 in gr.beam_batch_sizes={list(sizes)}.",
+            err_type="BadRequestError",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
     logger.info(
         "Beam batch declined request_id=%s prompts=%d reason=%s",
         request.request_id,
@@ -310,15 +271,16 @@ async def create_completion_batch_dispatch(
     count = _batch_size(self, request)
     if count is None:
         return await _delegate_completion(self, request, raw_request)
-    sizes = GRConfig.from_vllm_config(self.engine_client.vllm_config).deployment.beam_batch_sizes
-    if count not in sizes:
-        return await _decline(
-            self,
-            request,
-            raw_request,
-            count,
-            f"prompt count {count} is not one of the configured Beam batch sizes {list(sizes)}",
+    try:
+        validate_gr_batch_size(GRConfig.from_vllm_config(self.engine_client.vllm_config), count)
+    except ValueError as error:
+        return self.create_error_response(
+            str(error), err_type="BadRequestError", status_code=HTTPStatus.BAD_REQUEST
         )
+    if count == 1 and (trie_ids is None or request.stream):
+        return await _delegate_completion(self, request, raw_request)
+    if request.stream:
+        return await _decline(self, request, raw_request, count, "streaming uses per-prompt Beam")
 
     result = await self.render_completion_request(request)
     if isinstance(result, ErrorResponse):
@@ -332,24 +294,41 @@ async def create_completion_batch_dispatch(
         )
 
     scheduler = self.engine_client.vllm_config.scheduler_config
-    max_num_seqs = getattr(scheduler, "max_num_seqs", max(SUPPORTED_BEAM_BATCH_SIZES))
-    if count > max_num_seqs:
+    max_active = active_sequence_limit(scheduler, default=max(SUPPORTED_BEAM_BATCH_SIZES))
+    if count > max_active:
         return await _decline(
             self,
             request,
             raw_request,
             count,
-            f"prompt count {count} exceeds the sequence capacity {max_num_seqs}",
+            f"prompt count {count} exceeds the sequence capacity {max_active}",
         )
 
     budgets = _effective_budgets(self, request, engine_inputs)
-    reason = _batch_decline_reason(self, request, engine_inputs, budgets)
+    if len(set(budgets)) != 1:
+        # A session shares one budget. Keep each prompt's requested length.
+        return await _decline(
+            self,
+            request,
+            raw_request,
+            count,
+            f"generation budgets differ across prompts: {budgets}",
+        )
+    batch_params = request.to_beam_search_params(budgets[0], self.default_sampling_params)
+    reason = _batch_decline_reason(self, engine_inputs, batch_params)
     if reason is not None:
         # Delegating re-renders. Trading that for a simpler single-session
         # route is deliberate here; the split planner is a separate change.
         return await _decline(self, request, raw_request, count, reason)
 
-    return await _create_completion_batched(self, request, raw_request, engine_inputs, budgets[0])
+    try:
+        return await _create_completion_batched(
+            self, request, raw_request, engine_inputs, batch_params
+        )
+    except BeamSearchPrefillBudgetError as error:
+        if count == 1:
+            raise
+        return await _decline(self, request, raw_request, count, str(error))
 
 
 def patch_completion_batch() -> None:
@@ -394,6 +373,7 @@ def validate_completion_batch_patch() -> str | None:
             "_log_inputs",
             "_get_trace_headers",
             "_get_session_id",
+            "_get_priority",
             "beam_search",
         )
         if not hasattr(OpenAIServingCompletion, name)

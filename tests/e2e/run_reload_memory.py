@@ -11,6 +11,12 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, cast
 
+# Confirmed Prefill graph replay accounting for the diagnostic probes below.
+# ``forwards`` counts Prefill-dispatched graph forwards in progress;
+# ``replays`` counts actual ``torch.cuda.CUDAGraph.replay()`` calls observed
+# during them.
+_prefill_graph: dict[str, int] = {"forwards": 0, "replays": 0}
+
 
 def install_probes() -> None:
     import torch
@@ -89,18 +95,74 @@ def install_probes() -> None:
 
     BeamDecodeGraph.replay = replay
 
-    from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import GPUPrefillGraphRunner
+    from vllm.config.compilation import CUDAGraphMode
 
-    original_prefill = GPUPrefillGraphRunner.execute_model_prefill
+    from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
+        GRPrefillCudaGraphManager,
+    )
 
-    @wraps(original_prefill)
-    def prefill(self: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original_prefill(self, *args, **kwargs)
-        if result is not None:
-            sample("prefill_graph_replay")
+    original_prefill_dispatch = GRPrefillCudaGraphManager.dispatch
+
+    @wraps(original_prefill_dispatch)
+    def prefill_dispatch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_prefill_dispatch(self, *args, **kwargs)
+        if self._prefill_scope is not None and result.cg_mode is not CUDAGraphMode.NONE:
+            sample("prefill_graph_dispatch")
         return result
 
-    GPUPrefillGraphRunner.execute_model_prefill = prefill
+    GRPrefillCudaGraphManager.dispatch = prefill_dispatch
+
+    # torch.cuda.CUDAGraph.replay() is the one primitive under every native
+    # replay: FULL (run_fullgraph), compiled PIECEWISE (CUDAGraphWrapper)
+    # and breakable PIECEWISE (BreakableCUDAGraphCapture segments). A
+    # first-time capture never reaches it, so a count inside an active
+    # Prefill forward is a confirmed replay; a forward without one is a
+    # first-time capture.
+    prefill = _prefill_graph
+    original_graph_replay = torch.cuda.CUDAGraph.replay
+
+    def graph_replay(self: Any) -> Any:
+        if prefill["forwards"]:
+            prefill["replays"] += 1
+        return original_graph_replay(self)
+
+    torch.cuda.CUDAGraph.replay = graph_replay
+
+    def tracked_forward(
+        original: Any, self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        in_prefill = self._prefill_scope is not None
+        before = prefill["replays"]
+        if in_prefill:
+            prefill["forwards"] += 1
+        try:
+            result = original(self, *args, **kwargs)
+        finally:
+            if in_prefill:
+                prefill["forwards"] -= 1
+        if in_prefill:
+            delta = prefill["replays"] - before
+            if delta:
+                sample("prefill_graph_replay", graphs=delta)
+            else:
+                sample("prefill_graph_capture")
+        return result
+
+    original_run_fullgraph = GRPrefillCudaGraphManager.run_fullgraph
+
+    @wraps(original_run_fullgraph)
+    def run_fullgraph(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return tracked_forward(original_run_fullgraph, self, args, kwargs)
+
+    GRPrefillCudaGraphManager.run_fullgraph = run_fullgraph
+
+    original_run_pw_graph = GRPrefillCudaGraphManager.run_pw_graph
+
+    @wraps(original_run_pw_graph)
+    def run_pw_graph(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return tracked_forward(original_run_pw_graph, self, args, kwargs)
+
+    GRPrefillCudaGraphManager.run_pw_graph = run_pw_graph
     original_reload, original_get = VersionedConstraintTable.reload, VersionedConstraintTable.get
 
     def reload(self: Any, path: str, version: str) -> Any:

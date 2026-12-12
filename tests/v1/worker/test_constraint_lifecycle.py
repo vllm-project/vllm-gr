@@ -434,7 +434,10 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
 
     from vllm_gr.config import ConstraintBackendKind
     from vllm_gr.constraints import loader
-    from vllm_gr.v1.worker.sliced_logits_patch import apply_sliced_logits_patch
+    from vllm_gr.v1.worker.sliced_logits_patch import (
+        apply_sliced_logits_patch,
+        gr_vocab_slice,
+    )
 
     apply_sliced_logits_patch()
     backends = []
@@ -474,11 +477,14 @@ def test_two_runners_keep_independent_projection_windows(monkeypatch: pytest.Mon
         hidden = torch.randn(2, 8)
         expected = head(hidden)
         for runner, offset in ((a, 3), (b, 40)):
-            actual = runner.model[0]._get_logits(hidden, head, None)
+            torch.testing.assert_close(runner.model[0]._get_logits(hidden, head, None), expected)
+            with gr_vocab_slice():
+                actual = runner.model[0]._get_logits(hidden, head, None)
             torch.testing.assert_close(actual, expected[:, offset : offset + 5])
         close(b)
-        torch.testing.assert_close(a.model[0]._get_logits(hidden, head, None), expected[:, 3:8])
-        torch.testing.assert_close(full.model[0]._get_logits(hidden, head, None), expected)
+        with gr_vocab_slice():
+            torch.testing.assert_close(a.model[0]._get_logits(hidden, head, None), expected[:, 3:8])
+            torch.testing.assert_close(full.model[0]._get_logits(hidden, head, None), expected)
         assert full.model[0]._gr_vocab_slice is None
         close(a)
         assert backends[0].close_calls == backends[1].close_calls == 1
