@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import logging
+from collections.abc import Iterable
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,14 @@ class AscendWorker(WorkerBase):
     ) -> None:
         super().__init__(vllm_config, local_rank, rank, distributed_init_method, is_driver_worker)
         require_v2_model_runner(vllm_config)
+        if "vllm_gr" in (vllm_config.additional_config or {}):
+            from vllm_gr.config import GRAttentionBackend, GRConfig
+
+            gr = GRConfig.from_vllm_config(vllm_config)
+            if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
+                from vllm_gr.platforms import install_gr_platform_on_worker
+
+                install_gr_platform_on_worker(vllm_config)
         self.model_runner: AscendModelRunner | None = None
         self._resources = ExitStack()
 
@@ -147,6 +156,22 @@ class AscendWorker(WorkerBase):
 
             fence_attention_selection_cache()
 
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        runner = self._require_runner()
+        with set_current_vllm_config(self.vllm_config):
+            runner.reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+
+    def reload_trie(self, path: str, version: str) -> dict:
+        from vllm_gr.v1.worker.hot_update import reload_trie
+
+        self._require_runner()
+        return reload_trie(self, path, version)
+
     def get_model(self) -> Module:
         return self._require_runner().get_model()
 
@@ -164,13 +189,14 @@ class AscendWorker(WorkerBase):
     def determine_available_memory(self) -> int:
         runner = self._require_runner()
         assert self.device is not None
+        suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
             torch.npu.empty_cache()
             return self.cache_config.kv_cache_memory_bytes
         non_kv_memory = profile_non_kv_memory(self.init_snapshot, self.device, runner.profile_run)
-        available = self.requested_memory - non_kv_memory
+        available = self.requested_memory - non_kv_memory - suffix - runner.graph_reserved_bytes()
         if available <= 0:
             raise RuntimeError("Insufficient NPU memory for KV Cache after model profiling")
         return int(available)
@@ -190,16 +216,20 @@ class AscendWorker(WorkerBase):
 
         # Memory profiling has already executed and warmed the model at
         # its configured compile sizes before allocating persistent KV.
+        self._require_runner().capture_startup_graphs()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             encoder=0.0,
         )
 
     def execute_model(self, scheduler_output, intermediate_tensors=None):
-        raise NotImplementedError("Native Ascend GR Beam execution is not enabled")
+        return self._require_runner().execute_model(scheduler_output, intermediate_tensors)
 
     def sample_tokens(self, grammar_output=None):
-        raise NotImplementedError("Native Ascend GR Beam execution is not enabled")
+        return self._require_runner().sample_tokens(grammar_output)
+
+    def get_gr_beam_graph_runtime_stats(self):
+        return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:
         try:

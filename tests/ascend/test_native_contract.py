@@ -127,7 +127,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     module(
         "vllm.config",
         CompilationMode=SimpleNamespace(NONE="none", VLLM_COMPILE="vllm_compile"),
-        CUDAGraphMode=SimpleNamespace(NONE="none"),
+        CUDAGraphMode=SimpleNamespace(NONE="none", PIECEWISE="piecewise"),
         set_current_vllm_config=current_config,
     )
 
@@ -304,6 +304,11 @@ def test_registration_and_platform_operations(
     setattr(layers, "IR_PROVIDER", "gr_ascend")
     monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.ops.layers", layers)
     monkeypatch.setattr(ops, "layers", layers, raising=False)
+    qkv_fusion = ModuleType("vllm_gr.platforms.npu.qkv_fusion")
+    monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.qkv_fusion", qkv_fusion)
+    monkeypatch.setattr(
+        sys.modules["vllm_gr.platforms.npu"], "qkv_fusion", qkv_fusion, raising=False
+    )
     platform.import_ir_kernels()
     assert (platform._enum, platform.device_type, platform.dispatch_key, platform.dist_backend) == (
         "OOT",
@@ -617,6 +622,12 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     with pytest.raises(RuntimeError, match="requires A2"):
         make_worker(native).init_device()
     native.distributed.init_distributed_environment.assert_not_called()
+
+
+def test_runtime_accepts_ascend_950_soc(native: SimpleNamespace) -> None:
+    native.npu.get_soc_version.return_value = 260
+    native.runtime.check_device()
+    assert not native.runtime.is_a2_soc(260)
 
 
 def test_worker_rejects_gloo_fallback(native: SimpleNamespace) -> None:

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -21,13 +21,29 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
-    from .attention import AscendAttentionMetadata
+    from vllm_gr.constraints.backend import ConstraintBackend
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+    from .acl_graph import AscendGraphManager
+    from .attention import AscendAttentionMetadata, BeamDecodeMetadata
+    from .beam_runner import AscendBeamExecution
+    from .ops.beam_kernel import BeamAdvanceWorkspace
+    from .ops.candidate_topk import CandidateWorkspace
 
 
 @dataclass(frozen=True)
 class EagerStepOutput:
     req_ids: tuple[str, ...]
     logits: torch.Tensor | None
+
+
+def _weight_storage_signature(model):
+    if not isinstance(model, torch.nn.Module):
+        return None
+    return tuple(
+        (name, tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device)
+        for name, tensor in (*model.named_parameters(), *model.named_buffers())
+    )
 
 
 class AscendModelRunner:
@@ -41,8 +57,16 @@ class AscendModelRunner:
         self.kv_cache: PagedKVCache | None = None
         self.requests: dict[str, RequestState] = {}
         self._causal_mask: torch.Tensor | None = None
+        self.beam_execution: AscendBeamExecution | None = None
+        self.candidate_workspace: CandidateWorkspace | None = None
+        self.beam_workspace: BeamAdvanceWorkspace | None = None
+        self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
+        self.graph_manager: AscendGraphManager | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
+        self._gr_ready = False
+        self._gr_attention_layers: tuple[Any, ...] = ()
+        self._gr_pending_stage_sample: bool | Exception = False
 
     @property
     def model_config(self) -> ModelConfig:
@@ -111,10 +135,169 @@ class AscendModelRunner:
                 (name, layer) for name, layer in context.items() if name not in existing_names
             )
         self.model_memory_usage = profile.consumed_memory
+        if "vllm_gr" in (self.vllm_config.additional_config or {}):
+            from vllm_gr.config import GRAttentionBackend, GRConfig
+
+            gr = GRConfig.from_vllm_config(self.vllm_config)
+            if gr.beam_max_width is not None:
+                self._initialize_gr()
+            elif gr.attention_backend is GRAttentionBackend.CUSTOM:
+                from vllm_gr.v1.worker.runner import initialize_gr_attention
+
+                initialize_gr_attention(self)
         self._weights_valid = True
+
+    def _initialize_gr(self):
+        from vllm_gr.config import GRConfig
+        from vllm_gr.config.models import runtime_constraint_table
+        from vllm_gr.constraints.loader import load_constraint_backend
+        from vllm_gr.v1.worker.hot_update import versioned_constraint_table
+        from vllm_gr.v1.worker.runner import initialize_gr_attention
+
+        from .beam_runner import AscendBeamExecution, prepare_constraint_backend
+        from .gr_platform import resolve_options
+
+        gr = GRConfig.from_vllm_config(self.vllm_config)
+        assert gr.beam_max_width is not None
+        options = resolve_options(self.vllm_config)
+        model = self.vllm_config.model_config
+        table = runtime_constraint_table(gr)
+        if table is not None and table.enabled:
+            self.constraint_backend = load_constraint_backend(
+                table,
+                device=self.device,
+                vocab_size=model.get_vocab_size(),
+                dtype=model.dtype,
+                max_rows=max(gr.deployment.beam_batch_sizes) * gr.beam_max_width,
+            )
+            self.constraint_backend = versioned_constraint_table(
+                self,
+                self.constraint_backend,
+                prepare_backend=lambda runner, backend: prepare_constraint_backend(
+                    runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                ),
+            )
+        tokenizer = None
+        if gr.beam_sid_stage_vocab:
+            from vllm.tokenizers import get_tokenizer
+
+            tokenizer = get_tokenizer(
+                model.tokenizer,
+                tokenizer_mode=model.tokenizer_mode,
+                trust_remote_code=model.trust_remote_code,
+                revision=model.tokenizer_revision,
+            )
+        self.beam_execution = AscendBeamExecution(
+            self, gr, options, self.constraint_backend, tokenizer
+        )
+        candidate_vocab = None
+        if self.constraint_backend is None:
+            sid_vocab = self.beam_execution.sid_vocab
+            candidate_vocab = (
+                model.get_vocab_size()
+                if sid_vocab is None
+                else max(ids.numel() for ids in sid_vocab.stage_token_ids)
+            )
+        self.initialize_postprocessing_workspace(gr, candidate_vocab)
+        from .acl_graph import AscendGraphManager
+
+        self.graph_manager = AscendGraphManager(self, gr, options)
+        initialize_gr_attention(self)
+
+    def capture_startup_graphs(self):
+        if self.graph_manager is None:
+            return False
+        return self.graph_manager.capture_startup()
+
+    def initialize_postprocessing_workspace(self, gr, candidate_vocab_size: int | None):
+        """Allocate one admitted-capacity scratch before native memory profiling."""
+        if self.device.type != "npu" or gr.beam_max_width is None:
+            return
+        from vllm_gr.config import resolve_candidate_width
+
+        from .ops.beam_kernel import BeamAdvanceWorkspace
+        from .ops.candidate_topk import CandidateWorkspace
+
+        scheduler = self.vllm_config.scheduler_config
+        batch = min(max(gr.deployment.beam_batch_sizes), scheduler.max_num_seqs)
+        width = gr.beam_max_width
+        candidates = max(width, resolve_candidate_width(gr))
+        rows = min(batch * width, scheduler.max_num_batched_tokens)
+        self.beam_workspace = BeamAdvanceWorkspace(
+            batch, width, candidates, gr.beam_max_decode_steps, self.device
+        )
+        if candidate_vocab_size is not None:
+            self.candidate_workspace = CandidateWorkspace(
+                rows, candidate_vocab_size, candidates, self.device
+            )
+
+    def postprocessing_memory_bytes(self) -> int:
+        return sum(
+            workspace.memory_bytes
+            for workspace in (self.candidate_workspace, self.beam_workspace)
+            if workspace is not None
+        )
+
+    def graph_reserved_bytes(self):
+        if self.graph_manager is None:
+            return 0
+        return self.graph_manager.reserved_bytes(self.get_kv_cache_spec())
+
+    def graph_status(self):
+        if self.graph_manager is None:
+            return {"mode": "eager"}
+        return self.graph_manager.status()
 
     def synchronize(self):
         torch.npu.synchronize(self.device)
+
+    @torch.inference_mode()
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload drained model weights and all derived stage projections."""
+        from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        if self.beam_execution is not None:
+            self.beam_execution.assert_drained()
+        self._weights_valid = False
+        graphs = self.graph_manager
+        signature = None
+        if graphs is not None:
+            options = getattr(graphs, "options", {})
+            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+                signature = _weight_storage_signature(self.model)
+            if signature is None:
+                graphs.close()
+            else:
+                self.synchronize()
+        # Native reload keeps model parameter storage stable. Compiled FX
+        # fragments receive live weights (never frozen), so their structural
+        # cache remains valid; GR projections and prompt KV are refreshed
+        # through the existing reload lifecycle.
+        try:
+            reload_weights(
+                self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
+            )
+            if self.beam_execution is not None:
+                self.beam_execution.refresh_projection_weights()
+            self.synchronize()
+            self.requests.clear()
+            if signature is None or signature != _weight_storage_signature(self.model):
+                if signature is not None:
+                    assert graphs is not None
+                    graphs.close()
+                self.capture_startup_graphs()
+        except BaseException:
+            if graphs is not None and signature is not None:
+                graphs.close()
+            raise
+        self._weights_valid = True
 
     def prepare_inputs(self, scheduler_output, *, decode_token_ids):
         cache = self.kv_cache
@@ -127,6 +310,70 @@ class AscendModelRunner:
             block_size=cache.block_size,
             num_blocks=cache.num_blocks,
         )
+
+    def execute_model(self, scheduler_output, intermediate_tensors=None):
+        if not self._weights_valid:
+            raise RuntimeError("Model weights are invalid; a complete model load is required")
+        from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+
+        if self.beam_execution is None:
+            raise NotImplementedError("Ascend GR does not implement ordinary LLM sampling")
+        from vllm_gr.v1.worker.runner import require_gr_runner
+
+        require_gr_runner(self)
+        if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None:
+            return self.retire_gr_stage(scheduler_output)
+        if getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
+            # The native 0.34 input schema differs from the shared 0.30
+            # worker_input copy contract. This runner owns native input state.
+            if self._gr_pending_stage_sample is not False:
+                raise RuntimeError("GR sampling must consume the preceding stage")
+            try:
+                result = self.execute_gr_stage(scheduler_output)
+            except Exception as error:
+                self._gr_pending_stage_sample = error
+                raise
+            if result is None:
+                self._gr_pending_stage_sample = True
+            return result
+        if scheduler_output.total_num_scheduled_tokens:
+            raise NotImplementedError("Ascend GR does not execute ordinary LLM requests")
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
+        return ModelRunnerOutput(req_ids=[])
+
+    def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
+        assert self.beam_execution is not None
+        return self.beam_execution.execute(scheduler_output)
+
+    def retire_gr_stage(self, frame):
+        from .beam_runner import _retire_bound
+
+        return _retire_bound(self, frame)
+
+    def cancel_finished_gr(self, finished):
+        assert self.beam_execution is not None
+        self.beam_execution.cancel_finished(finished)
+
+    def sample_gr_stage(self, grammar_output=None):
+        if grammar_output is not None:
+            raise NotImplementedError("Ascend GR does not support structured outputs")
+        assert self.beam_execution is not None
+        return self.beam_execution.sample()
+
+    def sample_tokens(self, grammar_output=None):
+        pending = self._gr_pending_stage_sample
+        if pending is False:
+            raise RuntimeError("No pending GR sampling stage")
+        self._gr_pending_stage_sample = False
+        if isinstance(pending, Exception):
+            raise pending
+        return self.sample_gr_stage(grammar_output)
+
+    def gr_graph_status(self):
+        status = self.graph_status()
+        return {**status, "captured": status.get("decode_shapes", []), "fallback": {}}
 
     def get_model(self) -> Module:
         if self.model is None:
@@ -147,7 +394,8 @@ class AscendModelRunner:
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
-        cache = PagedKVCache(config, self.device)
+        extra_blocks = self.graph_manager.extra_blocks if self.graph_manager is not None else 0
+        cache = PagedKVCache(config, self.device, extra_blocks=extra_blocks)
         bind_kv_cache_to_layers(
             cache.caches, self.vllm_config.compilation_config.static_forward_context
         )
@@ -160,7 +408,9 @@ class AscendModelRunner:
             self._causal_mask = create_causal_mask(self.device)
         return self._causal_mask
 
-    def _forward_hidden(self, input_ids, position_ids, metadata):
+    def _forward_hidden(
+        self, input_ids, position_ids, metadata, *, piecewise=None, compile_only=False
+    ):
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
@@ -169,6 +419,12 @@ class AscendModelRunner:
         slot_mapping = (
             dict.fromkeys(names, metadata.slot_mapping) if metadata.slot_mapping is not None else {}
         )
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        piecewise_mode = getattr(CUDAGraphMode, "PIECEWISE", None)
+        use_piecewise = (
+            piecewise_mode is not None
+            and getattr(compilation, "cudagraph_mode", None) == piecewise_mode
+        )
         with (
             torch.inference_mode(),
             set_current_vllm_config(self.vllm_config),
@@ -176,7 +432,11 @@ class AscendModelRunner:
                 attn_metadata,
                 self.vllm_config,
                 num_tokens=len(input_ids),
-                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+                if piecewise is not None
+                else CUDAGraphMode.NONE,
+                batch_descriptor=piecewise,
+                skip_compiled=use_piecewise and piecewise is None and not compile_only,
                 slot_mapping=slot_mapping,
             ),
         ):
@@ -192,11 +452,15 @@ class AscendModelRunner:
         token_ids: tuple[int, ...] | torch.Tensor,
         positions: tuple[int, ...] | torch.Tensor,
         logits_indices: tuple[int, ...],
-        metadata: AscendAttentionMetadata,
+        metadata: AscendAttentionMetadata | BeamDecodeMetadata,
         *,
         logits_projection=None,
+        user_kv_prefill_tokens=None,
+        require_full_decode=False,
     ) -> torch.Tensor:
         from vllm.config import set_current_vllm_config
+
+        from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
@@ -217,7 +481,29 @@ class AscendModelRunner:
             None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
-            hidden = self._forward_hidden(input_ids, position_ids, metadata)
+            hidden = None
+            if (
+                self.graph_manager is not None
+                and self.beam_execution is not None
+                and self.beam_execution.session is not None
+            ):
+                hidden = self.graph_manager.replay(
+                    input_ids,
+                    position_ids,
+                    metadata,
+                    user_kv_prefill_tokens=user_kv_prefill_tokens,
+                    require_full_decode=require_full_decode,
+                )
+            if hidden is None:
+                if user_kv_prefill_tokens is not None:
+                    raise UserKVGraphReplayRejected(
+                        "user_kv requires a live exact TND Prefill graph"
+                    )
+                if require_full_decode:
+                    raise UserKVGraphReplayRejected(
+                        "user_kv requires a live xllm Beam Decode FULL graph"
+                    )
+                hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (
                 self.get_model().compute_logits(selected)
@@ -236,12 +522,15 @@ class AscendModelRunner:
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
+        user_kv_prefill: tuple[int, int] | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
         Prefix Cache accounting and all block reservations remain native
         scheduler responsibilities. No sampling or Beam decision occurs here.
         """
+        from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
         from .attention import AscendMetadataBuilder
 
         cache = self.kv_cache
@@ -257,6 +546,19 @@ class AscendModelRunner:
                 )
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
+        user_kv_prefill_tokens = None
+        if user_kv_prefill is not None:
+            cached_tokens, prompt_tokens = user_kv_prefill
+            if (
+                not 0 <= cached_tokens < prompt_tokens
+                or cached_tokens % cache.block_size
+                or batch.query_start_loc != (0, prompt_tokens - cached_tokens)
+                or batch.seq_lens != (prompt_tokens,)
+            ):
+                raise UserKVGraphReplayRejected(
+                    "user_kv TND Prefill geometry changed before replay"
+                )
+            user_kv_prefill_tokens = prompt_tokens
         cache.apply_scheduler_updates(scheduler_output)
         if not batch.req_ids:
             self.requests = states
@@ -289,6 +591,7 @@ class AscendModelRunner:
             logits_indices,
             metadata,
             logits_projection=logits_projection,
+            user_kv_prefill_tokens=user_kv_prefill_tokens,
         )
         self.requests = states
         return EagerStepOutput(req_ids, logits)
@@ -316,6 +619,10 @@ class AscendModelRunner:
         for size in sorted(set(sizes)):
             if size != total:
                 self._profile_tokens(size)
+        if self.beam_execution is not None:
+            from .ops.warmup import warmup_beam_ops
+
+            warmup_beam_ops(self)
 
     def _profile_tokens(self, total: int) -> None:
         from .attention import AscendMetadataBuilder
@@ -348,14 +655,29 @@ class AscendModelRunner:
 
     def shutdown(self) -> None:
         self._weights_valid = False
+        self._gr_ready = False
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "model", None)
             cleanup.callback(setattr, self, "_causal_mask", None)
             cleanup.callback(self.requests.clear)
             cleanup.callback(self._release_layer_registrations)
+            cleanup.callback(setattr, self, "candidate_workspace", None)
+            cleanup.callback(setattr, self, "beam_workspace", None)
             if self.kv_cache is not None:
                 cleanup.callback(setattr, self, "kv_cache", None)
                 context = self.vllm_config.compilation_config.static_forward_context
                 for name in self.kv_cache.caches:
                     if (layer := self._registered_layers.get(name, context.get(name))) is not None:
                         cleanup.callback(layer.bind_kv_cache, torch.empty(0))
+            if self.graph_manager is not None:
+                cleanup.callback(setattr, self, "graph_manager", None)
+                cleanup.callback(self.graph_manager.close)
+            if self.constraint_backend is not None:
+                cleanup.callback(setattr, self, "constraint_backend", None)
+                cleanup.callback(self.constraint_backend.close)
+            if self.beam_execution is not None:
+                from vllm_gr.v1.worker.runner import close_gr_attention
+
+                cleanup.callback(close_gr_attention, self)
+                cleanup.callback(setattr, self, "beam_execution", None)
+                cleanup.callback(self.beam_execution.close)

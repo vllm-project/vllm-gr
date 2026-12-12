@@ -33,11 +33,6 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == cuda &&
   expression="($expression) and not ((l2 or l3) and gpu_test)"
 fi
 
-if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu &&
-      "${VLLM_GR_EXCLUDE_MIGRATED_NPU_TESTS:-}" == 1 ]]; then
-  expression="($expression) and not ((l1 or l2 or l3) and npu_test)"
-fi
-
 if [[ "${VLLM_GR_EXCLUDE_CPU_TESTS:-}" == 1 ]]; then
   expression="($expression) and not ($cpu_expression)"
 fi
@@ -47,7 +42,12 @@ pytest_args=(-x --run-slow --strict-test-levels --durations=10 -s -m "$expressio
 # The opt-in tiny-model tests inspect the in-process vLLM engine directly.
 # Isolate them from tests that exercise the multiprocess engine, preserving
 # the same pytest arguments and level selection in both invocations.
-if [[ "${VLLM_GR_RUN_MODEL_SMOKE:-}" == 1 ]]; then
+if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
+  export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
+  python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+    -x --strict-test-levels --durations=10 -s -m "$expression" tests/ascend "$@"
+  status=$?
+elif [[ "${VLLM_GR_RUN_MODEL_SMOKE:-}" == 1 ]]; then
   selection_plugin=(-p tools.ci.inproc_test_selection)
   VLLM_GR_INPROC_TEST_SELECTION=exclude python3 -m pytest "${selection_plugin[@]}" \
     "${pytest_args[@]}" tests "$@"

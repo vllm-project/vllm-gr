@@ -138,15 +138,24 @@ elif not overridden:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
-if target == "cuda":
+if target in {"cuda", "npu"}:
     pin = next(
         line.split("#", 1)[0].strip()
-        for line in (Path(os.environ["SOURCE_DIR"]) / "requirements/cuda.txt").read_text().splitlines()
+        for line in (Path(os.environ["SOURCE_DIR"]) / f"requirements/{target}.txt").read_text().splitlines()
         if line.startswith("vllm==")
     )
     if requirements.get("vllm") != pin.removeprefix("vllm"):
-        raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
-if target in {"cpu", "npu"} and "vllm" in requirements:
+        raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
+if target == "npu":
+    for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
+        if requirements.get(name) != pin:
+            raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
+    if "vllm-ascend" in requirements or "triton-ascend" in requirements:
+        raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
+    spec = find_spec("vllm_gr.platforms.npu.worker")
+    if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):
+        raise SystemExit("native NPU Worker missing from installed wheel")
+if target == "cpu" and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
 print(f"vllm-gr {version} from {origin}")
 PY

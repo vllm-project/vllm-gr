@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Real xLLM XAttention on the target Ascend stack (no substitute backend)."""
+
+from __future__ import annotations
+
+import pytest
+
+pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])  # type: ignore[misc]
+@pytest.mark.parametrize("widths", [(32, 32), (32, 16), (16, 32)])  # type: ignore[misc]
+def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, ...]) -> None:
+    pytest.importorskip("torch_npu")
+    import torch
+
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+    from vllm_gr.platforms.npu.ops.xattention import is_available, xattention_decode
+
+    assert is_available(), "The target NPU runtime must provide real xLLM XAttention"
+    device = torch.device("npu:0")
+    dtype = getattr(torch, dtype_name)
+    generator = torch.Generator().manual_seed(131)
+    batch, heads, kv_heads, dim = 2, 16, 8, 128
+    scale = dim**-0.5
+    paged = torch.randn((2, 5, 128, kv_heads, dim), generator=generator).to(dtype)
+    table = torch.tensor([[2, 0], [4, 1]], dtype=torch.int32)
+    lengths = torch.tensor([149, 181], dtype=torch.int32)
+    paged_device = paged.to(device)
+    table_device, lengths_device = table.to(device), lengths.to(device)
+
+    width = widths[0]
+    bank = PackedSuffixKV(("layer",), batch, width, kv_heads, 3, dim, device=device, dtype=dtype)
+    # Exercise the real session reset, including nonfinite future slots.
+    bank.storage.fill_(float("nan"))
+    bank.reset()
+    shape = (batch, width, kv_heads, 3, dim)
+    cpu_history = [torch.zeros(shape, dtype=dtype) for _ in range(2)]
+    for step, width in enumerate(widths):
+        if step:
+            parents = torch.tensor(
+                [[(widths[0] - i - 1) % widths[0] for i in range(width)] for _ in range(batch)],
+                dtype=torch.long,
+            )
+            target = (
+                bank
+                if width == widths[0]
+                else PackedSuffixKV(
+                    ("layer",), batch, width, kv_heads, 3, dim, device=device, dtype=dtype
+                )
+            )
+            scratch = bank.new_scratch() if target is bank else None
+            bank.reorder_to(target, parents.to(device), scratch)
+            bank = target
+            # Independent CPU oracle: select each request's parent separately.
+            cpu_history = [
+                torch.stack([torch.stack([t[b, p] for p in parents[b]]) for b in range(batch)])
+                for t in cpu_history
+            ]
+        banks = bank.caches["layer"]
+        q = torch.randn((batch * width, heads, dim), generator=generator).to(dtype)
+        k = torch.randn((batch * width, kv_heads, dim), generator=generator).to(dtype)
+        v = torch.randn((batch * width, kv_heads, dim), generator=generator).to(dtype)
+        actual = xattention_decode(
+            q.to(device),
+            k.to(device),
+            v.to(device),
+            paged_device,
+            table_device,
+            lengths_device,
+            banks[0],
+            banks[1],
+            step,
+            scale,
+        ).cpu()
+        for h, current in zip(cpu_history, (k, v)):
+            h[:, :, :, step] = current.reshape(batch, width, kv_heads, dim)
+        golden = []
+        for i in range(batch):
+            prefix = [p[table[i].long()].reshape(-1, kv_heads, dim)[: lengths[i]] for p in paged]
+            for j in range(width):
+                kv = [
+                    torch.cat((p, h[i, j, :, : step + 1].transpose(0, 1)), dim=0)
+                    .repeat_interleave(heads // kv_heads, dim=1)
+                    .float()
+                    for p, h in zip(prefix, cpu_history)
+                ]
+                query = q[i * width + j].float()
+                scores = torch.einsum("hd,thd->ht", query, kv[0]) * scale
+                golden.append(torch.einsum("ht,thd->hd", scores.softmax(-1), kv[1]))
+        torch.testing.assert_close(actual.float(), torch.stack(golden), atol=0.025, rtol=0.025)
+        for actual_bank, expected in zip(banks, cpu_history):
+            torch.testing.assert_close(actual_bank.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(paged_device.cpu(), paged, atol=0, rtol=0)

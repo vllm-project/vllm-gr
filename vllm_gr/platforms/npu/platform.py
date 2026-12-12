@@ -55,6 +55,18 @@ class AscendPlatform(Platform):
         return "vllm_gr.platforms.npu.compilation.AscendPassManager"
 
     @classmethod
+    def get_static_graph_wrapper_cls(cls) -> str:
+        return "vllm_gr.platforms.npu.piecewise_graph.AscendPiecewiseGraphWrapper"
+
+    @classmethod
+    def support_static_graph_mode(cls) -> bool:
+        return True
+
+    @classmethod
+    def graph_pool_handle(cls):
+        return torch.npu.graph_pool_handle()
+
+    @classmethod
     def opaque_attention_op(cls) -> bool:
         # Keep KV and attention metadata outside traced model fragments.
         return True
@@ -70,9 +82,10 @@ class AscendPlatform(Platform):
 
     @classmethod
     def import_ir_kernels(cls) -> None:
-        from .ops import register_ir_ops
+        from .ops import register_compilation_ops, register_ir_ops
 
         register_ir_ops()
+        register_compilation_ops()
 
     @classmethod
     def get_default_ir_op_priority(cls, vllm_config: VllmConfig):
@@ -127,10 +140,15 @@ class AscendPlatform(Platform):
         from vllm.config import CompilationMode, CUDAGraphMode
 
         compilation = vllm_config.compilation_config
+        eager = getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True)
         if compilation.mode is None:
-            compilation.mode = CompilationMode.NONE
+            compilation.mode = CompilationMode.NONE if eager else CompilationMode.VLLM_COMPILE
         if compilation.cudagraph_mode is None:
-            compilation.cudagraph_mode = CUDAGraphMode.NONE
+            compilation.cudagraph_mode = (
+                CUDAGraphMode.PIECEWISE
+                if not eager and compilation.mode == CompilationMode.VLLM_COMPILE
+                else CUDAGraphMode.NONE
+            )
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -157,11 +175,27 @@ class AscendPlatform(Platform):
                 raise ValueError("Ascend VLLM_COMPILE requires the Ascend compiler")
             if compilation.use_inductor_graph_partition:
                 raise ValueError("Ascend compilation requires FX graph partitioning")
+            if (
+                compilation.cudagraph_mode == CUDAGraphMode.PIECEWISE
+                and compilation.splitting_ops is None
+            ):
+                # Initialize native vLLM's standard attention boundaries before
+                # adding our opaque operators. Otherwise its later defaulting
+                # sees a nonempty list and refuses PIECEWISE attention capture.
+                compilation.set_splitting_ops_for_v1(
+                    all2all_backend=parallel.all2all_backend,
+                    data_parallel_size=parallel.data_parallel_size,
+                )
             compilation.splitting_ops = list(
                 dict.fromkeys([*(compilation.splitting_ops or []), *SPLITTING_OPS])
             )
-        if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+        if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
             raise ValueError("Use GR Beam and Prefill graph settings instead of native CUDA graphs")
+        if (
+            compilation.cudagraph_mode == CUDAGraphMode.PIECEWISE
+            and compilation.mode != CompilationMode.VLLM_COMPILE
+        ):
+            raise ValueError("Ascend Piecewise graphs require VLLM_COMPILE")
 
     @classmethod
     def get_attn_backend_cls(
