@@ -203,7 +203,6 @@ def _diagnose_command(step: dict[str, Any]) -> None:
     step[field] = "python3 tools/ci/job_diagnostics.py --shell " + shlex.quote(command)
 
 
-
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
