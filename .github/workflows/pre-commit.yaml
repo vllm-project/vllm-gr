@@ -31,3 +31,11 @@ jobs:
         env:
           SKIP: run-tests
         run: pre-commit run --show-diff-on-failure --color=always --all-files
+      - name: Install documentation dependencies
+        run: python -m pip install -r requirements/docs.txt
+      - name: Build documentation
+        env:
+          # Link repository files to the PR head rather than the ephemeral merge
+          # commit, so the generated links stay resolvable after the build.
+          DOCS_REPO_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python -m mkdocs build --strict --site-dir "$RUNNER_TEMP/mkdocs-site"
