@@ -147,3 +147,20 @@ on pushes to `main`. The CUDA and NPU nightly pipelines cover L4 using
 the triggers described above. Use those runs to follow up on regressions.
 See [test levels](test_levels.md#running-by-level) for device coverage and
 how to reproduce a run.
+
+## Failure diagnostics and agent retries
+
+CUDA and Ascend retry explicit agent-loss signals at most once per rule.
+Ascend does not retry exit status 128: its failure source has not been verified.
+Ordinary test failures, OOM and timeouts have no added automatic retry rule.
+The existing Recall confirmation policy remains in the benchmark itself.
+
+Device jobs upload per-attempt start/finish JSON and command logs under
+`ci-diagnostics/<job-id>/`. A CPU summary runs after the dynamically uploaded
+jobs, even on failure, and includes retried artifacts. It preserves the first
+recorded failure and latest outcome; a passing retry is not evidence of a fix.
+Log categories are diagnostic hints, not root-cause determinations. Missing
+finish records require checking Buildkite for agent loss, timeout or cancellation.
+Jobs lost before uploading their start record have no artifact and must be
+investigated through Buildkite. Artifact/reporting errors are logged without
+changing a test's exit status. The summary does not clear failed build status.

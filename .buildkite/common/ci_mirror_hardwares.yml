@@ -6,6 +6,14 @@ mirror_hardwares:
     agents:
       queue: ascend-a2b3
       resource_class: npu-1
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+        - signal_reason: agent_refused
+          limit: 1
     plugins:
       - kubernetes:
           podSpec:
