@@ -583,6 +583,107 @@ def test_multi_request_prefix_state_and_graph(
             torch.testing.assert_close(output[sl].float(), expected, atol=1.6e-2, rtol=2e-2)
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kv_heads,dim", [(8, 64), (4, 128), (2, 256)])
+@torch.inference_mode()
+def test_fused_append_forward_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    prefix_fa_version: int,
+    dtype: torch.dtype,
+    kv_heads: int,
+    dim: int,
+) -> None:
+    """Replay indexed QKV views and check every pool slot plus dense attention."""
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+    # Cross a request boundary inside a Gluon tile and leave its last tile partial.
+    width, heads = 7, 8
+    rows = 2 * width
+    _, k, v, pk, pv, active = make_case(rows, heads, kv_heads, dim, 3, dtype)
+    qkv = torch.randn(rows, heads + 2 * kv_heads, dim, dtype=dtype, device="cuda")
+    query, key, value = qkv.split((heads, kv_heads, kv_heads), dim=1)
+    cache = torch.cat((pk, pv), -1).view(8, 16, kv_heads, 2 * dim).transpose(1, 2)
+    step = torch.zeros(1, dtype=torch.int32, device="cuda")
+    indices = torch.arange(rows, device="cuda")
+    lengths = torch.tensor([64, 64], dtype=torch.int32, device="cuda")
+    pool = SimpleNamespace(
+        unshared_key=k, unshared_value=v, num_kv_heads=kv_heads, head_dim=dim, max_decode_steps=3
+    )
+    session = SimpleNamespace(
+        is_active=True,
+        slot=1,
+        beam_width=rows,
+        pools=[pool],
+        context=SimpleNamespace(decode_step_buf=step, enable_short_suffix_attention=True),
+    )
+    md = SimpleNamespace(
+        is_beam_decode=True,
+        beam_session=session,
+        beam_active_mask=active,
+        std_indices=None,
+        prefix_indices=indices,
+        num_prefix_indices=rows,
+        num_actual_tokens=rows,
+        prefix_cu_seqlens_q_device=torch.tensor([0, width, rows], dtype=torch.int32, device="cuda"),
+        prefix_seqlens_q_cpu=[width, width],
+        prefix_seqlens_kv_device=lengths,
+        prefix_max_q_len=width,
+        prefix_max_seq_len=64,
+        prefix_block_table=torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4),
+        prefix_scheduler_metadata=None,
+        max_num_splits=0,
+        suffix_max_q_len=1,
+    )
+    impl = CudaBeamAttentionImpl(heads, dim, dim**-0.5, kv_heads, None, None, "auto")
+    impl.vllm_flash_attn_version = prefix_fa_version
+    layer = SimpleNamespace(layer_name="model.layers.0.self_attn")
+    output = torch.empty_like(query)
+    monkeypatch.setattr(
+        impl, "_cache_beam_kv", lambda *a, **kw: pytest.fail("unexpected separate KV write")
+    )
+
+    def forward() -> None:
+        impl.forward(layer, query, key, value, cache, md, output=output)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        forward()
+        with torch.cuda.graph(graph, stream=stream):
+            forward()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    expected_k, expected_v = k.clone(), v.clone()
+    for s, lens in [(0, [0, 37]), (1, [53, 0]), (2, [31, 64]), (-1, [0, 1])]:
+        qkv.normal_()
+        step.fill_(s)
+        lengths.copy_(lengths.new_tensor(lens))
+        indices.copy_(indices.roll(1))
+        active.logical_not_()
+        if s >= 0:
+            expected_k[1, :rows, :, s][active] = key[indices[active]]
+            expected_v[1, :rows, :, s][active] = value[indices[active]]
+        graph.replay()
+        torch.testing.assert_close(k, expected_k, rtol=0, atol=0)
+        torch.testing.assert_close(v, expected_v, rtol=0, atol=0)
+        for b, length in enumerate(lens):
+            beams = slice(b * width, (b + 1) * width)
+            prefix = slice(b * 64, b * 64 + length)
+            _, _, expected = reference(
+                query[beams],
+                expected_k[:, beams],
+                expected_v[:, beams],
+                pk[prefix],
+                pv[prefix],
+                s,
+                active[beams],
+            )
+            atol, rtol = (2e-3, 3e-3) if dtype == torch.float16 else (1.6e-2, 2e-2)
+            torch.testing.assert_close(output[beams].float(), expected, atol=atol, rtol=rtol)
+
+
 @torch.inference_mode()
 def test_unmasked_suffix() -> None:
     from vllm_gr.v1.attention.backends.beam_short_suffix import (
