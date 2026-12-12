@@ -308,7 +308,7 @@ cleanup to `torch.npu.empty_cache()` for the NPU allocator only. Other devices
 retain the original behavior. Remove this compatibility hook when TorchNPU
 implements the native DeviceAllocator contract.
 
-Risk: `medium`; process roles: `worker`
+Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 

@@ -87,10 +87,22 @@ def musa_platform_plugin() -> str | None:
     return None
 
 
+def npu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "npu" and any(
+        (cls.__module__, cls.__qualname__) == ("vllm_gr.platforms.npu.platform", "AscendPlatform")
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.npu.gr_platform.AscendGRPlatform"
+    return None
+
+
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
     "rocm": rocm_platform_plugin,
     "ascend": ascend_platform_plugin,
+    "native_ascend": npu_platform_plugin,
     "musa": musa_platform_plugin,
 }
 

@@ -33,6 +33,17 @@ class AscendAttentionMetadata(AttentionMetadata):
     causal_mask: torch.Tensor | None = None
 
 
+@dataclass
+class BeamDecodeMetadata(AttentionMetadata):
+    block_table: torch.Tensor
+    prefix_lens: torch.Tensor
+    suffix_caches: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    decode_step: int
+    slot_mapping: None = None
+    step_tensor: torch.Tensor | None = None
+    beam_slots: torch.Tensor | None = None
+
+
 def create_causal_mask(device: torch.device) -> torch.Tensor:
     # FIA's right-down causal mode consumes the compressed 2048-square mask,
     # including contexts longer than 2048 and Prefix Cache suffix queries.
@@ -103,6 +114,8 @@ class AscendAttentionBackend(AttentionBackend):
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
+    decode_mode = "xllm"
+
     def __init__(
         self,
         num_heads: int,
@@ -129,6 +142,21 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         self.num_kv_heads = num_kv_heads or num_heads
         self.head_size = head_size
         self.scale = scale
+        self._gr_execution = None
+
+    def validate_execution(self, execution):
+        from .ops import xattention
+
+        if execution is not xattention or not execution.is_available():
+            raise RuntimeError("Ascend Beam requires XAttention")
+
+    def bind_gr_attention_execution(self, execution):
+        self.validate_execution(execution)
+        self._gr_execution = execution
+
+    def release_gr_attention_execution(self, execution):
+        if self._gr_execution is execution:
+            self._gr_execution = None
 
     def forward(
         self,
@@ -137,7 +165,7 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: AscendAttentionMetadata | None,
+        attn_metadata: AscendAttentionMetadata | BeamDecodeMetadata | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -146,6 +174,33 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
 
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
+        if isinstance(attn_metadata, BeamDecodeMetadata):
+            from .ops import xattention
+
+            execution = self._gr_execution or xattention
+            suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
+            result = execution.xattention_decode(
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata.block_table,
+                attn_metadata.prefix_lens,
+                suffix_k,
+                suffix_v,
+                attn_metadata.decode_step,
+                self.scale,
+                **(
+                    {
+                        "step_tensor": attn_metadata.step_tensor,
+                        "beam_slots": attn_metadata.beam_slots,
+                    }
+                    if attn_metadata.step_tensor is not None
+                    else {}
+                ),
+            )
+            output.copy_(result)
+            return output
         if attn_metadata is None:
             raise ValueError("Ascend attention requires ModelRunner metadata")
         metadata = attn_metadata

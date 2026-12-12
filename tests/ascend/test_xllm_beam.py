@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Native fixed-width xLLM decision and in-place suffix reorder contracts."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm_gr.ops.onerec_decode import (
+    _beam_search_group_torch,
+    _beam_search_rec_final_select_torch,
+    _select_unshared_kv_torch,
+)
+from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV
+from vllm_gr.platforms.npu.ops import xllm
+from vllm_gr.platforms.npu.ops.xllm_beam import (
+    reorder_xllm_suffix,
+    select_xllm_beams,
+    supports_xllm_beam,
+)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_xllm_fixed_width_admission() -> None:
+    assert supports_xllm_beam(4, 128, 128, None, None, 128)
+    assert supports_xllm_beam(4, 128, 128, (128, 128, 128), None, 128)
+    assert not supports_xllm_beam(4, 128, 64, None, None, 128)
+    assert not supports_xllm_beam(4, 128, 128, (128, 64, 128), None, 128)
+    assert supports_xllm_beam(4, 128, 128, (128, 128, 128), (128, 128, 128), 128)
+    assert not supports_xllm_beam(4, 128, 128, None, (128, 64, 128), 128)
+    assert not supports_xllm_beam(4, 128, 128, None, None, 64)
+
+
+def _candidates(
+    previous: BeamState, step: int, invalid: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, width = previous.batch_size, previous.width
+    rows = batch * width
+    parent = torch.arange(width).repeat(batch).view(rows, 1)
+    candidate = torch.arange(width).view(1, width)
+    # Distinct, exactly representable cumulative scores with several winning
+    # children from the same parents. Avoid relying on vendor tie ordering.
+    rank = (17 * candidate + 3 * parent) * 1024 + parent * width + candidate
+    desired = -rank.float() / 1024 - step * 1024
+    previous_scores = previous.scores.masked_fill(~previous.valid_mask, 0.0)
+    logprobs = desired - previous_scores.reshape(rows, 1)
+    token_ids = torch.arange(rows * width, dtype=torch.int32).reshape(rows, width) + step * 4096
+    valid = torch.ones_like(token_ids, dtype=torch.bool)
+    if invalid:
+        # One request has fewer legal candidates than its retained width.
+        valid[width:].fill_(False)
+        valid[width, :2] = True
+        if step == 2:
+            # A later candidate cannot revive an invalid parent.
+            valid[-1, 0] = True
+    return token_ids, logprobs, valid
+
+
+def _expected_step(
+    previous: BeamState,
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    is_last: bool,
+) -> tuple[BeamState, torch.Tensor, torch.Tensor | None]:
+    batch, width = previous.batch_size, previous.width
+    previous_scores = previous.scores.masked_fill(~previous.valid_mask, -float("inf"))
+    args = (
+        previous_scores.reshape(-1, 1),
+        token_ids,
+        logprobs.masked_fill(~valid, -float("inf")),
+        F.pad(previous.sequences, (0, 1)),
+        previous.steps,
+        width,
+    )
+    offsets = torch.arange(batch, dtype=torch.int32)[:, None] * width
+    prefix = None
+    if is_last:
+        _, parents, scores, sequences = _beam_search_rec_final_select_torch(*args)
+    else:
+        _, parents, scores, global_prefix, sequences = _beam_search_group_torch(*args)
+        prefix = global_prefix - offsets
+    parents = parents.reshape(batch, width) - offsets
+    scores = scores.reshape(batch, width)
+    valid = torch.isfinite(scores)
+    safe_parents = parents.long().masked_fill(~valid, 0)
+    histories = previous.parent_history.gather(
+        1, safe_parents.unsqueeze(-1).expand(-1, -1, previous.steps)
+    )
+    histories = torch.cat((histories, safe_parents.unsqueeze(-1)), dim=-1)
+    state = BeamState(
+        sequences.masked_fill(~valid.unsqueeze(-1), 0),
+        scores,
+        histories.masked_fill(~valid.unsqueeze(-1), 0),
+        valid,
+    )
+    return state, parents, prefix
+
+
+def _exercise_fixed_width(device: torch.device, *, invalid: bool) -> None:
+    batch, width = 2, 32
+    tokens = torch.arange(batch * width, dtype=torch.int32).reshape(batch, width, 1)
+    scores = -torch.arange(batch * width, dtype=torch.float32).reshape(batch, width) / 32
+    valid = torch.ones((batch, width), dtype=torch.bool)
+    host_state = BeamState(tokens, scores, torch.zeros_like(tokens, dtype=torch.int64), valid)
+    state = BeamState(*(t.to(device) for t in (tokens, scores, host_state.parent_history, valid)))
+    suffix = PackedSuffixKV(
+        ("first", "second"), batch, width, 2, 2, 128, device=device, dtype=torch.float16
+    )
+    original = torch.arange(suffix.storage.numel()).remainder(1021).reshape(suffix.storage.shape)
+    original = original.to(torch.float16)
+    original[..., 1:, :].zero_()  # Future history slots have not been written yet.
+    suffix.storage.copy_(original.to(device))
+    for step in (1, 2):
+        is_last = step == 2
+        inputs = _candidates(host_state, step, invalid)
+        host_state, expected_parents, expected_prefix = _expected_step(
+            host_state, *inputs, is_last=is_last
+        )
+        state, parents, prefix = select_xllm_beams(
+            state, *(t.to(device) for t in inputs), is_last=is_last
+        )
+        for field in ("sequences", "scores", "parent_history", "valid_mask"):
+            torch.testing.assert_close(
+                getattr(state, field).cpu(), getattr(host_state, field), atol=0, rtol=0
+            )
+        assert parents.dtype == torch.int32
+        torch.testing.assert_close(parents.cpu(), expected_parents)
+        if is_last:
+            assert prefix is None
+        else:
+            assert prefix is not None and expected_prefix is not None
+            assert prefix.dtype == torch.int32
+            torch.testing.assert_close(prefix.cpu(), expected_prefix)
+            assert prefix[:, -1].cpu().tolist() == [width] * batch
+            pointer = suffix.storage.data_ptr()
+            reorder_xllm_suffix(suffix, parents, prefix, decode_step=0)
+            assert suffix.storage.data_ptr() == pointer
+            indices = expected_parents.long()[None, None, :, :, None, None, None]
+            expected_kv = original.gather(3, indices.expand_as(original))
+            torch.testing.assert_close(suffix.storage.cpu(), expected_kv, atol=0, rtol=0)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_xllm_group_reorder_and_terminal_with_invalid_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binding = SimpleNamespace(
+        beam_search_group=Mock(side_effect=_beam_search_group_torch),
+        select_unshared_kv=Mock(side_effect=_select_unshared_kv_torch),
+        beam_search_rec_final_select=Mock(side_effect=_beam_search_rec_final_select_torch),
+    )
+    monkeypatch.setattr(xllm, "custom_ops", lambda: binding)
+    _exercise_fixed_width(torch.device("cpu"), invalid=True)
+    binding.beam_search_group.assert_called_once()
+    binding.select_unshared_kv.assert_called_once()
+    binding.beam_search_rec_final_select.assert_called_once()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_real_xllm_group_reorder_and_terminal() -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    # The native runtime must provide all three operators. Do not skip if a
+    # required binding is absent or replace real NPU calls with the CPU oracle.
+    _exercise_fixed_width(torch.device("npu:0"), invalid=False)
