@@ -95,8 +95,9 @@ gr:
                                            # Constrained slicing also budgets candidate and normalization storage.
   topk_keep: 8                             # Local candidates per vocabulary block in CUDA unconstrained Top-K; 1..256.
                                            # Smaller values reduce merging; exact repair preserves the requested result count.
-  topk_select: i64                         # i64: full 64-bit sort keys; i32: short-key preselection with exact boundary repair.
+  topk_select: i64                         # i64, i32, flash or flash_wide. See the GPU tuning guide.
                                            # flash: opt-in FlashInfer Top-K for unit-temperature calls with at most 256 rows.
+                                           # flash_wide: 1024..2048 Decode rows, 16-bit logits, up to 768 MiB.
                                            # Unconstrained CUDA only. Reserves a worker-shared logits buffer at model load,
                                            # and falls back to i64 without FlashInfer or FilteredTopK support (e.g. L20).
   prefix_policy: "off"                      # auto: select shared-prefix segments using calibration and shape; off: disable.

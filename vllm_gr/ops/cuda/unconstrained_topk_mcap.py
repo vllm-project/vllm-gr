@@ -58,9 +58,11 @@ _INTERLEAVE_MIN_TILES = 16
 # Hardware ceiling on CUDA gridDim.y; fall back to row-major grid above this.
 _MAX_GRID_DIM_Y = 65535
 
-# FlashInfer Top-K is used only for calls with at most this many rows; larger
-# batches keep the i64 pipeline.
+# The small and wide FlashInfer policies have independent row budgets.
 FLASH_MAX_ROWS = 256
+FLASH_WIDE_MIN_ROWS = 1024
+FLASH_WIDE_MAX_ROWS = 2048
+FLASH_WIDE_MAX_BYTES = 768 * 2**20
 # FlashInfer's index tie-break runs only in FilteredTopK, which caps K.
 FLASH_MAX_TOP_K = 2048
 # FilteredTopK needs 128 KiB of dynamic shared memory per SM
@@ -820,7 +822,7 @@ def allocate_mcap_topk_scratch(
         keep=keep,
         keep_limit=keep_limit,
         select=select,
-        flash_logits=flash_logits if select == "flash" else None,
+        flash_logits=flash_logits if select in ("flash", "flash_wide") else None,
     )
 
 
@@ -884,21 +886,25 @@ def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.accelerator.current_device_index()
 
 
-def flash_logits_rows(beam_width: int, max_batch: int) -> int:
-    """Rows of shared Flash input needed by every stage that can use Flash.
+def flash_logits_rows(
+    beam_width: int, max_batch: int, *, wide_vocab_size: int | None = None
+) -> int:
+    """Size the shared Flash input for the largest eligible batch.
 
-    Prefill selects one row per request, so a batch of B requests uses B rows.
-    Decode selects ``B * beam_width`` rows. Each stage is Flash-eligible up to
-    FLASH_MAX_ROWS rows, so the buffer covers the larger of the two row counts
-    of the largest eligible batch. Prefill alone qualifies for wide beams, where
-    no Decode batch fits (for example width 512 with two requests).
+    The regular selector can serve both Prefill and Decode. With a vocabulary
+    size supplied, size the wide selector for 16-bit Decode logits only.
     """
-
     if beam_width <= 0 or max_batch <= 0:
         return 0
-    prefill = min(FLASH_MAX_ROWS, max_batch)
-    decode = min(FLASH_MAX_ROWS // beam_width, max_batch) * beam_width
-    return max(prefill, decode)
+    if wide_vocab_size is None:
+        prefill = min(FLASH_MAX_ROWS, max_batch)
+        decode = min(FLASH_MAX_ROWS // beam_width, max_batch) * beam_width
+        return max(prefill, decode)
+    if wide_vocab_size <= 0:
+        return 0
+    max_rows = min(FLASH_WIDE_MAX_ROWS, FLASH_WIDE_MAX_BYTES // (2 * wide_vocab_size))
+    decode = min(max_rows // beam_width, max_batch) * beam_width
+    return decode if decode >= FLASH_WIDE_MIN_ROWS else 0
 
 
 def allocate_flash_logits(
@@ -939,9 +945,12 @@ def _flash_stats_kernel(
     temperature_count,
     partial_stride,
     BLOCK: tl.constexpr,
+    ROW_MAJOR: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    tile = tl.program_id(1)
+    # Wide Decode can project directly into sanitized. Each element is read
+    # and written by exactly one CTA. Adjacent CTAs cover one row for locality.
+    row = tl.program_id(1 if ROW_MAJOR else 0)
+    tile = tl.program_id(0 if ROW_MAJOR else 1)
     offsets = tl.arange(0, BLOCK)
     flat = tile * BLOCK + offsets
     valid = flat < vocab_size
@@ -1036,8 +1045,10 @@ def _flash_topk_out(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     rows, vocab_size = int(logits.shape[0]), int(logits.shape[1])
     shared = scratch.flash_logits
+    wide = scratch.select == "flash_wide"
     if (
         shared is None
+        or (wide and not FLASH_WIDE_MIN_ROWS <= rows <= FLASH_WIDE_MAX_ROWS)
         or not unit_temperature
         or (rows == 1 and top_k < 1024)
         or vocab_size < top_k
@@ -1059,7 +1070,8 @@ def _flash_topk_out(
 
     sanitized = shared[:rows]
     tiles = -(-vocab_size // LOCAL_TILE_SIZE)
-    _flash_stats_kernel[(rows, tiles)](
+    grid = (tiles, rows) if wide else (rows, tiles)
+    _flash_stats_kernel[grid](
         logits,
         temperatures,
         sanitized,
@@ -1071,6 +1083,7 @@ def _flash_topk_out(
         temperatures.numel(),
         tiles,
         BLOCK=LOCAL_TILE_SIZE,
+        ROW_MAJOR=wide,
         num_warps=4,
     )
     values, indices = flash_top_k(
@@ -1119,7 +1132,7 @@ def unconstrained_topk_mcap_out(
     """Write full-vocabulary Top-K/logprobs with one logits scan.
 
     ``unit_temperature`` must describe this call: every temperature is 0 or 1.
-    Only then can ``select="flash"`` store unscaled logits in the input dtype
+    Only then can the Flash selectors store unscaled logits in the input dtype
     without rounding; otherwise the call uses the i64 pipeline.
     """
 
@@ -1164,7 +1177,7 @@ def unconstrained_topk_mcap_out(
     ):
         raise ValueError("out_valid_counts must be a CUDA int32 tensor")
 
-    if scratch.select == "flash":
+    if scratch.select in ("flash", "flash_wide"):
         flash_result = _flash_topk_out(
             logits,
             temperatures,

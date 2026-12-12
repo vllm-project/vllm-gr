@@ -187,6 +187,7 @@ def _flash_runner(*, constrained: bool = False, beam_width: int = 64, **deployme
     [
         ({}, 256),
         ({"topk_select": "i64"}, 0),
+        ({"topk_select": "flash_wide"}, 0),
         ({"head_slice": 16384}, 0),
         ({"head_slice": 0}, 256),
     ],
@@ -260,6 +261,28 @@ def test_workspace_reserves_flash_logits_for_multi_request_prefill(
 
     assert allocate.call_args.kwargs["flash_logits_rows"] == rows
     assert allocate.call_args.kwargs["flash_logits_vocab_size"] == 176256
+
+
+@pytest.mark.parametrize(
+    ("settings", "rows"),
+    [({}, 2048), ({"head_slice": 16384}, 0), ({"constrained": True}, 0)],
+)  # type: ignore[misc]
+def test_wide_workspace_eligibility(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], rows: int
+) -> None:
+    allocate = Mock(
+        return_value=SimpleNamespace(
+            key=workspace_support.BeamPostprocessWorkspaceKey(256, 256, torch.bfloat16),
+            max_batch=8,
+            max_decode_steps=3,
+            device_memory_bytes=0,
+        )
+    )
+    monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
+    runner = _flash_runner(beam_width=256, topk_select="flash_wide", **settings)
+    workspace_support.initialize_beam_postprocess_workspaces(runner)
+    assert allocate.call_args.kwargs["flash_logits_rows"] == rows
+    assert allocate.call_args.kwargs["flash_logits_vocab_size"] == (176256 if rows else 0)
 
 
 def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(

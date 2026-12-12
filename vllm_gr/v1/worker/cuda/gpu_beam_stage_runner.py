@@ -32,6 +32,7 @@ from vllm_gr.constraints.versioned_table import (
     current_backend,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+    FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
@@ -343,8 +344,11 @@ class _HeadLogits:
         layout: tuple[torch.Tensor, torch.Event] | None,
         device: torch.device,
         workspace: ProjectionSliceWorkspace | None = None,
+        *,
+        wide_logits: torch.Tensor | None = None,
     ) -> None:
         self._layout = layout
+        self._wide_logits = wide_logits
         self._device = device
         self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
@@ -353,11 +357,28 @@ class _HeadLogits:
     def slice(self) -> torch.Tensor | None:
         return self._workspace.tile
 
+    def can_project_wide(self, rows: int) -> bool:
+        shared = self._wide_logits
+        return (
+            shared is not None
+            and self._layout is not None
+            and FLASH_WIDE_MIN_ROWS <= rows <= shared.shape[0]
+            and shared.shape[1] == self._layout[0].shape[1]
+            and shared.dtype == self._layout[0].dtype
+            and shared.device == self._device
+        )
+
     def full_buffer(self, rows: int) -> torch.Tensor | None:
         """``[rows, vocab]`` logits for the monolithic path."""
 
         if self._layout is None or rows <= 0:
             return None
+        if self._wide_logits is not None and self.can_project_wide(rows):
+            # The exclusive Decode owner consumes the projection on the same
+            # stream. Each stats CTA sanitizes only the tile it just loaded.
+            # No other reader needs the raw logits after Top-K.
+            self.release_full()
+            return self._wide_logits[:rows]
         if self.full is None or self.full.shape[0] < rows:
             self.full = torch.empty(
                 (rows, self._layout[0].shape[1]),
@@ -534,7 +555,14 @@ class GPUBeamStageRunner:
         self.hidden: torch.Tensor | None = None
         self._hidden_staging: torch.Tensor | None = None
         self._head_buffers = _HeadLogits(
-            self._head_layout, beam.state.device, worker_slice_workspace(worker, beam.state.device)
+            self._head_layout,
+            beam.state.device,
+            worker_slice_workspace(worker, beam.state.device),
+            wide_logits=(
+                beam.workspace.flash_logits
+                if slice_request == SLICE_AUTO and settings.topk_select == "flash_wide"
+                else None
+            ),
         )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
         self._head_slice_min_rows = settings.head_slice_min_rows
@@ -770,6 +798,8 @@ class GPUBeamStageRunner:
 
         layout = self._head_layout
         if layout is None:
+            return 0
+        if self._unit_temperature and self._head_buffers.can_project_wide(rows):
             return 0
         use_slicing, cols = head_slice_plan(
             rows,

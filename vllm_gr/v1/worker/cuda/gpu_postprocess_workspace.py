@@ -94,8 +94,8 @@ class BeamPostprocessWorkspace:
 
     # Optional FlashInfer Top-K input shared by every batch adapter of this
     # worker. It is allocated with the workspace, during model load, so KV-cache
-    # sizing already counts it. None when ``gr.topk_select`` is not ``flash``,
-    # the device cannot run it, or no batch geometry qualifies.
+    # sizing already counts it. None for non-Flash selectors, unsupported
+    # devices or ineligible batch geometries.
     flash_logits: torch.Tensor | None = None
 
     # Request-local selection runs serially on the owning stream. Each graph
@@ -266,7 +266,10 @@ def initialize_beam_postprocess_workspaces(
 
     from vllm_gr.config import resolve_candidate_width
     from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-    from vllm_gr.ops.cuda.unconstrained_topk_mcap import flash_logits_rows
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+        FLASH_MAX_TOP_K,
+        flash_logits_rows,
+    )
     from vllm_gr.v1.worker.gr_context import (
         _get_gr_config,
     )
@@ -300,12 +303,17 @@ def initialize_beam_postprocess_workspaces(
     flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
     if (
-        deployment.topk_select == "flash"
+        deployment.topk_select in ("flash", "flash_wide")
         and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)
     ):
-        flash_rows = flash_logits_rows(int(width), resolved_max_batch)
-        flash_vocab_size = int(runner.model_config.get_vocab_size()) if flash_rows else 0
+        if deployment.topk_select == "flash":
+            flash_rows = flash_logits_rows(int(width), resolved_max_batch)
+            flash_vocab_size = int(runner.model_config.get_vocab_size()) if flash_rows else 0
+        elif dtype in (torch.float16, torch.bfloat16) and candidate_width <= FLASH_MAX_TOP_K:
+            vocab = int(runner.model_config.get_vocab_size())
+            flash_rows = flash_logits_rows(int(width), resolved_max_batch, wide_vocab_size=vocab)
+            flash_vocab_size = vocab if flash_rows else 0
 
     key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)

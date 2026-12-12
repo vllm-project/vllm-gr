@@ -260,6 +260,7 @@ The final score normalization covers the entire vocabulary.
 | `gr.topk_select: i64` | Default full 64-bit score and token-ID ordering keys. Use as the first reference for candidate quality and performance. |
 | `gr.topk_select: i32` | Short keys for local selection. Keys can collide near the cutoff and require extra boundary evidence and repair. Test independently with actual scores and K. Check the same logits against the reference before using this path. |
 | `gr.topk_select: flash` | Opt-in FlashInfer Top-K for eligible unsliced CUDA logits. Reserves a worker-shared logits buffer and computes normalization over the full vocabulary. Compare it on eligible small row counts and validate output. |
+| `gr.topk_select: flash_wide` | Opt-in FlashInfer Top-K for 1,024 to 2,048 rows of BF16 or FP16 Decode logits without catalog constraints. Uses full projection instead of automatic slicing when the shared buffer covers the batch. |
 
 Flash selection requires a compatible FilteredTopK implementation, at most 256
 rows within the reserved geometry, and temperatures of 0 or 1. Single-row
@@ -268,6 +269,16 @@ at least 128 KiB of shared memory per SM. Ineligible calls fall back to `i64`; f
 example, L20 lacks the required capacity. Forced positive head-slice widths
 disable the Flash buffer reservation. Record actual dispatch and include the
 reserved buffer in memory measurements.
+
+The wide selector requires temperatures of 0 or 1, a compatible FilteredTopK
+implementation, and a worker-shared buffer of at most 768 MiB. For a
+176,384-token vocabulary and 2,048 rows the reservation is 689 MiB. With
+`head_slice: auto` the eligible transposed head projects directly into this
+buffer. Top-K sanitizes it in place. A native head needs its own logits in
+addition to this reservation. Each worker reserves for its maximum eligible
+batch at load time, even if the current request is smaller. Forced positive
+slice widths disable the reservation. Ineligible batches keep the original
+projection policy and i64 selection. The default selector remains `i64`.
 
 See the [selection implementation](../../vllm_gr/ops/cuda/unconstrained_topk_mcap.py)
 and [postprocess workspace](../../vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py).
