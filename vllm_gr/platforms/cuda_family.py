@@ -10,7 +10,7 @@ vendor's native platform just to reuse these defaults.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config.compilation import CompilationMode
@@ -18,6 +18,8 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from .interface import BeamDecodeMetadataBuilder
 
 logger = init_logger(__name__)
 
@@ -79,3 +81,24 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
             "to avoid a replay failure with vLLM 0.34.0.",
             platform_name,
         )
+
+
+def get_beam_decode_metadata_builder(runner: Any) -> BeamDecodeMetadataBuilder:
+    from vllm_gr.config.models import deployment_for
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+    from vllm_gr.v1.attention.backends.cuda.metadata import build_async
+
+    config = getattr(runner, "vllm_config", None)
+    settings = deployment_for(config)
+    fa_version = configured_fa_version(config)
+
+    def build(**kwargs: Any):
+        return build_async(
+            prefix_policy=settings.prefix_policy,
+            prefix_min_chain_us=settings.prefix_min_chain_us,
+            explicit_fa_version=fa_version,
+            prefix_calibrations=getattr(runner, "_gr_prefix_calibrations", None),
+            **kwargs,
+        )
+
+    return build

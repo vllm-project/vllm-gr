@@ -12,20 +12,19 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_musa_worker_fails_with_the_migration_message() -> None:
+def test_musa_worker_uses_gr_v2_inside_vendor_device_init() -> None:
     code = """
 import importlib
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 events = []
 
 class NativeWorker:
-    def __init__(self, use_v2):
-        self.vllm_config = object()
+    def __init__(self, **config):
+        self.vllm_config = SimpleNamespace(is_mm_encoder_only=False, **config)
         self.device = object()
-        self.use_v2_model_runner = use_v2
 
     def init_device(self):
         events.append("vendor device/workspace")
@@ -33,8 +32,14 @@ class NativeWorker:
         events.append("vendor architecture check")
 
     def _make_model_runner(self):
-        events.append("vendor V2")
+        events.append("vendor encoder")
         return object()
+
+class GRRunner:
+    def __init__(self, config, device):
+        self.config = config
+        self.device = device
+        events.append("GR V2")
 
 for name, attributes in (
     ("vllm_musa.worker", {"MTGPUWorker": NativeWorker}),
@@ -49,19 +54,36 @@ for name, attributes in (
 
 with patch("vllm_gr.platforms.install_gr_platform_on_worker") as install:
     worker_cls = importlib.import_module("vllm_gr.v1.worker.musa.worker").MUSAGRWorker
-    worker = worker_cls(False)
+    worker = worker_cls()
     install.assert_called_once_with(worker.vllm_config)
     assert worker_cls.init_device is NativeWorker.init_device
-    for use_v2 in (False, True):
-        events.clear()
-        try:
-            worker_cls(use_v2).init_device()
-        except NotImplementedError as exc:
-            assert "not migrated to ModelRunner V2" in str(exc)
-        else:
-            raise AssertionError("MUSA worker construction must fail with a migration message")
-        assert events == ["vendor device/workspace"]
-        assert "vllm_gr.v1.worker.cuda.v1" not in sys.modules
+    name = "vllm_gr.v1.worker.cuda.v2.model_runner"
+    assert name not in sys.modules
+    module = ModuleType(name)
+    module.CudaGRModelRunnerV2 = GRRunner
+    with patch.dict(sys.modules, {name: module}):
+        worker.init_device()
+        assert events == ["vendor device/workspace", "GR V2", "vendor architecture check"]
+        assert isinstance(worker.model_runner, GRRunner)
+        assert worker.model_runner.config is worker.vllm_config
+        assert worker.model_runner.device is worker.device
+
+    events.clear()
+    encoder = worker_cls()
+    encoder.vllm_config.is_mm_encoder_only = True
+    encoder.init_device()
+    assert events == ["vendor device/workspace", "vendor encoder", "vendor architecture check"]
+
+    events.clear()
+    try:
+        worker_cls(use_v2_model_runner=False).init_device()
+    except ValueError as exc:
+        assert "MUSA GR requires ModelRunner V2" in str(exc)
+    else:
+        raise AssertionError("An explicit V1 configuration must fail")
+    assert events == ["vendor device/workspace"]
+
+assert "vllm_gr.v1.worker.cuda.v1" not in sys.modules
 assert "vllm_gr.v1.worker.cuda.worker" not in sys.modules
 assert "vllm_gr.v1.worker.cuda.v2.model_runner" not in sys.modules
 """

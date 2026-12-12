@@ -102,7 +102,8 @@ assert "vllm_gr.platforms.ascend.platform" not in sys.modules
 assert "vllm_musa" not in sys.modules
 assert "vllm_gr.platforms.musa.platform" not in sys.modules
 
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 from vllm_gr.platforms import UnsupportedBackendError
 
@@ -133,16 +134,29 @@ platform = get_current_gr_platform()
 assert platform.backend_id == "musa"
 assert isinstance(platform, native_module.MUSAPlatform)
 assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
+assert platform.default_use_v2_model_runner is None
+assert platform.get_beam_limits(SimpleNamespace()).runner_generation == "v2"
 assert "vllm_gr.v1.worker.musa" not in sys.modules
+assert "vllm_gr.v1.worker.cuda.v2.model_runner" not in sys.modules
+
+with patch("vllm_gr.platforms.compat.installed_version", return_value="0.34.0+musa"):
+    assert platform.check_environment() == {"vllm": "0.34.0+musa"}
+with patch("vllm_gr.platforms.compat.installed_version", return_value="0.32.0+musa"):
+    try:
+        platform.check_environment()
+    except RuntimeError as exc:
+        assert "required 0.34.0" in str(exc)
+    else:
+        raise AssertionError("MUSA must require the native V2 runtime version")
 
 from vllm_gr.v1.worker.prefill_graph_runner import get_active_v1_prefill_graph_runner_cls
 
 try:
     get_active_v1_prefill_graph_runner_cls()
 except NotImplementedError as exc:
-    assert "not migrated" in str(exc)
+    assert "musa has no GR prefill graph runner" in str(exc)
 else:
-    raise AssertionError("MUSA prefill graph runner must fail with a migration message")
+    raise AssertionError("MUSA must not expose a V1 prefill graph runner")
 """
 
     subprocess.run(
