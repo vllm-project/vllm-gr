@@ -4,15 +4,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.platforms.cuda import CudaPlatform, CudaPlatformBase
 
 from .. import cuda_family, cuda_platform_plugin
-from ..interface import GRPlatform
+from ..interface import BeamDecodeMetadataBuilder, GRPlatform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -42,3 +45,13 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
+
+    def create_beam_context(
+        self, runner: Any, gr_cfg: GRConfig, *, max_batch: int = 1
+    ) -> BeamAttentionContext:
+        from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+
+        return create_beam_context(runner, gr_cfg, max_batch=max_batch)
+
+    def get_beam_decode_metadata_builder(self, runner: Any) -> BeamDecodeMetadataBuilder:
+        return cuda_family.get_beam_decode_metadata_builder(runner)
