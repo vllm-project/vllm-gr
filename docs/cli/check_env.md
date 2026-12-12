@@ -1,8 +1,8 @@
 # vllm check-env
 
 `vllm check-env --gr` runs the selected GR platform's environment check and
-reports the runtime versions and platform. The built-in Ascend integration also
-checks the vendor runtime packages.
+reports the runtime versions and platform. The built-in Ascend integration
+also checks vendor runtime packages.
 
 ## Usage
 
@@ -29,6 +29,10 @@ On Atlas A2 the command checks the version of `flash-linear-attention-npu-a2`
 and loads the three GDN operators that vLLM-Ascend imports from
 `fla_npu.ops.ascendc`. It reports the installed wheel version and
 `fla_npu.ops.ascendc: available` when those imports succeed.
+The built-in MLU environment check validates the exact Cambricon vLLM,
+PyTorch, operators, and Triton builds. Use the
+[MLU runtime check](../getting_started/installation.md#mlu-runtime) with the
+prepared vLLM 0.33.0 runtime.
 
 ## Output and exit status
 
@@ -42,7 +46,7 @@ vLLM-GR environment check passed
   platform: cuda
 ```
 
-A version mismatch or a missing or broken Ascend runtime raises an error with
+A version mismatch or a missing or broken vendor runtime raises an error with
 the found and required versions, and the command exits non-zero. `--npu` on a
 host whose native platform is not Ascend fails the platform check.
 

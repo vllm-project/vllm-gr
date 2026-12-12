@@ -27,7 +27,6 @@ from vllm_gr.constraints.backend import (
     ConstraintBackendInfo,
 )
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
-from vllm_gr.constraints.npu_tables import build_npu_stage_vocab, npu_trie_arrays
 from vllm_gr.constraints.readiness import ReadinessCase, readiness_cases
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
@@ -154,6 +153,7 @@ def _upload_npu_backend(
     stage_lm_head: bool = DEFAULT_DEPLOYMENT.npu_stage_lm_head,
 ) -> tuple[NPUConstraintBackend, tuple[ReadinessCase, ...]]:
     from vllm_gr.constraints.npu_backend import NPUConstraintBackend
+    from vllm_gr.constraints.npu_tables import build_npu_stage_vocab, npu_trie_arrays
 
     cases = tuple(
         case

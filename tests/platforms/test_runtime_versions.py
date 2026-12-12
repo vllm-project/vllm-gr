@@ -346,4 +346,36 @@ def test_check_env_cli_rejects_unsupported_native_identity(
         CheckEnvSubcommand.cmd(Namespace(npu=require_npu))
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_check_env_cli_accepts_only_paired_mlu_runtime(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+    from vllm_gr.platforms.compat import check_mlu_runtime
+
+    versions = {
+        "vllm": "0.33.0+mlu0.18.0.pt214",
+        "vllm-mlu": "0.18.0+vllm0.33.0.pt214",
+        "torch": "2.14.0+cpu",
+        "torch-mlu": "1.35.1+torch2.14.0",
+        "triton": "3.4.0+mlu2.1.4",
+        "torch_mlu_ops": "1.15.1+torch2.14.0",
+    }
+    selected = SimpleNamespace(check_cli_environment=check_mlu_runtime)
+    with (
+        mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=selected),
+        mock.patch("vllm_gr.platforms.compat.metadata.version", side_effect=versions.__getitem__),
+    ):
+        CheckEnvSubcommand.cmd(Namespace(npu=False))
+        report = capsys.readouterr().out
+        assert "environment check passed" in report
+        for name, version in versions.items():
+            assert f"  {name}: {version}\n" in report
+
+        versions["vllm"] = "0.34.0"
+        with pytest.raises(RuntimeError, match=r"MLU GR requires vllm build 0\.33\.0"):
+            CheckEnvSubcommand.cmd(Namespace(npu=False))
+        assert not capsys.readouterr().out
+
+
 pytestmark = pytest.mark.cpu_test

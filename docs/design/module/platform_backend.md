@@ -3,10 +3,10 @@
 vLLM owns the native hardware platform. GR discovers a separate
 `current_gr_platform`, following vLLM-Omni's combination of platform inheritance
 and independent discovery. GR Worker processes run with the selected platform
-as `vllm.platforms.current_platform`; the main and EngineCore processes keep the
-vendor platform. The selected platform supplies configuration and implementation
-choices; concrete Worker and ModelRunner subclasses own the engine's runtime
-resources.
+as `vllm.platforms.current_platform`. The frontend retains the native platform.
+With an in-process executor, the Worker and EngineCore share the platform slot.
+The selected platform supplies configuration and implementation choices;
+concrete Worker and ModelRunner subclasses own the engine's runtime resources.
 
 ## Discovery
 
@@ -40,7 +40,7 @@ process to another platform.
 
 | Allowed external matches | Built-in matches | Result |
 | --- | --- | --- |
-| One | Any | Select the external implementation, including on CUDA and Ascend. |
+| One | Any | Select the external implementation. |
 | More than one | Any | Fail with the matching plugin origins. |
 | None | One | Select the built-in implementation. |
 | None | More than one | Fail with an ambiguity. |
@@ -68,6 +68,10 @@ extension. Its other differences live in
 [`vllm_gr/platforms/rocm/`](../../../vllm_gr/platforms/rocm/). ModelRunner V2 is the
 only runner it supports.
 
+[MLUGRPlatform](../../../vllm_gr/platforms/mlu/platform.py) inherits
+`vllm_mlu.platforms.mlu.MLUPlatform`. Discovery checks the native device and
+platform class before loading the GR MLU platform.
+
 | Platform method | Responsibility |
 | --- | --- |
 | `get_gr_worker_cls()` | Return the Worker class path used for a GR engine. Explicit user Worker classes take precedence. |
@@ -79,8 +83,9 @@ only runner it supports.
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
 
 CUDA and Ascend reuse the canonical constraint loader and select its existing
-`cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
-the `platform` operator. Algorithm selection follows platform selection.
+`cuda` or `npu` implementation. MLU uses the canonical loader with its
+`platform` operator. Other vendors may reuse these algorithms or implement
+their own `platform` operator. Algorithm selection follows platform selection.
 
 ## Configuration and ownership
 
@@ -131,6 +136,12 @@ Ascend calls the vendor factory, then binds the GR Beam
 execution methods on the resulting runner instance when the configuration
 enables Beam. Native device initialization and workspace allocation remain
 with each platform worker.
+
+MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
+through the vendor ModelRunner V2 factory. The built-in Beam path in this
+integration is eager BF16, with one request, a single Trie, three generated
+tokens, and width four. The MLU build uses the prepared
+[vendor runtime](../../getting_started/installation.md#mlu-runtime).
 
 Loading a model initializes its canonical constraints and constructs each
 Attention Impl through its selected Backend. The runner validates the actual

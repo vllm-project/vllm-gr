@@ -94,6 +94,7 @@ for module in (
     "cuda.v2.gpu_model_runner_v2_patch",
     "cuda.v2.gpu_model_runner_v2_resources",
     "npu.npu_model_runner_patch",
+    "mlu.worker",
 ):
     spec = find_spec(f"{worker_package}.{module}")
     if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(install_dir):
@@ -113,10 +114,11 @@ if vllm_gr.__version__ != version:
         f"module/distribution version mismatch: {vllm_gr.__version__} != {version}"
     )
 
+direct_requirements = [
+    req for req in map(Requirement, metadata.requires("vllm-gr") or []) if req.marker is None
+]
 requirements = {
-    Requirement(value).name.lower().replace("_", "-"): str(Requirement(value).specifier)
-    for value in metadata.requires("vllm-gr") or []
-    if Requirement(value).marker is None
+    req.name.lower().replace("_", "-"): str(req.specifier) for req in direct_requirements
 }
 target = os.environ["VLLM_GR_TARGET_DEVICE"]
 overridden = any(os.environ.get(name) for name in (
@@ -132,9 +134,9 @@ if not overridden and sdist_metadata.is_file():
 elif not overridden:
     local = Version(version).local
     suffix = local.split(".")[-1] if local else None
-    if target in {"cpu", "npu"} and suffix != target:
+    if target in {"cpu", "mlu", "musa", "npu"} and suffix != target:
         raise SystemExit(f"{target} wheel has wrong version suffix: {version}")
-    if target == "cuda" and suffix in {"cpu", "npu"}:
+    if target == "cuda" and suffix in {"cpu", "mlu", "musa", "npu"}:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
@@ -146,8 +148,19 @@ if target == "cuda":
     )
     if requirements.get("vllm") != pin.removeprefix("vllm"):
         raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
-if target in {"cpu", "npu"} and "vllm" in requirements:
+if target in {"cpu", "mlu", "musa", "npu"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
+if target == "mlu":
+    for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
+        if name in requirements:
+            raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
+    for name, version_pin in {
+        "numpy": "==2.2.6",
+        "opencv-python-headless": "==4.14.0.94",
+        "pandas": "==2.3.3",
+    }.items():
+        if Requirement(f"{name}{version_pin}") not in direct_requirements:
+            raise SystemExit(f"MLU wheel is missing its vendor dependency pin {name}{version_pin}")
 print(f"vllm-gr {version} from {origin}")
 PY
 )

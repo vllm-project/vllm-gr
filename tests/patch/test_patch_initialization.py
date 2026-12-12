@@ -87,7 +87,8 @@ def test_runtime_patch_order_preserves_ascend_initialization(
         call_order.append("sanitize")
         return 1
 
-    def apply_beam() -> int:
+    def apply_beam(integration: AscendGRPlatform) -> int:
+        assert isinstance(integration, AscendGRPlatform)
         call_order.append("beam")
         return 1
 
@@ -115,6 +116,8 @@ def test_optional_patch_count_tracks_actual_installation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm_gr.patch as runtime_patch
+    from vllm_gr.platforms.interface import GRPlatform
+    from vllm_gr.v1.worker import sliced_logits_patch
 
     monkeypatch.setattr(
         runtime_patch,
@@ -122,13 +125,14 @@ def test_optional_patch_count_tracks_actual_installation(
         lambda: BeamPatchReport(()),
     )
     monkeypatch.setattr(
-        runtime_patch.sliced_logits_patch,
+        sliced_logits_patch,
         "apply_sliced_logits_patch",
         mock.Mock(side_effect=(True, False)),
     )
 
-    assert runtime_patch._apply_gr_beam_patches() == 1
-    assert runtime_patch._apply_gr_beam_patches() == 0
+    integration = GRPlatform()
+    assert runtime_patch._apply_gr_beam_patches(integration) == 1
+    assert runtime_patch._apply_gr_beam_patches(integration) == 0
 
 
 def test_initialization_applies_required_patch_once(
@@ -198,6 +202,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import vllm_gr.patch as runtime_patch
+    from vllm_gr import platforms
     from vllm_gr.v1.engine import engine_core_patch
 
     calls: list[str] = []
@@ -209,6 +214,8 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     def original_run(*args: object, **kwargs: object) -> None:
         calls.append("run")
 
+    platform = mock.Mock(backend_id="cuda")
+    monkeypatch.setattr(platforms, "get_current_gr_platform", mock.Mock(return_value=platform))
     monkeypatch.setattr(runtime_patch, "initialize_engine_core_beam_patches", initialize)
     monkeypatch.setattr(engine_core_patch, "_run_engine_core_active", False)
     monkeypatch.setattr(
@@ -221,6 +228,50 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
     engine_core_patch.run_engine_core()
 
     assert calls == ["initialize", "run"]
+    platform.prepare_gr_engine.assert_not_called()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_engine_core_child_prepares_vendor_delegate_before_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.engine.core import EngineCoreProc
+
+    import vllm_gr.patch as runtime_patch
+    from vllm_gr import platforms
+    from vllm_gr.v1.engine import engine_core_patch
+
+    calls: list[str] = []
+
+    def native_entry(**kwargs: object) -> None:
+        assert kwargs == {"dp_rank": 1, "local_dp_rank": 0}
+        calls.append("native")
+
+    def prepare() -> int:
+        calls.append("prepare")
+        captured = EngineCoreProc.run_engine_core
+
+        def vendor_entry(**kwargs: object) -> None:
+            calls.append("vendor")
+            captured(**kwargs)
+
+        monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(vendor_entry))
+        return 1
+
+    platform = mock.Mock(backend_id="mlu", prepare_gr_engine=prepare)
+    monkeypatch.setattr(platforms, "get_current_gr_platform", mock.Mock(return_value=platform))
+    monkeypatch.setattr(
+        runtime_patch, "initialize_engine_core_beam_patches", lambda: calls.append("initialize")
+    )
+    monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
+    monkeypatch.setattr(engine_core_patch, "_run_engine_core_active", False)
+    monkeypatch.delattr(
+        engine_core_patch.run_engine_core, "_original_run_engine_core", raising=False
+    )
+
+    engine_core_patch.run_engine_core(dp_rank=1)
+
+    assert calls == ["prepare", "initialize", "vendor", "native"]
 
 
 def test_plugin_exposes_simple_per_patch_status(

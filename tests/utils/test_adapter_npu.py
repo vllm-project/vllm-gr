@@ -51,4 +51,14 @@ def test_release_memory_preserves_npu_initialization_state(
     cuda.ipc_collect.assert_called_once_with()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_release_memory_defers_to_the_native_mlu_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch_backends = Mock()
+    monkeypatch.setattr(accelerator, "torch", torch_backends)
+
+    accelerator.release_accelerator_memory(device_type="mlu")
+
+    assert torch_backends.mock_calls == []
+
+
 pytestmark = pytest.mark.cpu_test

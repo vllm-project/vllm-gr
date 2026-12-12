@@ -220,8 +220,14 @@ def _first_prefill_cache_pins(
             hit_blocks = blocks.blocks[0]
         elif manager.prefix_cache_lookup_enabled(request):
             # The native scheduling pass owns cache-hit statistics and events.
+            get_max_cache_hit_length = getattr(request, "get_max_cache_hit_length", None)
+            max_cache_hit_length = (
+                request.num_tokens - 1
+                if get_max_cache_hit_length is None
+                else get_max_cache_hit_length()
+            )
             cached, hit_tokens, _ = manager.coordinator.find_longest_cache_hit(
-                request.block_hashes, request.get_max_cache_hit_length()
+                request.block_hashes, max_cache_hit_length
             )
             hit_blocks = cached[0]
         for block in hit_blocks:
@@ -346,9 +352,12 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             yield
         return
     queues = {
-        name: getattr(scheduler, name)
-        for name in ("waiting", "kv_holding_waiting", "async_kv_waiting")
+        "waiting": scheduler.waiting,
+        "kv_holding_waiting": scheduler.kv_holding_waiting,
     }
+    # Older native schedulers only expose these two persistent queues.
+    if hasattr(scheduler, "async_kv_waiting"):
+        queues["async_kv_waiting"] = scheduler.async_kv_waiting
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     pins: tuple[KVCacheBlock, ...] = ()

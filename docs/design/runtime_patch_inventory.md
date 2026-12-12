@@ -174,7 +174,7 @@ the wrong handler.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, hot_update.py, and worker_readiness.py`
 
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
@@ -186,6 +186,13 @@ Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
 graphs. A shape or binding miss for a managed request produces a terminal
 failure receipt with zero sampled tokens. Already issued stages drain before
 Worker retirement releases the session.
+
+The spawned GR entrypoint prepares the selected platform before capturing its
+native EngineCore entrypoint and installing GR EngineCore hooks. This preserves
+vendor startup hooks that run before the core constructor.
+
+MLU Beam readiness checks that the initialized EngineCore has a native
+BatchQueue with at least two slots before accepting requests.
 
 Risk: `critical`; process roles: `engine_core`
 
@@ -217,6 +224,9 @@ the User KV admission failure path. The lifecycle publishes staged history
 only after the Worker has retired and the session has succeeded. A busy reset is rejected,
 and a failed native reset restores the directory pins.
 
+The MLU Beam profile uses a scheduler subclass to wrap the vendor scheduling
+pass with shared GR admission, dispatch metadata and retirement.
+
 Risk: `critical`; process roles: `engine_core`
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
@@ -233,7 +243,8 @@ Installer: `vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch`
 
 CUDA Beam Prefill and Decode enter the vocabulary window scope for their
 logits projection. Ordinary generation calls the native full-vocabulary
-projection and sampler.
+projection and sampler. Integrations that use only full-vocabulary logits
+can disable the installer with `enable_sliced_logits_patch`.
 
 Risk: `medium`; process roles: `worker`
 
@@ -308,6 +319,19 @@ retain the original behavior. Remove this compatibility hook when TorchNPU
 implements the native DeviceAllocator contract.
 
 Risk: `medium`; process roles: `worker`
+
+### GR-PATCH-024 — MLU additional_config Filter
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/platforms/mlu/config_patch.py`
+
+Installer: `vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch`
+
+The vendor config parser receives a copy that omits GR transport keys.
+The live engine config retains the complete mapping for GR validation.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 

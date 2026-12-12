@@ -73,8 +73,11 @@ def _cleanup_torch_backend(backend, *, collect_ipc: bool) -> bool:
     return cleaned
 
 
-def release_accelerator_memory() -> None:
-    """Release cached CUDA/NPU memory after engine shutdown."""
+def release_accelerator_memory(*, device_type: str | None = None) -> None:
+    """Release frontend caches for the built-in accelerator integrations."""
+    if device_type == "mlu":
+        # The native MLU Worker owns allocator cleanup.
+        return
     npu = getattr(torch, "npu", None)
     try:
         npu_initialized = npu is not None and npu.is_initialized()

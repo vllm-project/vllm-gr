@@ -4,7 +4,7 @@
 
 Markers are descriptive, so a CPU runner selects them away with ``-m``
 rather than relying on an implicit skip. A test that declares any tier itself
-(the NPU suites, or host-side reference cases marked ``cpu_test``) keeps it.
+(such as an NPU or MLU suite, or a host reference case) keeps it.
 """
 
 from pathlib import Path
@@ -14,7 +14,7 @@ import pytest
 from tests.helpers.cuda_graph_pool import isolate_cuda_graph_pool  # noqa: F401
 
 # Any declared tier wins, including an explicit cpu_test for host-side cases.
-_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test")
+_TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
 _DIRECTORY = Path(__file__).resolve().parent
 
 

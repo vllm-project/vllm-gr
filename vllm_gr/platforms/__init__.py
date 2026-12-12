@@ -87,11 +87,23 @@ def musa_platform_plugin() -> str | None:
     return None
 
 
+def mlu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "mlu" and any(
+        (cls.__module__, cls.__qualname__) == ("vllm_mlu.platforms.mlu", "MLUPlatform")
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.mlu.platform.MLUGRPlatform"
+    return None
+
+
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
     "rocm": rocm_platform_plugin,
     "ascend": ascend_platform_plugin,
     "musa": musa_platform_plugin,
+    "mlu": mlu_platform_plugin,
 }
 
 

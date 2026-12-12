@@ -9,6 +9,7 @@ import time
 from functools import wraps
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import signature
 
 from vllm.logger import init_logger
 
@@ -76,6 +77,7 @@ def make_patched_engine_init(original):
 def make_patched_pause_scheduler(original):
     if getattr(original, _PAUSE_PATCH_MARKER, False):
         return original
+    supports_reset_connector = "reset_connector" in signature(original).parameters
 
     @wraps(original)
     def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
@@ -86,7 +88,15 @@ def make_patched_pause_scheduler(original):
                 "Cannot clear the KV cache while keeping active GR Beam sessions. "
                 "Use clear_cache=False to keep them, or mode='wait' where supported to drain them."
             )
-        return original(self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector)
+        if supports_reset_connector:
+            return original(
+                self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector
+            )
+        if clear_cache and not reset_connector:
+            raise ValueError(
+                "This vLLM runtime cannot clear the cache while retaining the connector"
+            )
+        return original(self, mode=mode, clear_cache=clear_cache)
 
     setattr(pause_scheduler, _PAUSE_PATCH_MARKER, True)
     return pause_scheduler
@@ -297,8 +307,8 @@ def run_engine_core(
     multiprocessing 'spawn' can pickle it by qualified name.
 
     In the spawned child process, all modules are freshly imported, so
-    EngineCoreProc.run_engine_core is the original unpatched version.
-    We apply our patches first, then delegate to the original.
+    platform preparation resolves the native entry point before GR installs
+    its EngineCore hooks and delegates to it.
     """
     global _run_engine_core_active
 
@@ -311,6 +321,12 @@ def run_engine_core(
         )
 
     from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr.platforms import get_current_gr_platform
+
+    integration = get_current_gr_platform(required=False)
+    if integration is not None and integration.backend_id == "mlu":
+        integration.prepare_gr_engine()
 
     # Guard against recursion: if vllm_gr/init.py was auto-imported in
     # the child process, run_patch() will have replaced

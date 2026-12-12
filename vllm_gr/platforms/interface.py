@@ -46,6 +46,7 @@ class GRPlatform(Platform):
     vendor_distribution: str | None = None
     beam_attention_backend_cls: str | None = None
     canonical_constraint_backend = "platform"
+    enable_sliced_logits_patch = True
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
     supports_sid_stage_vocab = False

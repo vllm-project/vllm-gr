@@ -222,6 +222,11 @@ def verify_engine_backend_readiness(engine: Any) -> None:
     parallel = config.parallel_config
     expected = parallel.world_size
     try:
+        validate_batch_queue = getattr(
+            getattr(engine, "scheduler", None), "validate_gr_batch_queue", None
+        )
+        if validate_batch_queue is not None:
+            validate_batch_queue(engine.batch_queue, engine.batch_queue_size)
         if expected > 1 and parallel.distributed_executor_backend == "external_launcher":
             reports = _external_launcher_reports(engine.model_executor, expected)
         else:

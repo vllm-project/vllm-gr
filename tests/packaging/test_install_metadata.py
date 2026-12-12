@@ -48,6 +48,8 @@ class _SetupModule(Protocol):
 
     def get_install_requires(self) -> list[str]: ...
 
+    def load_requirements(self, file_path: Path) -> list[str]: ...
+
     def get_vllm_gr_version(self) -> str: ...
 
     def warn_deprecated_extra_install(self) -> None: ...
@@ -95,6 +97,12 @@ def _load_setup_module() -> _SetupModule:
             {"numpy", "msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm", "torch", "opencv-python-headless"},
         ),
+        (
+            "mlu",
+            {"numpy==2.2.6", "opencv-python-headless==4.14.0.94", "pandas==2.3.3"},
+            {"msgspec", "regex", "safetensors", "pyyaml"},
+            {"vllm", "vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"},
+        ),
     ],
 )
 def test_get_install_requires_by_device(
@@ -118,15 +126,16 @@ def test_get_install_requires_by_device(
     assert expected_subset.issubset(requirements)
     assert expected_packages.issubset(package_names)
     assert package_names.isdisjoint(excluded_packages)
+    pandas_pin = "pandas==2.3.3" if device == "mlu" else "pandas>=3.0.0"
+    assert {req for req in requirements if Requirement(req).name == "pandas"} == {pandas_pin}
     if "vllm" in expected_packages:
         assert f"vllm=={gr_setup.VLLM_GR_BASE_VERSION}" in requirements
 
 
 def test_common_requirements_exclude_vllm_and_dev_tools() -> None:
     names = {
-        Requirement(line.split("#", 1)[0].strip()).name.lower().replace("_", "-")
-        for line in COMMON_FILE.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith(("#", "-"))
+        Requirement(line).name.lower().replace("_", "-")
+        for line in _load_setup_module().load_requirements(COMMON_FILE)
     }
     assert names.isdisjoint({"vllm", "pytest", "ruff"})
 
@@ -199,7 +208,7 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "cpu"])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu", "mlu", "cpu"])  # type: ignore[misc]
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
@@ -288,7 +297,9 @@ def test_failed_version_write_restores_override(
     assert dict(os.environ) == before
 
 
-@pytest.mark.parametrize("source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "source_version", ["0.30.1", "0.30.1+cpu", "0.30.1+npu", "0.30.1+mlu"]
+)
 def test_sdist_version_is_authoritative_across_devices(
     version_source: _SetupModule, source_version: str
 ) -> None:
@@ -297,7 +308,7 @@ def test_sdist_version_is_authoritative_across_devices(
     (version_source.ROOT_DIR / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {source_version}\n"
     )
-    for device in ("cuda", "npu", "cpu"):
+    for device in ("cuda", "npu", "mlu", "cpu"):
         version_source._cached_device = device
         _assert_version(version_source, source_version)
 
@@ -339,6 +350,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     [
         ("cuda", "cuda"),
         ("npu", "npu"),
+        ("mlu", "mlu"),
         ("cpu", "cpu"),
         ("musa", "musa"),
         ("cpu", "cuda"),
@@ -417,6 +429,16 @@ def test_sdist_wheel_metadata(
     assert runtime == ([_requirement_line("cuda", "vllm")] if device == "cuda" else [])
     if device == "musa":
         assert [str(req) for req in requirements if req.name == "numpy"] == ["numpy<2"]
+    if device == "mlu":
+        direct = {str(req) for req in requirements if req.marker is None}
+        assert {"numpy==2.2.6", "opencv-python-headless==4.14.0.94", "pandas==2.3.3"} <= direct
+        assert not {req.name for req in requirements if req.marker is None} & {
+            "vllm-mlu",
+            "torch",
+            "torch-mlu",
+            "torch-mlu-ops",
+            "triton",
+        }
     assert not any(req.name == "black" for req in requirements)
 
 

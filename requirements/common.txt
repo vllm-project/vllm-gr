@@ -1,21 +1,3 @@
-# vllm-gr shared requirements (all platforms).
-# Platform runtimes are declared by the device-specific requirements file or,
-# for vendor-managed environments, supplied by the selected base image.
-#
-# Platform files select the NumPy/OpenCV environment. The NPU image
-# supplies OpenCV and uses a separate vendor-managed Triton distribution.
-# General libraries use lower bounds; exact runtime/ABI constraints belong
-# in the platform files. The retained PyArrow pin is explained below.
-
-msgspec
-regex
+# Default shared requirements. MLU uses the base with its vendor pandas pin.
+-r common_base.txt
 pandas>=3.0.0
-requests>=2.32.0
-scikit-learn>=1.8.0
-# Preserve the existing data-loading baseline. No exclusive API requirement
-# for 23.0.0 is documented; widening this pin needs a separate compatibility
-# check of the Parquet/data-loading paths on the supported NumPy stacks.
-pyarrow==23.0.0
-tqdm>=4.66.0
-safetensors>=0.6.2
-PyYAML>=6.0

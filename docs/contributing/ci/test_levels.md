@@ -33,17 +33,18 @@ apply to a module, class, function, or individual parameter.
 | `cpu_test` | The case can run without an accelerator. Its Python dependencies and shared fixtures still apply. |
 | `gpu_test` | The case exercises CUDA. |
 | `npu_test` | The case needs the Ascend runtime or device. |
+| `mlu_test` | The case needs the Cambricon runtime or device. |
 
-Use both accelerator markers for a case that can run on either platform.
+Use each applicable accelerator marker for a case that can run on multiple platforms.
 The markers describe eligibility. Keep an availability check with a test
 that must skip when its device is unavailable. In `tests/kernels/` and
-`tests/e2e/`, cases with no platform marker default to `gpu_test`. Mark CPU
-and Ascend cases there explicitly. Add `model_test` when weights are
+`tests/e2e/`, cases with no platform marker default to `gpu_test`. Mark CPU,
+Ascend and MLU cases there explicitly. Add `model_test` when weights are
 required. The `slow` and `slow_test` markers require `--run-slow`.
 
 Platform-specific test modules use a filename suffix rather than a platform
-word in the stem: `test_<function>_<platform>.py`, where `<platform>` is
-`_cpu`, `_gpu` or `_npu`. CUDA modules use `_gpu`. A module that contains
+word in the stem: `test_<function>_<platform>.py`, with suffix `_cpu`, `_gpu`,
+`_npu` or `_mlu`. CUDA modules use `_gpu`. A module that contains
 only accelerator cases declares that platform marker at module level (for
 example `pytestmark = pytest.mark.npu_test`); mixed host-and-device modules
 keep `cpu_test` at module level and mark each device case individually.

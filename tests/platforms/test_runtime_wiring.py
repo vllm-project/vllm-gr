@@ -75,7 +75,7 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
             "patch_count": 2 if device_type == "npu" else 1,
             "patches": {},
         }
-        beam.assert_called_with()
+        assert beam.call_args.args[0].device_type == device_type
 
     if device_type == "npu":
         npu_check.assert_called_with(require_npu_platform=True)

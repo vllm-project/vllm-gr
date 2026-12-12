@@ -161,9 +161,13 @@ def _admit_gr_session(self, batch_request) -> None:
             if tokens.max() > np.iinfo(np.int32).max:
                 raise GRAdmissionError("GR prompt token IDs must fit in signed int32")
             owned_request = copy(engine_request)
-            owned_request.prompt_token_ids = tokens.astype(np.int32)
-            if engine_request.block_hashes is not None:
-                owned_request.block_hashes = engine_request.block_hashes.copy()
+            if hasattr(engine_request, "block_hashes"):
+                owned_request.prompt_token_ids = tokens.astype(np.int32)
+                if engine_request.block_hashes is not None:
+                    owned_request.block_hashes = engine_request.block_hashes.copy()
+            else:
+                # The older native Request extends a list of token IDs and hashes it itself.
+                owned_request.prompt_token_ids = tokens.tolist()
             # Native Request construction only reads nested sampling fields. GR
             # replaces stop_token_ids below; it never mutates the original list.
             # The Worker separately detaches every mutable field it retains.

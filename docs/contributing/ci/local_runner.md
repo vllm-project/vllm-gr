@@ -55,6 +55,20 @@ including `rec_constrained_topk`, before and after a build. The runner loads
 the vendor's `bin/set_env.bash` when present. The fallback requires a single
 `set_env.bash` elsewhere in the vendor directory.
 
+## Cambricon MLU checks
+
+Use the Cambricon runtime from the [compatibility table](../../getting_started/installation.md#runtime-compatibility)
+and set `MLU_VISIBLE_DEVICES` to the device IDs assigned to your job.
+`VLLM_GR_TARGET_DEVICE=mlu bash tools/ci/run_test_level.sh pr-device`
+selects L1 MLU and L2 MLU or CPU tests. The eager Beam regression needs the
+[OneRec-1.7B checkpoint](../../getting_started/quickstart.md#download-onerec)
+and does not download weights. To run that case from the repository root:
+
+```bash
+VLLM_GR_TARGET_DEVICE=mlu VLLM_GR_TEST_MODEL=/path/to/onerec-1.7b \
+  python -m pytest --strict-test-levels tests/e2e/test_beam_reorder_mlu.py
+```
+
 ## Select devices and test levels
 
 On shared machines, pass the IDs allocated to your job. The runner uses

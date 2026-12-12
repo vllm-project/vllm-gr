@@ -14,6 +14,9 @@ current_runtime:
   npu:
     vllm: 0.34.0
     vllm_ascend: 0.34.0rc1
+  mlu:
+    vllm: 0.33.0
+    vllm_mlu: 0.18.0
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -152,7 +155,7 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
-  shared_helpers: vllm_gr/v1/engine/user_kv_init.py
+  shared_helpers: vllm_gr/v1/engine/user_kv_init.py, vllm_gr/v1/engine/worker_readiness.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
@@ -161,9 +164,12 @@ patches:
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
     Hot-update utilities remain independent of the optional management listener.
     Native pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
+    The spawned entrypoint prepares the selected platform before capturing its native EngineCore delegate.
+    MLU Beam readiness requires a native BatchQueue with at least two slots.
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
+  - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/v1/engine/test_gr_pause_resume.py
   - tests/v1/engine/test_async_scheduling_scheduler.py
@@ -193,10 +199,12 @@ patches:
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    The MLU Beam profile wraps the vendor scheduling pass through its configured scheduler subclass.
   validator_or_test:
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+  - tools/mlu/probe_gr_startup.py
   - tests/v1/core/test_user_kv_cache.py
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
@@ -216,13 +224,15 @@ patches:
   shared_helpers: vllm_gr/ops/sliced_logits.py, vllm_gr/v1/worker/lm_head_cache.py
   installer: vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch
   activation: CUDA Beam projection uses the token window on the model's LogitsProcessor during Prefill and Decode.
-    Cache reload hooks install after model load by ParallelLMHead type, independent of module names.
+    The selected platform must enable enable_sliced_logits_patch. Cache reload hooks install after model load
+    by ParallelLMHead type, independent of module names.
   validator_or_test:
   - tests/ops/test_sliced_logits_gpu.py
   - tests/e2e/test_modelrunner_stage_parity_gpu.py::test_constrained_cuda_generate_matches_native_vocab
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
   - tests/sidecar/test_worker_update.py::test_sliced_cache_survives_native_layerwise_reload
   - tests/patch/test_patch_initialization.py::test_optional_patch_count_tracks_actual_installation
+  - tests/platforms/test_import_isolation.py::test_full_logits_plugin_initialization_skips_sliced_logits_imports
   process_roles:
   - worker
   target: LogitsProcessor._get_logits, V2 compute_topk_scores, and quant_method.process_weights_after_loading
@@ -300,6 +310,22 @@ patches:
   risk: medium
   contract: native-ascend-allocator-cleanup
   removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
+- id: GR-PATCH-024
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/platforms/mlu/config_patch.py
+  installer: vllm_gr.platforms.mlu.config_patch.apply_mlu_config_patch
+  activation: the selected MLU backend installs the filter before vendor configuration is parsed in the frontend, EngineCore, and Worker
+  validator_or_test:
+  - tests/platforms/test_mlu_config_patch.py
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: vllm_mlu.mlu_config.MluConfig.from_vllm_config
+  risk: high
+  contract: mlu-config-additional-config-keys
+  removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
 retired_patches:
 - id: GR-PATCH-012
   historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance

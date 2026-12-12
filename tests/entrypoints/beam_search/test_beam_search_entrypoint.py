@@ -186,7 +186,10 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
         if unconstrained:
             additional_config["vllm_gr"]["gr"]["constraint_mode"] = "none"
         llm.llm_engine = SimpleNamespace(
-            vllm_config=SimpleNamespace(additional_config=additional_config),
+            vllm_config=SimpleNamespace(
+                additional_config=additional_config,
+                device_config=SimpleNamespace(device_type="mlu"),
+            ),
             shutdown=shutdown,
         )
         events.append("engine_ready")
@@ -199,7 +202,12 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
     monkeypatch.setattr(
         engine_lifecycle, "release_frontend_startup_heap", lambda: events.append("unfreeze")
     )
-    monkeypatch.setattr("vllm_gr.entrypoints.gr.release_accelerator_memory", lambda: None)
+    cleaned_devices: list[str | None] = []
+
+    def release_memory(*, device_type: str | None) -> None:
+        cleaned_devices.append(device_type)
+
+    monkeypatch.setattr("vllm_gr.entrypoints.gr.release_accelerator_memory", release_memory)
     monkeypatch.setattr("vllm_gr.entrypoints.gr.gc.collect", lambda: 0)
     frontend = _Frontend()
     monkeypatch.setattr(GRLLM, "_create_beam_search_client", lambda self: frontend)
@@ -216,6 +224,40 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
         llm.shutdown()
     llm.shutdown()
     assert events == ["engine_ready", "freeze", "shutdown", "unfreeze"]
+    assert cleaned_devices == ([] if fail_shutdown else ["mlu"])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("device_type", ["cuda", "npu", "mlu"])  # type: ignore[misc]
+def test_shutdown_collects_engine_before_device_cache_cleanup(
+    monkeypatch: pytest.MonkeyPatch, device_type: str
+) -> None:
+    import weakref
+
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    class Engine:
+        def __init__(self) -> None:
+            self.vllm_config = SimpleNamespace(
+                engine=self, device_config=SimpleNamespace(device_type=device_type, engine=self)
+            )
+
+        def shutdown(self) -> None:
+            pass
+
+    llm = object.__new__(GRLLM)
+    llm._shutdown_complete = False
+    llm.llm_engine = Engine()
+    engine = weakref.ref(llm.llm_engine)
+    cleaned: list[str] = []
+
+    def release_memory(*, device_type: str) -> None:
+        assert engine() is None
+        cleaned.append(device_type)
+
+    monkeypatch.setattr("vllm_gr.entrypoints.gr.release_accelerator_memory", release_memory)
+    llm.shutdown()
+    assert cleaned == [device_type]
 
 
 def test_v1_startup_heap_keeps_dynamic_cycles_collectible_and_releases_owners() -> None:

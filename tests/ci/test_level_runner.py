@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -116,11 +116,14 @@ class TestLevelRunner(unittest.TestCase):
             "@pytest.mark.l1\n@pytest.mark.cpu_test\ndef test_cpu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.gpu_test\ndef test_gpu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.npu_test\ndef test_npu(): pass\n"
+            "@pytest.mark.l1\n@pytest.mark.mlu_test\ndef test_mlu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.gpu_test\n@pytest.mark.npu_test\ndef test_both(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.cpu_test\n@pytest.mark.gpu_test\ndef test_cpu_gpu(): pass\n"
+            "@pytest.mark.l1\n@pytest.mark.cpu_test\n@pytest.mark.mlu_test\ndef test_cpu_mlu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.cpu_test\ndef test_l2_cpu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.gpu_test\ndef test_l2_gpu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.npu_test\ndef test_l2_npu(): pass\n"
+            "@pytest.mark.l2\n@pytest.mark.mlu_test\ndef test_l2_mlu(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.cpu_test\ndef test_l3(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.gpu_test\ndef test_l3_gpu(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.gpu_test\n@pytest.mark.npu_test\ndef test_l3_both(): pass\n"
@@ -131,7 +134,9 @@ class TestLevelRunner(unittest.TestCase):
             ("l1", "cpu", False): {"test_cpu"},
             ("l1", "cuda", False): {"test_cpu", "test_gpu", "test_both", "test_cpu_gpu"},
             ("l1", "npu", False): {"test_cpu", "test_npu", "test_both"},
+            ("l1", "mlu", False): {"test_cpu", "test_mlu", "test_cpu_mlu"},
             ("pr-device", "cpu", False): {"test_l2_cpu"},
+            ("pr-device", "mlu", False): {"test_mlu", "test_cpu_mlu", "test_l2_cpu", "test_l2_mlu"},
             ("pr-device", "cuda", False): {
                 "test_gpu",
                 "test_both",
@@ -187,6 +192,19 @@ class TestLevelRunner(unittest.TestCase):
         result, calls = self.run_level("l1", smoke=False, device="unknown")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(calls, [])
+
+    def test_explicit_mlu_marker_does_not_pick_up_the_cuda_default(self) -> None:
+        from tests.e2e import conftest as e2e
+        from tests.kernels import conftest as kernels
+
+        for conftest in (e2e, kernels):
+            assert conftest.__file__ is not None
+            path = Path(conftest.__file__).with_name("test_example.py")
+            explicit = SimpleNamespace(path=path, keywords={"mlu_test": True}, add_marker=Mock())
+            implicit = SimpleNamespace(path=path, keywords={}, add_marker=Mock())
+            conftest.pytest_collection_modifyitems([explicit, implicit])
+            explicit.add_marker.assert_not_called()
+            implicit.add_marker.assert_called_once_with(pytest.mark.gpu_test)
 
     def test_failure_and_empty_selection_handling(self) -> None:
         for main, isolated, expected, call_count in [

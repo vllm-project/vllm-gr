@@ -119,6 +119,7 @@ markers = [
     "cpu_test: mark test as CPU-only test",
     "gpu_test: mark test as requiring a CUDA device",
     "npu_test: mark test as requiring an Ascend NPU runtime",
+    "mlu_test: mark test as requiring a Cambricon MLU runtime or device",
     "model_test: mark test as requiring model weights",
     "cuda_ready: include a startup smoke test in the CUDA Ready system step",
     "cuda_merge: include an integration test in the CUDA Merge kernels step",
