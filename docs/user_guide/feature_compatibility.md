@@ -15,7 +15,7 @@ results cover their recorded vendor runtime.
 
 | Feature | CUDA | Ascend NPU | Details |
 | --- | --- | --- | --- |
-| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Vendor ModelRunner V2 with GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#choose-a-modelrunner) |
+| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Vendor ModelRunner V2 with GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#modelrunner) |
 | Catalog-constrained Beam (constraint table) | Supported | Supported | [Configure a constraint table](../configuration/README.md#constraint-table) |
 | Full-vocabulary Beam without a catalog | Supported | Supported within the NPU execution limits | [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
 | Dynamic Beam widths | Supported | Supported with or without a table | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
