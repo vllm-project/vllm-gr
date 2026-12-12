@@ -153,7 +153,11 @@ def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
 def test_diagnostics_preserve_cpu_monitor_and_artifacts(
     uploader: dict[str, Any], preset: str
 ) -> None:
-    step = {"mirror_hardwares": preset, "command": "exit 7", "artifact_paths": ["results/*.json"]}
+    step: dict[str, Any] = {
+        "mirror_hardwares": preset,
+        "command": "exit 7",
+        "artifact_paths": ["results/*.json"],
+    }
     uploader["expand_steps"]([step], _presets(uploader))
     command = step["command"].removeprefix(uploader["HF_TOKEN_EXPORT"] + "\n")
     diagnostics = shlex.split(command)

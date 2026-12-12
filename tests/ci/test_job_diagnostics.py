@@ -67,8 +67,13 @@ def test_wrapper_preserves_status_without_raw_artifacts(
     monkeypatch.setattr(job_diagnostics, "agent", lambda *args: 1)
     original = subprocess.Popen
 
-    uploads = []
-    monkeypatch.setattr(job_diagnostics, "agent", lambda *args: uploads.append(args) or 1)
+    uploads: list[tuple[str, ...]] = []
+
+    def upload(*args: str) -> int:
+        uploads.append(args)
+        return 1
+
+    monkeypatch.setattr(job_diagnostics, "agent", upload)
 
     def launch(args: list[str], **kwargs: Any) -> subprocess.Popen[str]:
         assert args == ["bash", "-e", "-o", "pipefail", "-c", "test command"]
