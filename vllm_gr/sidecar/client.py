@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -25,8 +26,8 @@ _STATUS_ADAPTER: TypeAdapter[ServiceStatus] = TypeAdapter(ServiceStatus)
 
 class ControlClient:
     def __init__(self, timeout_seconds: float = 300) -> None:
-        if timeout_seconds <= 0:
-            raise ValueError("Control timeout must be positive")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("Control timeout must be a finite positive number")
         self.timeout_seconds = timeout_seconds
 
     async def _request(
