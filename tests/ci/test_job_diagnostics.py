@@ -124,3 +124,39 @@ def test_diagnostic_io_failure_preserves_execution(
     monkeypatch.setattr(job_diagnostics.subprocess, "Popen", launch)
     assert job_diagnostics.run_command("test command") == status
     assert len(launched) == 1
+
+
+@pytest.mark.parametrize("signum", [15, 2])  # type: ignore[misc]
+def test_wrapper_forwards_signal_and_restores_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signum: int
+) -> None:
+    from tools.ci import job_diagnostics
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "signal-job")
+    monkeypatch.setattr(job_diagnostics, "agent", lambda *args: 1)
+    handlers = {}
+    forwarded = []
+    monkeypatch.setattr(job_diagnostics.signal, "getsignal", lambda sig: f"original-{sig}")
+    monkeypatch.setattr(
+        job_diagnostics.signal, "signal", lambda sig, handler: handlers.update({sig: handler})
+    )
+    monkeypatch.setattr(
+        job_diagnostics.os, "killpg", lambda pid, sig: forwarded.append((pid, sig)), raising=False
+    )
+
+    class Child:
+        pid = 123
+
+        def wait(self) -> int:
+            handlers[signum](signum, None)
+            return -signum
+
+    def launch(*args: Any, **kwargs: Any) -> Child:
+        assert kwargs["start_new_session"]
+        return Child()
+
+    monkeypatch.setattr(job_diagnostics.subprocess, "Popen", launch)
+    assert job_diagnostics.run_command("command") == 128 + signum
+    assert forwarded == [(123, signum)]
+    assert all(handler == f"original-{sig}" for sig, handler in handlers.items())

@@ -121,11 +121,14 @@ def test_l4_upload_restores_hf_token_after_buildkite_env_merge(
     assert "mirror_hardwares" not in l4_step
     assert l4_step["env"] == {"PYTHONPATH": "."}
     assert l4_step[field].startswith(uploader["HF_TOKEN_EXPORT"] + "\n")
-    assert shlex.split(l4_step[field].split("\n", 1)[1])[-1] == "pytest -sv tests/example"
+    assert (
+        shlex.split(shlex.split(l4_step[field].split("\n", 1)[1])[-1])[-1]
+        == "pytest -sv tests/example"
+    )
     rendered = yaml.safe_dump(l4_step, sort_keys=False)
     assert "$${VLLM_CI_HF_TOKEN:-}" in rendered
     assert "$${VLLM_CI_HF_TOKEN}" in rendered
-    assert shlex.split(npu_step[field])[-1] == "pytest -sv tests/npu"
+    assert shlex.split(shlex.split(npu_step[field])[-1])[-1] == "pytest -sv tests/npu"
     assert uploader["HF_TOKEN_EXPORT"] not in npu_step[field]
 
 
@@ -144,3 +147,28 @@ def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
         steps = pipeline.get("steps")
         assert isinstance(steps, list)
         uploader["expand_steps"](steps, presets)
+
+
+@pytest.mark.parametrize("preset", ["l4_1", "a2b3_npu_1"])  # type: ignore[misc]
+def test_diagnostics_preserve_cpu_monitor_and_artifacts(
+    uploader: dict[str, Any], preset: str
+) -> None:
+    step = {"mirror_hardwares": preset, "command": "exit 7", "artifact_paths": ["results/*.json"]}
+    uploader["expand_steps"]([step], _presets(uploader))
+    command = step["command"].removeprefix(uploader["HF_TOKEN_EXPORT"] + "\n")
+    diagnostics = shlex.split(command)
+    assert diagnostics[:3] == ["python3", "tools/ci/job_diagnostics.py", "--shell"]
+    monitor = shlex.split(diagnostics[-1])
+    assert monitor == [
+        "/opt/vllm-gr-cpu-monitor/bin/python",
+        "-I",
+        ".buildkite/common/scripts/monitor_cpu.py",
+        "--shell",
+        "exit 7",
+    ]
+    assert step["artifact_paths"] == [
+        "results/*.json",
+        "cpu-metrics/*/cpu.png",
+        "cpu-metrics/*/cpu.csv",
+        "cpu-metrics/*/summary.json",
+    ]
