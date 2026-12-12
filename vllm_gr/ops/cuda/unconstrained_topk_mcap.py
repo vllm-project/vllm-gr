@@ -945,7 +945,7 @@ def _flash_stats_kernel(
     temperature_count,
     partial_stride,
     BLOCK: tl.constexpr,
-    ROW_MAJOR: tl.constexpr,
+    ROW_MAJOR: tl.constexpr = False,
 ):
     # Wide Decode can project directly into sanitized. Each element is read
     # and written by exactly one CTA. Adjacent CTAs cover one row for locality.
