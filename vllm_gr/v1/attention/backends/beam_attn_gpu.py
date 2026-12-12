@@ -569,7 +569,7 @@ def _try_fused_beam_decode(
         return False
     if metadata.beam_decode_fa_version is None:
         from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, device_fingerprint
-        from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import resolve_fused_config
+        from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
 
         # A generic graph has no tile in its key. Use the universal tile
         # regardless of the first request's host lengths.
@@ -578,6 +578,7 @@ def _try_fused_beam_decode(
             if torch.cuda.is_current_stream_capturing()
             else (metadata.prefix_seqlens_kv_cpu or [])
         )
+        fingerprint = device_fingerprint(query.device.index)
         config = resolve_fused_config(
             PrefixShape(
                 batch=batch,
@@ -592,7 +593,8 @@ def _try_fused_beam_decode(
             prefix_lengths=host_lengths,
             suffix_length=metadata.incremental_suffix_kv_len,
             fa_version=fa_version,
-            capability=tuple(device_fingerprint(query.device.index)["capability"]),
+            capability=tuple(fingerprint["capability"]),
+            sm_count=fingerprint["sm_count"],
         )
     if config is None:
         return False

@@ -444,7 +444,7 @@ def test_incremental_forward_append_reorder_matches_dense(
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
-    from vllm_gr.v1.attention.backends.cuda import beam_decode_tiles
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_dispatch
     from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 
     if not is_fa_version_supported(fa_version):
@@ -523,8 +523,8 @@ def test_incremental_forward_append_reorder_matches_dense(
             # An unkeyed graph must keep one tile for future replays with new metadata.
             with monkeypatch.context() as capture:
                 capture.setattr(
-                    beam_decode_tiles,
-                    "static_fused_config",
+                    beam_decode_dispatch,
+                    "_tile_size_sm80",
                     lambda *args: pytest.fail(
                         "generic capture selected a tile from transient host lengths"
                     ),
@@ -570,7 +570,7 @@ def test_incremental_forward_append_reorder_matches_dense(
                 selected = fused_launch.call_args.kwargs["config"]
                 assert selected.fa_version == fa_version
                 if graph_replay and fa_version == 2:
-                    assert selected == beam_decode_tiles.FUSED_CONFIG
+                    assert selected == beam_decode_dispatch.FUSED_CONFIG
             assert native_prefix.call_count == (0 if expect_fused else calls)
         if mode == "full":
             # Compare the same layer inputs, pool and resolved FA with the existing

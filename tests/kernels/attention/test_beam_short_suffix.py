@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import FUSED_CONFIG, BeamDecodeConfig
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import FUSED_CONFIG, BeamDecodeConfig
 
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -171,8 +171,8 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
 @pytest.mark.parametrize("fa_version", [2, 3])
 @torch.inference_mode()
 def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -> None:
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import resolve_fused_config
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, multi_processor_count
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
 
     capability = torch.cuda.get_device_capability()
     if fa_version == 3 and capability != (9, 0):
@@ -186,6 +186,7 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -
             suffix_length=1,
             fa_version=3,
             capability=capability,
+            sm_count=multi_processor_count(torch.cuda.current_device()),
         )
         assert resolved is not None and resolved.fa_version == 3
         config = resolved
@@ -201,17 +202,27 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -
 def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
     from itertools import product
 
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import static_fused_config
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, multi_processor_count
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
 
     capability = torch.cuda.get_device_capability()
+    sm_count = multi_processor_count(torch.cuda.current_device())
     checked = set()
-    # One real launch configuration per distinct winner, even if dozens of shapes select it.
+    # Check each distinct FA2 specialization selected on this device once.
     for length, batch, width, suffix in product(
         (128, 256, 512, 1024, 2048, 4096), (1, 2, 4), (128, 256), (1, 2)
     ):
         shape = PrefixShape(batch, width, length, 16, 8, 128, "torch.bfloat16", 16)
-        config = static_fused_config(shape, suffix, capability)
+        config = resolve_fused_config(
+            shape,
+            prefix_lengths=[length] * batch,
+            suffix_length=suffix,
+            fa_version=2,
+            capability=capability,
+            sm_count=sm_count,
+        )
+        if config is None:
+            pytest.skip("fused FA2 is not enabled on this device")
         if config not in checked:
             _check_fused_beam_decode(
                 batch,

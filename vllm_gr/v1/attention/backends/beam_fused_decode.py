@@ -5,7 +5,7 @@
 import torch
 import triton
 
-from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import BeamDecodeConfig
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import BeamDecodeConfig
 
 
 def fused_beam_decode_attention_(
@@ -37,7 +37,7 @@ def fused_beam_decode_attention_(
     _, page_size, kv_heads, _ = prefix_key.shape
     group = heads // kv_heads
     batch = prefix_lengths.shape[0]
-    grid = (triton.cdiv(beam_width * group, config.block_m), kv_heads, batch)
+    grid = (config.query_tiles(beam_width, group), kv_heads, batch)
     if config.fa_version == 3:
         from vllm_gr.v1.attention.backends.beam_fused_decode_sm90 import (
             _fused_beam_decode_sm90_kernel,

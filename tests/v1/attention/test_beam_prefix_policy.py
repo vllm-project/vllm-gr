@@ -10,7 +10,7 @@ from tests.helpers.gr_config import engine_config, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.attention.backends import beam_prefix_policy as policy
-from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import FUSED_CONFIG
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import FUSED_CONFIG
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 
 
@@ -128,7 +128,9 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
     monkeypatch.setattr(policy, "available_prefix_versions", lambda device: (2,))
-    monkeypatch.setattr(policy, "device_fingerprint", lambda device: {"capability": [8, 0]})
+    monkeypatch.setattr(
+        policy, "device_fingerprint", lambda device: {"capability": [8, 0], "sm_count": 92}
+    )
     monkeypatch.setattr(policy, "multi_processor_count", lambda device: 92)
     context = SimpleNamespace(
         max_decode_steps=3,

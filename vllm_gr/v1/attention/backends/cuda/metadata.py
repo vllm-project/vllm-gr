@@ -18,7 +18,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     BeamAttentionMetadataBuilder,
 )
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
-from vllm_gr.v1.attention.backends.cuda.beam_decode_tiles import (
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     BeamDecodeConfig,
     resolve_fused_config,
 )
@@ -154,12 +154,14 @@ def build_async(
                 str(context.dtype),
                 block_size,
             )
+            fingerprint = device_fingerprint(blocks.device.index)
             config = resolve_fused_config(
                 shape,
                 prefix_lengths=lengths,
                 suffix_length=layout["suffix_lengths"][0],
                 fa_version=decode_version,
-                capability=tuple(device_fingerprint(blocks.device.index)["capability"]),
+                capability=tuple(fingerprint["capability"]),
+                sm_count=fingerprint["sm_count"],
             )
     if config is None and not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
         candidate = prefix_bucket(max(layout["prefix_lengths"]), block_size, max_model_len)
