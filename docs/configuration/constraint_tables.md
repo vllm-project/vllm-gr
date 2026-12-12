@@ -123,6 +123,66 @@ Both `full` and `compact` return results in prompt order. Keep the input ID
 list if the caller needs the catalog for each result. The public output has
 no `trie_id` field.
 
+### Rerank a SID shortlist by business value
+
+Use `rerank_sids` after offline Beam Search to select a smaller set for each
+prompt. It ranks the returned candidates by
+`sequence.cumulative_logprob + weight * business_score`. The original model
+score stays on the sequence. Ties keep the Beam order.
+
+For example, a second candidate with a model score of -0.5 and a business
+score of 0.8 beats a first candidate scored at -0.2 when the weight is 0.5.
+You can run this example without a model or accelerator.
+
+```python
+from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
+from vllm_gr.rerank import rerank_sids
+
+output = CompactBeamSearchOutput(
+    (
+        CompactBeamSearchSequence((1, 2, 3), -0.2),
+        CompactBeamSearchSequence((1, 2, 4), -0.5),
+    )
+)
+values = {(1, 2, 4): 0.8}
+(winner,) = rerank_sids(output, values, weight=0.5, top_k=1)
+print(winner.sequence.token_ids, winner.sequence.cumulative_logprob, round(winner.rank_score, 2))
+# (1, 2, 4) -0.5 -0.1
+```
+
+For the OneRec example above, use the following inside the `GRLLM` context.
+Key each table by the three model token IDs of a complete SID, excluding
+boundary markers. Build the tables with the same tokenizer and catalog
+revision as the corresponding Tries. This example gives a bonus to one SID
+in Trie 0 and keeps the original order for Trie 1.
+
+```python
+from vllm_gr.rerank import rerank_sids
+
+vocab = llm.get_tokenizer().get_vocab()
+sid = (vocab["<s_a_1>"], vocab["<s_b_2>"], vocab["<s_c_4>"])
+tables = {0: {sid: 0.8}, 1: None}
+trie_ids = [0, 1]
+outputs = llm.beam_search(prompts, params, trie_ids=trie_ids, output_mode="compact")
+for trie_id, output in zip(trie_ids, outputs, strict=True):
+    ranked = rerank_sids(
+        output,
+        tables[trie_id],
+        weight=0.5,
+        top_k=10,
+        begin_token_id=vocab["<|sid_begin|>"],
+        end_token_id=vocab["<|sid_end|>"],
+    )
+    for row in ranked:
+        print(row.sequence.token_ids, row.sequence.cumulative_logprob, row.rank_score)
+```
+
+Missing SIDs get zero adjustment. With `values=None` or `weight=0`, the
+helper returns up to `top_k` candidates in Beam order without table lookups.
+Keep `result_width` larger than `top_k` to let lower-ranked candidates move
+into the final list. Reranking cannot recover SIDs discarded by per-parent
+selection, Beam pruning or the return limit.
+
 ### HTTP completions
 
 Load the two-Trie configuration when you
