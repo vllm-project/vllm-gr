@@ -922,6 +922,35 @@ def test_sliced_head_non_divisible_vocab_peak_allocation():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.l2
+def test_wide_projection_reuses_only_matching_decode_storage() -> None:
+    weight = torch.randn((16, 32768), device="cuda", dtype=torch.bfloat16)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    shared = torch.empty((1024, 32768), device=weight.device, dtype=weight.dtype)
+    buffers = _HeadLogits((weight, ready), weight.device, wide_logits=shared)
+    owner = SimpleNamespace(
+        _head_layout=(weight, ready),
+        _head_buffers=buffers,
+        _head_slice_request=SLICE_AUTO,
+        _head_slice_min_rows=1024,
+        _head_slice_max_bytes=128 * 2**20,
+        _unit_temperature=True,
+    )
+    assert not buffers.can_project_wide(512)
+    assert not buffers.can_project_wide(2048)
+    assert buffers.can_project_wide(1024)
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) == 0
+    hidden = torch.randn((1024, 16), device=weight.device, dtype=weight.dtype)
+    logits = GPUBeamStageRunner._try_transposed_head_logits(owner, hidden)
+    assert logits is not None
+    assert logits.data_ptr() == shared.data_ptr()
+    assert buffers.full is None
+    assert torch.equal(logits, hidden @ weight)
+    owner._unit_temperature = False
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) > 0
+
+
 def test_transposed_head_gemm_only_when_slicing_is_requested():
     rows, hidden_size, vocab_size = 2, 8, 4096
     transposed = torch.randn((hidden_size, vocab_size), dtype=torch.bfloat16, device="cuda")
