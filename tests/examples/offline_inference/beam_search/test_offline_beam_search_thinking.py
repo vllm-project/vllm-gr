@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from examples.offline_inference.beam_search import offline_beam_search as example
+from examples.offline_inference.beam_search import _beam_common as common
+from examples.offline_inference.beam_search import thinking as thinking_module
 
 
 def _args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *options: str) -> Any:
@@ -23,9 +24,9 @@ def _args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *options: str) -> Any
     monkeypatch.setattr(
         sys,
         "argv",
-        ["example", "--model", str(tmp_path), "--prompt", str(prompt), *options],
+        ["thinking", "--model", str(tmp_path), "--prompt", str(prompt), *options],
     )
-    return example.parse_args()
+    return common.prepare_args(mode="thinking")
 
 
 def _runtime(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -128,27 +129,23 @@ def _runtime(monkeypatch: pytest.MonkeyPatch) -> Any:
         "vllm_gr.constraints.artifact_builder",
         SimpleNamespace(build_single_trie_artifact=unexpected_beam_call),
     )
-    monkeypatch.setattr(example, "make_prompt", unexpected_beam_call)
     state.tokenizer = tokenizer
     return state
 
 
 def test_default_cli_runs_without_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     args = _args(monkeypatch, tmp_path)
-    assert args.catalog is None
-    assert not args.enable_thinking
-    assert args.beam_width == 128
-    assert args.generated_steps == 3
+    assert args.enable_thinking
+    assert args.max_tokens == 1024
+    assert args.max_model_len == 8192
+    assert args.repeat is None
 
 
 def test_thinking_cli_allows_standalone_json_and_preserves_defaults(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    args = _args(
-        monkeypatch, tmp_path, "--enable-thinking", "--output-json", str(tmp_path / "result.json")
-    )
+    args = _args(monkeypatch, tmp_path, "--output-json", str(tmp_path / "result.json"))
     assert args.enable_thinking
-    assert args.catalog is None
     assert args.repeat is None
     assert args.max_tokens == 1024
     assert args.temperature == 0.6
@@ -161,7 +158,7 @@ def test_thinking_cli_allows_standalone_json_and_preserves_defaults(
 def test_thinking_budget_is_not_limited_to_beam_stage_counts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, budget: int
 ) -> None:
-    args = _args(monkeypatch, tmp_path, "--enable-thinking", "--max-tokens", str(budget))
+    args = _args(monkeypatch, tmp_path, "--max-tokens", str(budget))
     assert args.max_tokens == budget
 
 
@@ -178,7 +175,7 @@ def test_thinking_cli_rejects_beam_schedule_and_nonpositive_budget(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, options: tuple[str, str]
 ) -> None:
     with pytest.raises(SystemExit) as exc:
-        _args(monkeypatch, tmp_path, "--enable-thinking", *options)
+        _args(monkeypatch, tmp_path, *options)
     assert exc.value.code == 2
 
 
@@ -188,7 +185,7 @@ def test_thinking_prompt_uses_real_tokens_and_one_thinking_template(
     state = _runtime(monkeypatch)
     prompt = tmp_path / "question.txt"
     prompt.write_text("\u8bf7\u8ba1\u7b971\u52a02\u3002", encoding="utf-8")
-    result = example.make_thinking_prompt(state.tokenizer, prompt)
+    result = thinking_module.make_thinking_prompt(state.tokenizer, prompt)
     assert result == [101, 102, 103, 104]
     assert state.template_calls == [
         (
@@ -217,33 +214,29 @@ def test_thinking_prompt_requires_nonempty_flat_token_ids(
     prompt = tmp_path / "question.txt"
     prompt.write_text("\u95ee\u9898", encoding="utf-8")
     with pytest.raises(error):
-        example.make_thinking_prompt(state.tokenizer, prompt)
+        thinking_module.make_thinking_prompt(state.tokenizer, prompt)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "batch_size,execution", [(1, "eager"), (4, "graph")]
+    "batch_size,enforce_eager", [(1, True), (4, False)]
 )
 def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     batch_size: int,
-    execution: str,
+    enforce_eager: bool,
 ) -> None:
     state = _runtime(monkeypatch)
     output = tmp_path / "nested" / "thinking.json"
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--constraint-backend",
         "npu",
         "--batch-size",
         str(batch_size),
-        "--execution",
-        execution,
-        "--input-len",
-        "999999",
+        *(["--enforce-eager"] if enforce_eager else []),
         "--max-model-len",
         "12",
         "--max-tokens",
@@ -259,7 +252,7 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
         "--output-json",
         str(output),
     )
-    assert example.run_thinking(args) is None
+    assert thinking_module.run_thinking(args) is None
     assert len(state.engine_calls) == 1
     kwargs = state.engine_calls[0]
     config = kwargs["gr"]
@@ -267,7 +260,7 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
     assert config["constraint_mode"] == "none"
     assert config["beam_width"] is config["candidate_width"] is None
     assert kwargs["enable_prefix_caching"] is False
-    assert kwargs["enforce_eager"] is (execution == "eager")
+    assert kwargs["enforce_eager"] is enforce_eager
     assert kwargs["max_num_seqs"] == max(4, batch_size)
     assert len(state.generate_calls) == 1
     prompts, sampling, _ = state.generate_calls[0]
@@ -299,29 +292,25 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "batch_size,execution", [(1, "eager"), (4, "graph")]
+    "batch_size,enforce_eager", [(1, True), (4, False)]
 )
 @pytest.mark.parametrize("encoding", ["raw", "json"])  # type: ignore[misc]
 def test_thinking_submits_normalized_serialized_chat_without_cot_stopping(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     batch_size: int,
-    execution: str,
+    enforce_eager: bool,
     encoding: str,
 ) -> None:
     state = _runtime(monkeypatch)
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--constraint-backend",
         "npu",
         "--batch-size",
         str(batch_size),
-        "--execution",
-        execution,
-        "--input-len",
-        "1",
+        *(["--enforce-eager"] if enforce_eager else []),
         "--max-tokens",
         "8",
     )
@@ -338,7 +327,7 @@ def test_thinking_submits_normalized_serialized_chat_without_cot_stopping(
     )
     expected_ids = state.tokenizer.encode(expected)
 
-    example.run_thinking(args)
+    thinking_module.run_thinking(args)
 
     assert state.template_calls == []
     assert len(state.generate_calls) == 1
@@ -360,7 +349,6 @@ def test_thinking_checks_normalized_serialized_length_before_engine_allocation(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--max-model-len",
         "12",
         "--max-tokens",
@@ -370,7 +358,7 @@ def test_thinking_checks_normalized_serialized_length_before_engine_allocation(
     args.prompt.write_text(json.dumps(text) if encoding == "json" else text, encoding="utf-8")
 
     with pytest.raises(ValueError, match="max-model-len"):
-        example.run_thinking(args)
+        thinking_module.run_thinking(args)
 
     assert state.template_calls == []
     assert state.engine_calls == []
@@ -386,14 +374,13 @@ def test_thinking_submits_reopened_template_span_without_cot_stopping(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--batch-size",
         str(batch_size),
         "--max-tokens",
         "8",
     )
 
-    example.run_thinking(args)
+    thinking_module.run_thinking(args)
 
     assert len(state.template_calls) == 1
     prompts, sampling, _ = state.generate_calls[0]
@@ -411,16 +398,13 @@ def test_thinking_rejects_real_context_overflow_before_engine_allocation(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--max-model-len",
         "11",
         "--max-tokens",
         "8",
-        "--input-len",
-        "1",
     )
     with pytest.raises(ValueError, match="max-model-len"):
-        example.run_thinking(args)
+        thinking_module.run_thinking(args)
     assert len(state.template_calls) == 1
     assert state.engine_calls == []
     assert state.generate_calls == []
@@ -434,7 +418,6 @@ def test_thinking_repeat_counts_generation_warmups_and_exports_benchmark(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--max-tokens",
         "8",
         "--warmup-runs",
@@ -444,7 +427,7 @@ def test_thinking_repeat_counts_generation_warmups_and_exports_benchmark(
         "--output-json",
         str(output),
     )
-    example.run_thinking(args)
+    thinking_module.run_thinking(args)
     assert len(state.generate_calls) == 5
     assert "start_profile" not in state.events
     report = json.loads(output.read_text(encoding="utf-8"))
@@ -459,7 +442,6 @@ def test_thinking_profile_excludes_warmup_and_stops_after_collection(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--max-tokens",
         "8",
         "--profile-dir",
@@ -469,7 +451,7 @@ def test_thinking_profile_excludes_warmup_and_stops_after_collection(
         "--profile-runs",
         "3",
     )
-    example.run_thinking(args)
+    thinking_module.run_thinking(args)
     assert state.events == [
         "generate",
         "generate",
@@ -491,7 +473,6 @@ def test_thinking_profile_stops_when_generation_raises(
     args = _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
         "--max-tokens",
         "8",
         "--profile-dir",
@@ -500,35 +481,24 @@ def test_thinking_profile_stops_when_generation_raises(
         "0",
     )
     with pytest.raises(RuntimeError, match="simulated generation failure"):
-        example.run_thinking(args)
+        thinking_module.run_thinking(args)
     assert state.events == ["start_profile", "generate", "stop_profile", "engine_closed"]
 
 
-def test_main_dispatches_thinking_without_catalog_check_or_artifact(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_thinking_main_dispatches_without_beam_arguments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    args = _args(
+    _args(
         monkeypatch,
         tmp_path,
-        "--enable-thinking",
-        "--catalog",
-        str(tmp_path / "not-a-catalog.json"),
-        "--input-len",
-        "999999",
         "--output-json",
         str(tmp_path / "result.json"),
     )
-    received = []
-
-    def unexpected_beam_call(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("Thinking dispatch must not allocate a Beam artifact")
-
-    monkeypatch.setattr(example, "run_thinking", lambda options: received.append(options))
-    monkeypatch.setattr(example, "run", unexpected_beam_call)
-    monkeypatch.setattr(example.tempfile, "TemporaryDirectory", unexpected_beam_call)
-    example.main()
-    assert received == [args]
-    assert "--catalog is ignored in --enable-thinking mode" in capsys.readouterr().err
+    received: list[Any] = []
+    monkeypatch.setattr(thinking_module, "run_thinking", received.append)
+    thinking_module.main()
+    assert len(received) == 1
+    assert received[0].enable_thinking
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]

@@ -22,7 +22,7 @@ repository root.
 | Configuration source | How this quickstart uses it | Detailed explanation |
 | --- | --- | --- |
 | [Packaged defaults](../../vllm_gr/config/default_config.yaml) | Base configuration loaded automatically by `GRLLM` | [Loading and overriding configuration](../configuration/README.md#load-and-override-a-configuration) |
-| [OneRec example](../../examples/offline_inference/beam_search/offline_beam_search.py) | Builds `gr` settings from example arguments, on top of the packaged defaults | [Example options](../../examples/offline_inference/beam_search/README.md) and [Beam settings](../configuration/README.md#beam-settings) |
+| [OneRec quickstart](../../examples/offline_inference/beam_search/quickstart.py) | Builds `gr` settings from example arguments, on top of the packaged defaults | [Example options](../../examples/offline_inference/beam_search/README.md) and [Beam settings](../configuration/README.md#beam-settings) |
 
 Use the commands below as written for the first run. For your own application,
 create a separate startup YAML and pass it with `GRLLM(config=...)`; follow
@@ -67,11 +67,11 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 ### Run OneRec on Ascend NPU
 
 The example uses the vendor [ModelRunner V2](../configuration/README.md#modelrunner-selection)
-and runs in eager mode.
+and enables Beam Decode graphs by default.
 
 ```bash
 python examples/offline_inference/beam_search/quickstart.py \
-  --model "$ONEREC_MODEL" --constraint-backend npu --execution eager
+  --model "$ONEREC_MODEL" --constraint-backend npu
 ```
 
 ### Expected output

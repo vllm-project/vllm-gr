@@ -3,7 +3,6 @@
 """Device-free regression coverage for the offline NPU graph example."""
 
 import json
-import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -12,7 +11,11 @@ from typing import Any
 
 import pytest
 
+from examples.offline_inference.beam_search import benchmark as benchmark_module
+from examples.offline_inference.beam_search import cot as cot_module
 from examples.offline_inference.beam_search import offline_beam_search as example
+from examples.offline_inference.beam_search import quickstart
+from examples.offline_inference.beam_search import thinking as thinking_module
 
 
 def _cli_args(tmp_path: Path) -> list[str]:
@@ -31,22 +34,24 @@ def _cli_args(tmp_path: Path) -> list[str]:
     ]
 
 
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("script", "target"),
+    [("quickstart", None), ("full", "run_entry"), ("cot", "run_cot")],
+)
 def test_npu_missing_catalog_explains_preparation_before_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, script: str, target: str | None
 ) -> None:
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + mode)
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path))
+    module = {"quickstart": quickstart, "full": example, "cot": cot_module}[script]
 
     def unexpected_run(*args: Any, **kwargs: Any) -> None:
         pytest.fail("A missing catalog must not start inference or fall back to unconstrained Beam")
 
-    monkeypatch.setattr(example, "run", unexpected_run)
-    monkeypatch.setattr(example, "run_thinking", unexpected_run)
+    if target is not None:
+        monkeypatch.setattr(module, target, unexpected_run)
     with pytest.raises(FileNotFoundError) as exc:
-        example.main()
+        module.main()
 
     message = str(exc.value)
     assert str(tmp_path / "catalog.json") in message
@@ -56,20 +61,23 @@ def test_npu_missing_catalog_explains_preparation_before_running(
     assert "--catalog" in message
 
 
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("argument", ["--model", "--prompt"])  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--enable-thinking"]])  # type: ignore[misc]
+@pytest.mark.parametrize("script", ["full", "thinking"])  # type: ignore[misc]
 def test_missing_input_matching_catalog_reports_the_input(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argument: str, mode: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argument: str, script: str
 ) -> None:
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
-    missing = tmp_path / "catalog.json"
-    argv = _cli_args(tmp_path) + mode
+    missing = tmp_path / "missing"
+    if script == "full":
+        module = example
+        argv = _cli_args(tmp_path)
+    else:
+        module = thinking_module
+        argv = ["example", "--model", str(tmp_path), "--prompt", str(tmp_path / "prompt.txt")]
     argv[argv.index(argument) + 1] = str(missing)
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(FileNotFoundError) as exc:
-        example.main()
+        module.main()
     assert exc.value.args == (missing,)
 
 
@@ -100,34 +108,28 @@ def test_dynamic_beam_cli_rejects_invalid_options(
     assert message in capsys.readouterr().err
 
 
-@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
 def test_constrained_example_rejects_incomplete_sid_at_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     backend: str,
     steps: int,
-    mode: list[str],
 ) -> None:
     options = ["--constraint-backend", backend, "--generated-steps", str(steps)]
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + mode)
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options)
     with pytest.raises(SystemExit) as exc:
         example.parse_args()
     assert exc.value.code == 2
     assert "requires --generated-steps 3" in capsys.readouterr().err
-
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
-    assert example.parse_args().generated_steps == steps
 
 
 @pytest.mark.parametrize("with_catalog", [True, False])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "widths,graph_widths", [([8, 4, 2], [4, 8]), ([2, 4, 8], [2, 4])]
 )
-def test_dynamic_beam_example_wires_graphs_and_benchmark(
+def test_dynamic_beam_benchmark_wires_graphs_and_report(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     widths: list[int],
@@ -138,6 +140,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     cli_args = _cli_args(tmp_path)
     if with_catalog:
         (tmp_path / "prompt.txt").write_text("A custom prompt.", encoding="utf-8")
+        (tmp_path / "catalog.json").write_text("[]", encoding="utf-8")
     else:
         index = cli_args.index("--catalog")
         del cli_args[index : index + 2]
@@ -146,14 +149,12 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     monkeypatch.setattr(
         sys,
         "argv",
-        cli_args
+        ["benchmark", *cli_args[1:]]
         + [
             "--dynamic-beam-widths",
             ",".join(str(width) for width in widths),
             "--result-width",
             "2",
-            "--execution",
-            "graph",
             "--batch-size",
             "2",
             "--repeat",
@@ -164,7 +165,6 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
             str(output_path),
         ],
     )
-    args = example.parse_args()
     engine_kwargs: dict[str, Any] = {}
     params_kwargs: dict[str, Any] = {}
     sequence = SimpleNamespace(
@@ -209,7 +209,6 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
         module = ModuleType(name)
         module.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
-    artifact_path = tmp_path / "unused.safetensors"
     artifact_builds = []
 
     def build_single_trie_artifact(*paths: Path) -> tuple[str, str]:
@@ -222,19 +221,27 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
         SimpleNamespace(build_single_trie_artifact=build_single_trie_artifact),
     )
 
-    example.run(args, artifact_path if with_catalog else None)
+    monkeypatch.setattr(
+        "examples.offline_inference.beam_search._beam_runner.prepare_prompt_token_ids",
+        lambda args: [11, 12],
+    )
+    benchmark_module.main()
 
     assert params_kwargs["beam_width"] == 8
     assert params_kwargs["dynamic_beam_widths"] == widths
     assert params_kwargs["result_width"] == 2
     config = engine_kwargs["gr"]
     assert config["beam_width"] == config["candidate_width"] == [8, 8, 8]
+    assert config["beam_graph_enabled"] is True
     assert config["decode_graph_widths"] == graph_widths
     assert config["decode_graph_batch_size"] == 2
     report = json.loads(output_path.read_text())
     assert config["constraint_mode"] == ("table" if with_catalog else "none")
     if with_catalog:
-        assert artifact_builds == [(tmp_path, tmp_path / "catalog.json", artifact_path)]
+        assert len(artifact_builds) == 1
+        model_path, catalog_path, artifact_path = artifact_builds[0]
+        assert (model_path, catalog_path) == (tmp_path, tmp_path / "catalog.json")
+        assert artifact_path.name == "constraint_table.safetensors"
         assert report["catalog"] == str(tmp_path / "catalog.json")
         assert report["prompt"] == str(tmp_path / "prompt.txt")
     else:
@@ -248,24 +255,23 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "steps,captured,dispatches,fails",
+    "steps,captured,dispatches",
     [
-        (1, True, 0, False),
-        (1, False, 0, False),
-        (2, True, 1, False),
-        (3, True, 2, False),
-        (2, True, 0, True),
-        (2, False, 1, True),
+        (1, True, 0),
+        (1, False, 0),
+        (2, True, 1),
+        (3, True, 2),
+        (2, True, 0),
+        (2, False, 1),
     ],
 )
-def test_npu_graph_example_requires_replay_only_for_decode(
+def test_npu_graph_example_reports_stats_without_failing(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     steps: int,
     captured: bool,
     dispatches: int,
-    fails: bool,
 ) -> None:
     import sys
 
@@ -282,8 +288,6 @@ def test_npu_graph_example_requires_replay_only_for_decode(
             str(tmp_path / "prompt.txt"),
             "--constraint-backend",
             "npu",
-            "--execution",
-            "graph",
             "--batch-size",
             "2",
         ],
@@ -315,68 +319,27 @@ def test_npu_graph_example_requires_replay_only_for_decode(
         "vllm_gr.constraints.artifact_builder",
         SimpleNamespace(build_single_trie_artifact=lambda *args: ("artifact", "tokenizer")),
     )
-    monkeypatch.setattr(example, "make_prompt", lambda *args: [11, 12])
-    if fails:
-        with pytest.raises(RuntimeError, match="capture/replay was not observed"):
-            example.run(args, tmp_path / "unused.safetensors")
-    else:
-        example.run(args, tmp_path / "unused.safetensors")
-        output = capsys.readouterr().out
-        assert '"npu_beam_graph"' in output
-        assert "request=0 returned_beams=1" in output and "request=1 returned_beams=1" in output
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,override,expected",
-    [
-        ("cuda", None, None),
-        ("cuda", "", ""),
-        ("cuda", "0", "0"),
-        ("npu", None, None),
-        ("npu", "1", "1"),
-    ],
-)
-def test_offline_example_selects_model_runner(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    backend: str,
-    override: str | None,
-    expected: str | None,
-) -> None:
-    key = "VLLM_USE_V2_MODEL_RUNNER"
-    monkeypatch.setenv(key, "0")
-    if override is None:
-        monkeypatch.delenv(key)
-    else:
-        monkeypatch.setenv(key, override)
     monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "example",
-            "--model",
-            str(tmp_path),
-            "--constraint-backend",
-            backend,
-        ],
+        "examples.offline_inference.beam_search._beam_runner.prepare_prompt_token_ids",
+        lambda args: [11, 12],
     )
-    monkeypatch.setattr(example, "run", lambda args: None)
+    example.run(args, tmp_path / "unused.safetensors")
+    output = capsys.readouterr().out
+    assert '"npu_beam_graph"' in output
+    assert "request=0 returned_beams=1" in output and "request=1 returned_beams=1" in output
 
-    example.main()
 
-    assert os.environ.get(key) == expected
-
-
-@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("length", [2, 1100])  # type: ignore[misc]
 def test_quickstart_submits_prompt_at_natural_length(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, length: int
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    length: int,
 ) -> None:
     prompt = tmp_path / "prompt.txt"
     text = "A custom prompt."
     prompt.write_text(text, encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["example", "--model", str(tmp_path), "--prompt", str(prompt)])
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     tokens = list(range(length))
     submitted: list[list[int]] = []
 
@@ -390,25 +353,60 @@ def test_quickstart_submits_prompt_at_natural_length(
         return [SimpleNamespace(sequences=[])]
 
     tokenizer = SimpleNamespace(encode=encode)
-    llm = SimpleNamespace(get_tokenizer=lambda: tokenizer, beam_search=beam_search)
+    stats = {"captured_widths": [128], "full_dispatches": 1}
+    llm = SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        beam_search=beam_search,
+        collective_rpc=lambda name: [stats],
+    )
+    engine_calls: list[dict[str, Any]] = []
+
+    def make_llm(**kwargs: Any) -> Any:
+        engine_calls.append(kwargs)
+        return nullcontext(llm)
+
     modules: dict[str, dict[str, Any]] = {
         "transformers": {
             "AutoTokenizer": SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer)
         },
         "vllm.inputs": {"tokens_input": lambda ids, **kw: dict(prompt_token_ids=ids, **kw)},
-        "vllm_gr.entrypoints.gr": {"GRLLM": lambda **kwargs: nullcontext(llm)},
+        "vllm_gr.entrypoints.gr": {"GRLLM": make_llm},
         "vllm_gr.sampling_params": {"BeamSearchParams": SimpleNamespace},
+        "vllm_gr.constraints.artifact_builder": {
+            "build_single_trie_artifact": lambda *args: ("artifact", "tokenizer")
+        },
     }
     for name, attributes in modules.items():
         module = ModuleType(name)
         module.__dict__.update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
 
-    example.main(quickstart=True)
+    import examples.offline_inference.beam_search.quickstart as quickstart
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "quickstart",
+            "--model",
+            str(tmp_path),
+            "--prompt",
+            str(prompt),
+            "--enforce-eager",
+            "--stats",
+        ],
+    )
+    quickstart.main()
+    monkeypatch.setattr(sys, "argv", ["example", "--model", str(tmp_path), "--prompt", str(prompt)])
     example.main()
 
     assert submitted[0] == tokens
     assert submitted[1] == ([42] * max(0, 1023 - length) + tokens[-1023:])
+    assert engine_calls[0]["enforce_eager"] is True
+    assert engine_calls[0]["gr"]["beam_graph_enabled"] is False
+    assert engine_calls[1]["enforce_eager"] is False
+    assert engine_calls[1]["gr"]["beam_graph_enabled"] is True
+    assert '"beam_graph"' in capsys.readouterr().out
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]

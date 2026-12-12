@@ -148,7 +148,7 @@ outside the loaded artifact.
 
 The [offline sample catalog example](../../examples/offline_inference/beam_search/README.md#run-with-a-constraint-table)
 builds a temporary table and runs a OneRec request. Compare each returned
-`sid_tokens` list with the raw catalog, including the begin and end markers.
+`beam_tokens` list with the raw catalog, including the begin and end markers.
 A small catalog can yield fewer candidates than the requested width.
 For HTTP, use the [saved-response verifier](../../examples/online_serving/catalog/README.md#verify-a-saved-response).
 
