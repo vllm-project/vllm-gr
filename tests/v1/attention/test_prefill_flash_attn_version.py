@@ -22,6 +22,14 @@ from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionIm
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
+@pytest.fixture(autouse=True)
+def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise CUDA policy, so the GR platform is CUDA on any host."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
 @pytest.fixture
 def flash_backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     # These tests exercise policy selection without loading CUDA extensions on NPU.
@@ -233,10 +241,12 @@ def test_initialization_preserves_global_decode_config(
     short_suffix: bool,
 ) -> None:
     import vllm.config
+    from vllm.config import ParallelConfig
 
     config = SimpleNamespace(
         attention_config=SimpleNamespace(flash_attn_version=decode_version),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
         additional_config={
             "vllm_gr": {
@@ -279,9 +289,11 @@ def test_npu_prefill_default_and_inherit_are_noops(
     monkeypatch: pytest.MonkeyPatch, policy: Any
 ) -> None:
     import vllm.config
+    from vllm.config import ParallelConfig
 
     config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"prefill_flash_attn_version": policy}}}
+        additional_config={"vllm_gr": {"gr": {"prefill_flash_attn_version": policy}}},
+        parallel_config=ParallelConfig(),
     )
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend

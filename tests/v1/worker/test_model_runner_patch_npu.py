@@ -11,9 +11,10 @@ from typing import Any, cast
 import numpy as np
 import pytest
 import torch
-from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintMetadata,
@@ -193,29 +194,215 @@ def test_npu_prefill_rejects_incomplete_or_invalid_cached_progress(fault: str) -
         NPUEagerStagePlan.from_scheduler_output(scheduled)
 
 
-def test_npu_prefill_preparation_preserves_cached_geometry() -> None:
-    scheduled = _cached_prefill_output((128, 0, 512, 256))
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("cached", "physical_order", "expected_last_rows"),
+    [
+        ((128,), (0,), [128]),
+        ((128, 0, 512, 256), (0, 1, 2, 3), [128, 513, 514, 899]),
+        ((128, 0, 512, 256), (2, 3, 0, 1), [514, 899, 0, 385]),
+        ((128, 256), (1, 0), [257, 128]),
+    ],
+)
+def test_npu_prefill_preparation_preserves_cached_geometry(
+    cached: tuple[int, ...], physical_order: tuple[int, ...], expected_last_rows: list[int]
+) -> None:
+    scheduled = _cached_prefill_output(cached)
     plan = NPUEagerStagePlan.from_scheduler_output(scheduled)
-    counts = np.asarray([129, 385, 1, 385], dtype=np.int32)
+    request_ids = [plan.execution.request_ids[row] for row in physical_order]
+    counts = np.asarray([scheduled.num_scheduled_tokens[r] for r in request_ids], dtype=np.int32)
     worker = SimpleNamespace(
         device=torch.device("cpu"),
+        input_batch=SimpleNamespace(req_ids=request_ids.copy()),
         _current_scheduler_output=scheduled,
         _current_beam_info={"req_ids": []},
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan = worker, plan
-    hidden = torch.arange(900)
     spec_metadata = object()
 
     def native(self: Any, output: Any, native_counts: Any) -> tuple[Any, ...]:
         assert self is worker and output is scheduled and native_counts is counts
-        assert tuple(r.num_computed_tokens for r in output.scheduled_new_reqs) == (128, 0, 512, 256)
-        return object(), spec_metadata, 900
+        assert tuple(r.num_computed_tokens for r in output.scheduled_new_reqs) == cached
+        # Native graph padding may leave unused indices after the active rows.
+        indices = torch.from_numpy(np.append(counts.cumsum() - 1, 0))
+        return indices, spec_metadata, int(counts.sum())
 
     logits, spec, total = stage.prepare_inputs(native, scheduled, counts)
-    assert hidden[logits.long()].tolist() == [128, 513, 514, 899]
-    assert spec is spec_metadata and total == 900
-    assert counts.tolist() == [129, 385, 1, 385]
+    assert logits.tolist() == expected_last_rows
+    assert spec is spec_metadata and total == sum(plan.logical_scheduled_tokens)
+    assert worker.input_batch.req_ids == request_ids
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("fault", "error"),
+    [
+        ("non_tensor", "lacks native last-token indices"),
+        ("rank", "lacks native last-token indices"),
+        ("short", "lacks native last-token indices"),
+        ("membership", "request membership changed"),
+    ],
+)
+def test_npu_prefill_preparation_rejects_invalid_native_rows(fault: str, error: str) -> None:
+    scheduled = _cached_prefill_output((128, 256))
+    plan = NPUEagerStagePlan.from_scheduler_output(scheduled)
+    request_ids = list(plan.execution.request_ids)
+    if fault == "membership":
+        request_ids[0] = "other-request"
+    worker = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=request_ids),
+        _current_beam_info=None,
+        _current_scheduler_output=scheduled,
+    )
+    stage = object.__new__(NPUEagerBeamStageRunner)
+    stage.worker, stage.pending_plan = worker, plan
+    counts = np.asarray(plan.logical_scheduled_tokens, dtype=np.int32)
+    indices = {
+        "non_tensor": None,
+        "rank": torch.tensor([[128, 385]]),
+        "short": torch.tensor([128]),
+        "membership": torch.tensor([128, 385]),
+    }[fault]
+
+    def native(self: Any, output: Any, native_counts: Any) -> tuple[Any, ...]:
+        assert self is worker and output is scheduled and native_counts is counts
+        return indices, None, int(counts.sum())
+
+    with pytest.raises(BeamExecutionContractError, match=error):
+        stage.prepare_inputs(native, scheduled, counts)
+
+
+class _ReorderableBatch:
+    """Model the native swap of request IDs, KV pages, and computed-token counts."""
+
+    def __init__(self, ids: tuple[str, ...]) -> None:
+        self.req_ids = list(ids)
+        self.req_id_to_index = {r: i for i, r in enumerate(ids)}
+        self.kv_pages = [100 + ord(r) for r in ids]
+        self.computed = [4 * ord(r) for r in ids]
+        self.swaps: list[tuple[int, int]] = []
+
+    def swap_states(self, src: int, dst: int) -> None:
+        self.swaps.append((src, dst))
+        self.req_ids[src], self.req_ids[dst] = self.req_ids[dst], self.req_ids[src]
+        self.req_id_to_index[self.req_ids[src]] = src
+        self.req_id_to_index[self.req_ids[dst]] = dst
+        for rows in (self.kv_pages, self.computed):
+            rows[src], rows[dst] = rows[dst], rows[src]
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("wrapped_batch", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("kind", "physical", "expected"),
+    [
+        ("decode", ("a",), ("a",)),
+        ("decode", ("b", "a"), ("a", "b")),
+        ("decode", ("b", "c", "d", "a"), ("a", "b", "c", "d")),
+        ("decode", ("a", "b", "c", "d"), ("a", "b", "c", "d")),
+        ("prefill", ("b", "a"), ("b", "a")),
+        (None, ("b", "a"), ("b", "a")),
+    ],
+)
+def test_npu_reorder_keeps_request_kv_pages_and_positions_together(
+    kind: str | None, physical: tuple[str, ...], expected: tuple[str, ...], wrapped_batch: bool
+) -> None:
+    logical = tuple(sorted(physical))
+    batch = _ReorderableBatch(logical)
+    previous_batch = (
+        InputBatchProxy(
+            batch,
+            [request_id for request_id in logical for _ in range(3)],
+            [index for index in range(len(logical)) for _ in range(3)],
+            [index for index in range(len(logical)) for _ in range(3)],
+            device=torch.device("cpu"),
+        )
+        if wrapped_batch
+        else batch
+    )
+    runner = SimpleNamespace(input_batch=previous_batch)
+    if kind is not None:
+        execution = SimpleNamespace(kind=kind, request_ids=logical)
+        runner._gr_npu_stage_runner = SimpleNamespace(
+            pending_plan=SimpleNamespace(execution=execution)
+        )
+    output = SimpleNamespace(total_num_scheduled_tokens=len(logical))
+    result = object()
+
+    def native(self: Any, scheduler_output: Any) -> object:
+        assert self is runner and scheduler_output is output
+        assert self.input_batch is (batch if kind == "decode" else previous_batch)
+        for i, req_id in enumerate(physical):
+            j = batch.req_id_to_index[req_id]
+            if j != i:
+                batch.swap_states(i, j)
+        batch.swaps.clear()
+        return result
+
+    wrapped = npu_patch.make_gr_decode_reorder(native)
+    assert npu_patch.make_gr_decode_reorder(wrapped) is wrapped
+    assert wrapped(runner, output) is result
+    assert batch.req_ids == list(expected)
+    assert batch.req_id_to_index == {r: i for i, r in enumerate(expected)}
+    assert batch.kv_pages == [100 + ord(r) for r in expected]
+    assert batch.computed == [4 * ord(r) for r in expected]
+    assert bool(batch.swaps) == (physical != expected)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("finished", [("a",), ("a", "b", "c", "d")])  # type: ignore[misc]
+def test_npu_terminal_cleanup_delegates_to_native_reorder(finished: tuple[str, ...]) -> None:
+    from unittest.mock import Mock
+
+    frame = SchedulerOutput.make_empty()
+    frame.finished_req_ids.update(finished)
+    # Native _update_states removes the finished rows before it calls _may_reorder_batch.
+    runner = SimpleNamespace(
+        input_batch=_ReorderableBatch(()),
+        _gr_npu_stage_runner=SimpleNamespace(
+            pending_plan=SimpleNamespace(
+                execution=SimpleNamespace(kind="decode", request_ids=finished)
+            )
+        ),
+    )
+    native = Mock()
+    assert npu_patch.make_gr_decode_reorder(native)(runner, frame) is native.return_value
+    native.assert_called_once_with(runner, frame)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_npu_decode_rejects_changed_request_membership_before_swapping() -> None:
+    batch = _ReorderableBatch(("c", "b", "a", "x"))
+    execution = SimpleNamespace(kind="decode", request_ids=("a", "b", "c", "d"))
+    runner = SimpleNamespace(
+        input_batch=batch,
+        _gr_npu_stage_runner=SimpleNamespace(pending_plan=SimpleNamespace(execution=execution)),
+    )
+    reorder = npu_patch.make_gr_decode_reorder(lambda *_: None)
+    with pytest.raises(BeamExecutionContractError, match="membership"):
+        reorder(runner, SimpleNamespace(total_num_scheduled_tokens=len(execution.request_ids)))
+    assert batch.swaps == []
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_npu_decode_preparation_rejects_wrong_request_order_before_native_call() -> None:
+    from unittest.mock import Mock
+
+    scheduled = _eager_stage_output(kind="decode", decode_step=1)
+    plan = NPUEagerStagePlan.from_scheduler_output(scheduled)
+    stage = object.__new__(NPUEagerBeamStageRunner)
+    stage.pending_plan = plan
+    stage.worker = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=list(reversed(plan.execution.request_ids))),
+        _current_scheduler_output=scheduled,
+        _current_beam_info=None,
+    )
+    native = Mock()
+    counts = np.asarray(plan.logical_scheduled_tokens, dtype=np.int32)
+    with pytest.raises(BeamExecutionContractError, match="request order"):
+        stage.prepare_inputs(native, scheduled, counts)
+    native.assert_not_called()
+    assert tuple(scheduled.num_scheduled_tokens.values()) == plan.logical_scheduled_tokens
 
 
 def test_npu_prepare_unproxies_and_preserves_native_contract() -> None:
@@ -939,6 +1126,23 @@ def test_npu_beam_and_ordinary_graphs_isolate_matching_descriptors(
     assert beam.concrete_aclgraph_entries is not ordinary.concrete_aclgraph_entries
     assert npu_patch._verify_and_record_captured_graph_npu(runner, 4)
     assert not beam.graph_ready(8)
+    context = SimpleNamespace(
+        batch_descriptor=descriptor, cudagraph_runtime_mode=CUDAGraphMode.FULL, skip_compiled=False
+    )
+    assert not beam.can_replay_full_beam(context)
+    token = BEAM_DATA_VAR.set({"beam_session": object()})
+    try:
+        assert beam.can_replay_full_beam(context)
+        context.batch_descriptor = BatchDescriptor(num_tokens=4, uniform=False)
+        assert not beam.can_replay_full_beam(context)
+        context.batch_descriptor = descriptor
+        context.skip_compiled = True
+        assert not beam.can_replay_full_beam(context)
+        context.skip_compiled = False
+        context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+        assert not beam.can_replay_full_beam(context)
+    finally:
+        BEAM_DATA_VAR.reset(token)
 
 
 def test_npu_suffix_bank_storage_count_deduplicates_packed_views() -> None:
@@ -1431,26 +1635,6 @@ def test_npu_stage_runner_binds_physical_decode_without_mutating_scheduler(
     assert remapped.temperature.is_contiguous() and remapped.top_p.is_contiguous()
 
 
-@pytest.mark.parametrize("device", ["cuda", "npu", "cpu"])  # type: ignore[misc]
-def test_shared_stage_dispatch_requires_binding(
-    monkeypatch: pytest.MonkeyPatch, device: str
-) -> None:
-    from unittest.mock import Mock
-
-    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner
-    from vllm_gr.v1.worker.npu import npu_beam_stage_runner
-
-    cuda = Mock(side_effect=AssertionError("unbound CUDA allocation"))
-    npu = Mock(side_effect=AssertionError("unbound NPU allocation"))
-    monkeypatch.setattr(gpu_beam_stage_runner, "get_stage_runner", cuda)
-    monkeypatch.setattr(npu_beam_stage_runner, "get_npu_stage_runner", npu)
-    worker = SimpleNamespace(device=device)
-    with pytest.raises(RuntimeError, match="before model initialization"):
-        _gr_dispatch._dispatch_stage_frame(worker, _eager_stage_output(kind="prefill"), object())
-    cuda.assert_not_called()
-    npu.assert_not_called()
-
-
 def test_npu_graph_context_survives_shape_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.v1.attention.backends.ascend.context import (
         AscendBeamAttentionContext as BeamAttentionContext,
@@ -1541,6 +1725,7 @@ def test_npu_first_decode_native_contract_keeps_six_forward_tokens(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.previous = worker, prefill.execution
     stage.closed, stage.pending_plan, stage.execution_error = False, None, None
+    stage._rejected_stage = None
     stage.latest_token_ids = winners
     stage.session_request = None
     stage.attention_batch = SimpleNamespace(
@@ -1567,7 +1752,9 @@ def test_npu_first_decode_native_contract_keeps_six_forward_tokens(
 
     worker._update_states = npu_patch.make_patched_update_states(update).__get__(worker)
 
-    def prepare(self: Any, scheduled: Any, counts: np.ndarray) -> tuple[Any, ...]:
+    def prepare(
+        self: Any, scheduled: Any, counts: np.ndarray[Any, np.dtype[np.int32]]
+    ) -> tuple[Any, ...]:
         assert counts.dtype == np.int32
         assert torch.from_numpy(counts).tolist() == [3, 3]
         assert scheduled.total_num_scheduled_tokens == 6
@@ -1638,6 +1825,7 @@ def test_npu_failed_execute_reaches_sample_without_native_fallback(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.previous = worker, None
     stage.closed, stage.pending_plan, stage.execution_error = False, None, None
+    stage._rejected_stage = None
     worker._gr_npu_stage_runner = stage
     monkeypatch.setattr(npu_beam_stage_runner, "get_npu_stage_runner", lambda *args: stage)
     scheduled = _eager_stage_output(kind="prefill")
@@ -1704,6 +1892,7 @@ def test_npu_stage_runner_receipt_preserves_owner_generation() -> None:
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker = worker
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.pending_plan = plan
     stage.logits = torch.zeros((1, 16), dtype=torch.float32)
     stage.prefill_candidates = None
@@ -1759,6 +1948,7 @@ def test_npu_prefill_sample_preserves_candidate_and_winner_shape_errors(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     previous_candidates = object()
     previous_token_ids = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)
     logits = torch.zeros((2, 16))
@@ -1829,6 +2019,7 @@ def test_npu_decode_sample_accepts_candidate_width_distinct_from_winner_width(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.zeros((2, 16))
     stage.session_request = SimpleNamespace(
         output_options=SimpleNamespace(include_parent_beam_indices=False)
@@ -1981,6 +2172,7 @@ def test_npu_single_step_filters_candidates_before_return_limit(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.zeros((batch_size, 16), device=device)
     stage.attention_batch = None
     stage.session_request = SimpleNamespace(
@@ -2442,6 +2634,7 @@ def test_npu_parent_history_follows_output_options_through_session(
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.session_request = worker, request
     stage.execution_error, stage.attention_batch, stage.parent_history = None, None, None
+    stage._rejected_stage = None
     stage.closed = False
     advance = Mock(wraps=stage._advance_parent_history)
     if not include_parents:
@@ -2638,6 +2831,7 @@ def test_npu_dynamic_parent_history_is_not_advanced_twice(
     dynamic_select = Mock(return_value=decision)
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.session_request, stage.pending_plan, stage.execution_error = request, plan, None
+    stage._rejected_stage = None
     stage.parent_history = None
     stage.dynamic_state = SimpleNamespace(
         select=dynamic_select,
@@ -2823,7 +3017,7 @@ def test_npu_dynamic_beam_admission_requires_fixed_horizon(ignore_stop_tokens: b
             _validate_gr_generation_params(params)
 
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [pytest.mark.cpu_test, requires_native_v1_runner]
 
 
 @pytest.mark.l1  # type: ignore[misc]

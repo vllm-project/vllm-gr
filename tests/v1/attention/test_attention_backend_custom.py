@@ -5,14 +5,15 @@
 from __future__ import annotations
 
 import importlib
-import os
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
 
+from tests.helpers.gr_config import test_platform
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionBackend
 from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
@@ -23,8 +24,24 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+@pytest.fixture(autouse=True)  # type: ignore[misc]
+def _cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise the CUDA backend marker, so the GR platform is CUDA on any host."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
 class TestCustomAttentionBackendMarker(unittest.TestCase):
     """Verify CUSTOM backend marker persistence across CLI/API paths."""
+
+    def setUp(self):
+        self.enterContext(
+            mock.patch(
+                "vllm_gr.engine.arg_utils.get_current_gr_platform",
+                return_value=test_platform(None),
+            )
+        )
 
     @classmethod
     def setUpClass(cls):
@@ -32,17 +49,6 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
         from vllm_gr.engine.arg_utils_gr import patch_create_engine_config
 
         patch_create_engine_config()
-        # These tests verify marker reconciliation mechanics, not a platform
-        # runner-generation policy. Force ModelRunner V1 so the Ascend
-        # platform's own "NPU GR requires ModelRunner V1" admission rule (a
-        # real product rule, tested in the platform suites) cannot reject the
-        # marker-only configs these fixtures build.
-        cls._v2_env = mock.patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "0"})
-        cls._v2_env.start()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._v2_env.stop()
 
     def _make_fake_config(self, backend=None, marker=None):
         """Build a lightweight VllmConfig-like object for mocking."""
@@ -293,7 +299,7 @@ class TestNpuDefaultBlockSize(unittest.TestCase):
 
 
 class TestBeamAttentionVllmApiContract(unittest.TestCase):
-    """Pin the vLLM 0.30 attention APIs used only on accelerator paths."""
+    """Pin the native attention APIs used on accelerator paths."""
 
     def test_backend_accepts_native_configuration_validation(self):
         import torch
@@ -318,7 +324,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         assert reasons == []
 
     @pytest.mark.l1
-    @pytest.mark.gpu_test
+    @pytest.mark.cpu_test
     def test_cuda_platform_routes_gr_engines_to_beam_class(self):
         """The native platform seam answers CUSTOM with the Beam class for the
         GR engine being built and defers to CUDA for every other engine.
@@ -327,87 +333,65 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         GR Worker has installed the platform for its process and written the
         engine's Beam intent into the native backend field. CUSTOM is also
         vLLM's slot for separately registered native backends, so the backend
-        argument alone cannot tell a GR engine from an ordinary one. The
-        slot-era path (register CUSTOM, resolve through CudaPlatform's native
-        validation) is gone.
+        argument alone cannot tell a GR engine from an ordinary one. GR
+        validates its selected class without registering it in the shared slot.
         """
         from vllm.config import VllmConfig, set_current_vllm_config
         from vllm.platforms import cuda as vllm_cuda
+        from vllm.platforms.interface import DeviceCapability
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
+        from vllm.v1.attention.selector import AttentionSelectorConfig
 
         from vllm_gr.config import GRAttentionBackend, GRConfig
         from vllm_gr.platforms.cuda.platform import CudaGRPlatform
+        from vllm_gr.v1.attention.backends import beam_attn_gpu
 
+        geometry = AttentionSelectorConfig(64, torch.float16, "auto", 16)
         beam_config = VllmConfig()
         GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
         # An ordinary engine that uses the native CUSTOM slot.
         native_custom = VllmConfig()
         native_custom.attention_config.backend = AttentionBackendEnum.CUSTOM
 
-        with mock.patch.object(
-            vllm_cuda.CudaPlatform,
-            "get_attn_backend_cls",
-            return_value="vendor.answer",
+        with (
+            mock.patch.object(
+                vllm_cuda.CudaPlatform, "get_attn_backend_cls", return_value="vendor.answer"
+            ),
+            mock.patch.object(
+                CudaGRPlatform, "get_device_capability", return_value=DeviceCapability(8, 9)
+            ),
+            mock.patch.object(beam_attn_gpu, "is_available", return_value=True),
         ):
             # No engine is being built.
             assert (
-                CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
                 == "vendor.answer"
             )
             with set_current_vllm_config(native_custom):
                 assert (
-                    CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                    CudaGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, geometry)
                     == "vendor.answer"
                 )
             with set_current_vllm_config(beam_config):
                 assert CudaGRPlatform.get_attn_backend_cls(
-                    AttentionBackendEnum.CUSTOM, object()
+                    AttentionBackendEnum.CUSTOM, geometry
                 ) == ("vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend")
-                assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
+                assert CudaGRPlatform.get_attn_backend_cls(None, geometry) == "vendor.answer"
 
-    @pytest.mark.l2
-    @pytest.mark.npu_test
-    def test_ascend_platform_routes_gr_engines_to_beam_class(self):
-        """Ascend GR engines resolve their backend-specific Beam class.
+    @pytest.mark.l1
+    def test_backend_accepts_native_kv_specs(self):
+        import torch
+        from vllm.v1.attention.backend import MultipleOf
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-        ``AscendGRPlatform`` inherits ``GRPlatform.get_attn_backend_cls`` and
-        resolves GR engines to ``AscendBeamAttentionBackend``, mirroring the
-        CUDA case, while deferring to the Ascend platform for every other
-        engine.
-        """
-        vllm_ascend = pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
-        from vllm.config import VllmConfig, set_current_vllm_config
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-        from vllm_gr.config import GRAttentionBackend, GRConfig
-        from vllm_gr.platforms.ascend.platform import AscendGRPlatform
-
-        beam_config = VllmConfig()
-        GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
-        # An ordinary engine that uses the native CUSTOM slot.
-        native_custom = VllmConfig()
-        native_custom.attention_config.backend = AttentionBackendEnum.CUSTOM
-
-        with mock.patch.object(
-            vllm_ascend.platform.NPUPlatform,
-            "get_attn_backend_cls",
-            return_value="vendor.answer",
-        ):
-            # No engine is being built.
-            assert (
-                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
-                == "vendor.answer"
+        for block_size in (16, 64):
+            spec = FullAttentionSpec(
+                block_size=block_size, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
             )
-            with set_current_vllm_config(native_custom):
-                assert (
-                    AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
-                    == "vendor.answer"
-                )
-            with set_current_vllm_config(beam_config):
-                assert AscendGRPlatform.get_attn_backend_cls(
-                    AttentionBackendEnum.CUSTOM, object()
-                ) == ("vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend")
-                assert AscendGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
+            assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes(spec) == [
+                MultipleOf(16)
+            ]
+        assert CudaBeamAttentionBackend.get_supported_kernel_block_sizes() == [MultipleOf(16)]
 
     def test_backend_pins_ascend_kv_cache_shape(self):
         """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""
@@ -453,7 +437,7 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
         with mock.patch.object(
             cuda_metadata,
             "get_scheduler_metadata",
-            return_value={},
+            return_value=torch.empty(0, dtype=torch.int32),
         ) as scheduler:
             cuda_metadata.get_schedule(
                 builder,

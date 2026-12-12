@@ -17,9 +17,8 @@ or download the snapshot. On CUDA, use the default backend.
 python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, add `--constraint-backend npu --execution eager` to use ModelRunner V1.
-On CUDA the script inherits automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
+CUDA uses ModelRunner V2. On Ascend A2, add
+`--constraint-backend npu --execution eager` on the matching vendor stack.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -39,6 +38,19 @@ For paired cold/warm latency measurements with the OneRec dataset, use the
 [offline A/B benchmark](../../../tools/AB_Tests/README.md).
 
 ## Run with a Constraint Table
+
+`--catalog` expects a **generated constraint triples JSON**, not a file supplied
+by a fresh checkout. In particular, `video_constraint_triples.json` and the old
+local path `tools/AB_Tests/constraints/video_constraint_triples.json` are not
+bundled assets. Use the preparation steps below and pass the actual output path.
+`--constraint-backend npu` selects the device backend; it does not enable catalog
+constraints by itself. Omitting `--catalog` selects full-vocabulary Beam Search.
+
+For the video task dataset, see [Prepare the OneRec video task catalog](#prepare-the-onerec-video-task-catalog).
+If you already have a triples JSON, pass it directly; no regeneration is needed.
+For a custom raw SID catalog, use the converter shown below.
+
+### Small catalog example
 
 Use the [two-SID sample catalog](../../online_serving/catalog/sample_catalog.json)
 to check catalog membership without downloading the OneRec dataset. The
@@ -89,6 +101,81 @@ then regenerate `constraint_triples.json` from that catalog. Pass the new
 triples file to the constrained command.
 The same guide shows how to compile a persistent table for online serving.
 
+### Prepare the OneRec video task catalog
+
+To reproduce the video task catalog used by the A/B utilities, run the existing
+preparation tools below from the repository root. Accept the
+[OpenOneRec-RecIF dataset terms](https://huggingface.co/datasets/OpenOneRec/OpenOneRec-RecIF)
+and run `hf auth login` before downloading. The downloader pins the dataset
+revision and records file hashes. If you already have the dataset locally,
+skip the download command and run the `--verify-only` check before conversion.
+
+The tools require the repository's Python dependencies, including `pandas`,
+`pyarrow` for parquet input, `regex`, and `huggingface_hub`. If your runtime only
+exposes the source through `PYTHONPATH`, install the missing preparation
+dependencies from `requirements/common.txt` in your chosen environment first.
+
+```bash
+export ONEREC_DATA="$PWD/data/onerec"
+export ONEREC_WORKDIR="$PWD/results/onerec-video"
+(
+  set -e
+  mkdir -p "$ONEREC_WORKDIR"
+
+  python tools/AB_Tests/download_onerec_dataset.py \
+    --tasks video --data-dir "$ONEREC_DATA"
+  python tools/AB_Tests/download_onerec_dataset.py \
+    --tasks video --data-dir "$ONEREC_DATA" --verify-only
+
+  python benchmarks/open_one_rec/tools/create_task_catalog.py \
+    -t video -d "$ONEREC_DATA" \
+    -o "$ONEREC_WORKDIR/video-sid-sequences.json"
+  PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+  python tools/constraints/build_constraint_triples.py \
+    --catalog "$ONEREC_WORKDIR/video-sid-sequences.json" \
+    --begin '<|sid_begin|>' --end '<|sid_end|>' \
+    --output "$ONEREC_WORKDIR/video_constraint_triples.json"
+
+  sha256sum "$ONEREC_WORKDIR/video_constraint_triples.json" \
+    > "$ONEREC_WORKDIR/video_constraint_triples.json.sha256"
+  sha256sum --check "$ONEREC_WORKDIR/video_constraint_triples.json.sha256"
+)
+```
+
+The final file contains 234,749 triples for the pinned video task dataset.
+This is the task-answer subset, not the full `sid2pid.json` item mapping or
+the two-SID example. Use the same catalog for both sides of a comparison;
+changing its membership changes the candidate space and scores. See the
+[A/B data preparation guide](../../../tools/AB_Tests/README.md) for the source
+revision and parquet checksum. Custom deployments should use their own catalog.
+
+Keep the dataset's `.onerec-manifest.json` and the generated table checksum with
+your run results. The checksum command records your generated file's identity;
+it does not replace verification of the pinned source dataset. The full table
+is prepared locally rather than downloaded from a contributor's server or
+stored in the source checkout.
+
+After initializing your Ascend environment, set `ONEREC_MODEL` to the local
+checkpoint and pass the generated file explicitly:
+
+```bash
+python examples/offline_inference/beam_search/offline_beam_search.py \
+  --model "$ONEREC_MODEL" \
+  --catalog "$ONEREC_WORKDIR/video_constraint_triples.json" \
+  --prompt tests/resources/single_one_rec_prompt.txt \
+  --constraint-backend npu --execution graph \
+  --input-len 1024 --beam-width 128 --generated-steps 3 --batch-size 1 \
+  --max-model-len 20480 --gpu-memory-utilization 0.5 \
+  --warmup-runs 5 --repeat 30 \
+  --output-json "$ONEREC_WORKDIR/latency.json"
+```
+
+Supplying `--catalog` makes the script compile a temporary table with this
+checkpoint's tokenizer and select `gr.constraint_mode: table`. Do not pass the
+raw SID-sequence JSON or a compiled `.safetensors` file to this argument.
+The small catalog above is suitable for a functional smoke test, not a
+replacement for this catalog in accuracy or latency comparisons.
+
 ## Beam Search V1
 
 EngineCore schedules Beam Search V1 asynchronously. The profiling and A/B
@@ -97,8 +184,7 @@ scripts use the configurations below.
 ### Public entrypoint
 
 Set the `gr` Beam configuration and call `GRLLM.beam_search()`.
-`GRLLM.beam_search()` requires V1 and never falls through to upstream vLLM's
-implementation. EngineCore owns scheduling for the V1 session.
+EngineCore schedules the GR Beam session on the platform's ModelRunner V2.
 
 The V1 flow is:
 
@@ -299,9 +385,7 @@ ASCEND_ENV=/absolute/path/to/CANN/set_env.sh
 source "$ASCEND_ENV"
 # Preserve paths installed by CANN, including the Python acl module.
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_RT_VISIBLE_DEVICES=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export VLLM_USE_V2_MODEL_RUNNER=0
 export USE_TF=0
 
 MODEL=/absolute/path/to/OneRec_Qwen3_1.7B
@@ -537,12 +621,12 @@ check the captured shape and `fallbacks` when comparing graph performance.
 
 ### Per-stage Beam widths through the Python API
 
-CUDA and NPU V1 support a retained Beam width for each generated token, plus a
-separate final result limit. CUDA and constrained NPU V1 can additionally set
+CUDA and NPU Beam support a retained Beam width for each generated token, plus a
+separate final result limit. CUDA and constrained NPU Beam can additionally set
 a per-parent candidate count for each stage. Omitting it preserves the existing
 candidate-width policy.
 
-For an existing NPU V1 engine `llm` and a B=1, 2, or 4 batch `prompts`, use:
+For an existing NPU engine `llm` and a B=1, 2, or 4 batch `prompts`, use:
 
 ```python
 from vllm_gr.sampling_params import BeamSearchParams
@@ -562,7 +646,7 @@ params = BeamSearchParams(
 outputs = llm.beam_search(prompts, params)
 ```
 
-For CUDA and constrained NPU V1, K and W can be configured independently after
+For CUDA and constrained NPU Beam, K and W can be configured independently after
 the first stage:
 
 ```python
@@ -587,7 +671,7 @@ Without it, existing behavior and startup configuration restrictions remain.
 Each configured per-parent K is an upper bound: the shared execution policy uses
 `min(K, W_out)` candidates per parent because no parent can supply more than
 `W_out` winners to the retained set.
-NPU V1 also accepts this schedule and uses dynamic selection even when retained
+NPU Beam also accepts this schedule and uses dynamic selection even when retained
 widths are fixed. Candidate selection remains outside the model graph; graph
 input rows still depend on batch size and the preceding retained width.
 This NPU path requires an enabled canonical NPU Constraint Table; it does not
@@ -622,7 +706,7 @@ valid paths may produce fewer. If omitted, R is the final schedule width, or
 `beam_width` when no schedule is supplied. Setting only `result_width` limits
 returned results while retaining the fixed search widths.
 
-Use the existing NPU V1 constraints: an enabled canonical NPU Constraint Table,
+Use the existing NPU Beam constraints: an enabled canonical NPU Constraint Table,
 `async_scheduling=True`, `enable_chunked_prefill=False`, token/text prompts,
 `ignore_eos=True`, and `catalog_strategy=None`. Existing TP/PP/DP/DCP/PCP=1,
 FP16/BF16 and unsupported-model restrictions still apply. These options do not
@@ -745,7 +829,7 @@ the capacity when no schedule is supplied. Giving R alone retains fixed search
 widths. An empty legal continuation can leave fewer valid results than R.
 
 For a schedule with Decode stages, the example configures
-`beam.graph_widths = sorted(set(schedule[:-1]))` before starting the engine.
+`gr.decode_graph_widths = sorted(set(schedule[:-1]))` before starting the engine.
 These are previous-stage winner counts, hence Decode input widths; the engine
 also captures the capacity width. For `128,64,32`, the required Decode inputs
 are 128 and 64. The final 32 is a selection width, not another model-forward
@@ -763,7 +847,6 @@ prompt.
 ```bash
 set -o pipefail
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_RT_VISIBLE_DEVICES=0
 MODEL=/absolute/path/to/Qwen3-0.6B-OneRecVocab
 PROMPT=tests/resources/single_one_rec_prompt.txt
 DYNAMIC_RUN="$PWD/test-results/npu_dynamic_beam_$(date +%Y%m%d_%H%M%S)"

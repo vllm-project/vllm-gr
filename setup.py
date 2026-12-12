@@ -22,8 +22,8 @@ from setuptools_scm import get_version
 
 logger = logging.getLogger("vllm_gr.setup")
 
-_VALID_DEVICES = frozenset(("cuda", "npu", "cpu"))
-VLLM_GR_BASE_VERSION = "0.30.0"
+_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa"))
+VLLM_GR_BASE_VERSION = "0.34.0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
 
@@ -114,9 +114,10 @@ def get_vllm_gr_version() -> str:
     Get the vllm-gr version with optional device-specific suffix.
 
     Version format examples:
-        - 0.30.0 (cuda, no suffix)
-        - 0.30.0+npu
-        - 0.30.0+cpu
+        - 0.34.0 (cuda, no suffix)
+        - 0.34.0+npu
+        - 0.34.0+cpu
+        - 0.34.0+musa
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely
@@ -145,7 +146,7 @@ def get_vllm_gr_version() -> str:
 
         if device == "cuda":
             pass
-        elif device in ("npu", "cpu"):
+        elif device in ("npu", "cpu", "musa"):
             sep = "+" if "+" not in version else "."
             version += f"{sep}{device}"
         else:
@@ -180,7 +181,7 @@ def load_requirements(file_path: Path) -> list[str]:
         logger.warning("Requirements file not found: %s", file_path)
         return requirements
 
-    with open(file_path) as f:
+    with file_path.open(encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):

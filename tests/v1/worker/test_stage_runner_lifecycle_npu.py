@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.gr_config import publish_test_limits, table_constraint, worker_config
 from tests.v1.worker.test_model_runner_patch_npu import _eager_stage_output
 from tests.v1.worker.test_stage_preparation_rollback_npu import _retirement
 from tests.v1.worker.test_stage_preparation_rollback_npu import _stage as _failed_stage
@@ -151,6 +151,7 @@ def _new_stage(worker: Any) -> NPUEagerBeamStageRunner:
     stage.previous = None
     stage.pending_plan = None
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.logical_scheduler_output = None
     stage.prefill_candidates = None
     stage.latest_token_ids = None
@@ -305,6 +306,7 @@ def test_npu_capability_rejections_name_the_unsupported_layout(fault: str, messa
         worker.lora_config = SimpleNamespace()
     else:
         worker.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace())
+        publish_test_limits(worker.vllm_config, "npu")
 
     with pytest.raises(ValueError, match=message):
         validate_npu_eager_capabilities(worker)
@@ -328,6 +330,7 @@ def test_npu_capability_rejection_precedes_owner_creation() -> None:
             }
         ),
     )
+    publish_test_limits(worker.vllm_config, "npu")
     scheduled = _eager_stage_output(kind="prefill", batch_size=1, beam_width=_WIDTH)
 
     with pytest.raises(ValueError, match="requires async scheduling"):
@@ -623,7 +626,7 @@ def test_npu_eager_context_is_not_replaced_while_sessions_are_active() -> None:
         return _context(max_batch)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("vllm_gr.platforms.ascend.decode.create_beam_context", create)
+        patch.setattr("vllm_gr.v1.attention.backends.ascend.context.create_beam_context", create)
         patch.setattr(_gr_context, "_get_gr_config", lambda worker: object())
         stage = _primed_stage(worker, batch_size=1)
 

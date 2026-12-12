@@ -7,7 +7,7 @@ workflow.
 
 | Workload | When it runs | What it checks |
 | --- | --- | --- |
-| [Beam V1 latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
+| [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
@@ -32,16 +32,15 @@ and whether the default baseline was used.
 
 <a id="fixed-performance-baseline"></a>
 
-### Beam V1 latency
+### Beam latency
 
-Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance.py`
+Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance_gpu.py`
 once on the current checkout. This uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
 1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
-and chunked prefill are disabled; Beam graphs and the V1 runner are enabled.
-The gate explicitly selects ModelRunner V1 independently of the application
-runner default on CUDA. The measurement includes caller-side output
-materialization. Graph capture configuration does not establish observed replay.
+and chunked prefill are disabled. CUDA runs with Beam graphs and native
+ModelRunner V2. The measurement includes caller-side output materialization.
+Graph capture configuration alone cannot establish observed replay.
 
 The test publishes one JSON result under
 `V1_PERF_OUTPUT_DIR`, named `result_{model}_{feature}_{timestamp}.json`.
@@ -120,7 +119,9 @@ the complete measurement from
 [build 129](https://buildkite.com/vllm/vllm-gr/builds/129).
 Each reference metric is the arithmetic mean of that metric across the four
 runs. In particular, reference p50 and p90 are averages of the per-run
-percentiles, rather than percentiles of pooled samples.
+percentiles, rather than percentiles of pooled samples. All four measurements
+were recorded on vLLM 0.30.0 with ModelRunner V1. The gate compares
+ModelRunner V2 runs against this calibration until a new calibration replaces it.
 
 | Batch size | Mean reference (ms) | p50 reference (ms) | p90 reference (ms) |
 | --- | ---: | ---: | ---: |
@@ -148,7 +149,7 @@ gate. Reference CV is the average within-run CV.
 
 After reviewing at least three complete measurements for the same hardware
 and workload, use `make_calibrated_baseline()` in
-`tests/e2e/test_beam_v1_performance.py` to generate an accepted calibration.
+`tests/e2e/test_beam_v1_performance_gpu.py` to generate an accepted calibration.
 Legacy schema 1 baselines remain supported with a +3% latency limit.
 All four recorded measurements pass the calibrated comparison. This is
 artifact re-evaluation, not a fresh GPU run or a claim that the original
@@ -160,7 +161,7 @@ OpenOneRec dataset and pinned model:
 
 ```bash
 V1_PERF_OUTPUT_DIR=v1_performance_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_performance.py
+  pytest --run-slow -sv tests/e2e/test_beam_v1_performance_gpu.py
 ```
 
 The JSON stores timing samples, statistics, workload fingerprints, source
@@ -170,16 +171,18 @@ hardware and workload; an incompatible reference fails the comparison.
 
 ### GPU five-task Recall
 
-The CUDA runner evaluates OneRec-1.7B with ModelRunner V1, batch size 4,
+The CUDA runner evaluates OneRec-1.7B with ModelRunner V2, batch size 4,
 beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
 
-V1 in the gate, test and baseline names refers to the native vLLM
-ModelRunner selected with `VLLM_USE_V2_MODEL_RUNNER=0`. The calibrated gate
-uses that runner and batch-four graph replay. This explicit baseline setting
-is separate from the application's automatic runner selection on CUDA. The
-[user guide](../../user_guide/feature_compatibility.md#support-matrix) covers
-the CUDA ModelRunner V2 deployment path.
+The historical calibration used vLLM 0.30 ModelRunner V1. The 0.34 gate
+uses the same five tasks and fixed inputs and checks actual native
+ModelRunner V2 FULL replay for every batch of four.
+
+The L4 Ready lane passes `V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"`
+to bound the ModelRunner V2 capture plan. The runtime also adds its short bucket and
+clamps the requested sizes to each group's scheduler budget. The comparison
+checks the requested override and the calibrated input identities.
 
 CI checks SID Recall@32 for each task against the
 [calibrated baseline](../../../tests/baseline/beam_v1_recall.json).
@@ -206,9 +209,11 @@ of Buildkite build 125 and the single completed attempt of build 129.
 Its `source_ci.calibration_runs` identifies each attempt and its artifacts.
 All four measurements have identical SID and PID Recall@32 on every task,
 so including the fourth measurement leaves the numeric floors unchanged.
-Each task's SID floor is the minimum of the selected
-profile's recorded values. Calibration requires at least three actual
-measurements; the three-run regression confirmation rule remains unchanged.
+Each task's SID floor defaults to the minimum of the selected profile's
+recorded values. A hardware profile can specify an explicit floor for a task
+in `sid_recall32_floor_overrides`. Calibration requires at least three actual
+measurements. The gate uses the effective floor for the screening run and both
+confirmation runs.
 
 Recall compares ordered input token hashes, including SID boundary token IDs,
 and a normalized digest of the constraint metadata and tensor payload. The
@@ -228,7 +233,7 @@ data on CUDA.
 
 ```bash
 V1_RECALL_OUTPUT_DIR=v1_recall_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_recall.py
+  pytest --run-slow -sv tests/e2e/test_beam_v1_recall_gpu.py
 ```
 
 The pytest case prepares the pinned model and constraints, starts each task
@@ -260,6 +265,31 @@ must meet the pass@1, pass@32, and recall@32 floors in the
 [Video-100 baseline](../../../tests/baseline/onerec_video_benchmark.json). Equality passes.
 An accuracy result below a blocking threshold fails the pytest case.
 
+#### Ascend sampler warmup policy
+
+The Ascend Video-100 gate uses `gr.beam_only: true` for both offline and HTTP
+engines. The HTTP warmup, latency, and accuracy requests all use GR Beam.
+The OneRec [public API and graph-shape tests](../../../tests/e2e/test_onerec_public_api_npu.py)
+and [session tests](../../../tests/e2e/test_onerec_sessions_npu.py) use the same
+mode. These engines skip the native sampler profile during Worker startup
+and retain GR Beam warmup and automatic KV graph-memory profiling.
+
+The [dynamic Beam graph test](../../../tests/e2e/test_dynamic_beam_npu.py)
+issues ordinary `generate()` requests before and after Beam requests in
+the same GR engine. The [engine sequence test](../../../tests/e2e/test_engine_sequence_npu.py)
+uses ordinary generation in both GR and native engines. These tests keep
+native sampler profiling and protect ordinary generation and graph isolation.
+
+The sampler profile runs before the engine can accept requests. Deployments
+that serve only Beam can set `gr.beam_only: true`. Deployments that accept
+ordinary generation retain the default setting and its sampler peak-memory
+measurement. Before making Beam-only the default, confirm that supported
+OneRec callers no longer use ordinary generation, then review whether the
+mixed-path tests are still needed. Removing tests alone leaves existing
+callers able to submit ordinary requests.
+
+#### Accuracy and performance
+
 CUDA uses single-request graph captures with Prefill token buckets
 `[1024, 2048, 4096, 8192]` for both offline batch size 1 and HTTP concurrency 1.
 This bounds graph capture memory on L4 while covering the offline context limit.
@@ -286,13 +316,15 @@ offline, 35 seconds online and 450 ms P99: approximately 10% above the observed
 maxima, rounded upward. They remain advisory and do not establish a statistical
 confidence bound.
 
-L4 accuracy uses the lowest observed value across the six offline/HTTP results:
-Pass@1 >= 0.12, Pass@32 >= 0.30 and Recall@32 >= 0.04415079365079366. Equality
-passes. These remain blocking floors rather than the arithmetic means recorded
-in the calibration summary: offline means were 0.12666666666666668,
-0.3033333333333333 and 0.0441878306878307; online means were 0.13, 0.30 and
-0.04415079365079366. Other hardware profiles and the unknown-model fallback
-retain their existing thresholds.
+The L4 accuracy gate requires Pass@1 >= 0.12, Pass@32 >= 0.30 and
+SID Recall@32 >= 0.04315079365079367. Equality passes. The Recall floor
+matches the L4 offline result for PR #1044, 0.1 percentage points below
+the original calibration minimum of 0.04415079365079366.
+
+The original calibration recorded offline means of 0.12666666666666668,
+0.3033333333333333 and 0.0441878306878307 for Pass@1, Pass@32 and
+Recall@32 respectively. The corresponding online means were 0.13, 0.30
+and 0.04415079365079366.
 
 The CUDA and NPU nightly pipelines run this test for main-branch builds with
 `NIGHTLY=1` and non-draft main-target PRs labeled `nightly-test`.

@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Runtime installer for sliced-vocabulary logits projection."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 
 import torch
@@ -15,6 +18,17 @@ from vllm_gr.ops.sliced_logits import (
 logger = init_logger(__name__)
 
 _SLICED_LOGITS_PATCHED = False
+_GR_VOCAB_SLICE_ACTIVE = ContextVar("gr_vocab_slice_active", default=False)
+
+
+@contextmanager
+def gr_vocab_slice() -> Iterator[None]:
+    """Apply a configured CUDA vocabulary window during GR projection only."""
+    token = _GR_VOCAB_SLICE_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _GR_VOCAB_SLICE_ACTIVE.reset(token)
 
 
 def _make_clamped_v2_topk(original):
@@ -42,13 +56,12 @@ def apply_sliced_logits_patch() -> bool:
 
     try:
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
-        from vllm.v1.sample.sampler import Sampler
 
         original_get_logits = LogitsProcessor._get_logits
 
         def patched_get_logits(self, hidden_states, lm_head, embedding_bias, skip_gather=False):
             window = get_vocab_slice(self)
-            if window is None:
+            if not _GR_VOCAB_SLICE_ACTIVE.get() or window is None:
                 return original_get_logits(
                     self, hidden_states, lm_head, embedding_bias, skip_gather
                 )
@@ -65,28 +78,8 @@ def apply_sliced_logits_patch() -> bool:
 
         LogitsProcessor._get_logits = patched_get_logits
 
-        try:
-            original_gather = Sampler.gather_logprobs
-
-            def patched_gather_logprobs(logprobs, num_logprobs, token_ids, *args, **kwargs):
-                if logprobs is not None and logprobs.numel() > 0:
-                    num_logprobs = min(num_logprobs, logprobs.size(-1))
-                return original_gather(logprobs, num_logprobs, token_ids, *args, **kwargs)
-
-            Sampler.gather_logprobs = staticmethod(patched_gather_logprobs)
-        except Exception as exc:
-            logger.debug("vllm_gr: Could not patch Sampler.gather_logprobs: %s", exc)
-
-        # V2 ModelRunner: sampling lives in the new worker-local module, whose
-        # ``compute_topk_scores`` does the same torch.topk the V1
-        # ``gather_logprobs`` clamp above protects. With a narrow catalog
-        # vocabulary slice the logits have far fewer columns than the request's
-        # num_logprobs (e.g. an impossible 3-token catalog slices to a single
-        # column), and the unclamped topk raises "selected index k out of
-        # range". The callers bind the function into their own module
-        # namespace (``from ... import compute_topk_scores``), so the clamp
-        # must be installed on every importer's binding, not just the defining
-        # module.
+        # A narrow vocabulary slice can have fewer logits than requested
+        # logprobs. Patch the defining function and its bound V2 aliases.
         try:
             from vllm.v1.worker.gpu.sample import logprob as v2_logprob
 

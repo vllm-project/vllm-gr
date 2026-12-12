@@ -2,10 +2,8 @@
 # Platform runtimes are declared by the device-specific requirements file or,
 # for vendor-managed environments, supplied by the selected base image.
 #
-# numpy and opencv are deliberately not listed here: opencv 4.13+ wheels
-# require numpy>=2, while the Ascend stack pins numpy==1.26.4 through
-# triton-ascend. The two majors are therefore irreconcilable in one shared
-# list, so each platform declares its own pair.
+# Platform files select the NumPy/OpenCV environment. The NPU image
+# supplies OpenCV and uses a separate vendor-managed Triton distribution.
 # General libraries use lower bounds; exact runtime/ABI constraints belong
 # in the platform files. The retained PyArrow pin is explained below.
 

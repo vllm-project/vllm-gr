@@ -1,23 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Reloadable constraint tables; old versions expire lazily after a fixed interval."""
+"""Reloadable constraint tables with lazy retirement and optional leases."""
 
 from __future__ import annotations
 
 import math
 import time
 from collections.abc import Callable
+from threading import RLock
 from typing import Any
 
 INITIAL_CONSTRAINT_VERSION = "__initial__"
 
 
 class VersionedConstraintTable:
-    """Default accesses use the latest table. API calls release expired old tables.
+    """Default accesses use the latest table; leases pin a version for execution.
 
-    Retention starts when reload replaces a version. An optional preparation
-    hook runs synchronously before a new version is published. There is no
-    timer thread, session tracking, or separate publication operation.
+    A replacement is prepared before publication. Retention starts when reload
+    replaces a version; expired tables are released once their leases drain.
     """
 
     def __init__(
@@ -39,6 +39,8 @@ class VersionedConstraintTable:
         self._before_release = before_release
         self._before_publish = before_publish
         self._retired_at: dict[str, float] = {}
+        self._leases: dict[str, int] = {}
+        self._lock = RLock()
 
     @property
     def current(self) -> Any:
@@ -46,11 +48,36 @@ class VersionedConstraintTable:
         return self.get()
 
     def get(self, version: str | None = None) -> Any:
-        self._collect_expired()
-        key = self.version if version is None else version
-        return self.tables[key]
+        with self._lock:
+            self._collect_expired()
+            key = self.version if version is None else version
+            return self.tables[key]
+
+    def acquire(self) -> tuple[str, Any]:
+        """Lease the current backend until its execution owner has drained."""
+        with self._lock:
+            backend = self.get()
+            version = self.version
+            self._leases[version] = self._leases.get(version, 0) + 1
+            return version, backend
+
+    def release(self, version: str) -> None:
+        """Release a lease after its last device consumer has finished."""
+        with self._lock:
+            count = self._leases.get(version, 0)
+            if count == 0:
+                raise RuntimeError(f"Trie version {version!r} has no active lease")
+            if count == 1:
+                del self._leases[version]
+            else:
+                self._leases[version] = count - 1
+            self._collect_expired()
 
     def reload(self, path: str, version: str) -> Any:
+        with self._lock:
+            return self._reload(path, version)
+
+    def _reload(self, path: str, version: str) -> Any:
         self._collect_expired()
         if not version.strip() or version == INITIAL_CONSTRAINT_VERSION:
             raise ValueError("Invalid or reserved Trie version")
@@ -89,7 +116,9 @@ class VersionedConstraintTable:
         expired = [
             version
             for version, retired in self._retired_at.items()
-            if version != self.version and now - retired >= self.retention_seconds
+            if version != self.version
+            and now - retired >= self.retention_seconds
+            and version not in self._leases
         ]
         if expired and self._before_release is not None:
             self._before_release()
@@ -98,15 +127,17 @@ class VersionedConstraintTable:
             del self._retired_at[version]
 
     def close(self) -> None:
-        values = list(self.tables.values())
-        if values and self._before_release is not None:
-            self._before_release()
-        for table in values:
-            table.close()
-        self.tables.clear()
-        self._retired_at.clear()
+        with self._lock:
+            values = list(self.tables.values())
+            if values and self._before_release is not None:
+                self._before_release()
+            for table in values:
+                table.close()
+            self.tables.clear()
+            self._retired_at.clear()
+            self._leases.clear()
 
 
 def current_backend(owner: Any) -> Any:
     """Return the live backend behind a versioned handle, or ``owner`` itself."""
-    return owner.get() if isinstance(owner, VersionedConstraintTable) else owner
+    return owner.current if isinstance(owner, VersionedConstraintTable) else owner

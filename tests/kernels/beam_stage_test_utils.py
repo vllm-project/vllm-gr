@@ -41,7 +41,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
 
@@ -75,9 +75,32 @@ def metadata(
 
 
 def dispatch(m: GRStageMetadata) -> SimpleNamespace:
-    result = SimpleNamespace(num_scheduled_tokens={m.session_id: 7 if m.stage_index == 0 else 1})
+    result = SimpleNamespace(
+        num_scheduled_tokens={m.session_id: 7 if m.stage_index == 0 else 1},
+        scheduled_new_reqs=(),
+    )
     setattr(result, GR_STAGE_OUTPUT_ATTR, {m.session_id: m})
     return result
+
+
+def v2_prefill_state(scheduled: SimpleNamespace, hidden_states: torch.Tensor) -> SimpleNamespace:
+    """Native V2 ``execute_model_state`` published by a GR Prefill forward.
+
+    ``CudaStageHooksV2.prefill_logits`` derives logits from ``hidden_states``
+    through ``input_batch`` (one logit row per request, in GR request order);
+    pre-computed logits are never read.
+    """
+    stage = next(iter(getattr(scheduled, GR_STAGE_OUTPUT_ATTR).values()))
+    rows = len(stage.request_ids)
+    assert hidden_states.shape[0] == rows
+    return SimpleNamespace(
+        hidden_states=hidden_states,
+        input_batch=SimpleNamespace(
+            req_ids=list(stage.request_ids),
+            cu_num_logits_np=list(range(rows + 1)),
+            logits_indices=torch.arange(rows, device=hidden_states.device),
+        ),
+    )
 
 
 def runtime(
@@ -88,7 +111,7 @@ def runtime(
     *,
     unconstrained=False,
     gr_options=None,
-    hooks_cls=CudaStageHooksV1,
+    hooks_cls=CudaStageHooksV2,
 ):
     context = BeamAttentionContext(3, 4, 1, 5, 8, 2, torch.device("cuda"), dtype)
     top_k = 4 if candidate_width is None else candidate_width
@@ -129,6 +152,12 @@ def runtime(
             kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16))]
         ),
         execute_model_state=None,
+        postprocess_num_computed_tokens=Mock(),
+        finish_requests=Mock(),
+        free_states=Mock(),
+        add_requests=Mock(),
+        update_requests=Mock(),
+        block_tables=SimpleNamespace(apply_staged_writes=Mock()),
         _update_states=Mock(),
     )
     owner = GPUBeamStageRunner(
@@ -237,6 +266,12 @@ def admission_worker(
         _beam_postprocess_workspaces=SimpleNamespace(
             keys=(workspace.key,), require=Mock(return_value=workspace)
         ),
+        postprocess_num_computed_tokens=Mock(),
+        finish_requests=Mock(),
+        free_states=Mock(),
+        add_requests=Mock(),
+        update_requests=Mock(),
+        block_tables=SimpleNamespace(apply_staged_writes=Mock()),
         _update_states=Mock(),
     )
 
@@ -257,6 +292,7 @@ def install_decode_model(
     worker.model = Model()
     worker.vllm_config.compilation_config = CompilationConfig(mode=0)
     worker.vllm_config.parallel_config = ParallelConfig()
+    worker.vllm_config.use_cumem_cudagraph_pool = False
     worker._model_forward = lambda **kw: worker.model(
         input_ids=kw["input_ids"], positions=kw["positions"]
     )

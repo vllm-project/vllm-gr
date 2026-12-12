@@ -93,7 +93,7 @@ The threshold is one greater than the maximum projected row count. It also
 disables cross-request prefix caching for cache-miss timing. Use a separate
 cache-hit scenario if cache reuse is relevant to deployment.
 
-Use the default CUDA runner selection for the installed revision. After enabling the
+CUDA always uses ModelRunner V2, so no runner setting is needed. After enabling the
 [CLI dispatch integration](../cli/README.md#command-form-and-installation),
 start the server with a supported model.
 
@@ -102,18 +102,16 @@ unset VLLM_USE_V2_MODEL_RUNNER
 vllm serve /path/to/model --gr --config gpu-tuning.yaml
 ```
 
+The `unset` removes the retired ModelRunner V1 override. vLLM 0.34.0 rejects
+any value other than `1` and warns that `1` is redundant.
+
 Use the same startup YAML with the
 [offline GRLLM API](README.md#python) for synchronous batch measurements.
 See the [offline Beam example](../../examples/offline_inference/beam_search/README.md)
 and [HTTP completion contract](../serving/completions.md) for requests and
 output. See [ModelRunner selection](README.md#modelrunner-selection) for the
-defaults of the current checkout. Leaving the variable unset preserves native
-fallback on releases with CUDA automatic selection. For a controlled runner
-comparison, set `VLLM_USE_V2_MODEL_RUNNER=0` or `=1` before process startup:
-explicit V2 selection can fail for unsupported configurations rather than
-falling back to V1. Record the effective runner for each experiment and see
-the [ModelRunner V2 design](../design/module/model_runner_v2.md) for its
-supported execution path.
+CUDA worker. Record the effective runner and graph replay counts for each
+experiment; see the [ModelRunner V2 design](../design/module/model_runner_v2.md).
 
 ## Search and capacity settings
 
@@ -322,15 +320,15 @@ and inspect actual replay rather than inferring it from enabled settings.
 | --- | --- |
 | `gr.beam_batch_sizes` | Default `[1, 2, 4]`; increasing unique integers in 1..8. Defines CUDA graph batch sizes and eligible atomic multi-prompt HTTP batches. Separate HTTP requests are not combined automatically. Include production batch shapes and measure startup and graph memory. |
 | `gr.beam_graph_enabled` | Default true, permits Beam Decode graph capture and replay. Captured batch and Beam geometry must match. Compare against eager execution for diagnosis, and record actual Decode replay. |
-| `gr.prefill_graph_enabled` | Default true, permits Prefill graph capture and replay. Check FULL, PIECEWISE and eager dispatch on the intended runner. |
-| `gr.prefill_token_buckets` | Packaged default grid covers 128..8192 in steps of 128 scheduled batch tokens, subject to admission capacity. A finer grid can reduce padding and improve hits, while more captures consume memory and startup time. `null` uses the built-in V1 grid or native V2 capture sizes. A native explicitly empty list remains empty on V2. |
-| `gr.prefill_kv_bound` | Default `null`. CUDA V1 normally captures a KV length bound of twice the token bucket. A positive value widens this bound to at least that value to admit cache-hit tails with a longer total context. It also adds short buckets of 1 and 16 on the shared grid where applicable. V2 does not widen the attention extent through this setting. Measure hot-prefix replay and capture memory by runner. |
-| `gr.adapter_cache_enabled` | Default false. Permits retaining stage adapters by B to preserve graph-referenced input and attention buffer addresses between batches. Some multi-batch graph paths already retain their adapters. Compare mixed-batch workloads for reuse, peak memory, and rebuilds. |
-| Native `compilation-config.cudagraph_capture_sizes` | V2 uses native capture sizes when GR Prefill buckets are null. Choose native capture policy together with the runner and GR settings. Verify the effective capture and dispatch plan. |
+| `gr.prefill_graph_enabled` | Default true, permits Prefill graph capture and replay. Check actual FULL, PIECEWISE and eager dispatch. |
+| `gr.prefill_token_buckets` | Packaged default grid covers 128..8192 in steps of 128 scheduled batch tokens, subject to admission capacity. A finer grid can reduce padding and improve hits, while more captures consume memory and startup time. `null` uses the native capture sizes. An explicitly empty native list remains empty. |
+| `gr.prefill_kv_bound` | Default `null`. A positive value adds the short 1- and 16-token capture buckets to the GR bucket list to admit cache-hit tails with a longer total context (it does not change an explicitly configured native capture list). CUDA ModelRunner V2 does not widen the attention extent through this setting. Measure hot-prefix replay and capture memory on the target workload. |
+| `gr.adapter_cache_enabled` | Default false. Permits retaining stage adapters by B. On CUDA ModelRunner V2, fixed-width Decode inputs are worker-owned, so Decode graph input addresses persist across batch sizes without the cache; dynamic widths allocate per-width input buffers on the adapter, so the cache can avoid recapture when a batch returns to a previously used B. Compare mixed-batch workloads for reuse, peak memory, and rebuilds. |
+| Native `compilation-config.prefill_cudagraph_capture_token_sizes` | Token counts of the native Prefill graphs used when `gr.prefill_token_buckets` is `null`. `[]` captures none, sizes above `max_num_batched_tokens` are dropped, and unset uses the native grid up to `max_prefill_cudagraph_capture_tokens`. The legacy `compilation-config.cudagraph_capture_sizes` supplies Prefill sizes only while this dedicated list is unset. Verify the effective capture and dispatch plan. |
 
 See [CUDA Prefill graph configuration](../design/feature/cuda_prefill_graph.md#configuration)
 and [ModelRunner V2](../design/module/model_runner_v2.md) for shape eligibility.
-Change one of capture geometry, caching or runner at a time.
+Change capture geometry and caching one at a time.
 
 ## Attention settings
 
@@ -355,7 +353,7 @@ native setting.
 
 | Setting | Principle and tuning guidance |
 | --- | --- |
-| `gr.prefix_policy` | Default `off` keeps native attention. `auto` selects calibrated segmentation for eligible paged FA2 shapes. Compare long-context workloads with `auto` and `off` at fixed cache state and Beam geometry. |
+| `gr.prefix_policy` | Default `off` keeps native attention. `auto` selects calibrated segmentation for eligible paged FA2 shapes. Compare long-context workloads with `auto` and `off` at fixed cache state and Beam geometry. `auto` is rejected on ROCm. |
 | `gr.prefix_min_chain_us` | Default 150 microseconds. Requires the predicted unsplit prefix chain to reach this threshold before considering segmentation. Sweep around the predicted chain costs of production shapes and measure actual segments, attention latency and merge overhead. |
 | `gr.prefix_calibration` | Default true. Enables use or creation of compatible device/geometry calibration data. Setting false disables segmentation. Keep enabled for an `auto` experiment. |
 | `gr.prefix_calibration_path` | Default null, using the standard user cache location. Selects the calibration YAML. Use compatible hardware, software and model geometry; do not reuse incompatible coefficients across devices. Check resolved calibration and actual dispatch. |

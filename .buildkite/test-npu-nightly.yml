@@ -71,3 +71,14 @@ steps:
         command: >-
           python -m pytest -sv --run-slow --strict-test-levels
           -m 'l4 and npu_test' tests/e2e/test_onerec_video_benchmark.py
+
+      - label: "NPU E2E Offline Benchmark Matrix"
+        key: npu-e2e-benchmark
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 120
+        mirror_hardwares: a2b3_npu_1
+        artifact_paths:
+          - generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json
+        command: >-
+          python -m pytest -sv --run-slow --strict-test-levels
+          -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark.py

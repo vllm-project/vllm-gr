@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Reject the unimplemented NPU V2 adapter before starting catalog-free Beam."""
+"""Verify catalog-free Beam admission with the official Ascend V2 runner."""
 
 from __future__ import annotations
 
@@ -21,12 +21,11 @@ from vllm_gr.config import (
     ConstraintConfig,
     ConstraintMode,
     ConstraintTableSpec,
+    GRAttentionBackend,
     GRConfig,
     gr_config_to_mapping,
 )
 from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-_V1_REQUIRED = "NPU.*ModelRunner V1.*VLLM_USE_V2_MODEL_RUNNER=0"
 
 
 def _gr_config(mode: str) -> GRConfig:
@@ -63,6 +62,7 @@ def _host(device: str, use_v2: bool) -> SimpleNamespace:
         scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
+        compilation_config=SimpleNamespace(),
         use_v2_model_runner=use_v2,
     )
     publish_test_limits(config, device)
@@ -85,13 +85,14 @@ def test_npu_admission_rejects_v2_unconstrained_candidate_width_mismatch() -> No
         validate_gr_device_config(config)
 
 
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("mode", ["generic", "sid"])  # type: ignore[misc]
 @pytest.mark.parametrize("encoding", ["file", "python"])  # type: ignore[misc]
-def test_npu_v2_rejected_during_engine_config_before_runtime_hooks(
+def test_npu_v2_publishes_runner_generation_during_engine_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, encoding: str
 ) -> None:
-    from vllm_gr.config import execution
     from vllm_gr.engine import arg_utils_gr
+    from vllm_gr.platforms.ascend import config_compat
 
     config = _host("npu", True)
     options = {
@@ -112,15 +113,10 @@ def test_npu_v2_rejected_during_engine_config_before_runtime_hooks(
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform("npu"))
-    runtime_validation = Mock(side_effect=AssertionError("runtime initialization reached"))
-    monkeypatch.setattr(execution, "validate_gr_execution_config", runtime_validation)
-
-    with pytest.raises(ValueError, match=_V1_REQUIRED):
-        arg_utils_gr.create_engine_config(args)
-
-    # EngineArgs only constructs configuration. The failure precedes returning
-    # it to native engine/model allocation and publishing it to spawned workers.
-    runtime_validation.assert_not_called()
+    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", Mock())
+    result = arg_utils_gr.create_engine_config(args)
+    assert result.additional_config["vllm_gr_limits"]["runner_generation"] == "v2"
+    assert GRConfig.from_vllm_config(result).attention_backend is GRAttentionBackend.CUSTOM
 
 
 def _request(
@@ -166,25 +162,11 @@ def _request(
 
 
 @pytest.mark.parametrize("mode", ["generic", "sid"])  # type: ignore[misc]
-def test_npu_v2_request_rejected_before_native_preprocessing(mode: str) -> None:
-    from vllm_gr.v1.engine.core import _admit_gr_session
-
+@pytest.mark.l1  # type: ignore[misc]
+def test_npu_v2_accepts_request_before_native_preprocessing(mode: str) -> None:
     config = _host("npu", True)
     _gr_config(mode).write_to_vllm_config(config)
-    request = _request()
-    with pytest.raises(ValueError, match=_V1_REQUIRED):
-        validate_gr_device_config(config, request)
-    core = SimpleNamespace(
-        vllm_config=config,
-        batch_queue=object(),
-        batch_queue_size=2,
-        preprocess_add_request=Mock(),
-        add_request=Mock(),
-    )
-    with pytest.raises(ValueError, match=_V1_REQUIRED):
-        _admit_gr_session(core, request)
-    core.preprocess_add_request.assert_not_called()
-    core.add_request.assert_not_called()
+    validate_gr_device_config(config, _request())
 
 
 @pytest.mark.parametrize("mode", ["generic", "sid"])  # type: ignore[misc]
@@ -253,14 +235,14 @@ def test_engine_config_preserves_supported_and_existing_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str, use_v2: bool, mode: str
 ) -> None:
     from vllm_gr.engine import arg_utils_gr
-    from vllm_gr.platforms.ascend import config_patch
+    from vllm_gr.platforms.ascend import config_compat
 
     config = _host(device, use_v2)
     gr_config = _gr_config(mode)
     args = engine_args_from_file(tmp_path, gr_config_to_mapping(gr_config))
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))
-    monkeypatch.setattr(config_patch, "apply_engine_core_config_sanitizer", Mock())
+    monkeypatch.setattr(config_compat, "apply_engine_core_config_sanitizer", Mock())
 
     assert arg_utils_gr.create_engine_config(args) is config
     effective = GRConfig.from_vllm_config(config)

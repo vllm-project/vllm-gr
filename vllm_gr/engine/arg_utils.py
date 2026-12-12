@@ -115,8 +115,13 @@ def create_engine_config(self, usage_context=None, headless=False):
     # An explicit CUSTOM on the native side selects GR attention as well;
     # vllm-ascend resets that field during config creation, so the intent
     # travels in the GR settings from here on.
+    service = get_current_gr_platform()
+    # The Ascend V2 runner supplies per-beam metadata that the vendor's plain
+    # backend cannot execute. Its Beam subclass delegates ordinary requests.
     gr_custom = (
-        effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM or requested_custom
+        effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
+        or requested_custom
+        or (service.backend_id == "ascend" and effective_gr_config.beam_max_width is not None)
     )
     explicit_native = _explicit_native_backends(self)
     if explicit_native and gr_custom:
@@ -127,11 +132,10 @@ def create_engine_config(self, usage_context=None, headless=False):
             "vLLM-GR attention backend CUSTOM conflicts with the explicitly selected "
             f"native attention backend {', '.join(explicit_native)}; remove one of them"
         )
-    if requested_custom and effective_gr_config.attention_backend is not GRAttentionBackend.CUSTOM:
+    if gr_custom and effective_gr_config.attention_backend is not GRAttentionBackend.CUSTOM:
         effective_gr_config = replace(
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
-    service = get_current_gr_platform()
     needs_worker = (
         effective_gr_config.beam_max_width is not None
         or effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
@@ -156,8 +160,12 @@ def create_engine_config(self, usage_context=None, headless=False):
     # right before building its runner; vllm-ascend clears that field during
     # VllmConfig creation, CUDA configs keep theirs untouched.
     config.additional_config.pop("vllm_gr_limits", None)
+    if effective_gr_config.user_kv.enabled:
+        from vllm_gr.config.execution import validate_user_kv_startup
+
+        validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
-    if effective_gr_config.beam_max_width is not None:
+    if effective_gr_config.beam_max_width is not None and not effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_gr_execution_config
 
         validate_gr_execution_config(config)

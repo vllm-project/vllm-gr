@@ -84,17 +84,12 @@ client flags configure the request. Library defaults can differ.
 
 ## Start the server
 
-CUDA uses automatic
-[ModelRunner selection](../../README.md#choose-a-modelrunner).
-The command forces ModelRunner V1 on Ascend.
+CUDA uses ModelRunner V2. For Ascend A2, use the
+[matching vendor stack](../../../docs/getting_started/installation/npu.md).
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec
-runner_env=()
-if [ "$ONEREC_BACKEND" = npu ]; then
-  runner_env=(VLLM_USE_V2_MODEL_RUNNER=0)
-fi
-env "${runner_env[@]}" vllm serve "$ONEREC_MODEL" --gr \
+vllm serve "$ONEREC_MODEL" --gr \
   --host 127.0.0.1 --port 8000 \
   --served-model-name "$ONEREC_SERVED_MODEL_NAME" \
   --config "$ONEREC_WORKDIR/vllm_gr_config.yaml" \

@@ -21,7 +21,7 @@ class CheckEnvSubcommand(CLISubcommand):
         integration = get_current_gr_platform()
         if args.npu and ascend_platform_plugin() is None:
             raise RuntimeError("--npu requires the native Ascend platform")
-        report = integration.check_environment()
+        report = integration.check_cli_environment()
 
         print("vLLM-GR environment check passed")
         for name, value in report.items():
@@ -36,7 +36,7 @@ class CheckEnvSubcommand(CLISubcommand):
             help="Validate vLLM-GR runtime dependencies.",
             description=(
                 "Validate vLLM/vLLM-Ascend versions, the selected platform, "
-                "and the active Triton-Ascend backend."
+                "and the active Ascend Triton and FLA operators."
             ),
             usage="%(prog)s --gr [--npu]",
         )

@@ -7,10 +7,13 @@ pre_upgrade_baseline:
   vllm_ascend: 0.22.1rc1
 current_runtime:
   cuda:
-    vllm: 0.30.0
+    vllm: 0.34.0
+  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
+  rocm:
+    vllm: 0.34.0
   npu:
-    vllm: 0.30.0
-    vllm_ascend: 0.30.0rc2
+    vllm: 0.34.0
+    vllm_ascend: 0.34.0rc1
 patches:
 - id: GR-PATCH-000
   scope: core
@@ -18,7 +21,9 @@ patches:
   owner: vllm_gr/plugin.py
   installer: vllm_gr.platforms.install_gr_platform_on_worker (attention seam in GR Worker processes)
     and vllm_gr.plugin.register (runtime patch plan in every process)
-  activation: GR Worker construction installs the discovered platform as that worker process's current_platform,
+  activation: External GR platform entry points are filtered by native VLLM_PLUGINS before loading or
+    probing, retaining distribution origins and ambiguity checks. GR Worker construction installs the
+    discovered platform as that worker process's current_platform,
     so vLLM's native selector consults GRPlatform.get_attn_backend_cls, and writes the engine's Beam intent
     into attention_config.backend. That field is part of the selector cache key. CUSTOM is also vLLM's slot
     for separately registered native backends, so the override answers CUSTOM with the Beam backend only
@@ -31,8 +36,9 @@ patches:
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
-  - tests/integration/test_ascend_attention_backend.py
+  - tests/integration/test_attention_backend_npu.py
   - tests/v1/attention/test_attention_backend_custom.py
+  - tests/v1/attention/test_attention_backend_custom_npu.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
@@ -76,7 +82,9 @@ patches:
   - tests/entrypoints/openai/test_beam_search_dispatch.py
   process_roles:
   - api_server
-  target: GenerateBaseServing.beam_search, ChatCompletionRequest/CompletionRequest.to_beam_search_params, and CompletionRequest.model_fields["vllm_xargs"]
+  target: GenerateBaseServing.beam_search and _preflight, OpenAIServingChat.render_chat_request,
+    OpenAIServingCompletion.render_completion_request, ChatCompletionRequest/CompletionRequest.to_beam_search_params,
+    and CompletionRequest.model_fields["vllm_xargs"]
   risk: high
   contract: beam_search adapts upstream callers exclusively to the GR implementation
   removal_condition: upstream exposes grouped-Beam serving and sampling extension points
@@ -87,13 +95,15 @@ patches:
   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
   activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
-    local admission before publication asks the selected platform and never infers capabilities from device names
+    local admission before publication asks the selected platform and never infers capabilities from device names.
+    For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
   validator_or_test:
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
   - tests/v1/attention/test_attention_backend_custom.py
   - tests/engine/test_gr_config.py::test_canonical_inputs_produce_identical_worker_configuration
   - tests/platforms/test_admission_platform_policy.py
+  - tests/v1/engine/test_user_kv_init.py::test_user_kv_driver_rejects_static_config
   process_roles:
   - main
   - api_server
@@ -111,13 +121,14 @@ patches:
   - vllm_gr.patch._validate_engine_session_hooks
   - tests/v1/beam/test_beam_request_unit.py
   - tests/v1/engine/test_gr_admission_queue.py
+  - tests/v1/engine/test_inproc_engine_client.py::test_async_beam_queue_admission_counts_all_members
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
   - tests/v1/engine/test_beam_admission_rejection_reporting.py
   - tests/e2e/test_engine_entrypoint_startup_gpu.py
   process_roles:
   - main
   - api_server
-  target: EngineCore clients and AsyncLLM
+  target: EngineCore clients, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
   risk: critical
   contract: null
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
@@ -141,15 +152,24 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py
+  shared_helpers: vllm_gr/v1/engine/user_kv_init.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
-    dispatch or Trie-capacity initialization; the constructor also verifies actual Worker readiness before accepting
-    requests, including the actual Backend/Impl classes and resolved decode modes without an execution binding;
-    the same installer mounts hot-update utilities independently of the optional management listener
+    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
+    resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
+    B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
+    Hot-update utilities remain independent of the optional management listener.
+    Native pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/v1/engine/test_gr_async_scheduler.py
+  - tests/v1/engine/test_gr_pause_resume.py
+  - tests/v1/engine/test_async_scheduling_scheduler.py
+  - tests/v1/engine/test_user_kv_init.py
+  - tests/v1/worker/test_ascend_v2_prefill.py
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/constraints/test_multi_catalog_routing_npu.py
   - tests/v1/test_compat_npu.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
@@ -157,7 +177,8 @@ patches:
   - tests/platforms/test_worker_readiness.py
   process_roles:
   - engine_core
-  target: vllm.v1.engine.core.EngineCoreProc and EngineCore.service_status/pause/resume/reload_trie
+  target: vllm.v1.engine.core.EngineCoreProc and EngineCore.service_status/pause/resume/reload_trie,
+    with pause_scheduler on EngineCore and EngineCoreProc
   risk: critical
   contract: engine-core-signatures
   removal_condition: vLLM exposes stable control-message, request-dispatch, and named management utility extension
@@ -166,84 +187,45 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
-  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py
+  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
   installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper
+  activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
+    The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
+    If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
+    It publishes history after Worker retirement and preserves directory pins on failed native resets.
   validator_or_test:
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+  - tests/v1/core/test_user_kv_cache.py
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
   process_roles:
   - engine_core
-  target: Scheduler.schedule and Scheduler.update_from_output in vllm.v1.core.sched.scheduler
+  target: Scheduler.schedule, Scheduler.update_from_output and Scheduler.reset_prefix_cache in vllm.v1.core.sched.scheduler,
+    with schedule-scoped KVCacheManager.allocate_slots and KVCacheManager.get_computed_blocks
   risk: critical
   contract: scheduler-contract
   removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state
-- id: GR-PATCH-022
-  scope: core
-  backend_id: null
-  owner: vllm_gr/v1/core/kv_cache_utils.py
-  installer: vllm_gr.v1.core.kv_cache_utils.apply_kv_hash_memo_patch
-  activation: the EngineCore plan detects a missing block or chain hash wrapper or a stale EngineCore factory binding
-  validator_or_test:
-  - vllm_gr.v1.core.kv_cache_utils.validate_kv_hash_memo_patch
-  - tests/v1/core/test_gr_plain_hash_chain.py
-  - tests/patch/test_patch_initialization.py::test_kv_hash_memo_patch_equivalence_and_hits
-  - tests/patch/test_patch_initialization.py::test_kv_hash_memo_plan_repairs_partial_install
-  process_roles:
-  - engine_core
-  target: vllm.v1.core.kv_cache_utils.hash_block_tokens and get_request_block_hasher, plus vllm.v1.engine.core.get_request_block_hasher
-  risk: high
-  contract: prefix-cache-hash-equivalence
-  removal_condition: upstream provides equivalent prefix hashing for repeated prompts
-- id: GR-PATCH-011
-  scope: backend
-  backend_id: cuda
-  owner: vllm_gr/v1/worker/cuda/numpy_staging.py
-  installer: vllm_gr.v1.worker.cuda.numpy_staging.install_numpy_staging
-  activation: CudaGRWorker.init_device installs bulk array staging before native V2 buffer construction; native
-    Worker and ModelRunner execution methods are no longer mutated
-  validator_or_test:
-  - tests/kernels/test_gr_prefill_v2.py
-  - tests/v1/worker/test_model_runner_patch.py
-  process_roles:
-  - gpu_worker
-  target: StagedWriteTensor.stage_write and buffer_utils.async_tensor_h2d
-  risk: high
-  contract: Native array staging retains asynchronous transfer lifetime
-  removal_condition: Native StagedWriteTensor supports bulk array staging with the GR token buffer contract
-- id: GR-PATCH-012
-  scope: backend
-  backend_id: ascend
-  owner: vllm_gr/v1/worker/npu/stage_projection.py
-  installer: vllm_gr.v1.worker.npu.stage_projection.install_npu_stage_weight_update_hooks
-  activation: AscendGRWorker installs weight-update wrappers on its own subclass; model load attaches the instance
-    stage projection; native NPUModelRunner and NPUWorker classes are unchanged
-  validator_or_test:
-  - tests/v1/worker/test_stage_projection_lifecycle_npu.py
-  - tests/ops/test_stage_logits_npu.py
-  process_roles:
-  - npu_worker
-  target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance
-  risk: high
-  contract: Invalidate and refresh fixed-address stage projection around native weight writes
-  removal_condition: Native weight-update callbacks cover stage projection lifecycle
 - id: GR-PATCH-015
   scope: core
   backend_id: null
   owner: vllm_gr/v1/worker/sliced_logits_patch.py
   shared_helpers: vllm_gr/ops/sliced_logits.py, vllm_gr/v1/worker/lm_head_cache.py
   installer: vllm_gr.v1.worker.sliced_logits_patch.apply_sliced_logits_patch
-  activation: projection uses the token window on the model's LogitsProcessor; cache reload hooks install after
-    model load by ParallelLMHead type, independent of module names
+  activation: CUDA Beam projection uses the token window on the model's LogitsProcessor during Prefill and Decode.
+    Cache reload hooks install after model load by ParallelLMHead type, independent of module names.
   validator_or_test:
   - tests/ops/test_sliced_logits_gpu.py
+  - tests/e2e/test_modelrunner_stage_parity_gpu.py::test_constrained_cuda_generate_matches_native_vocab
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
   - tests/sidecar/test_worker_update.py::test_sliced_cache_survives_native_layerwise_reload
   - tests/patch/test_patch_initialization.py::test_optional_patch_count_tracks_actual_installation
   process_roles:
   - worker
-  target: LogitsProcessor._get_logits, Sampler.gather_logprobs, V2 compute_topk_scores, and quant_method.process_weights_after_loading
+  target: LogitsProcessor._get_logits, V2 compute_topk_scores, and quant_method.process_weights_after_loading
     for dense ParallelLMHead weights and tied owners
   risk: medium
   contract: sliced-vocabulary-projection
@@ -264,25 +246,11 @@ patches:
   risk: medium
   contract: npu-spawn-start-method
   removal_condition: upstream _maybe_force_spawn() covers NPU (or delegates to the platform interface)
-- id: GR-PATCH-018
-  scope: backend
-  backend_id: ascend
-  owner: vllm_gr/v1/worker/npu/startup_patch.py
-  installer: vllm_gr.v1.worker.npu.startup_patch.apply_penalties_warmup_oom_guard
-  activation: AscendGRWorker.init_device runs in the child process and the native penalties warmup callable is present
-  validator_or_test: []
-  process_roles:
-  - npu_worker
-  target: vllm_ascend.model_executor.warmup.kernel_warmup.penalties_triton_warmup
-  risk: medium
-  contract: npu-penalties-warmup-oom
-  removal_condition: vllm-ascend sizes the warmup dummies from the available NPU budget, or vllm-gr no longer runs
-    a large vocabulary beside the KV cache
 - id: GR-PATCH-019
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/ascend/config_patch.py
-  installer: vllm_gr.platforms.ascend.config_patch.apply_engine_core_config_sanitizer and install_ascend_config_filter
+  owner: vllm_gr/platforms/ascend/config_compat.py
+  installer: vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer and install_ascend_config_filter
   activation: NPU engine configuration and AscendGRWorker construction;
     repair native config caller bindings even when the sanitizer is installed; entrypoint re-asserted on every create_engine_config
     call and initializes the shared EngineCore plan before native construction
@@ -290,7 +258,7 @@ patches:
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure
   - tests/v1/test_compat_npu.py::test_ascend_entry_installs_filter_before_delegating
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   - tests/v1/test_compat_npu.py::test_config_binding_recheck_preserves_unrelated_overrides
   process_roles:
   - main
@@ -304,21 +272,46 @@ patches:
 - id: GR-PATCH-021
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/v1/worker/npu/kv_layout_patch.py
-  installer: vllm_gr.v1.worker.npu.kv_layout_patch.apply_npu_contiguous_kv_cache_patch
-  activation: AscendGRWorker.init_device before native runner construction; known Ascend 0.30.0rc2 bindings;
+  owner: vllm_gr/v1/worker/npu/v2/kv_cache.py
+  installer: vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy
+  activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
     exact AscendBeamAttentionImpl layers only
   validator_or_test:
-  - tests/v1/test_kv_layout_npu.py
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:
   - npu_worker
-  target: vllm_ascend.attention.utils.requires_contiguous_pa_kv_cache and its model_runner_v1 import binding
+  target: vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache
   risk: high
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-023
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/platforms/npu/runtime.py
+  installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
+  activation: Ascend Worker device initialization
+  validator_or_test:
+  - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  process_roles:
+  - worker
+  target: torch.accelerator.empty_cache on the selected NPU allocator
+  risk: medium
+  contract: native-ascend-allocator-cleanup
+  removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
 retired_patches:
+- id: GR-PATCH-012
+  historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance
+  reason: Ascend V2 owns graph teardown and projection refresh around native weight updates
+  replacement_coverage:
+  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_ascend_kernel_reload_keeps_ready_only_before_writing
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
+- id: GR-PATCH-018
+  historical_target: vllm_ascend.model_executor.warmup.kernel_warmup.penalties_triton_warmup
+  reason: Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving
+  replacement_coverage:
+  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_ascend_sampler_warmup_respects_beam_only
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__
   reason: Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker
@@ -341,3 +334,18 @@ retired_patches:
 - id: GR-PATCH-002
   target: NPUWorker.init_device
   reason: AscendGRWorker inherits the native Worker and initializes AscendGRModelRunner directly.
+- id: GR-PATCH-011
+  historical_target: StagedWriteTensor.stage_write and buffer_utils.async_tensor_h2d
+  reason: vLLM 0.34 stages NumPy arrays and native TokenBuffer data directly
+  replacement_coverage:
+  - tests/v1/beam/test_numpy_tokens.py::test_worker_prefill_input_owns_native_token_snapshot
+- id: GR-PATCH-022
+  historical_target: hash_block_tokens and get_request_block_hasher
+  reason: Use native vLLM 0.34 hash chains for frontend and EngineCore cache agreement
+  replacement_coverage:
+  - tests/v1/core/test_gr_plain_hash_chain.py::test_native_prefix_hashes_match_frontend_and_incremental_paths
+- id: GR-PATCH-023
+  historical_target: vllm_ascend.worker.model_runner_v1.NPUModelRunner._may_reorder_batch
+  reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
+  replacement_coverage:
+  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Summarize repeated fixed-sample Beam V1 Recall gates without loading a model."""
+"""Summarize repeated fixed-sample CUDA Beam Recall gates without loading a model."""
 
 import argparse
 import json
@@ -112,6 +112,12 @@ def _task_result(run_dir, task):
         )
     ):
         raise ValueError(f"{run_dir.name}/{task}: B=4 graph execution was not verified")
+    effective_budget = metrics.get("effective_max_num_batched_tokens")
+    if (
+        graph_runtime.get("stats_api") == "native_v2"
+        and effective_budget != identity["engine_config"]["max_num_batched_tokens"]
+    ):
+        raise ValueError(f"{run_dir.name}/{task}: effective V2 engine token budget differs")
     return {
         "recall@32": metrics["recall@32"],
         "pid_recall@32": metrics["pid_recall@32"],
@@ -123,6 +129,7 @@ def _task_result(run_dir, task):
         },
         "graph_profile": graph_profile,
         "graph_runtime": graph_runtime,
+        "effective_max_num_batched_tokens": effective_budget,
         "engine_policy": policy,
         "runtime_provenance": metrics.get("runtime_provenance"),
     }
@@ -165,7 +172,7 @@ def _select_recall_baseline(document, accelerator):
     return selected, name
 
 
-def summarize(root, repeats, baseline_path=None):
+def summarize(root, repeats, baseline_path=None, *, prefill_bucket_grid=None):
     if repeats <= 0:
         raise ValueError("repeats must be positive")
     candidate = {
@@ -245,6 +252,9 @@ def summarize(root, repeats, baseline_path=None):
             read_baseline(baseline_path),
             (candidate["runtime_provenance"] or {}).get("accelerator"),
         )
+        graph_profile = baseline.get("graph_profile")
+        if prefill_bucket_grid is not None and isinstance(graph_profile, dict):
+            graph_profile = {**graph_profile, "prefill_bucket_grid": prefill_bucket_grid}
         if (
             baseline.get("schema_version") != 1
             or baseline.get("batch_size") != 4
@@ -252,7 +262,7 @@ def summarize(root, repeats, baseline_path=None):
             or baseline.get("temperature") != 0.6
             or baseline.get("sample_count_per_task") != 1000
             or baseline.get("execution_groups") != candidate["execution_groups"]
-            or baseline.get("graph_profile") != candidate["graph_profile"]
+            or graph_profile != candidate["graph_profile"]
             or baseline.get("engine_policy") != candidate["engine_policy"]
             or set(baseline.get("tasks", {})) != set(TASKS)
         ):
@@ -268,9 +278,17 @@ def summarize(root, repeats, baseline_path=None):
         calibration_repeats = source_ci.get("calibration_repeats", 10)
         if type(calibration_repeats) is not int or calibration_repeats < 3:
             raise ValueError("baseline must declare at least three calibration measurements")
+        floor_overrides = baseline.get("sid_recall32_floor_overrides", {})
+        if not isinstance(floor_overrides, dict) or any(
+            task not in TASKS or type(floor) not in (int, float) or not 0 <= floor <= 1
+            for task, floor in floor_overrides.items()
+        ):
+            raise ValueError("invalid SID Recall@32 floor overrides")
         floors = {}
         for task in TASKS:
             expected = baseline["tasks"][task]
+            if prefill_bucket_grid is not None:
+                expected = {**expected, "prefill_graph_buckets": prefill_bucket_grid}
             for key in IDENTITY_KEYS:
                 if candidate["tasks"][task][key] != expected.get(key):
                     raise ValueError(f"{task}: baseline input differs: {key}")
@@ -287,7 +305,7 @@ def summarize(root, repeats, baseline_path=None):
                 or values[0] != expected["recall@32"]
             ):
                 raise ValueError(f"{task}: invalid historical SID calibration")
-            floors[task] = min(values)
+            floors[task] = floor_overrides.get(task, min(values))
             if runs[0]["tasks"][task]["recall@32"] < floors[task]:
                 suspected_tasks.append(task)
         if repeats >= 3:
@@ -315,8 +333,14 @@ def summarize(root, repeats, baseline_path=None):
         "confirmation_runs": 3 if baseline is not None else None,
         "baseline_failures": failures,
     }
+    uses_native_v2 = all(
+        run["tasks"][task]["graph_runtime"].get("stats_api") == "native_v2"
+        for run in runs
+        for task in TASKS
+    )
+    runner_label = "ModelRunner V2" if uses_native_v2 else "ModelRunner V1"
     lines = [
-        f"## Beam V1 B=4 OneRec Recall@32: {repeats} "
+        f"## {runner_label} B=4 OneRec Recall@32: {repeats} "
         f"{'run' if repeats == 1 else 'runs'} × five tasks × 1000 samples",
         "",
         "Each run starts two fresh engines, uses the same fixed samples, and includes "
@@ -327,13 +351,37 @@ def summarize(root, repeats, baseline_path=None):
         (
             "The candidate file records the initial measurement. No Recall floor is configured."
             if baseline_path is None
-            else "The committed SID baseline is each task's minimum Recall@32 "
-            f"from {calibration_repeats} calibration measurements on fixed samples. A result below "
-            "it triggers two fresh confirmation runs. The gate fails only if "
-            "all three measurements for the same task are below that baseline."
+            else "The SID floor defaults to each task's minimum Recall@32 "
+            f"from {calibration_repeats} calibration measurements on fixed samples. "
+            "A hardware profile can set an explicit task floor. A result below the effective "
+            "floor triggers two fresh confirmation runs. The gate fails only if all three "
+            "measurements for the same task are below that floor."
         ),
         "",
     ]
+    if uses_native_v2:
+        lines.extend(
+            (
+                "### Effective ModelRunner V2 graph profile",
+                "",
+                "The calibration measurements used ModelRunner V1. This run records "
+                "native V2 FULL replays and matches the calibrated scheduler token budget. "
+                "Requested buckets above that budget are clamped to the V1 effective boundary.",
+                "",
+                "| Task | Effective scheduler token budget | Largest captured FULL B=4 bucket |",
+                "| --- | ---: | ---: |",
+            )
+        )
+        for task in TASKS:
+            item = runs[0]["tasks"][task]
+            largest = max(
+                tokens
+                for worker in item["graph_runtime"]["captures"]
+                for tokens, batch in worker
+                if batch == 4
+            )
+            lines.append(f"| {task} | {item['effective_max_num_batched_tokens']} | {largest} |")
+        lines.append("")
     if baseline is not None:
         lines.extend(
             (
@@ -459,9 +507,11 @@ def summarize(root, repeats, baseline_path=None):
     return candidate, result, "\n".join(lines) + "\n", failures
 
 
-def write_summary(root, repeats, baseline_path=None):
+def write_summary(root, repeats, baseline_path=None, *, prefill_bucket_grid=None):
     """Persist the comparison before the caller decides whether the gate fails."""
-    candidate, result, summary, failures = summarize(root, repeats, baseline_path)
+    candidate, result, summary, failures = summarize(
+        root, repeats, baseline_path, prefill_bucket_grid=prefill_bucket_grid
+    )
     write_json(root / "b4_baseline_candidate.json", candidate)
     write_json(root / "b4_repeat_summary.json", result)
     (root / "b4_repeat_summary.md").write_text(summary, encoding="utf-8")
@@ -479,7 +529,10 @@ def main():
     args = parser.parse_args()
     baseline_name = os.environ.get("V1_RECALL_BASELINE_FILE")
     baseline_path = Path(baseline_name) if baseline_name else None
-    _, failures = write_summary(args.result_dir, args.repeats, baseline_path)
+    bucket_grid = ",".join(os.environ.get("V1_RECALL_PREFILL_TOKEN_BUCKETS", "").split()) or None
+    _, failures = write_summary(
+        args.result_dir, args.repeats, baseline_path, prefill_bucket_grid=bucket_grid
+    )
     if failures:
         raise SystemExit("Recall gate failed: " + "; ".join(failures))
 

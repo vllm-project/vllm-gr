@@ -29,12 +29,19 @@ def unexpected_platform_resolution():
     raise AssertionError("shared attention import must not resolve hardware")
 
 vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
+import vllm_gr.ops.npu
 import vllm_gr.v1.attention.backends.beam_attn
+import vllm_gr.v1.worker.npu.v2.beam_state
+import vllm_gr.v1.worker.npu.v2.candidates
 
+assert "vllm_gr.ops.npu.beam_kernel" not in sys.modules
+assert "vllm_gr.ops.npu.candidate_topk" not in sys.modules
 assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.cascade" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -101,10 +108,12 @@ def test_npu_dispatch_selects_execution_mode_module(
 ) -> None:
     import vllm.config
 
-    from vllm_gr.platforms.ascend import decode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+    from vllm_gr.v1.attention.backends.ascend import decode
 
-    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}})
+    config = vllm.config.VllmConfig(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}}
+    )
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
     selected = SimpleNamespace(is_available=lambda: True)
     imported = []
@@ -124,7 +133,7 @@ def test_npu_dispatch_selects_execution_mode_module(
 
 def test_ascend_decode_choices_are_engine_local(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.platforms.ascend.decode import engine_mode
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
     auto = SimpleNamespace(additional_config={})
     explicit = SimpleNamespace(
@@ -459,11 +468,11 @@ def test_ascend_impl_keeps_engine_mode_after_another_engine_initializes(
     import vllm.config
 
     from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.platforms.ascend.decode import engine_mode
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 
-    auto = SimpleNamespace(additional_config={})
-    cascade = SimpleNamespace(
+    auto = vllm.config.VllmConfig()
+    cascade = vllm.config.VllmConfig(
         additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
     )
     modules = {name: SimpleNamespace(is_available=lambda: True) for name in ("cascade", "xllm")}

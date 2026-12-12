@@ -39,6 +39,7 @@ pytestmark = [
 ]
 
 BEAM_WIDTH = 128
+OFFLINE_PROMPTS = 100
 ENDPOINT = "/v1/completions"
 BENCHMARK_MODULE = "benchmarks.open_one_rec"
 BASELINE_PATH = get_baseline_path("onerec_video_benchmark.json")
@@ -101,6 +102,8 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         # Offline B=1 and HTTP concurrency=1 need only single-request graphs.
         # Keep full prompt coverage without capturing the dense default grid.
         overrides.update(beam_batch_sizes=[1], prefill_token_buckets=[1024, 2048, 4096, 8192])
+    elif backend == "npu":
+        overrides["beam_only"] = True
     return overrides
 
 
@@ -170,10 +173,18 @@ def check_accuracy(
     accuracy_gates: list[float],
     accuracy_mode: str,
     elapsed_gate: tuple[float, str],
+    *,
+    expected_samples: int | None = None,
 ) -> None:
     files = list(results.glob("*.json"))
     assert len(files) == 1, f"Expected one accuracy result in {results}, found {files}"
-    *accuracy, elapsed = read_accuracy(read_metrics(files[0]))
+    metrics = read_metrics(files[0])
+    if expected_samples is not None:
+        count = metrics.get("total_samples")
+        assert type(count) is int and count == expected_samples, (
+            f"{phase}: expected {expected_samples} evaluated samples, got {count!r}"
+        )
+    *accuracy, elapsed = read_accuracy(metrics)
     for key, value, threshold in zip(ACCURACY_KEYS[:3], accuracy, accuracy_gates, strict=True):
         check_metric(f"{phase} {key}", value, threshold, accuracy_mode, minimum=True)
     check_metric(f"{phase} elapsed_time", elapsed, *elapsed_gate)
@@ -271,14 +282,19 @@ def test_onerec_video_benchmark() -> None:
         "--result-dir",
         str(offline),
         "--num-prompts",
-        "100",
+        str(OFFLINE_PROMPTS),
         "--batch-size",
         "1",
         "--gr",
         json.dumps(overrides),
     )
     check_accuracy(
-        offline, "offline", accuracy_gates, accuracy_mode, performance_gates["offline elapsed_time"]
+        offline,
+        "offline",
+        accuracy_gates,
+        accuracy_mode,
+        performance_gates["offline elapsed_time"],
+        expected_samples=OFFLINE_PROMPTS if device == "npu" else None,
     )
 
     port = int(os.environ.get("VLLM_GR_BENCHMARK_PORT") or "7000")

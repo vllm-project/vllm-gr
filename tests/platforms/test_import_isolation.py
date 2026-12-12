@@ -59,7 +59,11 @@ with patch.object(_env_check, "check_opencv_env") as preflight:
     )
 
 
-def test_platform_package_and_builtins_do_not_load_hardware_modules() -> None:
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "platform_name", ["MtmlMUSAPlatform", "NonMtmlMUSAPlatform"]
+)
+def test_platform_package_and_builtins_do_not_load_hardware_modules(platform_name: str) -> None:
     project_root = REPO_ROOT
     code = """
 import sys
@@ -72,18 +76,21 @@ assert "vllm_gr.config.models" not in sys.modules
 for module_name in (
     "torch_npu",
     "vllm_ascend",
-    "vllm_gr.v1.worker.cuda.v1.gpu_model_runner_patch",
+    "vllm_musa",
+    "vllm_gr.platforms.musa.platform",
     "vllm_gr.v1.worker.npu.npu_model_runner_patch",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_gr.v1.attention.backends.beam_attn_npu",
-    "vllm_gr.platforms.ascend.config_patch",
+    "vllm_gr.platforms.ascend.config_compat",
     "vllm_gr.v1.worker.npu.startup_patch",
     "vllm_gr.v1.worker.npu.kv_layout_patch",
+    "vllm_gr.v1.worker.npu.v2.kv_cache",
+    "vllm_gr.v1.worker.npu.v2.runner",
 ):
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "ascend"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
@@ -92,10 +99,54 @@ vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
 assert "vllm_gr.platforms.ascend.platform" not in sys.modules
+assert "vllm_musa" not in sys.modules
+assert "vllm_gr.platforms.musa.platform" not in sys.modules
+
+from types import ModuleType
+
+from vllm_gr.platforms import UnsupportedBackendError
+
+vllm.platforms.current_platform = native_platform("OOT", "musa")
+try:
+    get_current_gr_platform()
+except UnsupportedBackendError:
+    pass
+else:
+    raise AssertionError("A device name alone must not match the native MUSA platform")
+assert "vllm_musa" not in sys.modules
+
+package = ModuleType("vllm_musa")
+native_module = ModuleType("vllm_musa.platform")
+native_module.MUSAPlatformBase = type(
+    "MUSAPlatformBase",
+    (type(vllm.platforms.current_platform),),
+    {"device_type": "musa", "__module__": native_module.__name__},
+)
+native_module.MUSAPlatform = type(
+    sys.argv[1], (native_module.MUSAPlatformBase,), {"__module__": native_module.__name__}
+)
+sys.modules[package.__name__] = package
+sys.modules[native_module.__name__] = native_module
+
+vllm.platforms.current_platform = native_module.MUSAPlatform()
+platform = get_current_gr_platform()
+assert platform.backend_id == "musa"
+assert isinstance(platform, native_module.MUSAPlatform)
+assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
+assert "vllm_gr.v1.worker.musa" not in sys.modules
+
+from vllm_gr.v1.worker.prefill_graph_runner import get_active_v1_prefill_graph_runner_cls
+
+try:
+    get_active_v1_prefill_graph_runner_cls()
+except NotImplementedError as exc:
+    assert "not migrated" in str(exc)
+else:
+    raise AssertionError("MUSA prefill graph runner must fail with a migration message")
 """
 
     subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, platform_name],
         cwd=project_root,
         check=True,
         capture_output=True,
@@ -158,10 +209,12 @@ import sys
 # contract is that vllm-gr's own Ascend integration stays unloaded while the
 # CUDA integration initializes.
 blocked = (
-    "vllm_gr.platforms.ascend.config_patch",
+    "vllm_gr.platforms.ascend.config_compat",
     "vllm_gr.platforms.ascend.spawn_patch",
     "vllm_gr.v1.worker.npu.startup_patch",
     "vllm_gr.v1.worker.npu.kv_layout_patch",
+    "vllm_gr.v1.worker.npu.v2.kv_cache",
+    "vllm_gr.v1.worker.npu.v2.runner",
 )
 
 def reject_ascend(event, args):
@@ -233,7 +286,7 @@ import os
 import sys
 from unittest.mock import Mock
 
-blocked_packages = ("vllm_gr.v1.worker.cuda.v1", "vllm_gr.v1.worker.npu")
+blocked_packages = ("vllm_gr.v1.worker.npu",)
 
 def forbidden(name):
     return name == "vllm_gr.v1.worker.model_runner_common" or any(
@@ -268,14 +321,17 @@ def test_runner_contracts_import_stays_hardware_free() -> None:
     code = """
 import sys
 from vllm_gr.v1.worker import cuda, model_runner_contracts, npu, runner
-from vllm_gr.v1.worker.cuda import v1, v2
+from vllm_gr.v1.worker.cuda import v2
 
-for package in (cuda, v1, v2, npu):
+for package in (cuda, v2, npu):
     assert not any(
         name.startswith(package.__name__ + ".")
-        and (package is not cuda or name not in (v1.__name__, v2.__name__))
+        and (package is not cuda or name != v2.__name__)
         for name in sys.modules
     )
+assert not any(
+    name.startswith("vllm_gr.v1.worker.cuda.v1") for name in sys.modules
+)
 assert callable(model_runner_contracts.is_worker_runner_patched)
 assert callable(runner.require_gr_runner)
 for name in ("torch", "vllm", "torch_npu", "vllm_ascend",

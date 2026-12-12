@@ -55,6 +55,7 @@ def test_decode_gate_configuration_reaches_public_loader(
     assert config.beam_max_width == 128
     assert config.deployment.candidate_width == (128, 128, 128)
     assert config.beam_graph_enabled is (backend == "cuda")
+    assert config.deployment.beam_only is (backend == "npu")
 
 
 def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Path) -> None:

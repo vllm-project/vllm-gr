@@ -66,6 +66,7 @@ class CudaBeamAttentionContext(BeamAttentionContext):
 
 
 def create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> BeamAttentionContext:
+    from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.v1.worker.gr_context import _create_beam_context
 
     return _create_beam_context(
@@ -73,6 +74,9 @@ def create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> BeamAtt
         gr_cfg,
         max_batch=max_batch,
         context_cls=CudaBeamAttentionContext,
-        enable_short_suffix_attention=gr_cfg.enable_short_suffix_attention,
+        enable_short_suffix_attention=(
+            gr_cfg.enable_short_suffix_attention
+            and get_current_gr_platform().supports_short_suffix_attention
+        ),
         enable_fused_beam_decode=gr_cfg.enable_fused_beam_decode,
     )

@@ -31,10 +31,10 @@ from tests.helpers.paths import REPO_ROOT
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.ops.npu import beam_ops  # noqa: E402
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace  # noqa: E402
+from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
 
-assert beam_ops.is_available(), f"NPU Beam operators are required: {beam_ops.unavailable_reason()}"
-
+assert xattention.is_available(), "NPU XAttention operators are required"
 
 pytestmark = pytest.mark.npu_test
 
@@ -43,89 +43,61 @@ _SCHEDULES = (None, (32, 32, 32), (32, 16, 8), (8, 16, 32))
 
 
 class DynamicBeamTestWorkerExtension:
-    """Observe real stage geometry and dynamic state outside model operators."""
+    """Observe the private GR replay and the official ordinary replay independently."""
 
     model_runner: Any
 
     def dynamic_beam_trace_start(self, kind: str = "beam") -> None:
-        from vllm.forward_context import get_forward_context
-
-        runner = self.model_runner
-        original = runner._model_forward
-        self._dynamic_beam_original = original
-        self._dynamic_beam_had_override = "_model_forward" in vars(runner)
+        self._dynamic_beam_trace = None
         self._dynamic_beam_events: list[dict[str, Any]] = []
+        self._dynamic_native_replay = None
+        if kind == "beam":
+            self._dynamic_beam_trace = NPUV2BeamTrace(self.model_runner)
+            return
 
-        def observe(*args: Any, **kwargs: Any) -> Any:
-            forward = get_forward_context()
-            if kind == "ordinary":
-                self._dynamic_beam_events.append(
-                    {
-                        "mode": forward.cudagraph_runtime_mode.name,
-                        "tokens": getattr(forward.batch_descriptor, "num_tokens", None),
-                    }
-                )
-                return original(*args, **kwargs)
-            plan = runner._gr_npu_stage_plan
-            execution = plan.execution
-            owner = runner._gr_npu_stage_runner
+        manager = self.model_runner.cudagraph_manager
+        if manager is None:
+            return
+        run_fullgraph = manager.run_fullgraph
+        self._dynamic_native_replay = (manager, vars(manager).get("run_fullgraph"))
+
+        def observe(descriptor: Any) -> Any:
+            result = run_fullgraph(descriptor)
             self._dynamic_beam_events.append(
-                {
-                    "stage": execution.stage_index,
-                    "input_width": execution.input_width,
-                    "output_width": execution.output_width,
-                    "candidate_top_k": execution.candidate_top_k,
-                    "rows": plan.model_token_count,
-                    "dynamic_state": owner.dynamic_state is not None,
-                    "mode": get_forward_context().cudagraph_runtime_mode.name,
-                }
+                {"mode": descriptor.cg_mode.name, "tokens": descriptor.num_tokens}
             )
-            return original(*args, **kwargs)
+            return result
 
-        runner._model_forward = observe
+        manager.run_fullgraph = observe
 
     def dynamic_beam_trace_stop(self) -> list[dict[str, Any]]:
-        if self._dynamic_beam_had_override:
-            self.model_runner._model_forward = self._dynamic_beam_original
-        else:
-            del self.model_runner._model_forward
+        if self._dynamic_beam_trace is not None:
+            return self._dynamic_beam_trace.finish()
+        if self._dynamic_native_replay is not None:
+            manager, previous = self._dynamic_native_replay
+            if previous is None:
+                del manager.run_fullgraph
+            else:
+                manager.run_fullgraph = previous
         return self._dynamic_beam_events
 
     def dynamic_beam_graph_signature(self) -> dict[str, Any]:
-        from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
-
         runner = self.model_runner
-        owner = runner._gr_npu_graph_model
-        ordinary = owner.original_model
-        assert runner.model is owner, "Beam graph owner was replaced"
-        assert isinstance(ordinary, ACLGraphWrapper), type(ordinary)
-
-        def entries(wrapper: Any) -> list[tuple[int, bool, int]]:
-            return sorted(
-                (descriptor.num_tokens, descriptor.uniform, id(entry.aclgraph))
-                for descriptor, entry in wrapper.concrete_aclgraph_entries.items()
-                if entry.aclgraph is not None
-            )
-
-        banks = []
-        for batch, width in sorted(runner._gr_npu_beam_graph_shapes):
-            context = runner._gr_npu_graph_contexts[(batch, width)]
-            pools = (
-                context.pools
-                if width == context.max_beams
-                else context._npu_beam_width_pools[width]
-            )
-            banks.append(
-                (
-                    batch,
-                    width,
-                    [
-                        (pool.unshared_key.data_ptr(), pool.unshared_value.data_ptr())
-                        for pool in pools
-                    ],
-                )
-            )
-        return {"beam": entries(owner), "ordinary": entries(ordinary), "banks": banks}
+        beam = runner._gr_ascend_beam.graph_manager
+        return {
+            "beam": sorted(
+                (batch * width, True, id(entry.graph))
+                for (batch, width), entry in beam.decode.items()
+            ),
+            "ordinary": sorted(
+                (desc.num_tokens, desc.uniform_token_count is not None, id(graph))
+                for desc, graph in runner.cudagraph_manager.graphs.items()
+            ),
+            "banks": sorted(
+                (batch, width, entry.suffix_bank.storage.data_ptr())
+                for (batch, width), entry in beam.decode.items()
+            ),
+        }
 
 
 def _run_case(
@@ -184,7 +156,7 @@ def _run_case(
     assert after["full_dispatches"] - before["full_dispatches"] == len(expected_full)
     if graph:
         for stage in (1, 2):
-            assert (events[stage]["mode"] == "FULL") == (stage in expected_full), events
+            assert (events[stage]["runtime_mode"] == "FULL") == (stage in expected_full), events
         expected_fallbacks = 2 - len(expected_full) if fallback_count is None else fallback_count
         assert after["fallbacks"] - before["fallbacks"] == expected_fallbacks, after
     begin = tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN)
@@ -273,7 +245,11 @@ def _run_regression(work_dir: Path) -> None:
                 beam_width=_WIDTH,
                 graph=graph,
                 explicit_widths=explicit_widths,
-            )
+            ),
+            compilation_config={
+                "cudagraph_mode": "FULL_DECODE_ONLY" if graph else "NONE",
+                "cudagraph_capture_sizes": [64] if graph else [],
+            },
         ) as llm:
             if graph:
                 stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
@@ -357,7 +333,6 @@ def test_npu_dynamic_beam_full_model_eager_graph(tmp_path: Path) -> None:
     env = dict(os.environ)
     env.update(
         USE_TF="0",
-        VLLM_USE_V2_MODEL_RUNNER="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )

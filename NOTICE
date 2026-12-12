@@ -31,7 +31,7 @@ Local files adapted from vLLM, with the upstream path at the revision above:
     vllm/benchmarks/lib/endpoint_request_func.py
   collect_env.py
     vllm/collect_env.py
-  tests/kernels/attention/test_beam_short_suffix.py
+  tests/kernels/attention/test_beam_short_suffix_gpu.py
     tests/kernels/test_compressor_kv_cache.py
   tools/pre_commit/check_spdx_header.py
     tools/pre_commit/check_spdx_header.py
@@ -260,3 +260,15 @@ test/python_test/ and their copyright statement:
     (Copyright 2025 and 2026 The xLLM Authors. All Rights Reserved.)
 
 This NOTICE is informational and does not modify any applicable license.
+
+Native Ascend backend
+Copyright contributors to the vLLM-GR project
+
+Native platform, worker and attention contracts follow vLLM v0.34.0
+and were investigated against vLLM-Ascend commit 65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+(Apache License 2.0):
+https://github.com/vllm-project/vllm/tree/v0.34.0
+https://github.com/vllm-project/vllm-ascend/tree/65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
+The native runner implements these contracts independently and uses the xLLM
+custom_ops_lib ABI at commit 6bda7623e4b07374e936d91a5b2dde9242c656f8:
+https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8

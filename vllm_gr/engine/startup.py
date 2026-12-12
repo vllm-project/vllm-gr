@@ -11,18 +11,16 @@ from typing import Any
 
 def configure_model_runner_default() -> None:
     """Apply the selected platform's runner default before native config creation."""
+    from vllm_gr.platforms import get_current_gr_platform
+
+    platform = get_current_gr_platform(required=False)
+    default = platform.default_use_v2_model_runner
+    if default is None:
+        return
+
     value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
     if value is None:
-        from vllm_gr.platforms import get_current_gr_platform
-        from vllm_gr.platforms.errors import UnsupportedBackendError
-
-        try:
-            platform = get_current_gr_platform()
-        except UnsupportedBackendError:
-            return
-        default = platform.default_use_v2_model_runner
-        if default is not None:
-            os.environ["VLLM_USE_V2_MODEL_RUNNER"] = str(int(default))
+        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = str(int(default))
         return
 
     normalized = value.strip().lower()

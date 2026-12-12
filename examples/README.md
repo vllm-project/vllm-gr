@@ -80,28 +80,13 @@ instructions for keeping a server running.
 Follow the [Sidecar example](sidecar/README.md) to configure checkpoint and
 Trie updates for running gRPC instances and check the version on each instance.
 
-## Choose a ModelRunner
+## ModelRunner
 
-| Entry point | Default with `VLLM_USE_V2_MODEL_RUNNER` unset |
-| --- | --- |
-| CUDA library, CLI, and examples | Automatic selection. V2 when compatible, with V1 fallback. |
-| Ascend NPU library, CLI, and Beam examples | ModelRunner V1 |
-
-Set `VLLM_USE_V2_MODEL_RUNNER=0` before startup to run a CUDA example with V1.
-
-```bash
-export VLLM_USE_V2_MODEL_RUNNER=0
-```
-
-Restart the process after changing the setting. Ascend Beam examples
-explicitly select V1. See
-[ModelRunner configuration](../docs/configuration/README.md#modelrunner-selection)
-for library and CLI use.
-
-Both runners use the same Beam Search API and `gr` configuration.
-CUDA Prefill and Decode capture policies differ by runner. See the
-[V2 integration guide](../docs/design/module/model_runner_v2.md) and
-[Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
+The CUDA examples use ModelRunner V2 with vLLM 0.34.0. See the
+[configuration guide](../docs/configuration/README.md#modelrunner-selection)
+and [Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
+The [Ascend guide](../docs/getting_started/installation/npu.md) covers the
+vLLM-Ascend 0.34.0rc1 vendor stack.
 
 ## Measure performance
 

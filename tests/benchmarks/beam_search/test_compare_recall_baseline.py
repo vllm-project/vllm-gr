@@ -138,6 +138,43 @@ def test_recall_rejects_changed_workload_against_the_baseline(
 
 
 @pytest.mark.l1  # type: ignore[misc]
+def test_recall_checks_explicit_bucket_grid_against_calibrated_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    baseline, result, _, _ = summarize(tmp_path, 3)
+    baseline["source_ci"] = {"calibration_repeats": 3}
+    baseline["calibration_sid_recall32"] = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    grid = baseline["graph_profile"]["prefill_bucket_grid"]
+    calibrated_grid = "16,32,48,64"
+    baseline["graph_profile"]["prefill_bucket_grid"] = calibrated_grid
+    for task in TASKS:
+        baseline["tasks"][task]["prefill_graph_buckets"] = calibrated_grid
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="invalid B=4 1000-sample Recall baseline"):
+        summarize(tmp_path, 1, path)
+    assert summarize(tmp_path, 1, path, prefill_bucket_grid=grid)[3] == []
+
+    metrics_path = tmp_path / "runs/run-01/video/model_video_bw128_bs4_1000.json"
+    measured = metrics_path.read_text(encoding="utf-8")
+    metrics = json.loads(measured)
+    metrics["prefill_graph_buckets"] = calibrated_grid
+    metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match="video: baseline input differs: prefill_graph_buckets"):
+        summarize(tmp_path, 1, path, prefill_bucket_grid=grid)
+    metrics_path.write_text(measured, encoding="utf-8")
+
+    baseline["tasks"]["video"]["prompt_workload_digest"] = "sha256:" + "a" * 64
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+    with pytest.raises(ValueError, match="video: baseline input differs: prompt_workload_digest"):
+        summarize(tmp_path, 1, path, prefill_bucket_grid=grid)
+
+
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "accelerator,selected,regression",
     [
@@ -159,19 +196,23 @@ def test_recall_selects_the_measured_gpu_baseline(
     calibration = {
         task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
     }
-    # The first configured GPU has a higher floor. Selecting by insertion
-    # order would incorrectly fail L4 and report the wrong reference.
     candidate["hardware_baselines"] = {}
-    for model, floor in (("NVIDIA A100-PCIE-40GB", 0.05), ("NVIDIA L4", calibration["video"][0])):
+    for model in ("NVIDIA A100-PCIE-40GB", "NVIDIA L4"):
         candidate["hardware_baselines"][model] = {
             "runtime_provenance": {**candidate["runtime_provenance"], "accelerator": model},
-            "tasks": {"video": {"recall@32": floor}},
-            "calibration_sid_recall32": {**calibration, "video": [floor] * 3},
+            "tasks": {"video": {"recall@32": 0.05}},
+            "calibration_sid_recall32": {**calibration, "video": [0.05] * 3},
         }
+    candidate["hardware_baselines"]["NVIDIA L4"]["sid_recall32_floor_overrides"] = {
+        "video": calibration["video"][0],
+    }
     baseline = tmp_path / "baseline.json"
     baseline.write_text(json.dumps(candidate), encoding="utf-8")
     _, report, summary, failures = summarize(tmp_path, 1, baseline)
     assert report["baseline_hardware"] == selected
+    expected_floor = 0.05 if regression else calibration["video"][0]
+    assert report["baseline_sid_recall32_floors"]["video"] == expected_floor
+    assert report["baseline_sid_recall32_floors"]["ad"] == min(calibration["ad"])
     assert report["confirmation_required"] is regression
     assert not failures
     assert f"Selected baseline: {selected}." in summary

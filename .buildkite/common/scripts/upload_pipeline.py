@@ -5,6 +5,7 @@
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,7 @@ PATCH_INVENTORY_PATHS = {
 def is_documentation(path: bytes) -> bool:
     return (
         path not in PATCH_INVENTORY_PATHS
+        and not path.startswith(b"docs/cli/patches/")
         and (path.startswith(b"docs/") or path.endswith(b".md") or path == b"mkdocs.yml")
         and b"\\" not in path
         and not any(byte < 32 or byte == 127 for byte in path)
@@ -164,6 +166,33 @@ def _prepend_hf_token_export(step: dict[str, Any]) -> None:
     raise ValueError("step command must be a string or list when restoring HF_TOKEN")
 
 
+def _monitor_cpu(step: dict[str, Any]) -> None:
+    """Wrap command containers without replacing existing artifact patterns."""
+    field = "commands" if "commands" in step else "command"
+    command = step.get(field)
+    if command is None:
+        return
+    if isinstance(command, list):
+        command = "\n".join(command)
+    if not isinstance(command, str):
+        raise TypeError("CPU monitored commands must be strings or lists")
+    step[field] = (
+        "/opt/vllm-gr-cpu-monitor/bin/python -I "
+        ".buildkite/common/scripts/monitor_cpu.py --shell " + shlex.quote(command)
+    )
+    paths = step.get("artifact_paths")
+    if paths is None:
+        paths = []
+    if isinstance(paths, str):
+        paths = [paths]
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise TypeError("artifact_paths must be a string, list of strings, or null")
+    step["artifact_paths"] = [
+        *paths,
+        *(f"cpu-metrics/*/{name}" for name in ("cpu.png", "cpu.csv", "summary.json")),
+    ]
+
+
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
@@ -180,6 +209,7 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
+        _monitor_cpu(step)
         if _preset_uses_scoped_hf_token(preset):
             _prepend_hf_token_export(step)
 

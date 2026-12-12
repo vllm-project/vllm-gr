@@ -68,6 +68,25 @@ def test_native_non_decoder_layer_is_excluded_from_beam_readiness(attn_type: Att
         lifecycle.initialize_gr_attention(instance)
 
 
+def test_platform_selected_vendor_backend_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr import platforms
+
+    class VendorBackend(AttentionBackend):  # type: ignore[misc]
+        @staticmethod
+        def get_impl_cls() -> type[SimpleNamespace]:
+            return SimpleNamespace
+
+    instance, layer = runner()
+    layer.attn_backend = VendorBackend
+    layer.impl = SimpleNamespace()
+    platform = SimpleNamespace(beam_attention_backend_cls=".".join(VendorBackend.full_cls_name()))
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda *, required: platform)
+
+    lifecycle.initialize_gr_attention(instance)
+
+    assert instance._gr_ready and instance._gr_attention_layers == (layer,)
+
+
 def test_shared_implementation_is_rejected_before_serving() -> None:
     class IncompleteBackend(BeamAttentionBackend):  # type: ignore[misc]
         pass

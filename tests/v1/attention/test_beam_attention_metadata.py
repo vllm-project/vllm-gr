@@ -136,12 +136,14 @@ def test_async_layout_rejects_over_capacity_block_table() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("use_v2", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("worker_decision", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(
     "builder_cls", [CudaBeamAttentionMetadataBuilder, AscendBeamAttentionMetadataBuilder]
 )  # type: ignore[misc]
 def test_builder_init_allocates_fixed_tensor_buffers(
-    monkeypatch: pytest.MonkeyPatch, builder_cls: type[BeamAttentionMetadataBuilder], use_v2: bool
+    monkeypatch: pytest.MonkeyPatch,
+    builder_cls: type[BeamAttentionMetadataBuilder],
+    worker_decision: bool,
 ) -> None:
     from vllm.v1.attention.backend import AttentionMetadataBuilder
 
@@ -149,7 +151,6 @@ def test_builder_init_allocates_fixed_tensor_buffers(
     from vllm_gr.v1.attention.backends import beam_attn_metadata as metadata
 
     sentinel = BeamTensorBuffers()
-    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setattr(
         AttentionMetadataBuilder,
         "__init__",
@@ -164,12 +165,11 @@ def test_builder_init_allocates_fixed_tensor_buffers(
         classmethod(
             lambda cls, config: SimpleNamespace(
                 beam_max_width=4,
-                beam_worker_decision=True,
+                beam_worker_decision=worker_decision,
             )
         ),
     )
     vllm_config = SimpleNamespace(
-        use_v2_model_runner=use_v2,
         model_config=SimpleNamespace(
             get_num_attention_heads=lambda parallel_config: 8,
             get_num_kv_heads=lambda parallel_config: 2,
@@ -193,7 +193,7 @@ def test_builder_init_allocates_fixed_tensor_buffers(
 
     assert builder._fixed_buffers is True
     if isinstance(builder, CudaBeamAttentionMetadataBuilder):
-        assert builder._v2_gr_prefill_capture is use_v2
+        assert builder._v2_gr_prefill_capture is worker_decision
     assert builder._tensor_buffers is sentinel
     assert builder._tensor_context().buffers is sentinel
 
@@ -851,7 +851,7 @@ def test_prefix_block_table_view_requires_npu_incremental_identity_rows(
             device=torch.device("cpu"),
             geom_key=key,
             decode_step=step if incremental else None,
-        )[5]
+        ).prefix_block_table
 
     key = ("request-a", tuple(request_rows)) if incremental else None
     blocks = build(key, 0)
@@ -1106,17 +1106,18 @@ def test_incremental_seqlens_through_create_beam_tensors() -> None:
         )
 
     m0 = run(0)
-    assert m0[1].tolist() == [8]  # prefix_seqlens_kv_device
-    assert m0[2] == 16  # prefix_max_seq_len (4 blocks * block_size 2)
-    assert m0[6].tolist() == [1, 1, 1, 1]  # suffix_seqlens_kv_device
-    assert m0[8].tolist() == [0, 1, 2, 3, 4]  # suffix_cu_seqlens_q_device
+    assert isinstance(m0, tensors.BeamTensorResult)
+    assert m0.prefix_seqlens_kv.tolist() == [8]
+    assert m0.prefix_max_seq_len == 16  # 8 buffer columns * block_size 2
+    assert m0.suffix_seqlens_kv.tolist() == [1, 1, 1, 1]
+    assert m0.suffix_cu_seqlens_q.tolist() == [0, 1, 2, 3, 4]
 
     # Step 3: suffix KV length = 4, cu_seqlens_k = [0,4,8,12,16].
     m3 = run(3)
-    assert m3[6].tolist() == [4, 4, 4, 4]
-    assert m3[9].tolist() == [0, 4, 8, 12, 16]
+    assert m3.suffix_seqlens_kv.tolist() == [4, 4, 4, 4]
+    assert m3.suffix_cu_seqlens_k.tolist() == [0, 4, 8, 12, 16]
     # Fixed prefix untouched across the cached step.
-    assert m3[1].tolist() == [8]
+    assert m3.prefix_seqlens_kv.tolist() == [8]
 
 
 def test_create_beam_tensors_geom_key_arrange_contiguity() -> None:
@@ -1153,10 +1154,10 @@ def test_create_beam_tensors_geom_key_arrange_contiguity() -> None:
 
     # Contiguous range under a geom_key: emitted with a strided arange.
     m = run([0, 1, 2, 3])
-    assert m[0].tolist() == [0, 1, 2, 3]
+    assert m.prefix_indices.tolist() == [0, 1, 2, 3]
     # Non-contiguous layout under a geom_key must NOT be wrongly ranged.
     m = run([3, 7, 11])
-    assert m[0].tolist() == [3, 7, 11]
+    assert m.prefix_indices.tolist() == [3, 7, 11]
 
 
 def test_create_beam_tensors_explicit_contiguous_flag_skips_scan() -> None:
@@ -1190,13 +1191,31 @@ def test_create_beam_tensors_explicit_contiguous_flag_skips_scan() -> None:
 
     # Explicit True: arange fast path without the scan.
     m = run([5, 6, 7, 8], prefix_indices_contiguous=True)
-    assert m[0].tolist() == [5, 6, 7, 8]
-    # Precomputed scalars are consumed (prefix_max_q_len visible in the tuple).
-    m = run([5, 6, 7, 8], prefix_indices_contiguous=True, prefix_max_q_len=4, suffix_max_q_len=1)
-    assert m[0].tolist() == [5, 6, 7, 8]
+    assert m.prefix_indices.tolist() == [5, 6, 7, 8]
+    # Precomputed scalars are consumed instead of the fallback maxima.
+    m = run(
+        [5, 6, 7, 8],
+        prefix_indices_contiguous=True,
+        prefix_max_q_len=9,
+        suffix_max_q_len=7,
+    )
+    assert m.prefix_indices.tolist() == [5, 6, 7, 8]
+    assert m.prefix_max_q_len == 9
+    assert m.suffix_max_q_len == 7
     # Explicit False: host copy even for a visually contiguous list.
     m = run([0, 1, 2, 3], prefix_indices_contiguous=False)
-    assert m[0].tolist() == [0, 1, 2, 3]
+    assert m.prefix_indices.tolist() == [0, 1, 2, 3]
+
+
+def test_get_schedule_requires_scheduler_keyword() -> None:
+    """Direct callers must supply the scheduler used on AOT cache misses."""
+    import inspect
+
+    from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
+
+    parameter = inspect.signature(cuda_metadata.get_schedule).parameters["scheduler"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
 
 
 def test_build_beam_mappings_incremental_returns_analytic_scalars() -> None:
@@ -1307,7 +1326,7 @@ def test_build_geometry_hit_fast_path_replays_layout(
 
     session = SimpleNamespace(is_active=True, context=SimpleNamespace(registry=_Registry()))
     builder = _make_builder(builder_cls=builder_cls)
-    scheduler = Mock(side_effect=lambda **kwargs: {"query_len": kwargs["max_seqlen_q"]})
+    scheduler = Mock(side_effect=lambda **_kwargs: torch.empty(0, dtype=torch.int32))
     if builder_cls is CudaBeamAttentionMetadataBuilder:
         from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
 

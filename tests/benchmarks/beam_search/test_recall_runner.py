@@ -18,7 +18,7 @@ from tests.benchmarks.beam_search.beam_recall import (
     make_repeated_results,
     set_sid_recall,
 )
-from tests.e2e import test_beam_v1_recall as benchmark
+from tests.e2e import test_beam_v1_recall_gpu as benchmark
 from tests.helpers.result import write_json
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -55,14 +55,16 @@ def test_recall_rejects_invalid_repeat_counts_before_measurement(
         benchmark.test_beam_v1_recall(tmp_path)
 
 
-@pytest.mark.parametrize("outcome", ["passed", "recovered", "regression", "explicit-three"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "outcome", ["passed", "recovered", "regression", "explicit-three", "legacy-stats"]
+)
 @pytest.mark.parametrize("memory", [None, "0.6"])  # type: ignore[misc]
 def test_recall_case_preserves_measurements_and_confirmation_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, memory: str | None
 ) -> None:
     recorded = tmp_path / "recorded"
     recorded.mkdir()
-    make_repeated_results(recorded, monkeypatch)
+    make_repeated_results(recorded, monkeypatch, native_v2=outcome != "legacy-stats")
     candidate, results, _, _ = summarize(recorded, 3)
     candidate["source_ci"] = {"calibration_repeats": 3}
     candidate["calibration_sid_recall32"] = {
@@ -79,7 +81,7 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setenv("V1_RECALL_REPEATS", "3" if outcome == "explicit-three" else "1")
     monkeypatch.setenv("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     monkeypatch.setenv("V1_RECALL_MODEL_REVISION", "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     if memory is None:
         monkeypatch.delenv("V1_RECALL_GPU_MEMORY_UTILIZATION", raising=False)
@@ -115,9 +117,12 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     if outcome == "regression":
         with pytest.raises(AssertionError, match="Recall gate failed.*video"):
             benchmark.test_beam_v1_recall(tmp_path)
+    elif outcome == "legacy-stats":
+        with pytest.raises(AssertionError, match="requires native ModelRunner V2"):
+            benchmark.test_beam_v1_recall(tmp_path)
     else:
         benchmark.test_beam_v1_recall(tmp_path)
-    repeats = 1 if outcome == "passed" else 3
+    repeats = 1 if outcome in ("passed", "legacy-stats") else 3
     assert len(calls) == repeats * 2
     for index, (command, env) in enumerate(calls):
         assert command[:3] == [sys.executable, "-m", "benchmarks.beam_search.measure_onerec_recall"]
@@ -125,7 +130,8 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
         assert tasks == (
             ["video", "ad", "label_cond", "interactive"] if index % 2 == 0 else ["product"]
         )
-        assert env["VLLM_USE_V2_MODEL_RUNNER"] == env["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in env
+        assert env["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
         artifact = Path(command[command.index("--constraint-artifact") + 1])
         assert artifact.is_relative_to(tmp_path)
         assert not artifact.is_relative_to(output)
@@ -133,7 +139,7 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
         assert ("--gpu-memory-utilization" in command) is (memory is not None)
         if memory is not None:
             assert command[command.index("--gpu-memory-utilization") + 1] == memory
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"
     report = json.loads((output / "b4_repeat_summary.json").read_text(encoding="utf-8"))
     assert report["repeat_count"] == repeats
     assert not report["confirmation_required"]

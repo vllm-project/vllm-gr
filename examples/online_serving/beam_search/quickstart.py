@@ -227,8 +227,8 @@ def main() -> None:
         "ONEREC_BASE_URL": f"http://127.0.0.1:{port}",
         "ONEREC_SERVED_MODEL_NAME": workdir.name,
     }
-    if args.constraint_backend == "npu":
-        env["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    # ModelRunner V2 is the default; do not forward a legacy V1 override.
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     command = [
         "vllm",
         "serve",

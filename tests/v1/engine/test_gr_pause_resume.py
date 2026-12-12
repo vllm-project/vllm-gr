@@ -5,6 +5,7 @@
 
 from concurrent.futures import Future
 from contextlib import nullcontext
+from unittest.mock import Mock
 
 import pytest
 from vllm.v1.core.sched.interface import PauseState
@@ -82,8 +83,10 @@ def core(admission_core):
     return core
 
 
-def submit(core, name, **kwargs):
-    core._handle_submit_gr_session(batch(name, **kwargs))
+def submit(core, name, *, priority=0, **kwargs):
+    request = batch(name, **kwargs)
+    request.items[0].request.priority = priority
+    core._handle_submit_gr_session(request)
     core._process_input_queue()
     return core.scheduler._gr_v1_sessions[name]
 
@@ -136,9 +139,7 @@ def assert_finished(core, names):
 def test_pause_with_only_queued_gr_sessions_completes_and_resumes(core, mode):
     first = submit(core, "A")
     second = submit(core, "B")
-    # GR resource ownership is assigned at ADD; native execution has not
-    # started. PAUSED_NEW must follow the native running queue, not this enum.
-    assert first.resource_status is GRResourceStatus.RUNNING
+    assert first.resource_status is GRResourceStatus.WAITING
     assert core.scheduler.requests["A"].status is RequestStatus.WAITING
     assert core.pause_scheduler(mode=mode, clear_cache=False) is None
     assert not core.has_work()
@@ -164,13 +165,84 @@ def test_new_gr_add_while_paused_stays_queued_until_resume(core, mode):
     assert_finished(core, ["A"])
 
 
+@pytest.mark.l1
+@pytest.mark.parametrize("mode", ["keep", "wait"])
+@pytest.mark.parametrize("blocked_by", ["kv", "slots", "native_allocation"])
+def test_unissued_owner_allows_pause_with_cache_clear(core, monkeypatch, mode, blocked_by):
+    core.scheduler.scheduler_config.policy = "priority"
+    waiting = submit(core, "low", priority=10)
+    progress = getattr(core.scheduler, "_gr_progress", 0)
+    with monkeypatch.context() as patch:
+        if blocked_by == "kv":
+            patch.setattr(
+                "vllm_gr.v1.core.sched.beam_async_scheduler._first_prefill_cache_pins",
+                lambda *_: None,
+            )
+        elif blocked_by == "slots":
+            patch.setattr(core.scheduler, "max_num_active_reqs", 0)
+        else:
+            patch.setattr(
+                core.scheduler.kv_cache_manager, "allocate_slots", Mock(return_value=None)
+            )
+        for _ in range(2):
+            scheduled = core.scheduler.schedule()
+            assert not scheduled.num_scheduled_tokens
+    assert waiting.issued_stages == 0
+    assert not waiting.worker_resources_allocated
+    assert core.reset_prefix_cache(reset_running_requests=True)
+    reset = Mock(wraps=core.reset_prefix_cache)
+    core.reset_prefix_cache = reset
+    core.reset_mm_cache = Mock()
+    core.reset_encoder_cache = Mock()
+    core._set_kv_cache_reclaimable = Mock()
+
+    assert core.pause_scheduler(mode=mode, clear_cache=True) is None
+    reset.assert_called_once_with(reset_running_requests=True, reset_connector=True)
+    assert getattr(core.scheduler, "_gr_progress", 0) == progress
+    submit(core, "high", priority=-10)
+    core.resume_scheduler()
+    drain(core)
+    assert_finished(core, ["high", "low"])
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("queued_at", ["paused", "before_pause", "blocked_attempt"])
+def test_keep_resumes_waiting_beams_in_priority_order(core, monkeypatch, queued_at):
+    core.scheduler.scheduler_config.policy = "priority"
+    if queued_at != "paused":
+        submit(core, "low", priority=10)
+    if queued_at == "blocked_attempt":
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm_gr.v1.core.sched.beam_async_scheduler._first_prefill_cache_pins",
+                lambda *_: None,
+            )
+            assert not core.scheduler.schedule().num_scheduled_tokens
+    assert core.pause_scheduler(mode="keep", clear_cache=False) is None
+    if queued_at == "paused":
+        submit(core, "low", priority=10)
+    submit(core, "high", priority=-10)
+    assert not core.has_work()
+    assert model_dispatches(core) == []
+
+    core.resume_scheduler()
+    drain(core)
+    assert model_dispatches(core) == [
+        (name, stage) for name in ("high", "low") for stage in range(3)
+    ]
+    assert_finished(core, ["high", "low"])
+
+
 @pytest.mark.parametrize(("queue_size", "in_flight"), [(1, False), (2, False), (2, True)])
 def test_keep_retains_active_state_and_kv_after_in_flight_drain(core, queue_size, in_flight):
+    core.scheduler.scheduler_config.policy = "priority"
     active = submit(core, "A")
-    waiting = submit(core, "B")
+    waiting = submit(core, "B") if queue_size == 1 else None
     core.batch_queue_size = queue_size
     core.model_executor.immediate = not in_flight
     step(core)
+    if waiting is None:
+        waiting = submit(core, "B", priority=-10)
     core.model_executor.immediate = False
     # 0.30 retains even a completed Future when the native batch queue has room.
     pending = queue_size > 1
@@ -222,6 +294,36 @@ def test_wait_finishes_running_request_and_retirement_but_preserves_waiting(core
     core.resume_scheduler()
     drain(core)
     assert_finished(core, ["A", "B"])
+
+
+@pytest.mark.l1
+def test_active_gr_pause_rejects_keep_with_cache_clear_and_wait_clears_after_drain(core):
+    active = submit(core, "A")
+    waiting = submit(core, "B")
+    step(core)
+    before = core.scheduler.pause_state
+    reset = Mock(wraps=core.reset_prefix_cache)
+    core.reset_prefix_cache = reset
+    core.reset_mm_cache = Mock()
+    core.reset_encoder_cache = Mock()
+    core._set_kv_cache_reclaimable = Mock()
+
+    with pytest.raises(ValueError, match=r"clear_cache=False"):
+        core.pause_scheduler(mode="keep", clear_cache=True)
+    assert core.scheduler.pause_state is before
+    assert core.has_work()
+    reset.assert_not_called()
+
+    paused = core.pause_scheduler(mode="wait", clear_cache=True)
+    assert isinstance(paused, Future) and not paused.done()
+    reset.assert_not_called()
+    drain(core)
+
+    assert paused.result() is None
+    assert active.resource_status is GRResourceStatus.CLOSED
+    assert core.scheduler._gr_v1_sessions == {"B": waiting}
+    reset.assert_called_once_with(reset_running_requests=True, reset_connector=True)
+    core._set_kv_cache_reclaimable.assert_called_once_with(True)
 
 
 def test_keep_delivers_terminal_result_and_releases_without_cleanup_frame(core):

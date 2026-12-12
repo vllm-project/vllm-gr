@@ -32,8 +32,9 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.renderers.inputs.preprocess import prompt_to_seq
 
 from vllm_gr.config import GRConfig
+from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchPrefillBudgetError
 from vllm_gr.logger import init_logger
-from vllm_gr.platforms.beam_requests import decode_batch_capacity
+from vllm_gr.v1.beam.admission import active_sequence_limit, decode_batch_capacity
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 
 if TYPE_CHECKING:
@@ -147,14 +148,15 @@ def _batch_decline_reason(
 ) -> str | None:
     """Why this rendered list cannot run as one session, or None if it can.
 
-    All conditions are checked before the first session is submitted, so a
-    list that cannot batch never runs partially.
+    The scheduler checks the uncached Prefill footprint before dispatching
+    a batch whose cold prompt lengths exceed the budget.
     """
     if len(set(budgets)) != 1:
         # One session runs one budget. Reducing every prompt to the smallest
         # would silently shorten the generation the caller asked for.
         return f"generation budgets differ across prompts: {budgets}"
-    scheduler = serving.engine_client.vllm_config.scheduler_config
+    config = serving.engine_client.vllm_config
+    scheduler = config.scheduler_config
     token_budget = scheduler.max_num_batched_tokens
     scheduled_limit = getattr(scheduler, "max_num_scheduled_tokens", None)
     if scheduled_limit is not None:
@@ -163,7 +165,8 @@ def _batch_decline_reason(
     total = sum(
         serving._extract_prompt_len(engine_input) + reserved for engine_input in engine_inputs
     )
-    if total > token_budget:
+    cache = getattr(config, "cache_config", None)
+    if not getattr(cache, "enable_prefix_caching", False) and total > token_budget:
         return f"Prefill tokens {total} exceed the scheduling budget {token_budget}"
     # The OpenAI Beam adapter maps n to beam_width, defaulting to one.
     width = getattr(request, "n", None)
@@ -224,6 +227,7 @@ async def _create_completion_batched(
         lora_request=lora_request,
         trace_headers=trace_headers,
         session_id=self._get_session_id(request, raw_request),
+        priority=self._get_priority(request, raw_request),
         trie_ids=(getattr(request, "vllm_xargs", None) or {}).get("trie_ids"),
     )
     try:
@@ -332,14 +336,14 @@ async def create_completion_batch_dispatch(
         )
 
     scheduler = self.engine_client.vllm_config.scheduler_config
-    max_num_seqs = getattr(scheduler, "max_num_seqs", max(SUPPORTED_BEAM_BATCH_SIZES))
-    if count > max_num_seqs:
+    max_active = active_sequence_limit(scheduler, default=max(SUPPORTED_BEAM_BATCH_SIZES))
+    if count > max_active:
         return await _decline(
             self,
             request,
             raw_request,
             count,
-            f"prompt count {count} exceeds the sequence capacity {max_num_seqs}",
+            f"prompt count {count} exceeds the sequence capacity {max_active}",
         )
 
     budgets = _effective_budgets(self, request, engine_inputs)
@@ -349,7 +353,14 @@ async def create_completion_batch_dispatch(
         # route is deliberate here; the split planner is a separate change.
         return await _decline(self, request, raw_request, count, reason)
 
-    return await _create_completion_batched(self, request, raw_request, engine_inputs, budgets[0])
+    try:
+        return await _create_completion_batched(
+            self, request, raw_request, engine_inputs, budgets[0]
+        )
+    except BeamSearchPrefillBudgetError as error:
+        if count == 1:
+            raise
+        return await _decline(self, request, raw_request, count, str(error))
 
 
 def patch_completion_batch() -> None:
@@ -394,6 +405,7 @@ def validate_completion_batch_patch() -> str | None:
             "_log_inputs",
             "_get_trace_headers",
             "_get_session_id",
+            "_get_priority",
             "beam_search",
         )
         if not hasattr(OpenAIServingCompletion, name)

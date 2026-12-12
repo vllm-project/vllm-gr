@@ -10,9 +10,13 @@ from vllm.platforms.interface import Platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+    from vllm.v1.executor.abstract import Executor
 
-    from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
 def _building_gr_attention_engine() -> bool:
@@ -47,6 +51,8 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
+    supports_short_suffix_attention = False
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
@@ -56,6 +62,10 @@ class GRPlatform(Platform):
 
         return check_vllm_runtime()
 
+    def check_cli_environment(self) -> dict[str, str]:
+        """Run explicit diagnostics outside plugin initialization."""
+        return self.check_environment()
+
     def prepare_gr_engine(self) -> int:
         return 0
 
@@ -63,16 +73,21 @@ class GRPlatform(Platform):
         """Validate platform-specific settings after native configuration."""
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
-        from .admission import BeamLimits
-        from .identity import qualified_class_name
+        from vllm_gr.v1.beam.admission import BeamLimits
 
+        cls = type(self)
         return BeamLimits(
             device_type=self.device_type,
-            platform_class=qualified_class_name(type(self)),
+            platform_class=f"{cls.__module__}.{cls.__qualname__}",
             max_decode_rows=None,
             retain_candidate_widths=False,
             constraint_backend=self.canonical_constraint_backend,
-            runner_generation="v2" if getattr(config, "use_v2_model_runner", False) else "v1",
+            runner_generation=(
+                "v2"
+                if self.device_type in ("cuda", "npu")
+                or getattr(config, "use_v2_model_runner", False)
+                else "v1"
+            ),
             local_kv_heads=None,
             head_size=None,
             supports_unconstrained=self.supports_unconstrained,
@@ -86,13 +101,13 @@ class GRPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(
         cls,
-        selected_backend,
-        attn_selector_config,
+        selected_backend: AttentionBackendEnum | None,
+        attn_selector_config: AttentionSelectorConfig,
         num_heads: int | None = None,
     ) -> str:
         """The single Beam attention selection seam (native Platform contract).
 
-        The Beam backend is answered for the CUSTOM backend only while vLLM is
+        The Beam backend is validated and answered for CUSTOM only while vLLM is
         building an engine whose GR settings select it; everything else defers
         to the vendor platform through ``super()``. ``CUSTOM`` is also vLLM's
         public slot for separately registered native backends, so the backend
@@ -101,15 +116,40 @@ class GRPlatform(Platform):
         the duration of model construction. The GR Worker writes the CUSTOM
         field from the engine's GR settings right before building its runner.
         The shared ``AttentionBackendEnum.CUSTOM`` registry slot is never
-        claimed, and the resolved class (not an ``AscendAttentionBackend``
-        subclass) also keeps vllm-ascend's graph manager on the plain replay
-        path.
+        claimed. Each platform supplies the backend compatible with its runner.
         """
+        from vllm.utils.import_utils import resolve_obj_by_qualname
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if selected_backend is AttentionBackendEnum.CUSTOM and _building_gr_attention_engine():
             if cls.beam_attention_backend_cls is None:
                 raise NotImplementedError(f"{cls.__name__} has no Beam attention backend")
+            try:
+                backend_class = resolve_obj_by_qualname(cls.beam_attention_backend_cls)
+            except (ImportError, OSError) as exc:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: [{type(exc).__name__}: {exc}]"
+                ) from exc
+            # Query only after importing the backend. Device/driver failures must
+            # propagate as such, rather than becoming backend-validation errors.
+            # Preserve None for vendors without CUDA-style capabilities.
+            device_capability = cls.get_device_capability()
+            try:
+                invalid_reasons = backend_class.validate_configuration(
+                    device_capability=device_capability,
+                    **attn_selector_config._asdict(),
+                )
+            except (ImportError, OSError) as exc:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: [{type(exc).__name__}: {exc}]"
+                ) from exc
+            if invalid_reasons:
+                raise ValueError(
+                    f"Selected GR backend {cls.beam_attention_backend_cls} is not valid "
+                    f"for this configuration. Reason: {invalid_reasons}"
+                )
             return cls.beam_attention_backend_cls
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
@@ -119,8 +159,17 @@ class GRPlatform(Platform):
         """Build a worker-owned canonical constraint operator from a validated table."""
         raise NotImplementedError(f"{self.backend_id} has no canonical constraint backend")
 
-    def get_prefill_graph_runner_class(self) -> type:
+    def get_v1_prefill_graph_runner_cls(self) -> type:
+        """Return the V1 Prefill runner; V2 uses its native graph integration."""
         raise NotImplementedError(f"{self.backend_id} has no GR prefill graph runner")
+
+    def validate_user_kv_startup(self, config: VllmConfig) -> None:
+        """Validate opt-in User KV settings before starting Workers."""
+        raise ValueError("gr.user_kv is not supported on this platform")
+
+    def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
+        """Read the graph policy after Worker startup and native KV validation."""
+        raise NotImplementedError(f"{self.backend_id} has no User KV graph policy")
 
 
 class UnspecifiedGRPlatform(GRPlatform):

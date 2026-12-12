@@ -9,7 +9,9 @@ import importlib
 import weakref
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -113,6 +115,34 @@ def test_strict_npu_resolver_never_returns_torch_fallback(
     monkeypatch.setattr(npu_op_module, "_custom_ops", lambda: None)
     with pytest.raises(RuntimeError, match="custom_ops_lib"):
         npu_op_module.resolve_rec_constrained_topk_npu()
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("step", [1, 2])
+def test_npu_wrapper_validates_degree_capacity(monkeypatch: pytest.MonkeyPatch, step: int) -> None:
+    table = make_table()
+    op = Mock(return_value=(torch.zeros((1, 1), dtype=torch.int32), torch.zeros((1, 1))))
+    monkeypatch.setattr(
+        npu_op_module, "_custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op)
+    )
+    inputs = (
+        torch.zeros((1, table.metadata.vocab_size)),
+        torch.zeros((1, 3), dtype=torch.int32),
+        *(torch.tensor(getattr(table, name)) for name in CONSTRAINT_TABLE_TENSOR_NAMES),
+        torch.ones(1),
+    )
+    npu_op_module.rec_constrained_topk_npu(*inputs, current_step=step, top_k=1)
+    expected_bounds = (2, 0) if step == 1 else (0, 2)
+    assert op.call_args.args[-2:] == expected_bounds
+
+    op.reset_mock()
+    bound_name = f"max_prefix{step}_degree"
+    with pytest.raises(ValueError, match=bound_name):
+        npu_op_module.rec_constrained_topk_npu(
+            *inputs, current_step=step, top_k=1, **{bound_name: 1}
+        )
+    op.assert_not_called()
 
 
 def test_npu_known_last_vocab_prefix_limitation_fails_closed() -> None:

@@ -11,8 +11,9 @@ constraints, live updates, and evaluation.
 ## Install for your device
 
 Follow the [shared installation steps](installation.md#shared-steps) to
-prepare a source checkout, then complete the [CUDA](installation/gpu.md)
-or [Ascend NPU](installation/npu.md) installation and environment check.
+prepare a source checkout, then complete the [CUDA](installation/gpu.md),
+[ROCm](installation/rocm.md) or [Ascend NPU](installation/npu.md) installation and
+environment check. On ROCm, run the CUDA commands below.
 Keep that environment active and run the remaining commands from the
 repository root.
 
@@ -65,7 +66,7 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 
 ### Run OneRec on Ascend NPU
 
-The example selects [ModelRunner V1](../configuration/README.md#modelrunner-selection)
+The example uses the vendor [ModelRunner V2](../configuration/README.md#modelrunner-selection)
 and runs in eager mode.
 
 ```bash

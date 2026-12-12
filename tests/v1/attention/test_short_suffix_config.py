@@ -29,6 +29,14 @@ from vllm_gr.v1.attention.backends.cuda.metadata import (
 
 
 @pytest.fixture
+def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise CUDA policy, so the GR platform is CUDA on any host."""
+    from tests.helpers.native_platform import use_cuda_gr_platform
+
+    use_cuda_gr_platform(monkeypatch)
+
+
+@pytest.fixture
 def flash_backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     # Policy tests must not import CUDA extensions on NPU or depend on local GPUs.
     flash = ModuleType("vllm.vllm_flash_attn.flash_attn_interface")
@@ -164,7 +172,7 @@ def _short_suffix_engine_config(
     fa_version: Literal[2, 3, 4] | None = None,
     custom: bool = True,
 ) -> tuple[SimpleNamespace, SimpleNamespace]:
-    from vllm.config import AttentionConfig, CacheConfig
+    from vllm.config import AttentionConfig, CacheConfig, ParallelConfig
 
     from vllm_gr.engine import arg_utils_gr
 
@@ -178,6 +186,8 @@ def _short_suffix_engine_config(
             backend="CUSTOM" if custom else None, flash_attn_version=fa_version
         ),
         cache_config=CacheConfig(enable_prefix_caching=False),
+        device_config=SimpleNamespace(device="cuda" if cuda else "npu"),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(
             async_scheduling=True, enable_chunked_prefill=False, max_num_batched_tokens=8192
         ),
@@ -256,6 +266,7 @@ def test_fused_engine_accepts_explicit_fa(
     [(None, None), (False, None), (None, 2), (True, 2), (True, None), (True, 3)],
 )
 @pytest.mark.parametrize("capability,default_version", [(8, 2), (9, 3), (10, 4)])
+@pytest.mark.usefixtures("cuda_gr_platform")
 def test_fusion_preserves_platform_auto_selection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -648,7 +659,7 @@ def _run_cascade(monkeypatch: pytest.MonkeyPatch, case: SimpleNamespace) -> list
         output.copy_(prefix + 50)
 
     # Routing is tested on CPU; numerical/device-length repair is exercised
-    # with actual CUDA backends in test_beam_short_suffix.py.
+    # with actual CUDA backends in test_beam_short_suffix_gpu.py.
     def clear_empty(state: Any, cu_q: torch.Tensor, lengths: torch.Tensor) -> Any:
         assert torch.all(lengths > 0)
         return state
@@ -744,6 +755,7 @@ def test_cascade_rejects_multi_query_beams_without_writing_outputs(
 @pytest.mark.parametrize("cuda", [False, True])
 @pytest.mark.parametrize("width", [None, 128])
 @pytest.mark.parametrize("enabled", [None, False, True])
+@pytest.mark.usefixtures("cuda_gr_platform")
 def test_layer_constructor_validates_before_execution(
     monkeypatch: pytest.MonkeyPatch,
     enabled: bool | None,
@@ -752,6 +764,7 @@ def test_layer_constructor_validates_before_execution(
     flash_backend: ModuleType,
 ) -> None:
     import vllm.config
+    from vllm.config import ParallelConfig
 
     from vllm_gr.v1.attention.backends import beam_attn_gpu
     from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
@@ -759,6 +772,7 @@ def test_layer_constructor_validates_before_execution(
     config = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(enable_prefix_caching=False),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
     )
     GRConfig(

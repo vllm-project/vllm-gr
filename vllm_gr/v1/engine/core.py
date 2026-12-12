@@ -9,7 +9,10 @@ from __future__ import annotations
 from copy import copy
 from typing import Any
 
+import numpy as np
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.outputs import RequestError
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
@@ -18,8 +21,15 @@ from vllm.v1.engine import (
 )
 
 from vllm_gr.constraints.versioned_table import current_backend
-from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+from vllm_gr.v1.beam.batch_contracts import (
+    BEAM_BATCH_PROTOCOL_VERSION,
+    BeamBatchFailure,
+    BeamBatchResult,
+    GRAdmissionError,
+    admission_rejected,
+)
 from vllm_gr.v1.engine.core_socket import process_input_sockets as process_input_sockets
+from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 
 logger = init_logger(__name__)
 
@@ -35,18 +45,27 @@ def is_gr_session_retired(self: Any, session_id: str) -> bool:
     return session_id not in getattr(self.scheduler, "_gr_v1_sessions", {})
 
 
-def send_gr_rejection(engine: Any, engine_request: Any, message: str) -> None:
+def send_gr_rejection(
+    engine: Any, engine_request: Any, message: str, *, error: RequestError | None = None
+) -> None:
     """Answer a refused GR session with the terminal payload it never produced.
 
     Upstream's error output carries no ``gr_batch_result``, and a frontend can
     only read that absence as a broken engine. Sending the failure the session
     would have reported keeps the reason, and its status class, intact.
     """
-    from vllm_gr.v1.beam.batch_contracts import admission_rejected
-
     request_id = engine_request.request_id
-    output = EngineCoreOutput(request_id, [], finish_reason=FinishReason.ERROR)
-    output.kv_transfer_params = {"gr_batch_result": admission_rejected(request_id, message)}
+    if error is not None and error.code == "engine_paused":
+        result = BeamBatchResult(
+            BEAM_BATCH_PROTOCOL_VERSION,
+            request_id,
+            None,
+            BeamBatchFailure(error.code, message, None),
+        )
+    else:
+        result = admission_rejected(request_id, message)
+    output = EngineCoreOutput(request_id, [], finish_reason=FinishReason.ERROR, error=error)
+    output.kv_transfer_params = {"gr_batch_result": result}
     engine.output_queue.put_nowait(
         (
             engine_request.client_index,
@@ -92,6 +111,16 @@ def _admit_gr_session(self, batch_request) -> None:
         logger.error("Rejecting an empty beam_search batch")
         return
     engine_requests = tuple(item.request for item in batch_request.items)
+    if getattr(self, "reject_new_requests", False):
+        error = RequestError(
+            code="engine_paused",
+            message="Generation is paused. Please retry after it resumes.",
+            retryable=True,
+        )
+        if getattr(self, "output_queue", None) is None:
+            raise error.to_exception()
+        send_gr_rejection(self, engine_requests[0], error.message, error=error)
+        return
     try:
         from vllm_gr.config.execution import validate_gr_execution_config
         from vllm_gr.platforms.errors import GRDeviceRequestError
@@ -128,19 +157,31 @@ def _admit_gr_session(self, batch_request) -> None:
             raise RuntimeError("beam_search requires a non-blocking EngineCore batch queue")
         preprocessed_batch = []
         for engine_request in engine_requests:
+            tokens = engine_request.prompt_token_ids
+            if tokens.max() > np.iinfo(np.int32).max:
+                raise GRAdmissionError("GR prompt token IDs must fit in signed int32")
             owned_request = copy(engine_request)
+            owned_request.prompt_token_ids = tokens.astype(np.int32)
+            if engine_request.block_hashes is not None:
+                owned_request.block_hashes = engine_request.block_hashes.copy()
             # Native Request construction only reads nested sampling fields. GR
             # replaces stop_token_ids below; it never mutates the original list.
             # The Worker separately detaches every mutable field it retains.
             owned_request.sampling_params = copy(engine_request.sampling_params)
-            preprocessed_batch.append(self.preprocess_add_request(owned_request))
-    except GRDeviceRequestError as error:
+            preprocessed_batch.append(preprocess_gr_prompt(self, owned_request))
+    except (GRAdmissionError, GRDeviceRequestError) as error:
         # Device-specific request limits have the same answerable rejection
         # contract as shared validation. Deployment faults still use the
         # preprocessing handler below.
         if getattr(self, "output_queue", None) is None:
             raise GRAdmissionError(str(error)) from error
         send_gr_rejection(self, engine_requests[0], str(error))
+        return
+    except VLLMValidationError as error:
+        if getattr(self, "output_queue", None) is None:
+            raise
+        request_error = RequestError(code="validation_error", message=str(error))
+        send_gr_rejection(self, engine_requests[0], str(error), error=request_error)
         return
     except Exception:
         handler = getattr(self, "_handle_request_preproc_error", None)

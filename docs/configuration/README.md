@@ -9,6 +9,13 @@ the upstream vLLM defaults.
 For CUDA workloads, see the [GPU performance tuning guide](gpu_tuning.md)
 to choose settings and device-specific starting points.
 
+Set `gr.beam_only: true` for a deployment that exclusively serves GR Beam
+requests. This requires a configured Beam width. The engine rejects ordinary
+generation requests in this mode, and the Ascend V2 worker skips native
+sampler profiling during startup. Beam warmup and KV memory profiling still
+run. The default is `false`, which preserves ordinary generation and native
+sampler profiling.
+
 ## Load and override a configuration
 
 ### Example
@@ -142,25 +149,18 @@ integration's worker-decision default before that validation.
 
 ## ModelRunner selection
 
-The vLLM ModelRunner executes model work on the device. With
-`VLLM_USE_V2_MODEL_RUNNER` unset, vLLM chooses **ModelRunner V2 on CUDA**
-when the configuration supports it and falls back to **V1** otherwise.
-GR defaults to **ModelRunner V1 on Ascend NPU**. To override the default,
-set the variable before importing vLLM or starting the CLI.
+The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
+on CUDA and ROCm, and the vendor ModelRunner V2 on Ascend with vLLM-Ascend
+0.34.0rc1. No runner needs to be selected. vLLM 0.34.0 has removed Model
+Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
+launch scripts. vLLM rejects any value other than `1` when it validates the
+environment, and logs a warning for `1`, which is redundant.
 
-| Runner | Environment setting | Beam deployment |
-| --- | --- | --- |
-| [ModelRunner V2](../design/module/model_runner_v2.md) | `VLLM_USE_V2_MODEL_RUNNER=1` | Explicit selection on CUDA. Unsupported configurations fail startup. |
-| ModelRunner V1 | `VLLM_USE_V2_MODEL_RUNNER=0` | Required on Ascend NPU and available on CUDA |
-
-GR normalizes explicit boolean spellings before native parsing.
-An explicitly empty value is equivalent to `0`. Restart the process after
-changing the selection.
-
-Some logs and tests call the GR execution path "Beam Search V1". That path
-can use either ModelRunner on CUDA within the supported scope. The names
-`constraint_table_v1` and `constraint_table_v2` refer to the
-[catalog artifact layout](constraint_tables.md#build).
+CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
+to `false` when the compilation backend is Inductor. This keeps the reduction
+order stable across independently compiled Beam engines. An explicit native
+setting takes precedence. Compile a fresh AOT artifact after changing the
+setting.
 
 ## Beam settings
 
@@ -201,7 +201,7 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 - `gr.beam_batch_sizes` selects the prompt counts eligible for one atomic
   multi-prompt HTTP completion. The default is `[1, 2, 4]`. Add `8` to enable
   the maximum size. Separate HTTP requests are not combined to fill a batch.
-  Both CUDA model runners use this list for Prefill and Decode graph capture.
+  CUDA ModelRunner V2 uses this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
@@ -222,7 +222,27 @@ and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size is 1 through 8.
+one. The logical Beam batch size is 1 through 8, subject to
+`max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
+keys its automatic KV budget by the effective Beam batch limit and the GR
+memory budget version. Changing that limit triggers new profiling.
+
+### xLLM fixed-width Beam decision
+
+On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to
+`true`. Set it to `false` to use the standard V2 decision path for all
+shapes. Ascend V2 prefers xLLM operators for eligible steps. Intermediate
+Decode uses `beam_search_group` and `select_unshared_kv` for fixed widths
+that are multiples of 8 up to 128, with the same per-parent candidate count.
+The largest copy of the physical BF16 suffix bank must fit in the
+`select_unshared_kv` buffer for each K/V plane. Wider middle-step shapes use
+standard V2 pending device validation. The final Decode uses
+`beam_search_rec_final_select` for aligned result widths (multiples of 32)
+and candidate counts (multiples of 8) that fit its merge buffer. Prefill,
+dynamic schedules, and unsupported shapes use the standard decision path.
+
+xLLM groups intermediate results by parent. Exact score ties at the selection
+boundary can retain different candidates from the standard stable V2 ordering.
 
 ### Full-vocabulary generation
 
@@ -234,11 +254,8 @@ Beam width and increase `gr.max_decode_steps` up to 6. A request's `max_tokens`
 selects its length within that capacity; raising the capacity does not lengthen
 shorter requests.
 
-Capacities above three require known positive KV-head geometry that fits the
-native `SelectUnsharedKV` 95 KiB buffer per K/V copy. Startup validates the
-configured maximum even if a request is shorter. For example, 64 KV heads with
-head dimension 128 fit five tokens but not six; eight KV heads fit six.
-Reduce `gr.max_decode_steps` if this check rejects your configuration. See
+The Ascend V2 runner reorders suffix KV in workspace buffers sized for the
+configured capacity. See
 [Ascend validation scope](../design/feature/npu_decode_execution.md#validation)
 for the measured model geometry and
 [candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
@@ -256,7 +273,7 @@ gr:
 ```
 
 Use the checkpoint's SID prompt, including its SID-begin marker when required.
-This option is disabled by default and requires Ascend ModelRunner V1,
+This option is disabled by default and requires the Ascend GR runner,
 worker decisions, `gr.constraint_mode: none`, and `gr.max_decode_steps <= 3`.
 The tokenizer must define
 the `<s_a_N>`, `<s_b_N>`, and `<s_c_N>` token families.
@@ -270,6 +287,23 @@ On eligible models, `gr.npu_stage_lm_head` defaults to `true` and projects only
 the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
+
+### User-history KV residency
+
+Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
+The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
+dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+
+Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
+Use `history_token_digest` on all `history_length` leading tokens of the full
+prompt, even when history ends partway through a page. `populate` requires at
+least one complete history page. Reuse skips only complete cached pages and
+always leaves at least one query token. Any uncovered tail is computed as part
+of the request.
+Use `populate` to publish a version after success and `reuse` to resolve it by
+namespace, native cache salt, and user. A miss can recompute from the prompt.
+Idle histories may be evicted under cache limits or allocator pressure. A successful
+prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 
 ## Constraint table
 

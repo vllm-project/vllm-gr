@@ -36,29 +36,23 @@ The diagram follows V2 dispatch when its GR Prefill plan is installed.
 
 A graph records its attention path at capture. With dense Prefill enabled,
 FULL replay requires zero computed tokens for every request. A batch with
-history therefore returns to native execution on V1. On V2 it can use
-PIECEWISE at the selected bucket, then eager execution if that capture is
-unavailable. See [ModelRunner V2](../module/model_runner_v2.md).
+history uses PIECEWISE at the selected bucket instead, and native execution
+when that capture is unavailable. See [ModelRunner V2](../module/model_runner_v2.md).
 
-V1 replay has its own gates: the request rows must keep their order, a slot
-mapping must be present, and `query_start_loc`, `seq_lens` and the block table
-must be live. A failed gate falls back to eager execution.
-
-A prefix-cache hit can move a batch into a smaller token bucket. With paged
-Prefill on V1, each request's KV length includes both cached and scheduled
-tokens. The default captured `max_seqlen_k` is twice the token bucket size.
-For example, 64 cached tokens plus 128 scheduled tokens fit a captured
-128-token bucket with the default KV bound of 256. If any request exceeds the
-default bound, set `gr.prefill_kv_bound` high enough to cover its KV length.
-Setting the option also adds small buckets at one sixteenth of each capture
-size.
+A prefix-cache hit can move a batch into a smaller token bucket. Each
+request's KV length includes both cached and scheduled tokens. GR does not
+control the attention coverage of a V2 capture: `gr.prefill_kv_bound` does
+not widen it. The setting only adds the small 1- and 16-token capture buckets
+that serve prefix-cache-hit tails, and only while `gr.prefill_token_buckets`
+is a GR list. With `gr.prefill_token_buckets: null` the native capture list
+is used unchanged.
 
 ## Where attention reads the prompt
 
 Paged attention reads KV from the cache. For a fresh, complete prompt, dense
 attention can read contiguous K/V from the current layer's projection. Both
-paths populate the real KV cache for Decode. Only the GR runners' fresh-Prefill
-capture scope permits dense attention during graph capture.
+paths populate the real KV cache for Decode. Only the GR fresh-Prefill capture
+scope on CUDA ModelRunner V2 permits dense attention during graph capture.
 
 Dense Prefill requires prefix caching, chunked Prefill and KV connectors to be
 disabled. The worker checks live context and scheduled lengths. Batch-invariant
@@ -67,15 +61,17 @@ paged attention.
 
 ## Configuration
 
-| Startup setting | ModelRunner V1 | ModelRunner V2 |
-| --- | --- | --- |
-| `gr.prefill_token_buckets` is a list (packaged default) | With a configured beam width, values are batch token totals capped by `max_num_batched_tokens`. For a batch size `B` from `gr.beam_batch_sizes` and token total `T`, capture requires `B <= T <= B * max_model_len` and `B <= max_num_seqs`. Without a beam width, buckets are also capped by `max_model_len`. | Filters by the token budget `min(max_num_batched_tokens, max(batch_sizes) * max_model_len)` and filters batch sizes by `max_num_seqs`. |
-| `gr.prefill_token_buckets: null` | Uses the built-in grid bounded by token and context capacity. | Uses native `cudagraph_capture_sizes`. An absent list uses the fallback grid; an explicitly empty native list stays empty. |
+| Startup setting | Behavior |
+| --- | --- |
+| `gr.prefill_token_buckets` is a list (packaged default) | Filters by the token budget `min(max_num_batched_tokens, max(batch_sizes) * max_model_len)` and filters batch sizes by `max_num_seqs`. |
+| `gr.prefill_token_buckets: null` | Uses native `compilation_config.prefill_cudagraph_capture_token_sizes` (legacy `cudagraph_capture_sizes` only while that list is unset). An absent list uses the fallback grid; an explicitly empty native list stays empty. |
 
-`gr.prefill_graph_enabled` controls GR Prefill capture. On V1,
-`gr.prefill_kv_bound` can widen a bucket's KV bound and adds smaller capture
-buckets. The independent `gr.dense_prefill` option selects attention on
-eligible fresh prompts.
+`gr.prefill_graph_enabled` controls GR Prefill capture.
+`gr.prefill_kv_bound` adds the small 1- and 16-token capture buckets that
+serve prefix-cache-hit tails when `gr.prefill_token_buckets` is a GR list. It
+does not change a native capture list and does not widen the attention
+coverage of a captured graph. The independent `gr.dense_prefill` option
+selects attention on eligible fresh prompts.
 
 | `gr.dense_prefill` | Attention path |
 | --- | --- |
@@ -88,23 +84,22 @@ eligible fresh prompts.
 A token bucket can serve several nearby prompt lengths with one capture.
 Closer bucket spacing reduces padding and increases the number of graphs the
 worker may need to capture and keep. Prefix-cache hits can reduce the selected
-bucket size. On V1, check whether the resulting default KV bound covers each
-request's cached and scheduled tokens before setting an override.
+bucket size. When `gr.prefill_kv_bound` adds the small buckets, confirm that
+cache-hit tails replay in them; they add captures without changing attention
+coverage.
 
 ## Validation
 
-The [V2 runner tests](../../../tests/v1/worker/test_prefill_graph_runner_v2_gpu.py)
-cover bucket selection and replay fallback; the [dense Prefill tests](../../../tests/kernels/attention/test_beam_dense_prefill.py)
+The [runner tests](../../../tests/v1/worker/test_prefill_graph_runner_v2_gpu.py)
+cover bucket selection and replay fallback; the [dense Prefill tests](../../../tests/kernels/attention/test_beam_dense_prefill_gpu.py)
 compare attention outputs on CUDA.
 
 ## Source map
 
 | File | Responsibility |
 | --- | --- |
-| [V1 Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v1/gpu_prefill_graph_runner.py) | Owns V1 capture buffers, KV bounds and replay gates. |
-| [V2 Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v2/gpu_prefill_graph_runner_v2.py) | Builds the FULL and PIECEWISE plan and selects a descriptor at dispatch. |
-| [V1 capture planner](../../../vllm_gr/v1/worker/cuda/v1/prefill_capture_plan.py) | Filters feasible token buckets and request counts before buffer allocation. |
-| [Shared Prefill graph utilities](../../../vllm_gr/v1/worker/prefill_graph_common.py) | Resolves bucket limits and KV bounds, allocates buffers and matches live token counts. |
+| [Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v2/gpu_prefill_graph_runner_v2.py) | Builds the FULL and PIECEWISE plan and selects a descriptor at dispatch. |
+| [Shared Prefill graph utilities](../../../vllm_gr/v1/worker/prefill_graph_common.py) | Resolves bucket limits, allocates buffers and matches live token counts. The [Ascend V2 graph manager](npu_prefill_bsnd.md) also takes its default Prefill buckets from here. |
 | [Dense Prefill attention](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Checks whether attention can use projected KV. |
 
 The next generation stage uses [CUDA Decode attention](cuda_decode_attention.md).

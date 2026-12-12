@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Core contracts for ModelRunner V2 GPU wrappers."""
 
-import logging
 import os
 from types import SimpleNamespace
 from typing import Any, cast
@@ -10,7 +9,11 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from tests.helpers.gr_config import update_worker_config, worker_config
+from tests.helpers.gr_config import (
+    table_constraint,
+    update_worker_config,
+    worker_config,
+)
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.worker import gr_gc as _gc_runtime
@@ -52,30 +55,22 @@ def test_sample_tokens_v2_stage_bypass() -> None:
     assert wrapped(runner, None) is sampled
 
 
-def test_configure_model_runner_default_normalizes_overrides(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("value", [None, "0", "true"])  # type: ignore[misc]
+def test_cuda_runner_default_ignores_retired_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
     import vllm_gr.platforms as table
     from tests.helpers.cuda_platform import CudaGRPlatform
     from vllm_gr.engine.startup import configure_model_runner_default
 
-    monkeypatch.setattr(table, "get_current_gr_platform", CudaGRPlatform)
-    for value in (None, "", "0", "false", "no", "off", "1", "true", "yes", "on", " TRUE "):
-        caplog.clear()
-        if value is None:
-            monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-        else:
-            monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", value)
-        enabled = value in ("1", "true", "yes", "on", " TRUE ")
-        with caplog.at_level(logging.WARNING):
-            configure_model_runner_default()
-        expected = None if value is None else str(int(enabled))
-        assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == expected
-        assert "experimental" not in caplog.text
-
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "invalid")
+    monkeypatch.setattr(table, "get_current_gr_platform", lambda **_: CudaGRPlatform())
+    if value is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", value)
     configure_model_runner_default()
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "invalid"
+    assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == value
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -190,14 +185,11 @@ def test_stage_hooks_require_native_prefill_output_and_scheduler_kv() -> None:
         hooks.decode_block_ids("session")
 
 
-@pytest.mark.parametrize("capturing_enabled", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("gr_plan", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("profile_only", [False, True])  # type: ignore[misc]
 def test_profile_capture_includes_decode_without_freezing(
-    monkeypatch: pytest.MonkeyPatch, capturing_enabled: bool, gr_plan: bool, profile_only: bool
+    monkeypatch: pytest.MonkeyPatch, gr_plan: bool, profile_only: bool
 ) -> None:
-    from vllm.compilation import monitor
-
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
 
     manager = (
@@ -217,10 +209,6 @@ def test_profile_capture_includes_decode_without_freezing(
     install = Mock()
     decode = Mock()
     freeze = Mock()
-    monkeypatch.setattr(monitor, "cudagraph_capturing_enabled", capturing_enabled)
-    decode.side_effect = lambda worker, fallback, *, profile_only: (
-        monitor.set_cudagraph_capturing_enabled(False)
-    )
     monkeypatch.setattr(prefill, "install_prefill_graph_manager_v2", install)
     monkeypatch.setattr(_gc_runtime, "freeze_gc_after_graph_capture", freeze)
     memory = iter((8192, 7168))
@@ -236,7 +224,6 @@ def test_profile_capture_includes_decode_without_freezing(
         freeze.assert_not_called()
     else:
         freeze.assert_called_once_with(worker)
-    assert monitor.cudagraph_capturing_enabled == (capturing_enabled if profile_only else False)
     measure_all = profile_only and gr_plan
     assert manager._max_full_descs_to_capture == (None if measure_all else 2)
     assert manager._capture_mem_samples is (None if measure_all else samples)
@@ -244,12 +231,7 @@ def test_profile_capture_includes_decode_without_freezing(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("capturing_enabled", [False, True])  # type: ignore[misc]
-def test_profile_decode_failure_restores_native_capture_state(
-    monkeypatch: pytest.MonkeyPatch, capturing_enabled: bool
-) -> None:
-    from vllm.compilation import monitor
-
+def test_profile_decode_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
 
     worker = SimpleNamespace(
@@ -265,10 +247,8 @@ def test_profile_decode_failure_restores_native_capture_state(
         assert runner is worker
         assert allow_eager_fallback
         assert profile_only
-        monitor.set_cudagraph_capturing_enabled(False)
         raise error
 
-    monkeypatch.setattr(monitor, "cudagraph_capturing_enabled", capturing_enabled)
     monkeypatch.setattr(prefill, "install_prefill_graph_manager_v2", install)
     monkeypatch.setattr(v2.torch.accelerator, "get_memory_info", lambda: (8192, 16384))
     monkeypatch.setattr(_gc_runtime, "freeze_gc_after_graph_capture", freeze)
@@ -279,15 +259,15 @@ def test_profile_decode_failure_restores_native_capture_state(
     with pytest.raises(RuntimeError) as caught:
         v2.make_patched_capture_model_v2(native)(worker, profile_only=True)
     assert caught.value is error
-    assert monitor.cudagraph_capturing_enabled is capturing_enabled
     native.assert_called_once_with(worker, profile_only=True)
     install.assert_called_once_with(worker)
     freeze.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("decode_only", [False, True])  # type: ignore[misc]
 def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
-    monkeypatch: pytest.MonkeyPatch, failure: bool
+    monkeypatch: pytest.MonkeyPatch, failure: bool, decode_only: bool
 ) -> None:
     from contextlib import nullcontext
 
@@ -304,17 +284,29 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         BeamPostprocessWorkspacePool,
     )
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
 
     mib = 1 << 20
     manager = SimpleNamespace(
-        needs_capture=lambda: True,
+        needs_capture=lambda: not decode_only,
         use_breakable_cg=False,
-        _capture_descs={Mode.FULL: list(range(7))},
+        _capture_descs={} if decode_only else {Mode.FULL: list(range(7))},
     )
-    worker = SimpleNamespace(
-        vllm_config=worker_config(GRConfig(beam_max_width=128)),
-        compilation_config=SimpleNamespace(cudagraph_mode=Mode.FULL),
+    worker = cast(Any, CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2))
+    worker.vllm_config = worker_config(
+        GRConfig(
+            beam_max_width=128,
+            beam_max_decode_steps=3,
+            beam_worker_decision=True,
+            beam_graph_enabled=True,
+            constraint=table_constraint(),
+        ),
+        SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True, max_num_seqs=4)),
     )
+    worker.model_config = SimpleNamespace(enforce_eager=False)
+    worker.model_state = SimpleNamespace(supports_mm_inputs=False)
+    worker.compilation_config = SimpleNamespace(cudagraph_mode=Mode.FULL)
+    worker.speculator = None
     graph = Mock()
     events: list[str] = []
     scores = torch.empty(1, 128, 128)
@@ -352,7 +344,8 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         assert profile_only
         assert manager._max_full_descs_to_capture == 2
         assert manager.pool == native.current_platform.get_global_graph_pool()
-        manager._capture_mem_samples.extend([10 * mib, 2 * mib])
+        if not decode_only:
+            manager._capture_mem_samples.extend([10 * mib, 2 * mib])
         worker._beam_decode_graph = graph
         selection.capture_radix_selection()
         assert workspace.radix_graphs[0] is profiling_graph
@@ -370,7 +363,7 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         events.append("capture")
         if failure:
             raise RuntimeError("capture failure")
-        return 32 * mib  # 12 sampled FULL + 20 PW/Decode/fixed state.
+        return (20 if decode_only else 32) * mib
 
     def teardown(runner: Any) -> None:
         events.append("native teardown")
@@ -393,8 +386,9 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         with pytest.raises(RuntimeError, match="capture failure"):
             profile(worker)
     else:
-        # Extrapolation must use the GR plan's seven FULL v2.
-        assert profile(worker) == (20 + 10 + 6 * 2) * mib
+        # Decode/fixed state is measured even when there are no native graphs.
+        # The mixed case also extrapolates the plan's seven FULL captures.
+        assert profile(worker) == (20 if decode_only else 20 + 10 + 6 * 2) * mib
     assert events == ["capture", "native teardown"]
     assert type(native.current_platform)._global_graph_pool == pool
     assert worker.cudagraph_manager is None and worker._beam_decode_graph is None
@@ -433,19 +427,6 @@ def test_profile_rejects_bound_runtime_and_preserves_non_beam(
     update_worker_config(worker, beam_max_width=None)
     assert profile(worker) == 42
     original.assert_called_once_with(worker)
-
-
-def test_prepare_inputs_preserves_native_batch_state_for_ordinary_requests() -> None:
-    from vllm.config import CUDAGraphMode
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-
-    worker, state, result = object(), object(), object()
-    scheduled = SimpleNamespace(num_scheduled_tokens={"ordinary": 2})
-    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 1)
-    native = Mock(return_value=result)
-    prepared = v2.make_patched_prepare_inputs_v2(native)(worker, scheduled, state, desc)
-    assert prepared is result
-    native.assert_called_once_with(worker, scheduled, state, desc)
 
 
 pytestmark = pytest.mark.cpu_test

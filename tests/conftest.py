@@ -5,6 +5,9 @@ import pytest
 
 pytest_plugins = ("tests.level_plugin",)
 
+# The native NPU suite has its own runtime and pytest entry.
+collect_ignore = ["ascend"]
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--loops", action="store", default=1, type=int, help="number to test loops")

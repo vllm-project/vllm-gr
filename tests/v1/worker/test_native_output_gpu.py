@@ -11,18 +11,13 @@ import pytest
 import torch
 
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
-from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
-from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.mark.parametrize("hooks_type", [CudaStageHooksV1, CudaStageHooksV2])  # type: ignore[misc]
 @pytest.mark.parametrize("has_native_output", [False, True])  # type: ignore[misc]
-def test_finish_native_output_preserves_resources_and_bookkeeping(
-    hooks_type: CudaStageHooksType, has_native_output: bool
-) -> None:
+def test_finish_native_output_preserves_resources_and_bookkeeping(has_native_output: bool) -> None:
     resources = {
         "_gr_v2_runtime": object(),
         "_beam_decode_graph": object(),
@@ -32,35 +27,19 @@ def test_finish_native_output_preserves_resources_and_bookkeeping(
         "_update_states": Mock(side_effect=AssertionError("native bookkeeping")),
     }
     worker = SimpleNamespace(**resources)
+    expected = {**resources, "execute_model_state": None}
     if has_native_output:
         worker.execute_model_state = object()
         worker.kv_connector_output = object()
-    hooks = hooks_type(worker)
+        expected["kv_connector_output"] = worker.kv_connector_output
+    hooks = CudaStageHooksV2(worker)
     for _ in range(2):
         hooks.finish_native_output()
-        assert vars(worker) == {
-            **resources,
-            "execute_model_state": None,
-            "kv_connector_output": None,
-        }
+        assert vars(worker) == expected
 
 
-def test_v1_prefill_retains_native_state_until_output_completion() -> None:
-    logits = torch.zeros((1, 4))
-    state = SimpleNamespace(logits=logits)
-    connector = object()
-    worker = SimpleNamespace(execute_model_state=state, kv_connector_output=connector)
-    hooks = CudaStageHooksV1(worker)
-    assert hooks.prefill_logits(Mock(return_value=None), object()) is logits
-    assert worker.execute_model_state is state
-    assert worker.kv_connector_output is connector
-    hooks.finish_native_output()
-    assert worker.execute_model_state is None
-    assert worker.kv_connector_output is None
-
-
-@pytest.fixture(params=[CudaStageHooksV1, CudaStageHooksV2], ids=["v1", "v2"])  # type: ignore[misc]
-def sample_owner(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+@pytest.fixture()  # type: ignore[misc]
+def sample_owner(monkeypatch: pytest.MonkeyPatch) -> Any:
     # A cancelled successor dispatch still publishes a control receipt.
     # CPU tensors and fake events isolate ordering; device tests cover real DMA.
     worker = SimpleNamespace(execute_model_state=object(), kv_connector_output=object())
@@ -71,7 +50,7 @@ def sample_owner(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     )
     owner = SimpleNamespace(
         worker=worker,
-        hooks=request.param(worker),
+        hooks=CudaStageHooksV2(worker),
         execution_error=None,
         pending=(execution, 0),
         cancelled=True,

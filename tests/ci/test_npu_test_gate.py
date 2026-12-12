@@ -188,6 +188,7 @@ pytestmark = pytest.mark.cpu_test
     ("initial", "after_build", "built", "ok"),
     [
         ("ready", "fail", False, True),
+        ("ready", "rebuild", True, True),
         ("missing", "ready", True, True),
         ("missing-op", "ready", True, True),
         ("missing-topk", "ready", True, True),
@@ -195,6 +196,10 @@ pytestmark = pytest.mark.cpu_test
         ("broken", "broken", True, False),
         ("missing", "fail", True, False),
         ("missing", "default", True, True),
+        ("missing", "unpinned", False, False),
+        ("ready", "default", True, True),
+        ("ready", "wrong-pin", False, False),
+        ("ready", "custom-pin", False, False),
     ],
 )
 def test_install_checks_callable_ops_before_and_after_build(
@@ -213,6 +218,7 @@ def test_install_checks_callable_ops_before_and_after_build(
     (tmp_path / "libxllm_ops.so").touch()
     attention_kv_ops = (
         "def x_attention(): pass\ndef select_unshared_kv(): pass\ndef cache_unshared_kv(): pass\n"
+        "def beam_search_group(): pass\ndef beam_search_rec_final_select(): pass\n"
     )
     ready = attention_kv_ops + "def rec_constrained_topk(): pass\n"
     (tmp_path / "ready.py").write_text(ready)
@@ -238,6 +244,7 @@ def test_install_checks_callable_ops_before_and_after_build(
     env.pop("ASCEND_TOOLKIT_HOME", None)
     env.pop("ASCEND_HOME_PATH", None)
     env.pop("ASCEND_TOOLKIT_ENV", None)
+    env.pop("XLLM_OPS_REVISION", None)
     env.update(
         PATH=str(tmp_path) + os.pathsep + env["PATH"],
         TEST_PYTHON=Path(sys.executable).as_posix(),
@@ -246,10 +253,21 @@ def test_install_checks_callable_ops_before_and_after_build(
         XLLM_OPS_SKIP_NPU_CHECK="1",
         XLLM_OPS_BUILD_SCRIPT=build.as_posix(),
         BUILD_RESULT=after_build,
+        XLLM_OPS_FORCE_REBUILD="1" if after_build == "rebuild" else "0",
     )
-    if after_build == "default":
+    if after_build in ("default", "unpinned", "wrong-pin"):
         checkout = tmp_path / "upstream"
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        commit = [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+        ]
+        subprocess.run([*commit, "commit", "-qm", "test", "--allow-empty"], check=True)
         vendor = tmp_path / "toolkit/opp/vendors/custom_xllm_math/bin"
         vendor.mkdir(parents=True)
         (vendor / "set_env.bash").write_text(
@@ -259,6 +277,7 @@ def test_install_checks_callable_ops_before_and_after_build(
         toolkit_env.write_text('export ASCEND_HOME_PATH="$TEST_ROOT/toolkit"\n', newline="\n")
         # Exercise the CANN build instructions without a vendor checkout or network.
         (checkout / "build.sh").write_text(
+            '[[ "$1" == -c && "$2" == ascend910b ]] || exit 1\nshift 2\n'
             '[[ "$1" == -n && "$2" == "beam_search_group;cache_unshared_kv;'
             'select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k" '
             '&& "$3" == --no-build-transformer && "$4" == --no-build-flash ]] || exit 1\n'
@@ -267,17 +286,34 @@ def test_install_checks_callable_ops_before_and_after_build(
         )
         binding_dir = checkout / "test/python_test"
         binding_dir.mkdir(parents=True)
-        (binding_dir / "build_and_run.sh").write_text(
-            '[[ "$VENDOR_READY" == 1 ]] || exit 1\n'
-            'cp "$TEST_ROOT/ready.py" "$TEST_ROOT/custom_ops_lib.py"\n',
+        (binding_dir / "RegisterOps.cpp").touch()
+        interpreter.write_text(
+            "#!/bin/bash\nset -eu\n"
+            "if [[ $1 == */build_xllm_binding.py ]]; then\n"
+            "  [[ $VENDOR_READY == 1 && $TORCH_DEVICE_BACKEND_AUTOLOAD == 0 ]]\n"
+            "  [[ -f RegisterOps.cpp && $2 == build && $5 == bdist_wheel && $6 == --dist-dir ]]\n"
+            '  touch "$7/custom_ops-1.0.whl"\n'
+            "elif [[ $1 == -m && $2 == pip ]]; then\n"
+            "  [[ $3 == install && $4 == --no-deps && $5 == --force-reinstall && -f $6 ]]\n"
+            '  cp "$TEST_ROOT/ready.py" "$TEST_ROOT/custom_ops_lib.py"\n'
+            "else\n"
+            '  exec "$TEST_PYTHON" -S "$@"\n'
+            "fi\n",
             newline="\n",
         )
         env.pop("XLLM_OPS_BUILD_SCRIPT")
         env.update(
+            SOC_VERSION="ascend910b1",
             XLLM_OPS_DIR=checkout.as_posix(),
             ASCEND_TOOLKIT_ENV=toolkit_env.as_posix(),
             TEST_ROOT=tmp_path.as_posix(),
         )
+        if after_build == "default":
+            env["XLLM_OPS_REVISION"] = subprocess.check_output(
+                ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+            ).strip()
+    if after_build in ("wrong-pin", "custom-pin"):
+        env["XLLM_OPS_REVISION"] = "unavailable-test-revision"
     result = subprocess.run(
         ["bash", (ROOT / "tools/npu/install_xllm_ops.sh").as_posix()],
         cwd=tmp_path,
@@ -291,3 +327,7 @@ def test_install_checks_callable_ops_before_and_after_build(
     assert (tmp_path / "built").exists() == built
     if after_build == "missing-topk":
         assert "missing callable operators: rec_constrained_topk" in result.stderr
+    if after_build in ("unpinned", "wrong-pin"):
+        assert "is missing from this checkout" in result.stderr
+    if after_build == "custom-pin":
+        assert "XLLM_OPS_REVISION requires the built-in build path" in result.stderr

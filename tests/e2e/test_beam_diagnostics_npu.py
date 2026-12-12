@@ -58,7 +58,7 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
         {"padded_tokens": 384},
         {"gr_prefill_replay_delta": {}},
         {"gr_prefill_replay_delta": {"384": 1}},
-        {"skip_compiled": True},
+        {"runtime_mode": "NONE"},
     ],
 )
 def test_exact_prefill_requires_real_replay(
@@ -71,8 +71,7 @@ def test_exact_prefill_requires_real_replay(
         positions_shape=[256],
         attention=dict(query_start_loc=[0, 128, 256], seq_lens=[128, 128]),
         enforce_eager=False,
-        compilation_mode="VLLM_COMPILE",
-        skip_compiled=False,
+        runtime_mode="FULL",
         gr_prefill_replay_delta={"256": 1},
     )
     check = prefill_case_helpers["_assert_exact_prefill"]
@@ -82,15 +81,19 @@ def test_exact_prefill_requires_real_replay(
     else:
         check(prefill, "compiled exact bucket")
         check(
-            dict(prefill, enforce_eager=True, compilation_mode="NONE", gr_prefill_replay_delta={}),
+            dict(prefill, enforce_eager=True, runtime_mode="NONE", gr_prefill_replay_delta={}),
             "eager exact input",
         )
 
 
-@pytest.mark.parametrize("mode", ["NONE", "PIECEWISE", "FULL"])
+@pytest.mark.parametrize(
+    ("mode", "batch_size"),
+    [("NONE", 2), ("PIECEWISE", 2), ("FULL", 2), ("FULL", 1)],
+)
 @pytest.mark.parametrize("fails", [False, True])
 def test_forward_probe_observes_real_arguments_and_restores(
     mode: str,
+    batch_size: int,
     fails: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -105,7 +108,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
     sentinel = object()
     input_ids = torch.tensor([10, 11, 12, 13, 0, 0])
     positions = torch.tensor([0, 1, 0, 1, 0, 0])
-    query_start = torch.tensor([0, 2, 4])
+    query_offsets = [0, 4] if batch_size == 1 else [0, 2, 4]
+    query_start = torch.tensor(query_offsets)
     context = SimpleNamespace(
         cudagraph_runtime_mode=Mode[mode],
         skip_compiled=False,
@@ -137,16 +141,16 @@ def test_forward_probe_observes_real_arguments_and_restores(
     )
     runner.model_config = SimpleNamespace(enforce_eager=False)
     runner.model = sentinel
-    runner.input_batch = SimpleNamespace(req_ids=["r0", "r1"])
+    runner.input_batch = SimpleNamespace(req_ids=[f"r{row}" for row in range(batch_size)])
     runner._gr_npu_stage_plan = SimpleNamespace(
-        execution=SimpleNamespace(batch_size=2, stage_index=0, kind="prefill"),
+        execution=SimpleNamespace(batch_size=batch_size, stage_index=0, kind="prefill"),
         model_token_count=4,
     )
     # Exercise both inherited methods and existing instance overrides.
     if fails:
         runner._model_forward = runner._model_forward
     original_override = vars(runner).get("_model_forward")
-    probe = NPUForwardTrace(runner, lambda: context)
+    probe = NPUForwardTrace(runner, lambda: context, batch_size=batch_size)
     try:
         with monkeypatch.context() as guard:
 
@@ -168,8 +172,9 @@ def test_forward_probe_observes_real_arguments_and_restores(
     event = events[0]
     assert event["input_ids"] == [10, 11, 12, 13, 0, 0]
     assert event["positions"] == [0, 1, 0, 1, 0, 0]
-    assert event["attention"]["query_start_loc"] == [0, 2, 4]
+    assert event["attention"]["query_start_loc"] == query_offsets
     assert event["attention"]["slot_mapping"] is None  # Missing is not fabricated.
+    assert "computed_tokens" not in event and "block_table" not in event["attention"]
     assert event["runtime_mode"] == mode
     assert event["configured_graph_mode"] == "FULL_AND_PIECEWISE"
     assert event["actual_tokens"] == 4 and event["padded_tokens"] == 6

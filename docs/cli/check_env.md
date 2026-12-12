@@ -20,10 +20,15 @@ GR plugin handles it. See
 for the supported built-in runtime versions.
 
 The built-in Ascend platform checks `vllm-ascend` and `triton-ascend`. It imports
-the active `triton` module
+the FLA operators for the installed vendor hardware family and the active `triton` module
 to verify that it exposes `triton._C.libtriton.ascend`. A standard `triton`
 wheel can replace the top-level module installed by `triton-ascend`, so the
 check probes the module that Python actually loads.
+
+On Atlas A2 the command checks the version of `flash-linear-attention-npu-a2`
+and loads the three GDN operators that vLLM-Ascend imports from
+`fla_npu.ops.ascendc`. It reports the installed wheel version and
+`fla_npu.ops.ascendc: available` when those imports succeed.
 
 ## Output and exit status
 

@@ -10,27 +10,36 @@ import pytest
 import torch
 
 from tests.helpers.gr_config import worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.attention.backends.ascend.context import (
     AscendBeamAttentionContext as BeamAttentionContext,
 )
 from vllm_gr.v1.beam import BEAM_DATA_VAR
-from vllm_gr.v1.beam.dispatch import GR_RETIRE_RESULT_ATTR, GRRetireMetadata
+from vllm_gr.v1.beam.dispatch import (
+    GR_RETIRE_RESULT_ATTR,
+    GR_WORKER_RESULT_ATTR,
+    GRDeviceStateRef,
+    GRRetireMetadata,
+)
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.gr_execution import execute_gr_stage
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.npu import npu_beam_stage_runner as stage_module
 from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import NPUEagerStagePlan
 from vllm_gr.v1.worker.npu.npu_beam_stage_runner import (
     NPUEagerBeamStageRunner,
     execute_npu_gr_retirement,
 )
+from vllm_gr.v1.worker.runner import sample_gr_tokens
 
-pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1, requires_native_v1_runner]
 
 
-def _scheduled(*, prefill: bool = False, dynamic: bool = False) -> Any:
-    request_ids = ("request-0", "request-1")
-    lengths = (2, 3)
+def _scheduled(*, prefill: bool = False, dynamic: bool = False, batch_size: int = 2) -> Any:
+    request_ids = ("request-0", "request-1")[:batch_size]
+    lengths = (2, 3)[:batch_size]
     metadata = SimpleNamespace(
         session_id="batch-0",
         dispatch_id=0 if prefill else 1,
@@ -47,10 +56,11 @@ def _scheduled(*, prefill: bool = False, dynamic: bool = False) -> Any:
             dynamic_beam_widths=(4, 2, 4) if dynamic else None,
         ),
         produces_output=True,
+        output_device_state=GRDeviceStateRef("batch-0", 0 if prefill else 1),
         execution_capacity=SimpleNamespace(beam_width=4),
         is_last_stage=False,
     )
-    counts = lengths if prefill else (1, 1)
+    counts = lengths if prefill else (1,) * batch_size
     return SimpleNamespace(
         gr_stage_metadata={metadata.session_id: metadata},
         num_scheduled_tokens=dict(zip(request_ids, counts)),
@@ -84,6 +94,7 @@ def _stage(*, dynamic: bool = False) -> tuple[Any, Any, Any, BeamAttentionContex
     ).execution
     stage.pending_plan = None
     stage.execution_error = None
+    stage._rejected_stage = None
     stage.logical_scheduler_output = None
     stage.handoff = None
     stage.prefill_candidates = ConstraintOutput(
@@ -341,3 +352,57 @@ def test_retirement_allows_a_fresh_owner_to_start_prefill(
     assert replacement.execute(prefill, Mock(return_value=result)) is result
     assert replacement.pending_plan is not None
     assert context.registry.num_active_sessions == 0
+
+
+def test_user_kv_replay_rejection_drains_already_issued_decode() -> None:
+    worker = SimpleNamespace(
+        device="npu",
+        use_async_scheduling=True,
+        model_config=SimpleNamespace(dtype=torch.float16),
+        vllm_config=SimpleNamespace(
+            additional_config={
+                "vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
+            }
+        ),
+        _gr_ready=True,
+        _gr_pending_stage_sample=False,
+        prepare_inputs_event=None,
+        _update_states=Mock(),
+    )
+    worker.execute_gr_stage = lambda scheduled, forward: stage_module.execute_npu_stage(
+        worker, scheduled, forward
+    )
+    worker.sample_gr_stage = lambda: worker._gr_npu_stage_runner.sample()
+    sample = sample_gr_tokens(Mock(side_effect=AssertionError("unexpected native sampling")))
+    prefill = _scheduled(prefill=True, batch_size=1)
+    decode = _scheduled(batch_size=1)
+    for scheduled in (prefill, decode):
+        scheduled.gr_stage_metadata["batch-0"].user_kv_managed = True
+        scheduled.gr_stage_metadata["batch-0"].user_kv_cached_tokens = 0
+
+    forward = Mock(side_effect=UserKVGraphReplayRejected("live Prefill graph unavailable"))
+    assert execute_gr_stage(worker, prefill, forward) is None
+    owner = worker._gr_npu_stage_runner
+    first = sample(worker)
+    receipt = getattr(first, GR_WORKER_RESULT_ATTR)["batch-0"]
+    assert first.sampled_token_ids == [[]] and receipt.produced_token_count == 0
+    assert receipt.finished and not receipt.resources_released
+    assert receipt.terminal_result.failure.code == "user_kv_replay_rejected"
+    assert not owner.closed
+
+    assert execute_gr_stage(worker, decode, forward) is None
+    successor = sample(worker)
+    receipt = getattr(successor, GR_WORKER_RESULT_ATTR)["batch-0"]
+    assert successor.sampled_token_ids == [[]] and receipt.produced_token_count == 0
+    assert receipt.dispatch_id == 1 and receipt.finished and not receipt.resources_released
+    assert receipt.terminal_result is None
+    forward.assert_called_once()
+
+    retirement = _retirement()
+    assert getattr(execute_npu_gr_retirement(worker, retirement), GR_RETIRE_RESULT_ATTR).released
+    worker._update_states.assert_called_once_with(retirement)
+    assert owner.closed
+
+    valid = SimpleNamespace(logits=torch.ones((2, 32)))
+    assert execute_gr_stage(worker, prefill, Mock(return_value=valid)) is valid
+    assert worker._gr_npu_stage_runner is not owner

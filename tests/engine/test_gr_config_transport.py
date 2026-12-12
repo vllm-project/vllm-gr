@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +16,7 @@ from tests.helpers.gr_config import (
     OpaqueAdditionalConfig,
     config_host,
     fixed_beam_mapping,
+    publish_test_limits,
     stepped_table_mapping,
 )
 from vllm_gr.config import (
@@ -28,7 +28,6 @@ from vllm_gr.config import (
     write_canonical_gr_config,
 )
 from vllm_gr.config.parser import COMMON_ENGINE_CONFIG, GR_CONFIG_KEY, parse_gr_config
-from vllm_gr.platforms.admission import beam_limits
 
 CATALOG_PATH_KEY = "vllm_gr_catalog_path"
 
@@ -140,8 +139,8 @@ def test_canonical_writer_uses_primitive_mapping(tmp_path: Path) -> None:
     stale = GRConfig.from_vllm_config(vllm_config)
     assert stale.beam_max_width is None
 
-    limits = asdict(beam_limits(config_host()))
-    vllm_config.additional_config["vllm_gr_limits"] = limits
+    publish_test_limits(vllm_config, "cuda")
+    limits = vllm_config.additional_config["vllm_gr_limits"]
     write_canonical_gr_config(vllm_config, config)
 
     payload = vllm_config.additional_config[GR_CONFIG_KEY]

@@ -16,6 +16,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 
 from tests.helpers.gr_config import table_constraint, worker_config
+from tests.helpers.native_platform import requires_native_v1_runner
 from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintOutput,
@@ -257,11 +258,13 @@ def _prefill_runner(batch_size: int, constrained: bool) -> NPUEagerBeamStageRunn
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
+    stage._rejected_stage = None
     stage.logits = torch.arange(batch_size * 7, dtype=torch.float32).view(batch_size, 7) / 10
     stage.attention_batch = None
     return stage
 
 
+@requires_native_v1_runner
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
     batch_size: int, monkeypatch: pytest.MonkeyPatch
@@ -293,6 +296,7 @@ def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
     assert stage.pending_plan is stage.logits is None
 
 
+@requires_native_v1_runner
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_constrained_prefill_keeps_backend_scores_and_prefix_metadata(batch_size: int) -> None:
     stage = _prefill_runner(batch_size, constrained=True)
@@ -451,37 +455,16 @@ def test_generation_horizon_checks_actual_request_and_capacity(
 
 @pytest.mark.l1
 @pytest.mark.parametrize("entry", ["startup", "request", "worker"])
-@pytest.mark.parametrize(
-    "capacity,heads,head_size,accepted",
-    [
-        (4, 8, 128, True),
-        (5, 8, 128, True),
-        (6, 8, 128, True),
-        (6, 63, 128, True),
-        (6, 64, 128, False),
-        (5, 64, 128, True),
-        (5, 76, 128, True),
-        (5, 77, 128, False),
-        (4, 95, 128, True),
-        (4, 96, 128, False),
-        (6, 31, 256, True),
-        (6, 32, 256, False),
-        (4, 48, 256, False),
-        (6, 1024, 128, False),
-        (6, 1, 65536, False),
-        (3, 64, 128, True),
-    ],
-)
-def test_extended_generation_fits_native_kv_reorder_buffer(
-    entry: str, capacity: int, heads: int, head_size: int, accepted: bool
+@pytest.mark.parametrize("capacity", [6, 7])
+def test_v2_extended_generation_is_independent_of_legacy_reorder_capacity(
+    entry: str, capacity: int
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
 
     parallel = SimpleNamespace()
-    get_heads = Mock(return_value=heads)
     model = SimpleNamespace(
-        dtype=torch.bfloat16, get_num_kv_heads=get_heads, get_head_size=lambda: head_size
+        dtype=torch.bfloat16, get_num_kv_heads=lambda _: 64, get_head_size=lambda: 128
     )
     config = SimpleNamespace(
         additional_config={},
@@ -505,19 +488,14 @@ def test_extended_generation_fits_native_kv_reorder_buffer(
                 )
             )
         else:
-            # A shorter request still uses the configured pool capacity.
-            request = _generation_request(3) if entry == "request" else None
+            request = _generation_request(6) if entry == "request" else None
             validate_gr_device_config(config, request)
 
-    if accepted:
+    if capacity == 6:
         validate()
     else:
-        with pytest.raises(ValueError, match="SelectUnsharedKV 95 KiB buffer"):
+        with pytest.raises(ValueError, match=r"supports 1\.\.6 generated tokens"):
             validate()
-    if capacity > 3:
-        assert get_heads.call_args.args == (parallel,)
-    else:
-        get_heads.assert_not_called()
 
 
 @pytest.mark.l1
@@ -567,12 +545,10 @@ def test_extended_generation_rejects_invalid_model_geometry(heads: Any, head_siz
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize(
-    "device,capacity,rejected", [("npu", 6, True), ("npu", 3, False), ("cuda", 6, False)]
-)
+@pytest.mark.parametrize("device,capacity", [("npu", 6), ("npu", 3), ("cuda", 6)])
 @pytest.mark.parametrize("missing_model", [False, True])
-def test_extended_generation_fails_closed_without_model_geometry(
-    device: str, capacity: int, rejected: bool, missing_model: bool
+def test_extended_generation_admission_does_not_require_model_geometry(
+    device: str, capacity: int, missing_model: bool
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
@@ -583,11 +559,7 @@ def test_extended_generation_fails_closed_without_model_geometry(
     GRConfig(constraint=ConstraintConfig(), beam_max_decode_steps=capacity).write_to_vllm_config(
         config
     )
-    if rejected:
-        with pytest.raises(ValueError, match="above three tokens requires model KV-head geometry"):
-            validate_gr_device_config(config)
-    else:
-        validate_gr_device_config(config)
+    validate_gr_device_config(config)
 
 
 @pytest.mark.l1

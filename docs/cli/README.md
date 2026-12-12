@@ -21,7 +21,7 @@ surface only.
 
 ### Enable GR dispatch
 
-Apply the [CLI dispatch patch](patches/vllm-0.30.0-gr-cli.patch) to the
+Apply the [CLI dispatch patch](patches/vllm-0.34.0-gr-cli.patch) to the
 [supported vLLM installation](../getting_started/installation.md#runtime-compatibility).
 Activate the target environment and set `gr_checkout` to the absolute path of
 your vLLM-GR checkout. Use `python -m pip show vllm` to locate the installed
@@ -39,7 +39,7 @@ shown as the editable project location. With the target set, check and apply
 the patch.
 
 ```bash
-gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.30.0-gr-cli.patch"
+gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.34.0-gr-cli.patch"
 patch --dry-run --forward -d "$patch_target" -p1 < "$gr_cli_patch" &&
   patch --forward -d "$patch_target" -p1 < "$gr_cli_patch"
 ```
@@ -49,10 +49,6 @@ Reapply the patch if a vLLM reinstall replaces the patched files. Put
 Commands without `--gr` use the native vLLM CLI.
 
 ## Help, versions, and diagnostics
-
-GR commands use the shared [ModelRunner defaults](../configuration/README.md#modelrunner-selection).
-On Ascend NPU, remove any inherited V2 override or explicitly set
-`VLLM_USE_V2_MODEL_RUNNER=0` before running the serve help commands.
 
 ```bash
 vllm --help                                      # Native command list

@@ -32,7 +32,7 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 
 ### Ascend test runtime
 
-For local NPU validation, use the [Ascend vendor image](../../getting_started/installation/npu.md#prerequisites)
+For local NPU validation, use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
 and build xllm-ops for its CANN version. If the job activates Conda, check
 that `CONDA_PREFIX`, `PATH` and the CANN environment select that runtime.
 Use the vendor stack listed in the

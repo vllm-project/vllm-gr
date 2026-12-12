@@ -63,7 +63,6 @@ def _config(
         additional_config={},
         device_config=SimpleNamespace(device=device),
         scheduler_config=SimpleNamespace(async_scheduling=True),
-        use_v2_model_runner=False,
     )
     table = ConstraintTableSpec(
         max_top_k=capacity,
@@ -319,18 +318,13 @@ def test_npu_per_parent_capacity_refusal_does_not_change_cuda_admission() -> Non
 
 
 @pytest.mark.parametrize("path", ["submit", "socket"])
-@pytest.mark.parametrize("fault", ["runner-v2", "startup-width", "runtime", "preprocessing"])
+@pytest.mark.parametrize("fault", ["startup-width", "runtime", "preprocessing"])
 def test_deployment_and_preprocessing_faults_keep_the_real_error_path(
     path: str, fault: str
 ) -> None:
     core = _core(_config(configured_width=2 if fault == "startup-width" else None))
     request = _request(4, (2, 2, 2))
-    if fault == "runner-v2":
-        core.vllm_config.use_v2_model_runner = True
-        from tests.helpers.gr_config import publish_test_limits
-
-        publish_test_limits(core.vllm_config, "npu")
-    elif fault == "runtime":
+    if fault == "runtime":
         core.vllm_config.scheduler_config.async_scheduling = False
     elif fault == "preprocessing":
         request = _request(4, (4, 4, 4))

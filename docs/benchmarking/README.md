@@ -160,7 +160,7 @@ can resolve.
 ### Paired CUDA Beam decode runs
 
 Run the [five-task Recall gate](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)
-and [Beam V1 latency gate](../contributing/ci/benchmark_acceptance.md#beam-v1-latency)
+and [Beam latency gate](../contributing/ci/benchmark_acceptance.md#beam-latency)
 with `gr.enable_fused_beam_decode` set to `false` for native and `true` for fused
 in the [startup configuration](../../vllm_gr/config/default_config.yaml).
 Use separate output directories and keep the model, samples, generation settings

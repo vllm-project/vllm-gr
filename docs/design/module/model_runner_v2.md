@@ -8,7 +8,7 @@ requests; the worker allocates the expanded Decode rows. See
 widths and generation limits; the [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine)
 covers engine setup. See
 [ModelRunner selection](../../configuration/README.md#modelrunner-selection)
-for CUDA defaults, fallback, and explicit overrides.
+for the supported CUDA and Ascend runtimes.
 
 ## Reuse of native vLLM
 
@@ -32,10 +32,9 @@ Native output bookkeeping completes after submission and before pending state
 is cleared. An asynchronous consumer keeps its owner alive until it consumes
 the output. Retirement removes all native request IDs in the batch.
 
-### Decode storage by model runner
+### Decode storage
 
-ModelRunner V1 uses stage-owned inputs and can capture Decode against
-replacement buffers. ModelRunner V2 uses views of fixed worker-owned Decode
+ModelRunner V2 uses views of fixed worker-owned Decode
 storage and prepares configured batch shapes at startup. Changing the logical
 batch size selects a compatible graph or eager execution. An unsupported
 capture can fall back per shape after cleanup and a device-health check. Losing
@@ -44,41 +43,43 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
-V2 Decode replay checks the captured model, context and input storage. Both
-runners select a graph by batch size, beam width and attention variant. A
-segmented prefix adds its length bucket to the key. A fused decode adds the
-launch configuration selected by the CUDA backend. Reload and shutdown
-require dispatch and output-consumer drain before they invalidate the Prefill
-and Decode bindings; a live borrower is rejected. A subsequent capture uses
-fresh output storage.
+V2 Decode replay checks the captured model, context and input storage. It selects
+a graph by batch size, beam width and attention variant. A segmented prefix adds
+its length bucket to the key. A fused decode adds the launch configuration
+selected by the CUDA backend.
+Reload and shutdown require dispatch and output-consumer drain
+before they invalidate the Prefill and Decode bindings; a live borrower is
+rejected. A subsequent capture uses fresh output storage.
 `profile_cudagraph_memory` re-runs the GR capture plan and closes the V2
 runtime in its `finally`, which deletes the runtime and the Decode graph.
+An empty Prefill capture grid still profiles the memory required by any
+configured Beam Decode graphs.
 
 The V2 runner also has these limits:
 
 - A legacy `beam_data` frame fails fast with a `ValueError` naming both
   remediations.
 - Startup Decode capture covers only configured batch sizes that fit
-  `max_num_seqs`; a larger configured size never captures.
+  the effective Beam admission limit.
 - Capture is disabled entirely when `beam_max_decode_steps <= 1`, because a
   one-token session completes in Prefill and never replays a Decode graph.
-- A runtime capture refusal is recorded per batch, width and attention
-  variant. A refused variant stays eager for the rest of that generation.
-
-<a id="v1-compatibility-boundary"></a>
+- A runtime capture refusal is recorded per `(batch_size, width,
+  prefix_length_bucket)` geometry for the runtime generation; replay of a
+  refused geometry stays eager for the rest of that generation.
 
 ## Configuration and limits
 
 Use the shared [Beam admission contract](../feature/beam_batch_execution.md#validation-boundaries)
 and [CUDA Prefill capture requirements](../feature/cuda_prefill_graph.md#capture-shape-selection).
-Select the runner through the [ModelRunner setting](../../configuration/README.md#modelrunner-selection).
+The entry points use this runner without a setting; see the
+[ModelRunner selection](../../configuration/README.md#modelrunner-selection).
 
 ## Validation
 
 | Test | Coverage |
 | --- | --- |
-| [Worker lifecycle tests](../../../tests/kernels/test_gpu_beam_stage_lifecycle.py) | Completion, cancellation and retirement. |
-| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs.py) | Batch switching and replay. |
+| [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion, cancellation and retirement. |
+| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs_gpu.py) | Batch switching and replay. |
 | [V2 patch tests](../../../tests/v1/worker/test_model_runner_v2_patch_gpu.py) | Input adaptation and native output completion. |
 | [Stage binding tests](../../../tests/v1/worker/test_model_runner_stage_binding.py) | Concrete Runner stage dispatch and execute/sample ownership. |
 

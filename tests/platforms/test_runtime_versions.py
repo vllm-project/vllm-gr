@@ -4,6 +4,7 @@
 from argparse import Namespace
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -26,12 +27,12 @@ def test_environment_checks_only_vllm_on_non_npu() -> None:
     with (
         mock.patch("vllm.platforms.current_platform", platform),
         mock.patch(
-            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.30.0"}
+            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.34.0"}
         ) as check_versions,
         mock.patch("vllm_gr.platforms.ascend.environment.check_ascend_environment") as check_ascend,
     ):
         assert get_current_gr_platform().check_environment() == {
-            "vllm": "0.30.0",
+            "vllm": "0.34.0",
             "platform": "cuda",
         }
         assert isinstance(get_current_gr_platform(), CudaGRPlatform)
@@ -44,7 +45,7 @@ def test_environment_checks_ascend_runtime_on_npu() -> None:
     from tests.helpers.ascend_platform import AscendGRPlatform
 
     platform = _FakeAscendPlatform()
-    expected = {"vllm": "0.30.0", "vllm-ascend": "0.30.0rc2", "platform": "npu"}
+    expected = {"vllm": "0.34.0", "vllm-ascend": "0.34.0rc1", "platform": "npu"}
     with (
         mock.patch("vllm.platforms.current_platform", platform),
         mock.patch("vllm_gr.platforms.compat.check_vllm_runtime") as check_versions,
@@ -80,11 +81,11 @@ def test_environment_rejects_unknown_platform_without_cuda_fallback() -> None:
     ("versions", "check", "expected"),
     [
         (
-            {"vllm": "0.30.0", "vllm-ascend": "0.30.0rc2+npu"},
-            lambda: require_runtime_version("vllm-ascend", "0.30.0rc2"),
-            "0.30.0rc2+npu",
+            {"vllm": "0.34.0", "vllm-ascend": "0.34.0rc1+npu"},
+            lambda: require_runtime_version("vllm-ascend", "0.34.0rc1"),
+            "0.34.0rc1+npu",
         ),
-        ({"vllm": "0.30.0+cu130"}, check_vllm_runtime, {"vllm": "0.30.0+cu130"}),
+        ({"vllm": "0.34.0+cu130"}, check_vllm_runtime, {"vllm": "0.34.0+cu130"}),
     ],
     ids=["vendor-local-suffix", "core-local-suffix"],
 )
@@ -100,12 +101,12 @@ def test_supported_runtime_version_keeps_the_local_suffix(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "installed", ["0.29.0", "0.30.0rc2", "0.30+vendor"], ids=["older", "rc", "shortened"]
+    "installed", ["0.30.0", "0.34.0rc4", "0.34+vendor"], ids=["older", "rc", "shortened"]
 )
 def test_rejects_unsupported_vllm_versions(installed: str) -> None:
     with (
         mock.patch("vllm_gr.platforms.compat.metadata.version", return_value=installed),
-        pytest.raises(RuntimeError, match="required 0.30.0"),
+        pytest.raises(RuntimeError, match=r"required 0\.34\.0"),
     ):
         check_vllm_runtime()
 
@@ -114,11 +115,11 @@ def test_rejects_wrong_ascend_version() -> None:
     with (
         mock.patch(
             "vllm_gr.platforms.compat.metadata.version",
-            side_effect=lambda name: {"vllm": "0.30.0", "vllm-ascend": "0.30.0"}[name],
+            side_effect=lambda name: {"vllm": "0.34.0", "vllm-ascend": "0.30.0"}[name],
         ),
-        pytest.raises(RuntimeError, match="required 0.30.0rc2"),
+        pytest.raises(RuntimeError, match="required 0.34.0rc1"),
     ):
-        require_runtime_version("vllm-ascend", "0.30.0rc2")
+        require_runtime_version("vllm-ascend", "0.34.0rc1")
 
 
 def test_requires_ascend_distribution_on_npu() -> None:
@@ -129,14 +130,14 @@ def test_requires_ascend_distribution_on_npu() -> None:
 
     with mock.patch("vllm_gr.platforms.compat.metadata.version", side_effect=version):
         with pytest.raises(RuntimeError, match="vllm-ascend"):
-            require_runtime_version("vllm-ascend", "0.30.0rc2")
+            require_runtime_version("vllm-ascend", "0.34.0rc1")
 
 
 def _ascend_distribution_version(name: str) -> str:
     return {
-        "vllm": "0.30.0",
-        "vllm-ascend": "0.30.0rc2+npu",
-        "triton-ascend": "3.6.0+dev20261027",
+        "vllm": "0.34.0",
+        "vllm-ascend": "0.34.0rc1+npu",
+        "triton-ascend": "3.6.0.post2+vendor",
     }[name]
 
 
@@ -164,7 +165,7 @@ def test_ascend_environment_checks_active_triton_backend() -> None:
     ):
         report = check_ascend_environment()
 
-    assert report["triton-ascend"] == "3.6.0+dev20261027"
+    assert report["triton-ascend"] == "3.6.0.post2+vendor"
     assert report["triton-ascend-backend"] == "available"
     assert report["triton"] == "not installed"
 
@@ -190,12 +191,12 @@ def test_ascend_environment_rejects_overwritten_triton_namespace() -> None:
             check_ascend_environment()
 
 
-@pytest.mark.parametrize("version", ["3.2.1", "3.6.0rc1", "3.7.0"])  # type: ignore[misc]
+@pytest.mark.parametrize("version", ["3.2.1", "3.6.0", "3.7.0"])  # type: ignore[misc]
 def test_ascend_environment_rejects_wrong_triton_ascend_version(version: str) -> None:
     def distribution_version(name: str) -> str:
         versions = {
-            "vllm": "0.30.0",
-            "vllm-ascend": "0.30.0rc2",
+            "vllm": "0.34.0",
+            "vllm-ascend": "0.34.0rc1",
             "triton-ascend": version,
         }
         return versions[name]
@@ -205,7 +206,7 @@ def test_ascend_environment_rejects_wrong_triton_ascend_version(version: str) ->
             "vllm_gr.platforms.compat.metadata.version",
             side_effect=distribution_version,
         ),
-        pytest.raises(RuntimeError, match="required 3.6.0"),
+        pytest.raises(RuntimeError, match=r"required 3\.6\.0\.post2"),
     ):
         check_ascend_environment()
 
@@ -213,9 +214,13 @@ def test_ascend_environment_rejects_wrong_triton_ascend_version(version: str) ->
 @pytest.mark.l1  # type: ignore[misc]
 def test_require_npu_accepts_external_platform_on_native_ascend() -> None:
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+    from vllm_gr.platforms.interface import GRPlatform
 
-    external = mock.Mock(backend_id="vendor-ascend")
-    external.check_environment.return_value = {"platform": "vendor-ascend"}
+    class ExternalPlatform(GRPlatform):  # type: ignore[misc]
+        backend_id = "vendor-ascend"
+        check_environment = mock.Mock(return_value={"platform": "vendor-ascend"})
+
+    external = ExternalPlatform()
     with (
         mock.patch("vllm.platforms.current_platform", _FakeAscendPlatform()),
         mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=external),
@@ -225,15 +230,23 @@ def test_require_npu_accepts_external_platform_on_native_ascend() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("device", "family"), [("cuda", None), ("npu", "A2"), ("npu", "A5")]
+)
 def test_check_env_cli_uses_shared_runtime_checks(
-    device: str, capsys: pytest.CaptureFixture[str]
+    device: str, family: str | None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
 
-    versions = {"vllm": "0.30.0+local"}
-    if device == "npu":
-        versions.update({"vllm-ascend": "0.30.0rc2+npu", "triton-ascend": "3.6.0"})
+    versions = {"vllm": "0.34.0+local"}
+    if family is not None:
+        versions.update(
+            {
+                "vllm-ascend": "0.34.0rc1+npu",
+                "triton-ascend": "3.6.0.post2",
+                f"flash-linear-attention-npu-{family.lower()}": "26.11.0.dev20261126+7b0b1b7",
+            }
+        )
     platform = _FakeAscendPlatform() if device == "npu" else native_platform("CUDA", "cuda")
 
     def version(name: str) -> str:
@@ -246,6 +259,9 @@ def test_check_env_cli_uses_shared_runtime_checks(
         mock.patch("vllm_gr.platforms.compat.metadata.version", side_effect=version),
         mock.patch("vllm_gr.platforms.ascend.environment.import_module") as import_vendor,
     ):
+        import_vendor.return_value.get_ascend_device_type.return_value = SimpleNamespace(
+            name=family
+        )
         CheckEnvSubcommand.cmd(Namespace(npu=False))
 
     report = capsys.readouterr().out
@@ -255,15 +271,59 @@ def test_check_env_cli_uses_shared_runtime_checks(
         assert f"{name}: {installed}" in report
     if device == "npu":
         import_vendor.assert_any_call("triton._C.libtriton.ascend")
+        import_vendor.assert_any_call("fla_npu.ops.ascendc")
+        assert "fla_npu.ops.ascendc: available" in report
     else:
         import_vendor.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
+    ("version", "error", "expected"),
+    [
+        (None, None, "flash-linear-attention-npu-a2 to be installed"),
+        ("26.9.1", None, "required 26.11.0.dev20261126"),
+        (
+            "26.11.0.dev20261126",
+            OSError("cannot load operator library"),
+            "cannot load operator library",
+        ),
+        ("26.11.0.dev20261126", None, "causal_conv1d_fn"),
+    ],
+)
+def test_npu_cli_rejects_unusable_fla(
+    version: str | None, error: Exception | None, expected: str
+) -> None:
+    from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+
+    def import_vendor_module(name: str) -> SimpleNamespace:
+        if name == "vllm_ascend.device.device_config":
+            return SimpleNamespace(get_ascend_device_type=lambda: SimpleNamespace(name="A2"))
+        assert name == "fla_npu.ops.ascendc"
+        if error is not None:
+            raise error
+        return SimpleNamespace()
+
+    with (
+        mock.patch("vllm.platforms.current_platform", _FakeAscendPlatform()),
+        mock.patch(
+            "vllm_gr.platforms.ascend.environment.check_ascend_environment", return_value={}
+        ),
+        mock.patch("vllm_gr.platforms.compat.installed_version", return_value=version),
+        mock.patch(
+            "vllm_gr.platforms.ascend.environment.import_module",
+            side_effect=import_vendor_module,
+        ),
+        pytest.raises(RuntimeError, match=expected),
+    ):
+        CheckEnvSubcommand.cmd(Namespace(npu=True))
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("platform_enum", "placement", "require_npu", "message"),
     [
-        ("ROCM", "cuda", False, "ROCM"),
+        ("TPU", "tpu", False, "TPU"),
         ("OOT", "npu", False, "OOT"),
         ("CUDA", "cuda", True, "--npu requires the native Ascend platform"),
     ],
