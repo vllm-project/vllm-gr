@@ -17,6 +17,8 @@ explicitly targets them; they are not necessarily the imported runtime.
   [configuration change skill](.agents/skills/vllm-gr-config-change/SKILL.md).
 - For performance tuning, benchmark runs, comparisons or result analysis, use the
   [benchmark skill](.agents/skills/vllm-gr-benchmark/SKILL.md).
+- To build a daily performance dashboard, use the
+  [benchmark dashboard skill](.agents/skills/vllm-gr-benchmark-dashboard/SKILL.md).
 - Before selecting tests, read [validation levels](docs/contributing/ci/test_levels.md#validation-levels)
   and the affected tests' fixtures and device requirements.
 - For documentation-only changes, use the
