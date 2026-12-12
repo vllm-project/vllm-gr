@@ -563,7 +563,7 @@ def test_extended_generation_admission_does_not_require_model_geometry(
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("steps", [4, 5, 6])
+@pytest.mark.parametrize("steps", [1, 2, 4, 5, 6])
 def test_bounded_generic_support_preserves_sid_stage_capacity(steps: int) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.engine.beam_admission import (
@@ -571,7 +571,7 @@ def test_bounded_generic_support_preserves_sid_stage_capacity(steps: int) -> Non
         validate_gr_request,
     )
 
-    with pytest.raises(ValueError, match=r"gr\.max_decode_steps <= 3"):
+    with pytest.raises(ValueError, match=r"gr\.max_decode_steps == 3"):
         GRConfig(
             constraint=ConstraintConfig(),
             beam_worker_decision=True,
