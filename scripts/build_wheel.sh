@@ -48,7 +48,33 @@ fi
 
 "$PYTHON" -m pip install --quiet build wheel setuptools-scm
 
-echo "Building wheel with VLLM_GR_TARGET_DEVICE=${VLLM_GR_TARGET_DEVICE:-<auto-detected by setup.py>}"
+if [[ -n "${VLLM_GR_TARGET_DEVICE:-}" ]]; then
+    echo "Building wheel with VLLM_GR_TARGET_DEVICE=${VLLM_GR_TARGET_DEVICE}"
+else
+    # setup.py auto-detects the device from the ambient torch install. In a
+    # driverless NPU container (torch.npu.is_available() is False) or with a
+    # CPU-only torch, that detection silently yields a CPU wheel with no vLLM
+    # dependency — the source of stale-metadata installs downstream. Resolve
+    # the same detection here and surface it instead of leaving it implicit.
+    detected="$("$PYTHON" - <<'PY'
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("vllm_gr_setup", "setup.py")
+module = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(module)
+    print(module.detect_target_device())
+except Exception as error:
+    print(f"unknown ({error})")
+PY
+)"
+    echo "WARNING: VLLM_GR_TARGET_DEVICE is not set; setup.py auto-detects the" >&2
+    echo "  target device from the ambient torch install. Resolved device: ${detected}." >&2
+    echo "  In a driverless NPU container or with a CPU-only torch this silently" >&2
+    echo "  produces a CPU wheel (no vllm dependency). Set VLLM_GR_TARGET_DEVICE" >&2
+    echo "  explicitly for reproducible wheels." >&2
+    echo "Building wheel with VLLM_GR_TARGET_DEVICE=<auto-detected: ${detected}>"
+fi
 "$PYTHON" -m build
 
 echo "Built source and wheel distributions:"
