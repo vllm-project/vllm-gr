@@ -29,6 +29,18 @@ def markers(nodes):
     }
 
 
+def parameter_marks(value):
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and isinstance(value.func.value, ast.Name)
+        and value.func.value.id == "pytest"
+        and value.func.attr == "param"
+    ):
+        return markers([kw.value for kw in value.keywords if kw.arg == "marks"])
+    return set()
+
+
 def scope_marks(body):
     values = []
     for node in body:
@@ -43,7 +55,21 @@ def scope_marks(body):
             and node.value
         ):
             values.append(node.value)
-    return markers(values)
+    # Conditional assignments are resolved by pytest. Do not combine mutually
+    # exclusive branches into a fictitious set of applied marks.
+    unresolved = any(
+        isinstance(child, (ast.Assign, ast.AnnAssign))
+        and any(
+            isinstance(t, ast.Name) and t.id == "pytestmark"
+            for t in (child.targets if isinstance(child, ast.Assign) else [child.target])
+        )
+        for node in body
+        if not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)
+        )
+        for child in ast.walk(node)
+    )
+    return markers(values), unresolved
 
 
 def check_file(path, inventory, root=ROOT):
@@ -52,11 +78,18 @@ def check_file(path, inventory, root=ROOT):
     errors = []
     default_gpu = relative.startswith(("tests/kernels/", "tests/e2e/"))
 
-    def visit(body, inherited, prefix):
-        inherited = inherited | scope_marks(body)
+    def visit(body, inherited, prefix, unresolved=False):
+        local, dynamic = scope_marks(body)
+        inherited = inherited | local
+        unresolved = unresolved or dynamic
         for node in body:
             if isinstance(node, ast.ClassDef):
-                visit(node.body, inherited | markers(node.decorator_list), prefix + [node.name])
+                visit(
+                    node.body,
+                    inherited | markers(node.decorator_list),
+                    prefix + [node.name],
+                    unresolved,
+                )
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
                 "test"
             ):
@@ -81,33 +114,44 @@ def check_file(path, inventory, root=ROOT):
                         and decorator.func.attr == "parametrize"
                     ):
                         continue
-                    if len(decorator.args) < 2 or not isinstance(
-                        decorator.args[1], (ast.List, ast.Tuple)
-                    ):
+                    values = (
+                        decorator.args[1]
+                        if len(decorator.args) >= 2
+                        else next(
+                            (kw.value for kw in decorator.keywords if kw.arg == "argvalues"), None
+                        )
+                    )
+                    if not isinstance(values, (ast.List, ast.Tuple)):
                         continue
                     parameter_sets = [
-                        existing | markers([value])
+                        existing | parameter_marks(value)
                         for existing in parameter_sets
-                        for value in decorator.args[1].elts
+                        for value in values.elts
                     ]
                 policy = inventory.get(key)
                 policy_levels = set()
                 if isinstance(policy, str):
                     policy_levels.add(policy)
                 elif isinstance(policy, dict):
-                    policy_levels.add(policy.get("default"))
+                    if "default" in policy:
+                        policy_levels.add(policy["default"])
                     policy_levels.update(rule.get("level") for rule in policy.get("rules", []))
                 if policy is not None and (not policy_levels or not policy_levels <= LEVELS):
                     errors.append(f"{key}: invalid inventory levels")
                 for declared in parameter_sets:
                     levels = declared & LEVELS
-                    if len(levels) > 1 or (not levels and policy is None):
+                    if len(levels) > 1 or (not levels and policy is None and not unresolved):
                         errors.append(
                             f"{key}: assign exactly one L1-L5 level or an inventory policy"
                         )
-                    elif levels and policy_levels and policy_levels != levels:
+                    elif (
+                        levels
+                        and policy_levels
+                        and policy_levels != levels
+                        and not (isinstance(policy, dict) and policy.get("rules"))
+                    ):
                         errors.append(f"{key}: explicit level conflicts with inventory")
-                    if not declared & DEVICES and not default_gpu:
+                    if not declared & DEVICES and not default_gpu and not unresolved:
                         errors.append(f"{key}: missing cpu_test/gpu_test/npu_test marker")
 
     visit(tree.body, set(), [])

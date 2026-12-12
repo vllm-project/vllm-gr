@@ -63,3 +63,48 @@ def test_no_import_execution(tmp_path: Path) -> None:
         tmp_path,
         "raise RuntimeError('never execute')\npytestmark = [pytest.mark.cpu_test, pytest.mark.l1]\ndef test_new(): pass",
     )
+
+
+@pytest.mark.parametrize("default", [None, "l1"])  # type: ignore[misc]
+def test_inventory_rules_defer_case_consistency(tmp_path: Path, default: str | None) -> None:
+    policy = {"rules": [{"level": "l1"}, {"level": "l2"}]}
+    if default is not None:
+        policy["default"] = default
+    text = "pytestmark = pytest.mark.cpu_test\n@pytest.mark.parametrize('n', [pytest.param(1, marks=pytest.mark.l1), pytest.param(2, marks=pytest.mark.l2)])\ndef test_new(n): pass"
+    assert not source(tmp_path, text, inventory={"test_case.py::test_new": policy})
+    policy["rules"] = [{"level": "l9"}]
+    assert any(
+        "invalid inventory" in e
+        for e in source(tmp_path, text, inventory={"test_case.py::test_new": policy})
+    )
+
+
+def test_conditional_module_and_class_marks(tmp_path: Path) -> None:
+    text = "try:\n import pytest\nexcept ImportError:\n pass\nelse:\n pytestmark = pytest.mark.npu_test\n@pytest.mark.l2\ndef test_new(): pass"
+    assert not source(tmp_path, text)
+    assert not source(
+        tmp_path,
+        "class TestX:\n if flag:\n  pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]\n def test_new(self): pass",
+    )
+    # A function-local variable cannot mark its enclosing module.
+    assert (
+        len(source(tmp_path, "def helper():\n pytestmark = pytest.mark.l1\ndef test_new(): pass"))
+        == 2
+    )
+
+
+def test_keyword_argvalues_and_parameter_data(tmp_path: Path) -> None:
+    prefix = "pytestmark = pytest.mark.cpu_test\n"
+    assert not source(
+        tmp_path,
+        prefix
+        + "@pytest.mark.parametrize(argnames='n', argvalues=[pytest.param(1, marks=pytest.mark.l1)])\ndef test_new(n): pass",
+    )
+    assert source(
+        tmp_path,
+        prefix
+        + "@pytest.mark.parametrize('n', [pytest.param(pytest.mark.l1)])\ndef test_new(n): pass",
+    )
+    assert source(
+        tmp_path, prefix + "@pytest.mark.parametrize('n', [pytest.mark.l1])\ndef test_new(n): pass"
+    )
