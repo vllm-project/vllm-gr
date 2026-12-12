@@ -19,3 +19,8 @@ pyarrow==23.0.0
 tqdm>=4.66.0
 safetensors>=0.6.2
 PyYAML>=6.0
+# The sidecar imports pydantic at the module level and deliberately runs
+# without vLLM/torch (CPU-target installs do not pull vLLM), so the runtime
+# dependency cannot come from the vLLM stack. TypeAdapter.validate_python
+# requires the v2 API.
+pydantic>=2
