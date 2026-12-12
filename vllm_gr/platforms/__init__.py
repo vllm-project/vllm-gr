@@ -17,6 +17,12 @@ from inspect import signature
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+from vllm_gr.ops.contracts import GROpsBundle as GROpsBundle
+from vllm_gr.ops.contracts import OpsBundleProvider as OpsBundleProvider
+from vllm_gr.ops.contracts import (
+    OpsProbeReport,
+)
+
 from .errors import AmbiguousBackendError, UnsupportedBackendError
 
 if TYPE_CHECKING:
@@ -322,6 +328,30 @@ def fence_attention_selection_cache() -> None:
         selector._cached_get_attn_backend.cache_clear()
     except Exception:
         logger.debug("Could not clear the native attention cache", exc_info=True)
+
+
+def resolve_ops_bundle(platform: Any | None = None) -> GROpsBundle | None:
+    """Resolve the ``GROpsBundle`` from ``platform`` or the current GR platform.
+
+    Returns ``None`` when no GR platform is active (for example
+    ``UnspecifiedGRPlatform``) or when the platform does not implement
+    :class:`~vllm_gr.ops.contracts.OpsBundleProvider`.
+    """
+    target = platform
+    if target is None:
+        target = get_current_gr_platform(required=False)
+    if not isinstance(target, OpsBundleProvider):
+        return None
+    return target.get_ops_bundle()
+
+
+def probe_ops_report(platform: Any | None = None) -> OpsProbeReport | None:
+    """Probe the resolved ``GROpsBundle`` and return its ``OpsProbeReport``."""
+    bundle = resolve_ops_bundle(platform)
+    if bundle is None:
+        return None
+    report = bundle.probe()
+    return report if isinstance(report, OpsProbeReport) else None
 
 
 if TYPE_CHECKING:

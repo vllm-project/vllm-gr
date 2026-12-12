@@ -16,12 +16,21 @@ class CheckEnvSubcommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
-        from vllm_gr.platforms import ascend_platform_plugin, get_current_gr_platform
+        from vllm_gr.platforms import (
+            ascend_platform_plugin,
+            get_current_gr_platform,
+            probe_ops_report,
+        )
 
         integration = get_current_gr_platform()
         if args.npu and ascend_platform_plugin() is None:
             raise RuntimeError("--npu requires the native Ascend platform")
-        report = integration.check_cli_environment()
+        report = dict(integration.check_cli_environment())
+
+        ops_report = probe_ops_report(integration)
+        if ops_report is not None:
+            for key, value in ops_report.to_env_report().items():
+                report.setdefault(key, value)
 
         print("vLLM-GR environment check passed")
         for name, value in report.items():
