@@ -67,7 +67,7 @@ def test_no_import_execution(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("default", [None, "l1"])  # type: ignore[misc]
 def test_inventory_rules_defer_case_consistency(tmp_path: Path, default: str | None) -> None:
-    policy = {"rules": [{"level": "l1"}, {"level": "l2"}]}
+    policy: dict[str, Any] = {"rules": [{"level": "l1"}, {"level": "l2"}]}
     if default is not None:
         policy["default"] = default
     text = "pytestmark = pytest.mark.cpu_test\n@pytest.mark.parametrize('n', [pytest.param(1, marks=pytest.mark.l1), pytest.param(2, marks=pytest.mark.l2)])\ndef test_new(n): pass"
