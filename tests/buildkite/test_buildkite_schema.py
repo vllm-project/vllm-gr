@@ -5,6 +5,8 @@
 
 import copy
 import json
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -31,3 +33,13 @@ def test_schema_rejects_invalid_rendered_steps(change: dict[str, object]) -> Non
     broken = copy.deepcopy(pipeline)
     broken["steps"][0].update(change)
     assert list(validator.iter_errors(broken))
+
+
+@pytest.mark.parametrize("field", ["evn", "agnet"])  # type: ignore[misc]
+def test_validator_rejects_unknown_top_level_fields(tmp_path: Path, field: str) -> None:
+    shutil.copytree(REPO_ROOT / ".buildkite", tmp_path / ".buildkite")
+    pipeline = tmp_path / ".buildkite/typo.yml"
+    pipeline.write_text(f"steps:\n  - command: 'true'\n{field}: {{}}\n")
+    assert any(f"unknown top-level fields: {field}" in error for error in validate(tmp_path))
+    pipeline.write_text("steps:\n  - command: 'true'\nenv: {}\nagents: {}\n")
+    assert validate(tmp_path) == []

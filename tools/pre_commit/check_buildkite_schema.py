@@ -31,6 +31,13 @@ def validate(root: Path = ROOT) -> list[str]:
             pipeline = yaml.safe_load(path.read_text(encoding="utf-8"))
             if path.name == "ci_mirror_hardwares.yml":
                 continue
+            # Upstream deliberately allows extension keys at the root. Enforce
+            # the project's supported fields without modifying the vendored schema.
+            unknown = set(pipeline) - schema["properties"].keys()
+            if unknown:
+                errors.append(
+                    f"{path.relative_to(root)}: unknown top-level fields: {', '.join(sorted(unknown))}"
+                )
             uploader["expand_steps"](pipeline["steps"], presets)
             for error in validator.iter_errors(pipeline):
                 location = "/".join(map(str, error.absolute_path))
