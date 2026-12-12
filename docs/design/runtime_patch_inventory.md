@@ -327,3 +327,5 @@ installer and no entry in the checked list above.
 | `GR-PATCH-018` | `penalties_triton_warmup` | Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
 | `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order |
+| `GR-PATCH-001` | `vllm.v1.attention.selector._cached_get_attn_backend` | Native platform inheritance publishes the Beam backend through `GRPlatform.get_attn_backend_cls`; the Worker no longer patches the native selector cache |
+| `GR-PATCH-013` | `AttentionBackendEnum.CUSTOM` Beam registration | Beam attention resolves through the native platform attention seam instead of the shared CUSTOM slot of the native registry |
