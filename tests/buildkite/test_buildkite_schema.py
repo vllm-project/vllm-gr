@@ -35,7 +35,7 @@ def test_schema_rejects_invalid_rendered_steps(change: dict[str, object]) -> Non
     assert list(validator.iter_errors(broken))
 
 
-@pytest.mark.parametrize("field", ["evn", "agnet"])  # type: ignore[misc]
+@pytest.mark.parametrize("field", ["env_typo", "agents_typo"])  # type: ignore[misc]
 def test_validator_rejects_unknown_top_level_fields(tmp_path: Path, field: str) -> None:
     shutil.copytree(REPO_ROOT / ".buildkite", tmp_path / ".buildkite")
     pipeline = tmp_path / ".buildkite/typo.yml"
