@@ -53,15 +53,17 @@ defines field types and optional metadata.
 
 ## Binary Beam results
 
-Decode each batch item using the fields the server returned.
+The request selects the response format for every item in a successful batch.
 
-| Fields | Representation |
+| `binary_beam_output` | Response field |
 | --- | --- |
-| `beams` | Flat token IDs with offsets that delimit candidates. |
-| `binary_beams` | Little-endian int32 columns for eligible complete, equal-length sequences. Request this format with `binary_beam_output`. |
+| Omitted or `false` | `beams` contains flat token IDs with offsets that delimit candidates. |
+| `true` | `binary_beams` contains little-endian int32 columns for complete, equal-length sequences, including small result sets. |
 
-A batch can contain both formats because small, stopped, or variable-length
-results may use `beams` when binary output was requested.
+If binary output is requested and a validated terminal result contains ordinary
+Beam sequences for any item, the RPC returns `FAILED_PRECONDITION`.
+
+The example also handles ordinary `beams` responses from older servers.
 
 ```python
 import numpy as np

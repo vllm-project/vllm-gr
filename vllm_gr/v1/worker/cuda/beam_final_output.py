@@ -88,7 +88,8 @@ def _build_batch_result(
         valid_rows = rows[:count]
         if (
             columnar
-            and count >= 64
+            and count > 0
+            and (options.binary_output_requested or count >= 64)
             and np.all(valid_rows[:, -3] == steps)
             and not np.any(valid_rows[:, -2] == FINISH_STOP)
         ):

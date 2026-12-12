@@ -150,14 +150,15 @@ def test_grpc_default_reply_matches_ordinary_output_and_binary_preserves_columns
         )
 
 
-def test_binary_reply_can_mix_columns_and_small_result_fallback() -> None:
+@pytest.mark.parametrize("small_count", [1, 8, 63])  # type: ignore[misc]
+def test_binary_request_returns_columns_at_both_sizes(small_count: int) -> None:
     pytest.importorskip("grpc", minversion="1.84.0")
     pytest.importorskip("google.protobuf", minversion="7.35.1")
     pytest.importorskip("smg_grpc_servicer")
     from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
 
     layout, values = payload()
-    values[3 + layout.member_stride] = 1
+    values[3 + layout.member_stride] = small_count
     options = BeamOutputOptions(64, True, True, True)
     ordinary = build(layout, values, options, columnar=False)
     mixed = build(layout, values, options, columnar=True)
@@ -175,7 +176,21 @@ def test_binary_reply_can_mix_columns_and_small_result_fallback() -> None:
     identities = ("native-0", "native-1")
     default = servicer.build_response(request, identities, mixed)
     assert default == servicer.build_response(request, identities, ordinary)
-    binary = servicer.build_response(request, identities, mixed, binary=True)
-    assert binary.items[0].HasField("binary_beams")
-    assert not binary.items[1].HasField("binary_beams")
-    assert binary.items[1].beams == default.items[1].beams
+    requested = build(
+        layout,
+        values,
+        msgspec.structs.replace(options, binary_output_requested=True),
+        columnar=True,
+    )
+    assert materialize_beam_result(requested) == ordinary
+    binary = servicer.build_response(request, identities, requested, binary=True)
+    assert all(
+        item.HasField("binary_beams") and not item.HasField("beams") for item in binary.items
+    )
+    encoded = binary.items[1].binary_beams
+    assert (encoded.count, encoded.steps) == (small_count, 3)
+    assert encoded.output_ids_i32_le == np.arange(200, 200 + small_count * 3, dtype="<i4").tobytes()
+    assert (
+        encoded.parent_beam_indices_i32_le
+        == np.tile(np.arange(3, dtype="<i4"), small_count).tobytes()
+    )

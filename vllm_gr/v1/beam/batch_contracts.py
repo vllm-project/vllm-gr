@@ -33,7 +33,7 @@ from vllm_gr.config.beam_widths import (
     per_parent_width_error,
 )
 
-BEAM_BATCH_PROTOCOL_VERSION = 2
+BEAM_BATCH_PROTOCOL_VERSION = 3
 DEFAULT_CONSTRAINT_RESOURCE_ID = "default"
 # Terminal codes for requests the engine refused before the session started.
 ADMISSION_REJECTED_CODE = "admission_rejected"
@@ -168,6 +168,7 @@ class BeamOutputOptions(
     include_stop_token: bool
     include_cumulative_logprob: bool
     include_parent_beam_indices: bool
+    binary_output_requested: bool = False
 
 
 class BeamBatchRequest(
@@ -488,6 +489,7 @@ def _validate_output_options(options: BeamOutputOptions, *, beam_width: int) -> 
         "output_options.include_parent_beam_indices",
         options.include_parent_beam_indices,
     )
+    _bool("output_options.binary_output_requested", options.binary_output_requested)
 
 
 def validate_beam_batch_request(request: BeamBatchRequest) -> None:
