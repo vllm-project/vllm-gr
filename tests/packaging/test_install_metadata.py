@@ -68,7 +68,7 @@ def _load_setup_module() -> _SetupModule:
     [
         (
             "cpu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -79,6 +79,7 @@ def _load_setup_module() -> _SetupModule:
                 "regex",
                 "safetensors>=0.6.2",
                 "PyYAML>=6.0",
+                "numpy==2.2.6",
             },
             {"msgspec", "regex", "safetensors", "pyyaml", "vllm"},
             set(),

@@ -148,6 +148,26 @@ if target == "cuda":
         raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
 if target in {"cpu", "npu"} and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
+# The numpy pin moved across requirements files and majors over time
+# (common.txt -> per-device files, 1.26.4 -> 2.2.6 on NPU); a wheel built
+# from a stale checkout silently carries the old metadata. Assert the
+# wheel's frozen requirement against the current per-device file.
+numpy_pin = next(
+    (
+        line.split("#", 1)[0].strip()
+        for line in (Path(os.environ["SOURCE_DIR"]) / f"requirements/{target}.txt").read_text().splitlines()
+        if line.split("#", 1)[0].strip().startswith("numpy")
+    ),
+    None,
+)
+if numpy_pin is None:
+    if "numpy" in requirements:
+        raise SystemExit(f"{target} wheel unexpectedly depends on numpy")
+elif requirements.get("numpy") != str(Requirement(numpy_pin).specifier):
+    raise SystemExit(
+        f"{target} wheel has wrong numpy requirement: "
+        f"{requirements.get('numpy')} (expected {numpy_pin})"
+    )
 print(f"vllm-gr {version} from {origin}")
 PY
 )
