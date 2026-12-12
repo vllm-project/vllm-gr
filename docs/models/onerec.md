@@ -3,7 +3,9 @@
 OneRec uses Beam search to rank candidate item sequences for recommendation.
 vLLM-GR supports OneRec on
 [CUDA](../getting_started/installation/gpu.md) and
-[Ascend NPU](../getting_started/installation/npu.md).
+[Ascend NPU](../getting_started/installation/npu.md). The
+[MUSA quickstart](../user_guide/musa_quickstart.md) targets ModelRunner V2
+with device validation pending.
 
 ## Inputs and outputs
 

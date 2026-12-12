@@ -1,6 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Error classification for GR CUDA graph capture."""
+"""Compatibility and error handling for GR CUDA graph capture."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+
+@contextmanager
+def allow_native_graph_capture() -> Iterator[None]:
+    from vllm.compilation import monitor
+
+    set_enabled = getattr(monitor, "set_cudagraph_capturing_enabled", None)
+    if set_enabled is None:
+        yield
+        return
+
+    # vLLM-MUSA closes the native capture window before GR captures Beam graphs.
+    was_enabled = monitor.cudagraph_capturing_enabled
+    set_enabled(True)
+    try:
+        yield
+    finally:
+        set_enabled(was_enabled)
 
 
 def is_recoverable_capture_error(error: RuntimeError) -> bool:
