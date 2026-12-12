@@ -10,13 +10,15 @@ and vendor runtime you will use.
 | CUDA (NVIDIA GPU) | [CUDA installation](installation/gpu.md) |
 | AMD Instinct and Radeon GPU (ROCm) | [ROCm installation](installation/rocm.md) |
 | Ascend NPU | [Ascend NPU installation](installation/npu.md) |
+| MUSA (Moore Threads GPU) | [MUSA quickstart](../user_guide/musa_quickstart.md) |
 
 ## Runtime compatibility
 
-The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.34.0**. The
+The built-in CUDA, ROCm, Ascend, and MUSA platforms require **vLLM 0.34.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
-uses vLLM and its companion packages from the vendor image.
+uses vLLM and its companion packages from the vendor image. The MUSA install
+uses a prepared vLLM-MUSA environment.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
@@ -30,14 +32,14 @@ validated vendor stack.
 
 ## Shared steps
 
-Both guides assume a checkout of this repository:
+The guides assume a checkout of this repository:
 
 ```bash
 git clone https://github.com/vllm-project/vllm-gr.git
 cd vllm-gr
 ```
 
-Set `VLLM_GR_TARGET_DEVICE` to `cuda` or `npu` when installing. When the
+Set `VLLM_GR_TARGET_DEVICE` to `cuda`, `npu`, or `musa` when installing. When the
 variable is unset, `setup.py` tries to detect the Torch backend. An isolated
 build may have no Torch installation, in which case the build defaults to
 CUDA.

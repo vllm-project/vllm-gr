@@ -38,7 +38,7 @@ except ImportError:
 
 
 def _bound_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -> tuple[Any, ...]:
-    return (
+    tensors = (
         context.decision.sequence,
         context.decision.beam_scores,
         context.decision.group_token_num,
@@ -52,6 +52,7 @@ def _bound_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -
         workspace.selected_flat_indices,
         workspace.next_sequence,
     )
+    return tuple(tensor for tensor in tensors if tensor is not None)
 
 
 def _live_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -> tuple[Any, ...]:
@@ -104,8 +105,13 @@ class BeamSearchRunner:
             raise ValueError("workspace_index exceeds workspace capacity")
         context = session.context
         width = state.beam_width
-        if state.device.type != "cuda":
-            raise ValueError("BeamSearchRunner requires CUDA state")
+        self._musa_reorder_kv = None
+        if state.device.type == "musa":
+            from vllm_gr.platforms.musa.attention import reorder_suffix_kv
+
+            self._musa_reorder_kv = reorder_suffix_kv
+        if state.device.type != "cuda" and self._musa_reorder_kv is None:
+            raise ValueError("BeamSearchRunner requires a GPU KV reorder implementation")
         if state.decision is not context.decision:
             raise ValueError("state must alias this session's decision buffers")
         if not session.is_active or session.beam_width != width:
@@ -196,7 +202,7 @@ class BeamSearchRunner:
     def _refresh_kv_vec4(
         self, head_dim: int, num_heads: int, slot_off: int, aux_k_addr: int, aux_v_addr: int
     ) -> None:
-        if can_use_vec4_kv_reorder(
+        if self._musa_reorder_kv is None and can_use_vec4_kv_reorder(
             head_dim,
             slot_off,
             self._kv_pool_strides,
@@ -218,7 +224,18 @@ class BeamSearchRunner:
             self._kv_vec4_kwargs = None
 
     def _reorder_kv(self) -> None:
-        if self._kv_vec4_kwargs is not None:
+        if self._musa_reorder_kv is not None:
+            for pool in self.session.context.pools:
+                self._musa_reorder_kv(
+                    pool.unshared_key,
+                    pool.unshared_value,
+                    self.session.slot,
+                    self._state["parent_ids"],
+                    self._state["num_decode_steps"],
+                    self._state["active_mask"],
+                    self._scratch["reorder"],
+                )
+        elif self._kv_vec4_kwargs is not None:
             _select_kv_gather_vec4_kernel[self._kv_grid](
                 *self._kv_args, self._state["parent_ids"], **self._kv_vec4_kwargs
             )
@@ -287,6 +304,10 @@ class BeamSearchRunner:
             plan = (tensors, sizes, tuple(starts), tuple(fill for _, fill in rows))
             self._session_reset = plan
         tensors, sizes, starts, negative_infinity = plan
+        if self.state.device.type == "musa":
+            for tensor, fill_negative_infinity in zip(tensors, negative_infinity, strict=True):
+                tensor.fill_(float("-inf") if fill_negative_infinity else 0)
+            return
         ops._reset_session_state_kernel[(starts[-1],)](
             tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
         )
@@ -460,7 +481,9 @@ class BeamSearchRunner:
                 or tensor.device != first.device
             ):
                 raise ValueError("KV reorder requires compatible per-layer scratch")
-        for ptrs in (context.pool_key_ptrs, context.pool_value_ptrs):
+        for ptrs in (
+            () if pool_device.type != "cuda" else (context.pool_key_ptrs, context.pool_value_ptrs)
+        ):
             if (
                 ptrs is None
                 or ptrs.shape != (layers,)
@@ -480,7 +503,11 @@ class BeamSearchRunner:
             stride,
             dtype,
             pool_device,
-            tuple((t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) for t in bound),
+            tuple(
+                (t.data_ptr(), t.shape, t.stride(), t.dtype, t.device)
+                for t in bound
+                if t is not None
+            ),
         )
 
     def end_session(self, consumer_done: torch.Event | None = None) -> None:

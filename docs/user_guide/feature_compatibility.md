@@ -31,6 +31,42 @@ results cover their recorded vendor runtime.
 | SID stage projection for catalog-free generation | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
 | Caller-owned XAttention output binding | Not applicable | Optional, separate build | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 
+## Moore Threads MUSA
+
+The [OneRec on MUSA quickstart](musa_quickstart.md) targets vLLM-MUSA 0.34.0
+and ModelRunner V2 on one S5000. V2 device validation is pending.
+
+Use fixed widths, unchunked Prefill, and asynchronous scheduling on this
+path. MUSA rejects request-level `dynamic_beam_widths` and `gr.result_width`.
+Radix Top-K, LM head slicing, and the CUDA Beam attention fast paths apply on
+CUDA. Use CUSTOM attention for MUSA and omit per-token `logprobs` from GR Beam
+HTTP requests.
+
+The results below used vLLM-MUSA 0.32.0 and ModelRunner V1 on one S5000.
+
+| Feature | Historical configuration |
+| --- | --- |
+| Full-vocabulary Beam | OneRec-1.7B, fixed width 2, offline and eager HTTP |
+| Catalog-constrained Beam | OneRec-1.7B, fixed width 2, three SID components, offline and eager HTTP with a single catalog. Two concurrent clients used a single-request execution bucket. |
+| Atomic HTTP batches | Two prompts in one request, in either input order, for full-vocabulary and catalog Beam |
+| Wider Beam graphs | OneRec-1.7B full-vocabulary Beam, width 8, with Decode-only and combined Prefill and Decode graphs. Validated offline and over HTTP with execution buckets 1 and 2. |
+| Experimental gRPC | OneRec-1.7B token-input `GenerateBatch` smoke at width 2, with full-vocabulary and single-catalog eager Beam |
+| GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
+
+Close scores can change Beam ranking across execution modes. Offline V1
+Beam smoke-tested two disjoint v2 tries with per-prompt routing, including
+reversed two-prompt batches. Eager and Decode graph both passed at width 4
+with startup `candidate_width` schedules `[4, 4, 4]` and `[4, 2, 1]`.
+The OpenAI-compatible completions route also passed mixed-trie atomic
+batches and concurrent clients in eager and Decode graph modes with
+`candidate_width=[4,2,1]`. Local checkpoint reload passed for OneRec-1.7B
+TP1 V1 catalog Beam over gRPC in eager and combined Prefill and Decode graph
+modes. The test exercised two checkpoints with the same layout, checked
+the reloaded results against a fresh server, and verified that a failed
+reload kept the service paused. The
+[MUSA roadmap](https://github.com/vllm-project/vllm-gr/issues/894) tracks
+V2 device validation, distributed Beam, and synchronous scheduling.
+
 ## How to read this matrix
 
 - "Supported" describes a documented execution path. The linked guides record
