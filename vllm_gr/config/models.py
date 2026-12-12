@@ -553,12 +553,12 @@ class GRConfig:
         if self.beam_sid_stage_vocab and (
             not unconstrained
             or self.beam_worker_decision is not True
-            or self.beam_max_decode_steps > CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            or self.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS
         ):
             raise ValueError(
                 "gr.sid_stage_vocab requires gr.constraint_mode=none, "
                 "gr.worker_decision=True, and "
-                "gr.max_decode_steps <= 3"
+                "gr.max_decode_steps == 3"
             )
 
     def _resolve_beam_widths(self) -> None:

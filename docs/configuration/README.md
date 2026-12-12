@@ -253,7 +253,7 @@ gr:
 
 Use the checkpoint's SID prompt, including its SID-begin marker when required.
 This option is disabled by default and requires the Ascend GR runner,
-worker decisions, `gr.constraint_mode: none`, and `gr.max_decode_steps <= 3`.
+worker decisions, `gr.constraint_mode: none`, and `gr.max_decode_steps == 3`.
 The tokenizer must define
 the `<s_a_N>`, `<s_b_N>`, and `<s_c_N>` token families.
 
