@@ -34,6 +34,14 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
     from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
     gr = GRConfig.from_vllm_config(config)
+    if gr.enable_fused_beam_decode:
+        if platform_name != "CUDA":
+            raise ValueError("Fused Beam decode requires CUDA")
+        if gr.attention_backend is not GRAttentionBackend.CUSTOM or gr.beam_max_width is None:
+            raise ValueError(
+                "Fused Beam decode requires the CUSTOM attention backend "
+                "and a configured Beam width"
+            )
     if gr.npu_decode_execution == "xllm":
         raise ValueError(f"{platform_name} does not support npu_decode_execution='xllm'")
     if gr.beam_sid_stage_vocab:

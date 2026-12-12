@@ -116,10 +116,25 @@ def test_config_roundtrip(enabled: bool, capacity: int) -> None:
     assert GRConfig.from_vllm_config(worker).enable_short_suffix_attention is True
 
 
+@pytest.mark.l1
+def test_full_beam_decode_is_an_independent_opt_in() -> None:
+    defaults = GRConfig(beam_max_width=128)
+    assert defaults.enable_fused_beam_decode is False
+    assert defaults.enable_short_suffix_attention is True
+    opt_in = GRConfig(
+        beam_max_width=128, enable_fused_beam_decode=True, enable_short_suffix_attention=False
+    )
+    assert gr_config_from_mapping(gr_config_to_mapping(opt_in)) == opt_in
+    worker = SimpleNamespace(additional_config={"vllm_gr": gr_config_to_mapping(opt_in)})
+    assert GRConfig.from_vllm_config(worker).enable_fused_beam_decode
+
+
 @pytest.mark.parametrize("value", [None, "1", 1])
 def test_config_requires_boolean(value: Any) -> None:
     with pytest.raises(TypeError, match="must be a boolean"):
         GRConfig(beam_max_width=128, enable_short_suffix_attention=value)
+    with pytest.raises(TypeError, match="must be a boolean"):
+        GRConfig(beam_max_width=128, enable_fused_beam_decode=value)
 
 
 @pytest.mark.parametrize("width", [None, 128])

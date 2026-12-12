@@ -24,17 +24,28 @@ class BeamDecodeCaptureUnsupported(RuntimeError):
     """Capture was refused; startup must still verify cleanup and device health."""
 
 
+def attention_graph_variant(metadata: Any) -> tuple[int, ...]:
+    """Extra registry key fields for attention programs with different captured launches."""
+    bucket = getattr(metadata, "prefix_length_bucket", 0)
+    if bucket:
+        return (bucket,)
+    config = getattr(metadata, "beam_decode_config", None)
+    return (0, *config.graph_key) if config is not None else ()
+
+
 @dataclass(frozen=True, slots=True)
 class BeamDecodeGraphSignature:
     batch_size: int
     beam_width: int
     num_model_rows: int
     prefix_bucket: int = 0
+    fused_launch_key: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if (
             type(self.prefix_bucket) is not int
             or self.prefix_bucket < 0
+            or (self.prefix_bucket and self.fused_launch_key)
             or type(self.batch_size) is not int
             or type(self.beam_width) is not int
             or self.batch_size < 1
@@ -60,6 +71,7 @@ class BeamDecodeGraph:
         self.capture_inputs: Any = None
         self.capture_attention: Any = None
         self._bindings: dict[BeamDecodeGraphSignature, tuple[Any, Any, Any]] = {}
+        self._startup_signatures: dict[tuple[int, int], BeamDecodeGraphSignature] = {}
         self.capturing = False
         self.original_model = worker.model
         runnable = worker.model
@@ -77,20 +89,40 @@ class BeamDecodeGraph:
 
     def captured_shapes(self) -> list[list[int]]:
         """Report live captured shapes without selecting or modifying a registry."""
-        return sorted(
-            [key.batch_size, key.beam_width, key.prefix_bucket]
+        shapes = {
+            (key.batch_size, key.beam_width, key.prefix_bucket)
             for key, entries in self._registries.items()
             if any(entry.cudagraph is not None for entry in entries.values())
-        )
+        }
+        return [list(shape) for shape in sorted(shapes)]
 
     @property
     def ready(self) -> bool:
         entry = self.wrapper.concrete_cudagraph_entries.get(self.descriptor)
         return entry is not None and entry.cudagraph is not None
 
-    def select(self, batch_size: int, beam_width: int, prefix_bucket: int = 0) -> BeamDecodeGraph:
+    def mark_startup_ready(self) -> None:
+        signature = self.signature
+        self._startup_signatures[signature.batch_size, signature.beam_width] = signature
+
+    def startup_ready(self, batch_size: int, beam_width: int) -> bool:
+        """Select the graph published at startup and check its capture descriptor."""
+        signature = self._startup_signatures.get((batch_size, beam_width))
+        if signature is None:
+            return False
+        return self.select(
+            batch_size, beam_width, signature.prefix_bucket, *signature.fused_launch_key
+        ).ready
+
+    def select(
+        self,
+        batch_size: int,
+        beam_width: int,
+        prefix_bucket: int = 0,
+        *fused_launch_key: int,
+    ) -> BeamDecodeGraph:
         signature = BeamDecodeGraphSignature(
-            batch_size, beam_width, batch_size * beam_width, prefix_bucket
+            batch_size, beam_width, batch_size * beam_width, prefix_bucket, fused_launch_key
         )
         self.signature = signature
         self.wrapper.concrete_cudagraph_entries = self._registries.setdefault(signature, {})
@@ -101,7 +133,9 @@ class BeamDecodeGraph:
         """New input storage invalidates every length bucket for this geometry."""
         for signature in tuple(self._registries):
             if (signature.batch_size, signature.beam_width) == (batch_size, beam_width):
-                self.select(batch_size, beam_width, signature.prefix_bucket).discard_selected()
+                self.select(
+                    batch_size, beam_width, signature.prefix_bucket, *signature.fused_launch_key
+                ).discard_selected()
         self.select(batch_size, beam_width)
 
     def discard_selected(self) -> None:
@@ -138,6 +172,7 @@ class BeamDecodeGraph:
         for entries in self._registries.values():
             entries.clear()
         self._registries.clear()
+        self._startup_signatures.clear()
         self.wrapper.clear_graphs()
         self._bindings.clear()
         self.capture_inputs = self.capture_attention = None

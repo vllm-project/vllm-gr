@@ -426,24 +426,57 @@ def test_native_kv_layout_incremental_pool(layout: KVCacheLayout, dtype: torch.d
 
 @pytest.mark.parametrize("graph_replay", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", DTYPES)  # type: ignore[misc]
-@pytest.mark.parametrize("fused", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mode,fa_version", [("packed", 2), ("short", 2), ("full", 2), ("short", 3), ("full", 3)]
+)
 @pytest.mark.l2  # type: ignore[misc]
 @torch.inference_mode()  # type: ignore[misc]
 def test_incremental_forward_append_reorder_matches_dense(
-    graph_replay: bool, dtype: torch.dtype, fused: bool
+    graph_replay: bool,
+    dtype: torch.dtype,
+    mode: str,
+    fa_version: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cache writes and repeated-parent reorder agree with independent dense history."""
-    from types import SimpleNamespace
+    """Configured dispatch, cache writes and reorder agree with independent dense history."""
+    from unittest.mock import Mock
 
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
-    from vllm_gr.v1.attention.backends.cuda.beam_attn import (
-        CudaBeamAttentionImpl as BeamAttentionImpl,
-    )
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_dispatch
+    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 
-    if not torch.cuda.is_available() or not is_fa_version_supported(2):
-        pytest.skip("CUDA FlashAttention 2 is required")
+    if not is_fa_version_supported(fa_version):
+        pytest.skip(f"CUDA FlashAttention {fa_version} is required")
+    if mode == "full" and torch.cuda.get_device_capability() not in {(8, 0), (9, 0), (12, 0)}:
+        pytest.skip("fused Beam decode is not enabled for this architecture")
+
+    fused_launch = Mock(wraps=beam_fused_decode.fused_beam_decode_attention_)
+    native_prefix = Mock(wraps=beam_attn_gpu.prefix_attention)
+    monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", fused_launch)
+    monkeypatch.setattr(beam_attn_gpu, "prefix_attention", native_prefix)
     torch.manual_seed(81)
     width, heads, kv_heads, dim, steps = 4, 8, 2, 128, 3
+    if fa_version == 3 and mode == "full":
+        heads = 2 * kv_heads
+    expect_fused = mode == "full" and (fa_version == 2 or dtype == torch.bfloat16)
+    config = GRConfig(
+        beam_max_width=width,
+        beam_max_decode_steps=steps,
+        enable_short_suffix_attention=mode != "packed",
+        enable_fused_beam_decode=mode == "full",
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cuda"),
+        model_config=SimpleNamespace(
+            get_num_kv_heads=lambda parallel: kv_heads,
+            get_head_size=lambda: dim,
+            get_num_layers=lambda parallel: 1,
+            dtype=dtype,
+        ),
+        parallel_config=SimpleNamespace(),
+    )
     inputs = prepare_inputs(
         1,
         width,
@@ -456,16 +489,17 @@ def test_incremental_forward_append_reorder_matches_dense(
         dtype,
         suffix_kv_len=steps,
         device="cuda",
-        fa_version=2,
+        fa_version=fa_version,
+        context=create_beam_context(runner, config),
     )
     session = inputs.session
-    session.context.enable_short_suffix_attention = fused
     session._state.decode_step = 0
     session.context.decode_step_buf.zero_()
     pool = session.pools[0]
     pool.unshared_key.fill_(float("nan"))
     pool.unshared_value.fill_(float("nan"))
     metadata = build_beam_attn_metadata(inputs, "cuda")
+    metadata.explicit_fa_version = fa_version
     query = torch.randn_like(inputs.query)
     key = torch.randn(width, kv_heads, dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
@@ -473,7 +507,7 @@ def test_incremental_forward_append_reorder_matches_dense(
     kv_cache = torch.cat((inputs.key_cache, inputs.value_cache), dim=-1).transpose(1, 2)
     saved_prefix = kv_cache.clone()
     impl = BeamAttentionImpl(heads, dim, inputs.scale, kv_heads, None, None, "auto")
-    impl.vllm_flash_attn_version = 2
+    impl.vllm_flash_attn_version = fa_version
     layer = SimpleNamespace(layer_name="model.layers.0.self_attn")
 
     def forward() -> None:
@@ -486,8 +520,17 @@ def test_incremental_forward_append_reorder_matches_dense(
         with torch.cuda.stream(capture_stream):
             for _ in range(2):
                 forward()
-            with torch.cuda.graph(graph, stream=capture_stream):
-                forward()
+            # An unkeyed graph must keep one tile for future replays with new metadata.
+            with monkeypatch.context() as capture:
+                capture.setattr(
+                    beam_decode_dispatch,
+                    "_tile_size_sm80",
+                    lambda *args: pytest.fail(
+                        "generic capture selected a tile from transient host lengths"
+                    ),
+                )
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    forward()
         torch.cuda.current_stream().wait_stream(capture_stream)
 
     prefix_k = inputs.key_cache[inputs.block_tables[0].long()].flatten(0, 1)[:19]
@@ -518,8 +561,81 @@ def test_incremental_forward_append_reorder_matches_dense(
         expected = torch.einsum("whl,wlhd->whd", weights.softmax(-1), dense_v)
         tolerance = 4e-3 if dtype == torch.bfloat16 else 5e-4
         torch.testing.assert_close(output.float(), expected, atol=tolerance, rtol=tolerance)
+        if step == 0:
+            # Eager calls once; graph mode runs two warm-ups and one capture.
+            # Replaying the graph executes GPU work without re-entering Python.
+            calls = 3 if graph_replay else 1
+            assert fused_launch.call_count == (calls if expect_fused else 0)
+            if expect_fused:
+                selected = fused_launch.call_args.kwargs["config"]
+                assert selected.fa_version == fa_version
+                if graph_replay and fa_version == 2:
+                    assert selected == beam_decode_dispatch.FUSED_CONFIG
+            assert native_prefix.call_count == (0 if expect_fused else calls)
+        if mode == "full":
+            # Compare the same layer inputs, pool and resolved FA with the existing
+            # optimized prefix + short-suffix path. The append writes identical KV.
+            baseline = torch.empty_like(output)
+            session.context.enable_fused_beam_decode = False
+            impl.forward(layer, query, key, value, kv_cache, metadata, output=baseline)
+            session.context.enable_fused_beam_decode = True
+            torch.testing.assert_close(output, baseline, atol=tolerance * 2, rtol=tolerance * 2)
         torch.testing.assert_close(kv_cache, saved_prefix, atol=0, rtol=0)
         if step + 1 < steps:
             session.step_complete(parents)
             history_k = history_k[parents].clone()
             history_v = history_v[parents].clone()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "reason", ["disabled", "fa4", "softcap", "batch_invariant", "prefix_bucket", "unaligned_fa3"]
+)
+def test_full_beam_decode_ineligible_uses_existing_dispatch(
+    reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    if reason == "unaligned_fa3":
+        if torch.cuda.get_device_capability() != (9, 0):
+            pytest.skip("the fused FA3 kernel requires SM90")
+        inputs = prepare_inputs(1, 7, 4, 2, 128, 1, 20, 16, torch.bfloat16, suffix_kv_len=3)
+        # Same strides and supported geometry, but the first K row starts two bytes late.
+        keys = inputs.key_cache
+        key_cache = keys.new_empty(keys.numel() + 1)[1:].view_as(keys)
+        version = 3
+    else:
+        inputs = prepare_inputs(1, 7, 8, 2, 64, 1, 20, 16, torch.float16, suffix_kv_len=3)
+        key_cache = inputs.key_cache
+        version = 4 if reason == "fa4" else 2
+    inputs.session.context.enable_short_suffix_attention = True
+    inputs.session.context.enable_fused_beam_decode = reason != "disabled"
+    metadata = build_beam_attn_metadata(inputs, "cuda")
+    metadata.explicit_fa_version = version
+    metadata.prefix_length_bucket = 128 if reason == "prefix_bucket" else 0
+    monkeypatch.setattr(beam_attn_gpu.envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
+    # Stop at the first real fallback entry. This checks routing independently
+    # of whether the device actually has an FA4 backend installed.
+    prefix = Mock(side_effect=RuntimeError("entered prefix attention"))
+    monkeypatch.setattr(beam_attn_gpu, "prefix_attention", prefix)
+
+    def run() -> None:
+        beam_attn_gpu.cascade_attention(
+            torch.empty_like(inputs.query),
+            inputs.query,
+            key_cache,
+            inputs.value_cache,
+            metadata,
+            (-1, -1),
+            inputs.scale,
+            50.0 if reason == "softcap" else 0.0,
+            version,
+            beam_pool=inputs.session.pools[0],
+        )
+
+    with pytest.raises(RuntimeError, match="entered prefix attention"):
+        run()
+    prefix.assert_called_once()

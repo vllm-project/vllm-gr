@@ -69,6 +69,8 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from vllm_gr.config import GRAttentionBackend, GRConfig
 
         gr = GRConfig.from_vllm_config(config)
+        if gr.enable_fused_beam_decode:
+            raise ValueError("Fused Beam decode requires CUDA")
         if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
             self.validate_gr_request(config, None)
         # Native plugin initialization can replace the process entrypoint again.

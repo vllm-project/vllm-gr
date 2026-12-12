@@ -22,6 +22,21 @@ npu = AscendGRPlatform()
 
 
 @pytest.mark.l1  # type: ignore[misc]
+def test_fused_cuda_decode_requires_custom_backend_and_beam_width() -> None:
+    for backend, width in [(None, 128), (GRAttentionBackend.CUSTOM, None)]:
+        host = SimpleNamespace(additional_config={})
+        GRConfig(
+            beam_max_width=width,
+            attention_backend=backend,
+            enable_fused_beam_decode=True,
+        ).write_to_vllm_config(host)
+        with pytest.raises(
+            ValueError, match="CUSTOM attention backend and a configured Beam width"
+        ):
+            cuda.check_and_update_gr_config(host)
+
+
+@pytest.mark.l1  # type: ignore[misc]
 def test_cuda_encoder_only_runner_uses_native_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.platforms import current_platform
 

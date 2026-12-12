@@ -74,7 +74,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
         _gr_async_decode_graph_capture_failed=False,
         _gr_async_decode_graph_capture_error=None,
     )
-    graph = SimpleNamespace(ready=True, clear=Mock())
+    graph = SimpleNamespace(ready=True, clear=Mock(), mark_startup_ready=Mock())
     owner = SimpleNamespace(
         graph=None,
         closed=False,
@@ -502,12 +502,13 @@ def test_repeated_startup_accepts_only_completed_capture(
     worker._gr_gpu_stage_runner = owner
     get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock(return_value=graph.ready)
     owner.hooks = CudaStageHooksV2(worker)
     owner.graph = graph
     owner.closed = ready
     if ready:
         assert _capture(worker)
+        graph.startup_ready.assert_called_once_with(1, 4)
     else:
         with pytest.raises(RuntimeError, match="incomplete capture state"):
             _capture(worker)
@@ -523,7 +524,7 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
     worker._gr_gpu_stage_runner = owner
     get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock(return_value=graph.ready)
     hooks = _OtherHooks(worker)
     owner.hooks = hooks
     owner.graph = graph
@@ -534,7 +535,7 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
     assert owner.graph is graph
     assert owner.closed
     assert get_v2_runtime(worker).startup_failures == {}
-    graph.select.assert_not_called()
+    graph.startup_ready.assert_not_called()
     owner.capture_forward.assert_not_called()
     cast(Mock, stages.get_stage_runner).assert_not_called()
 

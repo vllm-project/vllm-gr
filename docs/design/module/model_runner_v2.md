@@ -43,7 +43,10 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
-V2 Decode replay checks the captured model, context and input storage.
+V2 Decode replay checks the captured model, context and input storage. It selects
+a graph by batch size, beam width and attention variant. A segmented prefix adds
+its length bucket to the key. A fused decode adds the launch configuration
+selected by the CUDA backend.
 Reload and shutdown require dispatch and output-consumer drain
 before they invalidate the Prefill and Decode bindings; a live borrower is
 rejected. A subsequent capture uses fresh output storage.

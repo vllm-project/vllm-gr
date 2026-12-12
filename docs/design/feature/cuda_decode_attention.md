@@ -64,8 +64,8 @@ ALiBi, softcap or sinks. Invalid static configurations fail at initialization.
 For eligible segmented shapes, the async metadata builder derives a prefix
 bucket from host metadata. The bucket is a value on the 1024-token ladder,
 block-size aligned only for lengths up to 1024; the generic builder leaves the
-bucket at zero. The graph key includes batch size, beam width and prefix
-bucket.
+bucket at zero. The graph key includes batch size, beam width, prefix
+bucket and, for fused decode, the launch configuration selected by the CUDA backend.
 
 Replay updates lengths, page IDs and active rows at stable addresses. The
 startup graph is captured at model capacity with the bucket reset to zero, and
@@ -82,6 +82,19 @@ buffers during replay.
 | `prefix_calibration` | `false` disables segmentation outright, not only measurement. |
 | `prefix_calibration_path`, `prefix_min_chain_us` | Select the calibration profile and the minimum predicted unsplit chain time for segmentation. |
 | `enable_short_suffix_attention` | Defaults to `true` on eligible CUDA CUSTOM engines. Set to `false` under `gr` at startup to use the packed path. |
+| `enable_fused_beam_decode` | Defaults to `false`. Set to `true` to use a single Triton launch for supported pure CUDA Beam decode. Other calls use the existing BeamAttn path. |
+
+The fused kernel scans paged prefix KV and each beam's private suffix KV in one
+program. Both regions contribute to the same softmax state. The host selects
+a fixed launch configuration before dispatch. For short,
+uniform SM80 prefixes with two private tokens, it estimates the CTA count
+from the general tile, the number of KV heads and the GQA group size. It
+compares that count with the device's SM count to select a tile. Ragged
+and dynamic FA2 requests use the general tile. The SM90 FA3 path uses a
+fixed 64-by-128 WGMMA tile.
+
+A stage graph records the chosen launch configuration in its key. Generic
+capture uses a tile that can replay changing prefix lengths and suffix steps.
 
 `attention_config.flash_attn_version` affects segmentation; the
 `gr.prefill_flash_attn_version` option is resolved for Prefill only. An
@@ -115,6 +128,10 @@ packed FA2 and an independent dense reference.
 | File | Responsibility |
 | --- | --- |
 | [CUDA attention backend](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Dispatches prefix and suffix work and checks fusion eligibility. |
+| [Fused decode dispatch](../../../vllm_gr/v1/attention/backends/cuda/beam_decode_dispatch.py) | Checks device and shape support and selects the launch configuration. |
+| [Fused decode launcher](../../../vllm_gr/v1/attention/backends/beam_fused_decode.py) | Builds the launch grid and selects the kernel for the resolved FA version. |
+| [SM80 fused decode](../../../vllm_gr/v1/attention/backends/beam_fused_decode_sm80.py) | Implements the FA2 path in Triton on supported devices. |
+| [SM90 fused decode](../../../vllm_gr/v1/attention/backends/beam_fused_decode_sm90.py) | Implements the Hopper FA3 path with Gluon and WGMMA. |
 | [Prefix planner](../../../vllm_gr/v1/attention/backends/beam_prefix_policy.py) | Selects native or segmented prefix attention. |
 | [Short-suffix kernels](../../../vllm_gr/v1/attention/backends/beam_short_suffix.py) | Dispatch to the fused Gluon kernel or the generic Triton merge. |
 | [FA2-aligned suffix kernel](../../../vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py) | Implements the Gluon path for eligible shapes. |

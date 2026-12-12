@@ -78,6 +78,7 @@ gr:
                                            # native Prefill capture list resolves. CUDA V2 with a native capture list ignores it.
                                            # On CUDA it never changes attention coverage; Ascend uses it to cap captured max_kvlen.
   enable_short_suffix_attention: true      # Allow short-suffix Attention optimization for Beam.
+  enable_fused_beam_decode: false           # Opt in to single-kernel CUDA Beam decode attention.
   trie_retention_seconds: 60               # Retain old tries for this many seconds after hot update; nonnegative.
   admin_host: 127.0.0.1                    # Bind address for the gRPC management service.
   admin_port: null                         # null: disable the management service; otherwise a port in 1..65535.

@@ -749,14 +749,16 @@ class GPUBeamStageRunner:
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
+        from vllm_gr.v1.worker.cuda.beam_decode_graph import attention_graph_variant
+
         graph = self.hooks.decode_graph(
             len(self.bindings),
             self.inputs.width if self.inputs is not None else self.beam.state.beam_width,
         )
-        bucket = getattr(getattr(self, "metadata", None), "prefix_length_bucket", 0)
-        if bucket:
+        variant = attention_graph_variant(getattr(self, "metadata", None))
+        if variant:
             assert self.inputs is not None
-            graph.select(len(self.bindings), self.inputs.width, bucket)
+            graph.select(len(self.bindings), self.inputs.width, *variant)
         graph.capture(self._forward_hidden, persistent_install=self.hooks.persistent_graph_install)
         return graph
 

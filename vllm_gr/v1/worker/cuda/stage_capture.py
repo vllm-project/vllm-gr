@@ -195,5 +195,6 @@ def _capture_batch(
         raise RuntimeError("Decode capture completed without a graph candidate")
     # Publishing is the final step: no serving path can see this graph before
     # the startup owner has been released and its GPU work has completed.
+    graph.mark_startup_ready()
     owner.graph = graph
     return None

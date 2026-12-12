@@ -71,6 +71,7 @@ def prepare_inputs(
     fa_version: int = 0,
     *,
     context_cls: type[BeamAttentionContext] = CudaBeamAttentionContext,
+    context: BeamAttentionContext | None = None,
 ) -> BeamAttnInputs:
     if q_seq_len != 1 or not 0 < suffix_kv_len <= kv_seq_len:
         raise ValueError("Incremental attention requires q_seq_len=1 and valid suffix KV length")
@@ -89,16 +90,17 @@ def prepare_inputs(
 
     # The same request-major [1, B*W, H, S, D] view that batch attention consumes.
     # Independent dense suffix tensors remain outside the pool for the oracle.
-    context = context_cls(
-        max_batch=1,
-        max_beams=rows,
-        num_kv_heads=num_kv_heads,
-        max_decode_steps=suffix_kv_len,
-        head_dim=head_size,
-        num_layers=1,
-        device=device,
-        dtype=dtype,
-    )
+    if context is None:
+        context = context_cls(
+            max_batch=1,
+            max_beams=rows,
+            num_kv_heads=num_kv_heads,
+            max_decode_steps=suffix_kv_len,
+            head_dim=head_size,
+            num_layers=1,
+            device=device,
+            dtype=dtype,
+        )
     slot = context.registry.allocate("attention-test", beam_width=rows, prefix_len=prefix_len)
     session = BeamSearchSession("attention-test", slot, context)
     session.begin_session(rows, prefix_len)

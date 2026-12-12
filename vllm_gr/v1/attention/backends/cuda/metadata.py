@@ -18,6 +18,10 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     BeamAttentionMetadataBuilder,
 )
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    BeamDecodeConfig,
+    resolve_fused_config,
+)
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 
 
@@ -31,6 +35,9 @@ class CudaBeamAttentionMetadata(BeamAttentionMetadata):
     prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us
     prefix_calibrations: dict | None = None
     explicit_fa_version: int | None = None
+    # Only stage graphs key the resolved plan. Generic builders leave the version unset.
+    beam_decode_fa_version: int | None = None
+    beam_decode_config: BeamDecodeConfig | None = None
 
 
 def _get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
@@ -125,8 +132,37 @@ def build_async(
         resolve_prefix_plan,
     )
 
+    context = session.context
     bucket = 0
-    if not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
+    config = None
+    decode_version = None
+    if getattr(context, "enable_fused_beam_decode", False) and not envs.VLLM_BATCH_INVARIANT:
+        from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+
+        dim = context.pools[0].unshared_key.shape[-1]
+        decode_version = explicit_fa_version or get_flash_attn_version(head_size=dim)
+        if decode_version is not None:
+            lengths = layout["prefix_lengths"]
+            shape = PrefixShape(
+                batch,
+                width,
+                max(lengths),
+                num_heads,
+                num_kv_heads,
+                dim,
+                str(context.dtype),
+                block_size,
+            )
+            fingerprint = device_fingerprint(blocks.device.index)
+            config = resolve_fused_config(
+                shape,
+                prefix_lengths=lengths,
+                suffix_length=layout["suffix_lengths"][0],
+                fa_version=decode_version,
+                capability=tuple(fingerprint["capability"]),
+                sm_count=fingerprint["sm_count"],
+            )
+    if config is None and not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
         candidate = prefix_bucket(max(layout["prefix_lengths"]), block_size, max_model_len)
         versions = available_prefix_versions(blocks.device.index)
         explicit = explicit_fa_version
@@ -165,6 +201,8 @@ def build_async(
         prefix_policy=prefix_policy,
         prefix_min_chain_us=prefix_min_chain_us,
         explicit_fa_version=explicit_fa_version,
+        beam_decode_fa_version=decode_version,
+        beam_decode_config=config,
         prefix_calibrations=prefix_calibrations,
         num_reqs=batch,
         max_query_len=width,

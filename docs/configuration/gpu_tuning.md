@@ -339,6 +339,7 @@ Change capture geometry and caching one at a time.
 | `gr.dense_prefill` | Default `off`. On eligible fresh prompts, `fa2` or `cudnn` can read contiguous K/V during Prefill. cuDNN additionally requires an eligible single-request shape and minimum token count. Compatible dense batches can use FA2; other shapes use paged attention. Compare actual kernels and graph eligibility on fresh inputs. |
 | `gr.prefill_flash_attn_version` | Default `auto` can select FA3 for eligible FA2 Prefill shapes. Explicit 2 or 3 selects the version subject to support; `null` follows Decode. Compare supported versions with equal input shape and dtype and check actual backend dispatch. |
 | Native `attention-config.flash_attn_version` | Controls the Decode FlashAttention version. Eligible FA2 shapes allow the GR prefix segmentation strategy, while FA3 and FA4 use their native splitting. Test version changes together with their actual prefix execution mode. |
+| `gr.enable_fused_beam_decode` | Defaults to false. Eligible CUDA Beam decode calls use the single-launch Triton kernel when enabled. Compare native and fused at the same resolved FA version. |
 | `gr.enable_short_suffix_attention` | Default true. Permits the fused short Decode suffix attention and prefix-state merge for eligible pure single-query Beam shapes. Its benefit depends on suffix length, KV/head geometry, backend version and kernel resources. Compare against the packed path when investigating Decode attention. |
 
 ### Shared prefix segmentation

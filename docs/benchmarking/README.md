@@ -156,3 +156,13 @@ original messages. See [prompt templates](../serving/completions.md#model-prompt
 **Match the served model name.** Use the same model identifier in the client
 and server. Choose either the model ID or a local snapshot path that both sides
 can resolve.
+
+### Paired CUDA Beam decode runs
+
+Run the [five-task Recall gate](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)
+and [Beam latency gate](../contributing/ci/benchmark_acceptance.md#beam-latency)
+with `gr.enable_fused_beam_decode` set to `false` for native and `true` for fused
+in the [startup configuration](../../vllm_gr/config/default_config.yaml).
+Use separate output directories and keep the model, samples, generation settings
+and FlashAttention version fixed. Check the logs for native fallback and verify
+the launch count with a GPU trace outside the timed run.

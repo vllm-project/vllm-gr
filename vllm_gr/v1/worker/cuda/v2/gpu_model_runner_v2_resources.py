@@ -202,7 +202,7 @@ def capture_multibatch_forward(
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, width).ready
+                    graph is None or not graph.startup_ready(batch, width)
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(runtime.startup_failures) < len(batches)
