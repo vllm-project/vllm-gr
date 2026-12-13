@@ -130,6 +130,8 @@ platform. Device names do not select capabilities or default to CUDA.
 
 For opt-in User KV, EngineArgs validates platform support, graph mode, and
 rank count before starting Workers.
+For `UserStoreConnector`, it also rejects generic `kv_offloading_size`
+before native configuration can select a different Connector.
 
 Risk: `high`; process roles: `main`, `api_server`
 
@@ -179,7 +181,8 @@ Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot
 Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches`
 
 With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
+before native startup, including for direct EngineCore callers. Explicit
+`UserStoreConnector` selection uses the same gate. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
 binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
 Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
@@ -218,6 +221,16 @@ only after the Worker has retired and the session has succeeded. A busy reset is
 and a failed native reset restores the directory pins.
 
 Risk: `critical`; process roles: `engine_core`
+
+UserStoreConnector transfer-only steps run before retirement control frames.
+The GR output wrapper filters stale transfer receipts before the native
+Scheduler consumes them. Rejected nonempty GR frames settle their physical
+step fence once, draining deferred frees and loads. A successful populate
+waits for its pending save receipt even if the last Beam output released
+Worker resources. A transfer-only step can finalize that owner after the
+native Scheduler consumes the receipt. Acknowledged writes awaiting Beam
+retirement need no further transfer steps. Snapshot discards require
+matching receipts and have bounded retries.
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree
@@ -293,6 +306,8 @@ padding pages and checks the padded KV length against the capture capacity.
 The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
+The opt-in UserStoreConnector validates the registered V2 views and limits
+transfers to scheduler-owned pages, excluding private graph padding pages.
 
 ### GR-PATCH-023 — Ascend Allocator Cleanup Compatibility
 

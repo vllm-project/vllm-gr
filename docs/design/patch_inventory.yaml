@@ -97,6 +97,7 @@ patches:
     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
     local admission before publication asks the selected platform and never infers capabilities from device names.
     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
+    UserStoreConnector rejects generic kv_offloading_size before native configuration selects its Connector.
   validator_or_test:
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
@@ -155,7 +156,8 @@ patches:
   shared_helpers: vllm_gr/v1/engine/user_kv_init.py
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
-    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV and UserStoreConnector
+    settings before native startup.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
@@ -164,6 +166,8 @@ patches:
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
+  - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_user_store_rejects_v2_weight_update_before_graph_teardown
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/v1/engine/test_gr_pause_resume.py
   - tests/v1/engine/test_async_scheduling_scheduler.py
@@ -190,11 +194,19 @@ patches:
   shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
   installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
   activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper.
+    UserStoreConnector transfer-only steps precede retirement frames. The wrapper filters stale receipts
+    before native accounting and settles deferred frees and loads once for rejected nonempty GR frames.
+    A successful populate waits for its pending save receipt. Transfer-only completion rechecks the owner
+    after native receipt handling. An acknowledged save awaiting retirement needs no further I/O.
+    Snapshot discard requires a matching receipt and has bounded retries.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
   validator_or_test:
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
+  - tests/contract/test_user_store_fence.py
+  - tests/contract/test_user_store_background.py
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
   - tests/v1/core/test_user_kv_cache.py
@@ -275,9 +287,11 @@ patches:
   owner: vllm_gr/v1/worker/npu/v2/kv_cache.py
   installer: vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy
   activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
-    exact AscendBeamAttentionImpl layers only
+    exact AscendBeamAttentionImpl layers only. The UserStore transfer adapter uses the resulting layout and
+    limits transfers to scheduler-owned pages.
   validator_or_test:
   - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
+  - tests/v1/worker/test_user_store_transfer_npu.py
   - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:
   - npu_worker
