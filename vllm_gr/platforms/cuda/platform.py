@@ -14,8 +14,10 @@ from ..interface import GRPlatform
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
+    from vllm_gr.v1.distributed.kv_transfer.user_store.worker import UserStoreTransfer
 
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -55,3 +57,14 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         from .user_kv import load_cuda_user_kv_graph_policy
 
         return load_cuda_user_kv_graph_policy(executor)
+
+    def validate_user_store_startup(self, config: VllmConfig) -> None:
+        if getattr(getattr(config, "device_config", None), "device_type", None) != "cuda":
+            raise ValueError("UserStoreConnector requires CUDA ModelRunner V2")
+        if getattr(config, "weight_transfer_config", None) is not None:
+            raise ValueError("UserStoreConnector does not support weight_transfer_config")
+
+    def create_user_store_transfer(self, kv_cache_config: KVCacheConfig) -> UserStoreTransfer:
+        from vllm_gr.v1.worker.cuda.user_store_transfer import CudaUserStoreTransfer
+
+        return CudaUserStoreTransfer(kv_cache_config)

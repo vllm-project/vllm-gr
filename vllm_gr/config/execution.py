@@ -34,10 +34,12 @@ def _validate_user_store_runtime(config: Any) -> None:
     read_user_store_config(transfer)
     if not GRConfig.from_vllm_config(config).user_kv.enabled:
         raise ValueError("UserStoreConnector requires gr.user_kv.enabled")
-    # The supported Ascend 0.34 runtime constructs its vendor V2 runner
-    # directly. Native CUDA/MUSA runner selection flags do not control it.
-    if getattr(getattr(config, "device_config", None), "device_type", None) != "npu":
-        raise ValueError("UserStoreConnector requires Ascend ModelRunner V2")
+    # Both supported 0.34 runtimes construct their V2 runners directly.
+    if getattr(getattr(config, "device_config", None), "device_type", None) not in (
+        "cuda",
+        "npu",
+    ):
+        raise ValueError("UserStoreConnector requires CUDA or Ascend ModelRunner V2")
     if getattr(transfer, "kv_connector_module_path", None) != (
         "vllm_gr.v1.distributed.kv_transfer.user_store.connector"
     ):
@@ -62,6 +64,8 @@ def validate_gr_execution_config(config: Any) -> None:
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
     """Check static User KV requirements before native Worker startup."""
     platform.validate_user_kv_startup(config)
+    if is_user_store_connector(config):
+        platform.validate_user_store_startup(config)
     validate_gr_execution_config(config)
 
 
