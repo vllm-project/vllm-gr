@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
+from struct import pack
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -26,6 +29,19 @@ if TYPE_CHECKING:
     from vllm_gr.v1.core.user_kv_cache import UserKVSessionState
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+
+
+def test_history_digest_matches_little_endian_tokens_across_layouts() -> None:
+    tokens = [1, 256, 176245]
+    expected = sha256(pack("<3q", *tokens)).hexdigest()
+    prompt = np.array([99, *tokens, 42], dtype="<i8")
+    prompt.flags.writeable = False
+
+    assert history_token_digest(prompt[1:4]) == expected
+    assert history_token_digest(prompt[1:4].astype(">i8")) == expected
+    assert history_token_digest(prompt[1:4].astype("<i4")) == expected
+    assert history_token_digest(np.repeat(prompt[1:4], 2)[::2]) == expected
+    assert history_token_digest(iter(tokens)) == expected
 
 
 @pytest.fixture

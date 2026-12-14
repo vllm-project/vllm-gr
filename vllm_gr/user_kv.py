@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 from typing import Literal
 
+import numpy as np
+
 __all__ = ["UserKVRef", "history_token_digest"]
 
 USER_KV_EXTRA_ARG = "user_kv"
@@ -19,6 +21,15 @@ USER_KV_EXTRA_ARG = "user_kv"
 
 def history_token_digest(token_ids: Iterable[int]) -> str:
     """Hash the actual history as a sequence of little-endian int64 tokens."""
+    # Beam admission passes a prefix view of the canonical prompt. Hash that
+    # range directly when its storage already matches the digest format.
+    if (
+        type(token_ids) is np.ndarray
+        and token_ids.ndim == 1
+        and token_ids.dtype == np.dtype("<i8")
+        and token_ids.flags.c_contiguous
+    ):
+        return sha256(memoryview(token_ids)).hexdigest()
     encoded = array("q", token_ids)
     if sys.byteorder != "little":
         encoded.byteswap()
