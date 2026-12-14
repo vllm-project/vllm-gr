@@ -194,6 +194,8 @@ retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 The native pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
+The offline UserStore invalidation utility revokes one external version on
+the EngineCore thread and fences older publishes for that version.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without
@@ -222,6 +224,10 @@ Risk: `critical`; process roles: `engine_core`
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree
 before the next owner can be admitted.
+Unbound UserStore restore candidates are dropped if Prefill admission cannot
+use them. Native deferred binding preserves the candidate and owner.
+Held receives may drain under pause-new. Prefill adopts their acknowledged
+coverage or budgets a managed cold retry after a failed load.
 
 ### GR-PATCH-015 — Sliced Vocabulary Projection
 

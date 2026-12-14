@@ -207,6 +207,7 @@ def apply_engine_core_request_patches() -> None:
 
     from vllm_gr.v1.engine.core import (
         _handle_submit_gr_session,
+        invalidate_user_kv_snapshot,
         is_gr_session_retired,
     )
     from vllm_gr.v1.engine.core_socket import process_input_sockets
@@ -219,6 +220,7 @@ def apply_engine_core_request_patches() -> None:
     for core in (EngineCore, EngineCoreProc):
         core.pause_scheduler = make_patched_pause_scheduler(core.pause_scheduler)
 
+    EngineCore.invalidate_user_kv_snapshot = invalidate_user_kv_snapshot
     EngineCore.is_gr_session_retired = is_gr_session_retired
     EngineCore._handle_submit_gr_session = _handle_submit_gr_session
     EngineCoreProc._handle_submit_gr_session = _handle_submit_gr_session
@@ -394,6 +396,7 @@ def validate_engine_core_request_patch() -> str | None:
 
     from vllm_gr.v1.engine.core import (
         _handle_submit_gr_session,
+        invalidate_user_kv_snapshot,
         is_gr_session_retired,
     )
     from vllm_gr.v1.engine.core_socket import process_input_sockets
@@ -403,6 +406,7 @@ def validate_engine_core_request_patch() -> str | None:
         and getattr(EngineCore.__init__, "_gr_trie_capacity_patch", False)
         and getattr(EngineCoreProc, "_handle_submit_gr_session", None) is _handle_submit_gr_session
         and getattr(EngineCore, "is_gr_session_retired", None) is is_gr_session_retired
+        and getattr(EngineCore, "invalidate_user_kv_snapshot", None) is invalidate_user_kv_snapshot
         and getattr(EngineCoreProc._process_engine_step, _ENGINE_STEP_PATCH_MARKER, False)
         and getattr(EngineCoreProc._handle_client_request, _CLIENT_REQUEST_PATCH_MARKER, False)
         and getattr(EngineCore.pause_scheduler, _PAUSE_PATCH_MARKER, False)
