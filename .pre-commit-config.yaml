@@ -201,3 +201,13 @@ repos:
       language: system
       pass_filenames: false
       verbose: true
+
+  - repo: local
+    hooks:
+    - id: check-buildkite-schema
+      name: Validate rendered Buildkite pipelines
+      entry: python tools/pre_commit/check_buildkite_schema.py
+      language: python
+      additional_dependencies: [PyYAML==6.0.3, jsonschema==4.23.0]
+      always_run: true
+      pass_filenames: false

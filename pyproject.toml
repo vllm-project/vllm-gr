@@ -63,6 +63,7 @@ dev = [
     "mypy==1.11.1",
     "psutil",
     "PyYAML>=6.0",
+    "jsonschema==4.23.0",
     # Regenerates vllm_gr/entrypoints/grpc/generated/. Pinned: the bundled protoc
     # version is written into the output, so another release yields a diff.
     "grpcio-tools==1.84.0",

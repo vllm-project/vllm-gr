@@ -72,3 +72,12 @@ isolate runtime dependencies. The hook prints each group's file count.
 See the [CUDA stage hooks contract](../design/module/model_runner_v2.md#cuda-stage-hooks-contract),
 the [CUDA stage typing tests](../../tests/tools/test_stage_typing_gpu.py)
 and the [checker routing tests](../../tests/tools/test_mypy_hook.py).
+
+## Buildkite schema validation
+
+`pre-commit run check-buildkite-schema --all-files` validates every pipeline
+after expanding hardware presets, without uploading or allocating devices.
+This checks structure and field types; file-reference checks remain separate.
+The offline schema is vendored from `buildkite/pipeline-schema` at
+`ff1565a18f36380137bbfe3888af5402d12209ec` under its adjacent MIT license.
+Update the schema and license together and rerun the pipeline tests.
