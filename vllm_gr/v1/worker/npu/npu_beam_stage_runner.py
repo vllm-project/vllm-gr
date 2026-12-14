@@ -845,11 +845,10 @@ class NPUEagerBeamStageRunner:
         packed = torch.cat(pieces).to("cpu")
         params = request.beam_params
         stop_ids = set(params.stop_token_ids) if not params.ignore_stop_tokens else set()
-        # Reuse the existing wire protocol after the existing packed D2H. Small
-        # results and stop-aware histories keep the row representation. Public
-        # clients still materialize every sequence before returning to callers.
+        # Use columns for explicit binary replies or large results. Stop-aware
+        # histories use rows so they can carry per-candidate lengths and reasons.
         use_columns = (
-            min(width, options.num_return_sequences) >= 64
+            (options.binary_output_requested or min(width, options.num_return_sequences) >= 64)
             and not stop_ids
             and steps > 0
             and steps == getattr(params, "max_tokens", None)

@@ -367,8 +367,8 @@ message BeamSearchOptions {
 message BatchGenerateRequest {
   string batch_id = 1;
   repeated GenerateRequest requests = 2;
-  // Opt in to binary_beams for complete, equal-length Beam sequences.
-  // Other results retain the ordinary beams representation.
+  // Select binary_beams for every item in a successful response.
+  // Complete, equal-length sequences are required. Incompatible results fail the RPC.
   bool binary_beam_output = 3;
 }
 message BatchGenerateItem {

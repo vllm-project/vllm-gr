@@ -9,8 +9,9 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -36,6 +37,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
     BeamBatchOutput,
+    BeamBatchRequest,
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
@@ -472,6 +474,7 @@ def test_binary_beam_output_is_opt_in_over_grpc() -> None:
                 pb.BatchGenerateRequest(requests=[message()]), timeout=5
             )
             assert submitted[0].output_options.num_return_sequences == 2
+            assert not submitted[0].output_options.binary_output_requested
             item = response.items[0]
             assert not item.HasField("binary_beams")
             assert list(item.beams.output_ids) == [0, 1, 2, 3, 4, 5]
@@ -493,6 +496,7 @@ def test_binary_beam_output_round_trips_columns_over_grpc() -> None:
             request = pb.BatchGenerateRequest(requests=[member], binary_beam_output=True)
             response = await stub.GenerateBatch(request, timeout=5)
             assert submitted[0].output_options.include_parent_beam_indices
+            assert submitted[0].output_options.binary_output_requested
             item = response.items[0]
             assert item.HasField("binary_beams")
             assert not item.HasField("beams")
@@ -515,48 +519,101 @@ def test_binary_beam_output_round_trips_columns_over_grpc() -> None:
 
 
 @pytest.mark.l2  # type: ignore[misc]
-def test_binary_beam_output_falls_back_for_small_results_over_grpc() -> None:
-    async def run() -> None:
-        async with connection() as (stub, backend, submitted, servicer):
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tokens, finish_reason, stop_token, status, details",
+    [
+        pytest.param(
+            (7, 8, 9),
+            "length",
+            None,
+            "FAILED_PRECONDITION",
+            "cannot provide binary Beam results for request 'id-1'",
+            id="valid-rows",
+        ),
+        pytest.param(
+            (7, 8),
+            "length",
+            None,
+            "INTERNAL",
+            "terminal Beam result violates the effective budget",
+            id="short",
+        ),
+        pytest.param(
+            (7, 8, 9),
+            "stop",
+            9,
+            "INTERNAL",
+            "terminal Beam result violates the effective budget",
+            id="stopped",
+        ),
+    ],
+)
+def test_binary_beam_output_checks_terminal_result_before_response_format(
+    tokens: tuple[int, ...],
+    finish_reason: Literal["length", "stop"],
+    stop_token: int | None,
+    status: str,
+    details: str,
+) -> None:
+    import msgspec
 
-            async def wait(session_id: str, request: Any) -> BeamBatchResult:
-                result = _columns_result(session_id, request)
+    from vllm_gr.v1.engine.beam_session_client import (
+        AsyncGRSessionHandle,
+        wait_gr_session_async,
+    )
+
+    async def run() -> None:
+        async with connection() as (stub, backend, _, servicer):
+
+            async def submit(request: BeamBatchRequest) -> AsyncGRSessionHandle:
+                result = _columns_result(request.batch_id, request)
                 assert result.output is not None
                 columns_item = result.output.items[0]
-                small_item = BeamRequestOutput(
+                row_item = BeamRequestOutput(
                     item_index=1,
                     request_id=request.items[1].request.request_id,
                     sequences=(
                         BeamOutputSequence(
-                            token_ids=(7,),
+                            token_ids=tokens,
                             cumulative_logprob=-3.0,
                             parent_beam_indices=(),
-                            finish_reason="stop",
-                            stop_token_id=7,
+                            finish_reason=finish_reason,
+                            stop_token_id=stop_token,
                         ),
                     ),
                 )
-                return BeamBatchResult(
-                    protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
-                    batch_id=session_id,
-                    failure=None,
-                    output=BeamBatchOutput(items=(columns_item, small_item)),
+                result = msgspec.structs.replace(
+                    result, output=BeamBatchOutput(items=(columns_item, row_item))
                 )
+                # Supply a terminal payload at the boundary used by the real wait path.
+                collector: asyncio.Queue[SimpleNamespace] = asyncio.Queue()
+                collector.put_nowait(
+                    SimpleNamespace(
+                        finished=True,
+                        kv_transfer_params={
+                            "gr_batch_result": msgspec.msgpack.decode(
+                                msgspec.msgpack.encode(result)
+                            )
+                        },
+                    )
+                )
+                return AsyncGRSessionHandle(request, collector)
 
-            backend.wait_gr_session = wait
+            backend.submit_gr_session = submit
+            backend.wait_gr_session = partial(wait_gr_session_async, backend)
             request = pb.BatchGenerateRequest(
                 requests=[message(0), message(1)], binary_beam_output=True
             )
-            response = await stub.GenerateBatch(request, timeout=5)
-            first, second = response.items
-            assert first.HasField("binary_beams")
-            assert not first.binary_beams.HasField("parent_beam_indices_i32_le")
-            assert not first.HasField("beams")
-            assert second.HasField("beams")
-            assert not second.HasField("binary_beams")
-            assert list(second.beams.output_ids) == [7]
-            assert list(second.beams.finish_reasons) == ["stop"]
-            assert list(second.beams.stop_token_ids) == [7]
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await stub.GenerateBatch(request, timeout=5)
+            assert caught.value.code().name == status
+            assert details in caught.value.details()
+            # A client can receive the error while the handler is still cleaning up.
+            await asyncio.wait_for(
+                asyncio.gather(*set(servicer._beam_tasks.values()), return_exceptions=True),
+                timeout=5,
+            )
+            assert not servicer._beam_tasks
 
     asyncio.run(run())
 

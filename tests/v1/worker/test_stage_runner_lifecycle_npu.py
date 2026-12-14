@@ -85,6 +85,7 @@ def _request(batch_size: int, params: SimpleNamespace) -> Any:
             include_stop_token=False,
             include_cumulative_logprob=True,
             include_parent_beam_indices=False,
+            binary_output_requested=False,
         ),
     )
 

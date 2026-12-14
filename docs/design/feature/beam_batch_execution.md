@@ -70,7 +70,7 @@ step.
 | Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
 
-Requests and results use wire protocol version 2. Multiprocess clients send
+Requests and results use wire protocol version 3. Multiprocess clients send
 `SUBMIT_GR_SESSION`; in-process clients invoke the core handler directly. Both
 ends must use the same positional schema. A batch uses the `default` constraint
 resource and can select a Trie per item. See

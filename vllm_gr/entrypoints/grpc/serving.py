@@ -46,6 +46,10 @@ from vllm_gr.v1.engine.beam_admission import (
 from .generated import vllm_engine_pb2 as pb
 
 
+class _BinaryBeamOutputUnavailable(ValueError):
+    """A result cannot be represented by the requested binary format."""
+
+
 class BeamVllmEngineServicer(VllmEngineServicer):
     """GR generation with upstream health and model/server metadata RPCs."""
 
@@ -77,7 +81,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             tokens = np.asarray(tokenized.input_ids, dtype=np.int64)
         return tokens
 
-    def build_batch(self, messages):
+    def build_batch(self, messages, *, binary_output_requested=False):
         if not messages:
             raise ValueError("requests must not be empty")
         config = getattr(self.engine, "vllm_config", None)
@@ -149,6 +153,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 include_stop_token=False,
                 include_cumulative_logprob=True,
                 include_parent_beam_indices=options.include_parent_beam_indices,
+                binary_output_requested=binary_output_requested,
             )
             key = (beam, output)
             if params_key is not None and key != params_key:
@@ -231,6 +236,10 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         ):
             target = response.items.add(request_id=identity)
             sequences = item.sequences
+            if compact and binary and not isinstance(sequences, BeamSequenceColumns):
+                raise _BinaryBeamOutputUnavailable(
+                    f"Worker cannot provide binary Beam results for request {identity!r}"
+                )
             if isinstance(sequences, BeamSequenceColumns):
                 if compact and binary:
                     beams = target.binary_beams
@@ -310,7 +319,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         self, messages, context, response_batch_id="", *, compact=True, binary=False
     ):
         try:
-            request, identities = self.build_batch(messages)
+            request, identities = self.build_batch(messages, binary_output_requested=binary)
             if any(identity in self._beam_tasks for identity in identities):
                 raise ValueError("request_id already has an active beam session")
         except (VLLMValidationError, ValueError, TypeError) as exc:
@@ -365,9 +374,13 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             yield response
 
     async def GenerateBatch(self, request, context):
-        return await self._execute(
-            request.requests, context, request.batch_id, binary=request.binary_beam_output
-        )
+        try:
+            return await self._execute(
+                request.requests, context, request.batch_id, binary=request.binary_beam_output
+            )
+        except _BinaryBeamOutputUnavailable as exc:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            raise
 
     async def Embed(self, request, context):
         await context.abort(grpc.StatusCode.UNIMPLEMENTED, "Embedding is not supported by GR")

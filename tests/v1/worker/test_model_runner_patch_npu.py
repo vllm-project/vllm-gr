@@ -2095,6 +2095,7 @@ def test_npu_terminal_result_keeps_batch_identity_and_output_options() -> None:
             include_stop_token=False,
             include_cumulative_logprob=True,
             include_parent_beam_indices=True,
+            binary_output_requested=False,
         ),
     )
     result = stage._build_terminal_result(
@@ -2137,6 +2138,7 @@ def test_npu_single_step_filters_candidates_before_return_limit(
         include_stop_token=False,
         include_cumulative_logprob=True,
         include_parent_beam_indices=True,
+        binary_output_requested=False,
     )
     plan = NPUEagerStagePlan.from_scheduler_output(scheduled)
     first_score = {
@@ -2241,6 +2243,7 @@ def _terminal_result_runner(
             include_stop_token=include_stop,
             include_cumulative_logprob=include_score,
             include_parent_beam_indices=include_parents,
+            binary_output_requested=False,
         ),
     )
     return stage
@@ -2248,14 +2251,21 @@ def _terminal_result_runner(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "batch,width,steps", [(1, 64, 1), (1, 128, 3), (4, 64, 2), (4, 128, 3)]
+    "batch,width,steps,binary_output_requested",
+    [(1, 64, 1, False), (1, 128, 3, False), (4, 64, 2, False), (4, 128, 3, False), (4, 8, 3, True)],
 )
 @pytest.mark.parametrize(  # type: ignore[misc]
     "include_score,include_parents", [(True, True), (False, False), (True, False), (False, True)]
 )
 @pytest.mark.parametrize("penalty", [0.0, 1.0, -1.0])  # type: ignore[misc]
 def test_npu_cpu_columns_materialize_identically_to_stop_aware_rows(
-    batch: int, width: int, steps: int, include_score: bool, include_parents: bool, penalty: float
+    batch: int,
+    width: int,
+    steps: int,
+    binary_output_requested: bool,
+    include_score: bool,
+    include_parents: bool,
+    penalty: float,
 ) -> None:
     from vllm_gr.v1.beam.batch_contracts import (
         BeamSequenceColumns,
@@ -2271,6 +2281,7 @@ def test_npu_cpu_columns_materialize_identically_to_stop_aware_rows(
         include_parents=include_parents,
     )
     stage.session_request.beam_params.max_tokens = steps
+    stage.session_request.output_options.binary_output_requested = binary_output_requested
     tokens = torch.arange(batch * width * steps, dtype=torch.int32).view(batch, width, steps)
     parents = torch.zeros_like(tokens)
     # Ties, both signed zeros, and nonfinite candidates exercise the original
@@ -2580,6 +2591,7 @@ def _parent_history_request(batch_size: int, include_parents: bool) -> SimpleNam
             include_stop_token=False,
             include_cumulative_logprob=True,
             include_parent_beam_indices=include_parents,
+            binary_output_requested=False,
         ),
     )
 
