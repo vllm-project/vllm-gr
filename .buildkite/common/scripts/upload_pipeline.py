@@ -193,6 +193,16 @@ def _monitor_cpu(step: dict[str, Any]) -> None:
     ]
 
 
+def _diagnose_command(step: dict[str, Any]) -> None:
+    field = "commands" if "commands" in step else "command"
+    command = step.get(field)
+    if command is None:
+        return
+    if isinstance(command, list):
+        command = "\n".join(command)
+    step[field] = "python3 tools/ci/job_diagnostics.py --shell " + shlex.quote(command)
+
+
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
@@ -210,6 +220,7 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
         _monitor_cpu(step)
+        _diagnose_command(step)
         if _preset_uses_scoped_hf_token(preset):
             _prepend_hf_token_export(step)
 
