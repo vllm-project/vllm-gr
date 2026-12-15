@@ -110,23 +110,28 @@ table's token IDs. Per-parent candidate counts come from `gr.candidate_width`.
 
 ## Platform execution
 
-Both backends use the same Beam batch and result contracts. At startup, each
-process reads vLLM's `current_platform`. One matching installed GR plugin takes
-precedence on every device. With no matching plugin, GR requires a unique
+CUDA, ROCm, and Ascend use the same Beam batch and result contracts. At startup,
+each process reads vLLM's `current_platform`. One matching installed GR plugin
+takes precedence on every device. With no matching plugin, GR requires a unique
 built-in match. GR caches an independent `current_gr_platform`. Platform methods
 finalize configuration and select a Worker through native `worker_cls`. The GR
 Worker installs the selected platform in its process for native attention
 selection; non-worker processes retain the vendor platform. Concrete
 Worker/Runner subclasses reuse native services and shared Beam algorithms.
-Model loading initializes
-runner-owned attention and constraints. EngineCore checks actual initialized
-Worker reports before accepting requests; no separate backend plan or adapter
-binding is required.
+Model loading initializes runner-owned attention and constraints. EngineCore
+checks actual initialized Worker reports before accepting requests; no separate
+backend plan or adapter binding is required.
 
 - **CUDA** workers manage device Beam state and can replay captured Prefill
   and Decode work. The [CUDA Prefill design](feature/cuda_prefill_graph.md)
   explains capture selection, and the [ModelRunner V2 design](module/model_runner_v2.md)
   describes integration with the native runner.
+- **ROCm** workers reuse the CUDA-placement Worker and Beam execution path,
+  with a ROCm-specific FlashAttention backend. The
+  [platform backend design](module/platform_backend.md#platform-classes)
+  describes Worker reuse. The [attention implementation families](module/platform_backend.md#attention-implementation-families)
+  section explains backend selection. The [ROCm installation guide](../getting_started/installation/rocm.md#current-limitations)
+  lists its feature limits and validation scope.
 - **Ascend** workers use NPU-specific attention and KV operations. Eligible
   prompt shapes can use [BSND Prefill graphs](feature/npu_prefill_bsnd.md).
   The [Ascend Decode design](feature/npu_decode_execution.md) describes the

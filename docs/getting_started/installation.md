@@ -30,17 +30,22 @@ validated vendor stack.
 
 ## Shared steps
 
-Both guides assume a checkout of this repository:
+All platform guides assume a checkout of this repository:
 
 ```bash
 git clone https://github.com/vllm-project/vllm-gr.git
 cd vllm-gr
 ```
 
-Set `VLLM_GR_TARGET_DEVICE` to `cuda` or `npu` when installing. When the
-variable is unset, `setup.py` tries to detect the Torch backend. An isolated
-build may have no Torch installation, in which case the build defaults to
-CUDA.
+Set `VLLM_GR_TARGET_DEVICE` to `cuda` for CUDA or ROCm, and to `npu` for Ascend,
+when installing. [ROCm vLLM-GR installation](installation/rocm.md#install-vllm-gr)
+requires extra `--no-deps` and `--no-build-isolation` arguments so the
+CUDA dependency file does not replace the [ROCm vLLM build](installation/rocm.md#install-vllm-from-source).
+CPU-only packaging sets `VLLM_GR_TARGET_DEVICE` to `cpu` and provides
+packaging and host checks rather than a production
+inference backend. When the variable is unset, `setup.py` tries to detect the
+Torch backend. An isolated build may have no Torch installation, in which case
+the build defaults to CUDA.
 
 After installing in the target environment, check the active interpreter and
 the installed distribution metadata. A missing distribution raises
