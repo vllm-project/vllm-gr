@@ -123,15 +123,6 @@ _SUPPORTED_FA: dict[tuple[int, ...], tuple[int, ...]] = {
 }
 
 
-def fused_rejection_reason(capability: tuple[int, ...], fa_version: int) -> str:
-    """Explain a missing fused launch for either stage or generic dispatch."""
-    if capability not in _SUPPORTED_FA:
-        return "unsupported_device"
-    if fa_version not in _SUPPORTED_FA[capability]:
-        return "unsupported_fa_version"
-    return "unsupported_geometry"
-
-
 # The launcher passes M/N as constexpr arguments and warps/stages as compiler options.
 FUSED_CONFIG = BeamDecodeConfig(block_m=32, block_n=128, num_warps=4, num_stages=2)
 _SMALL_GRID = BeamDecodeConfig(block_m=16, block_n=128, num_warps=4, num_stages=2)
@@ -181,36 +172,45 @@ def _tile_size_sm90(shape: PrefixShape) -> BeamDecodeConfig | None:
     return None
 
 
-def resolve_fused_config(
+def resolve_fused_plan(
     shape: PrefixShape,
     *,
     prefix_lengths: Sequence[int],
     suffix_length: int,
-    fa_version: int,
-    capability: tuple[int, ...],
-    sm_count: int,
-) -> BeamDecodeConfig | None:
-    """Select a launch from host metadata. None keeps the native attention path."""
+    fa_version: int | None,
+    fingerprint: dict[str, Any],
+    geometry_error: str = "unsupported_geometry",
+) -> BeamDecodePlan:
+    """Select a launch or return the native fallback and its diagnostic."""
+    if fa_version is None:
+        return BeamDecodePlan(reason="fa_unavailable")
+    capability = tuple(fingerprint["capability"])
+    if capability not in _SUPPORTED_FA:
+        return BeamDecodePlan(reason="unsupported_device")
+    if fa_version not in _SUPPORTED_FA[capability]:
+        return BeamDecodePlan(reason="unsupported_fa_version")
     if (
-        fa_version not in _SUPPORTED_FA.get(capability, ())
-        or shape.dtype not in ("torch.float16", "torch.bfloat16")
+        shape.dtype not in ("torch.float16", "torch.bfloat16")
         or shape.dim not in (64, 128)
         or min(shape.batch, shape.width, shape.heads, shape.kv_heads, shape.block_size) <= 0
         or shape.heads % shape.kv_heads
     ):
-        return None
-    if fa_version == 3:
-        return _tile_size_sm90(shape)
+        return BeamDecodePlan(reason=geometry_error)
 
-    # Other FA2 devices use the general tile. Generic graph capture has no
-    # length-specific key, so it supplies no host lengths even for a uniform batch.
-    if (
-        capability != (8, 0)
-        or len(prefix_lengths) != shape.batch
-        or any(n != shape.length for n in prefix_lengths)
+    if fa_version == 3:
+        config = _tile_size_sm90(shape)
+        if config is None:
+            return BeamDecodePlan(reason="unsupported_geometry")
+    elif (
+        capability == (8, 0)
+        and len(prefix_lengths) == shape.batch
+        and all(n == shape.length for n in prefix_lengths)
     ):
-        return FUSED_CONFIG
-    return _tile_size_sm80(shape, suffix_length, sm_count)
+        config = _tile_size_sm80(shape, suffix_length, fingerprint["sm_count"])
+    else:
+        # Unkeyed graph capture supplies no host lengths, so its tile stays universal.
+        config = FUSED_CONFIG
+    return BeamDecodePlan(shape=shape, config=config)
 
 
 def segmented_prefix_fits(shape: PrefixShape, segments: int, columns: int) -> bool:
@@ -260,17 +260,10 @@ def resolve_beam_decode_plan(
             reason = "prefix_table_too_small"
     if not enable_fused:
         return BeamDecodePlan(reason=reason)
-    if fa_version is None:
-        return BeamDecodePlan(reason="fa_unavailable")
-    capability = tuple(fingerprint["capability"])
-    config = resolve_fused_config(
+    return resolve_fused_plan(
         shape,
         prefix_lengths=prefix_lengths,
         suffix_length=suffix_length,
         fa_version=fa_version,
-        capability=capability,
-        sm_count=fingerprint["sm_count"],
+        fingerprint=fingerprint,
     )
-    if config is None:
-        return BeamDecodePlan(reason=fused_rejection_reason(capability, fa_version))
-    return BeamDecodePlan(shape=shape, config=config)

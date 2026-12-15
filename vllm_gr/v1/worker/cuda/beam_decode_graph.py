@@ -17,7 +17,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 
-from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeObservation
+from vllm_gr.v1.worker.cuda.beam_decode_stats import observe_decode
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 
 
@@ -298,13 +298,9 @@ class BeamDecodeGraph:
             plan = getattr(metadata, "beam_decode_plan", None)
             if self.signature.variant != attention_graph_variant(metadata):
                 raise BeamDecodeCaptureUnsupported("Beam Decode graph variant changed")
-            if metadata is not None and plan is not None:
-                observation = DecodeObservation()
-                metadata.beam_decode_observer = observation
-                try:
+            if plan is not None:
+                with observe_decode(metadata) as observation:
                     output = CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)
-                finally:
-                    metadata.beam_decode_observer = None
                 actual, reason = observation.result(plan.kind, len(self.capture_attention))
                 if actual != plan.kind:
                     raise BeamDecodeCaptureUnsupported(

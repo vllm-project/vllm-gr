@@ -734,6 +734,20 @@ def test_graph_replay_consumes_hidden_through_shared_logits(sliced: bool) -> Non
     owner._forward.assert_not_called()
 
 
+def _decode_hooks(
+    worker: SimpleNamespace, owner: SimpleNamespace, *, strict: bool
+) -> CudaStageHooksV2:
+    update_worker_config(worker, enable_fused_beam_decode=True, beam_decode_strict=strict)
+    owner.bindings = (object(),)
+    owner.inputs = SimpleNamespace(width=4)
+    plan = BeamDecodePlan(
+        shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16), config=FUSED_CONFIG
+    )
+    owner.metadata = SimpleNamespace(beam_decode_plan=plan)
+    owner.attention = {"layer0": owner.metadata, "layer1": owner.metadata}
+    return CudaStageHooksV2(worker)
+
+
 @pytest.mark.l1  # type: ignore[misc]
 def test_diagnostics_count_completed_decode_stages_only(
     capture_runtime: CaptureRuntime,
@@ -746,22 +760,13 @@ def test_diagnostics_count_completed_decode_stages_only(
     rpc = SimpleNamespace(model_runner=worker)
     assert not any(get_beam_graph_runtime_stats(rpc)["beam_decode"].values())
     assert not hasattr(worker, "_gr_v2_runtime")
-    owner.bindings = (object(),)
-    owner.inputs = SimpleNamespace(width=4)
+    hooks = _decode_hooks(worker, owner, strict=False)
+    md = owner.metadata
     owner.dynamic = None
     owner._head_slice_request = 0
     owner._head_buffers = SimpleNamespace(release_slice=Mock())
     owner._decode_logits = Mock(return_value="logits")
     owner._forward_hidden = Mock()
-    md = SimpleNamespace(
-        beam_decode_plan=BeamDecodePlan(
-            shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16),
-            config=FUSED_CONFIG,
-        )
-    )
-    owner.metadata = md
-    owner.attention = {"layer0": md, "layer1": md}
-    hooks = CudaStageHooksV2(worker)
     hooks.decode_graph = Mock(return_value=graph)
     graph.select = Mock()
     graph.replay = Mock(side_effect=[RuntimeError("replay failed"), "hidden"])
@@ -797,6 +802,58 @@ def test_diagnostics_count_completed_decode_stages_only(
         "graph_fallbacks": {"runtime_capture": 1},
     }
     assert before["planned"] == {"fused": 1}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_strict_decode_rejects_missing_or_incompatible_plans_before_graph_lookup(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    worker, owner, _, _, _ = capture_runtime
+    hooks = _decode_hooks(worker, owner, strict=True)
+    hooks.decode_graph = Mock()
+    owner.metadata.explicit_fa_version = 3
+    for plan, reason in (
+        (None, "missing_plan"),
+        (BeamDecodePlan(reason="batch_invariant"), "batch_invariant"),
+        (owner.metadata.beam_decode_plan, "fa_version_mismatch"),
+    ):
+        owner.metadata.beam_decode_plan = plan
+        with pytest.raises(RuntimeError, match=f"beam_decode_strict.*{reason}"):
+            hooks.decode_logits(owner)
+    hooks.decode_graph.assert_not_called()
+    assert not any(get_v2_runtime(worker).decode_stats.snapshot().values())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_strict_decode_requires_complete_fused_evidence_on_eager_retry(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    worker, owner, _, _, _ = capture_runtime
+    hooks = _decode_hooks(worker, owner, strict=True)
+    md = owner.metadata
+    plan = md.beam_decode_plan
+    runtime = get_v2_runtime(worker)
+    runtime.runtime_failures[1, 4, *plan.graph_variant] = "capture refused"
+    launches = ["fused"]
+
+    def forward() -> str:
+        for kind in launches:
+            md.beam_decode_observer.record(kind)
+        return "logits"
+
+    owner._forward = forward
+    with pytest.raises(RuntimeError, match="beam_decode_strict.*incomplete_observation"):
+        hooks.decode_logits(owner)
+    launches.append("native")
+    with pytest.raises(RuntimeError, match="beam_decode_strict.*backend_mismatch"):
+        hooks.decode_logits(owner)
+    assert md.beam_decode_observer is None
+    assert not any(runtime.decode_stats.snapshot().values())
+    launches[1] = "fused"
+    assert hooks.decode_logits(owner) == "logits"
+    snapshot = runtime.decode_stats.snapshot()
+    assert snapshot["eager"] == {"fused": 1}
+    assert snapshot["graph_fallbacks"] == {"runtime_capture": 1}
 
 
 def test_mode_switch_releases_the_inactive_logits_buffer() -> None:
@@ -878,67 +935,3 @@ def test_startup_failure_is_local_to_batch(
 
 
 pytestmark = pytest.mark.cpu_test
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_strict_decode_rejects_missing_or_incompatible_plans_before_graph_lookup(
-    capture_runtime: CaptureRuntime,
-) -> None:
-    worker, owner, _, _, _ = capture_runtime
-    update_worker_config(worker, enable_fused_beam_decode=True, beam_decode_strict=True)
-    hooks = CudaStageHooksV2(worker)
-    hooks.decode_graph = Mock()
-    owner.bindings = (object(),)
-    owner.inputs = SimpleNamespace(width=4)
-    owner.metadata = SimpleNamespace(beam_decode_plan=None, explicit_fa_version=3)
-    with pytest.raises(RuntimeError, match="beam_decode_strict.*missing_plan"):
-        hooks.decode_logits(owner)
-    owner.metadata.beam_decode_plan = BeamDecodePlan(reason="batch_invariant")
-    with pytest.raises(RuntimeError, match="beam_decode_strict.*batch_invariant"):
-        hooks.decode_logits(owner)
-    owner.metadata.beam_decode_plan = BeamDecodePlan(
-        shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16), config=FUSED_CONFIG
-    )
-    with pytest.raises(RuntimeError, match="beam_decode_strict.*fa_version_mismatch"):
-        hooks.decode_logits(owner)
-    hooks.decode_graph.assert_not_called()
-    assert not any(get_v2_runtime(worker).decode_stats.snapshot().values())
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_strict_decode_requires_complete_fused_evidence_on_eager_retry(
-    capture_runtime: CaptureRuntime,
-) -> None:
-    worker, owner, _, _, _ = capture_runtime
-    update_worker_config(worker, enable_fused_beam_decode=True, beam_decode_strict=True)
-    hooks = CudaStageHooksV2(worker)
-    owner.bindings = (object(),)
-    owner.inputs = SimpleNamespace(width=4)
-    plan = BeamDecodePlan(
-        shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16), config=FUSED_CONFIG
-    )
-    md = SimpleNamespace(beam_decode_plan=plan)
-    owner.metadata = md
-    owner.attention = {"layer0": md, "layer1": md}
-    runtime = get_v2_runtime(worker)
-    runtime.runtime_failures[1, 4, *plan.graph_variant] = "capture refused"
-    launches = ["fused"]
-
-    def forward() -> str:
-        for kind in launches:
-            md.beam_decode_observer.record(kind)
-        return "logits"
-
-    owner._forward = forward
-    with pytest.raises(RuntimeError, match="beam_decode_strict.*incomplete_observation"):
-        hooks.decode_logits(owner)
-    launches.append("native")
-    with pytest.raises(RuntimeError, match="beam_decode_strict.*backend_mismatch"):
-        hooks.decode_logits(owner)
-    assert md.beam_decode_observer is None
-    assert not any(runtime.decode_stats.snapshot().values())
-    launches[1] = "fused"
-    assert hooks.decode_logits(owner) == "logits"
-    snapshot = runtime.decode_stats.snapshot()
-    assert snapshot["eager"] == {"fused": 1}
-    assert snapshot["graph_fallbacks"] == {"runtime_capture": 1}

@@ -3,7 +3,10 @@
 """Host-only evidence for CUDA Beam Decode execution."""
 
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -28,6 +31,17 @@ class DecodeObservation:
         if self.kind != planned:
             return self.kind, self.reason or "backend_mismatch"
         return self.kind, self.reason
+
+
+@contextmanager
+def observe_decode(metadata: Any) -> Iterator[DecodeObservation]:
+    """Observe one eager forward or FULL capture, including all its attention layers."""
+    observation = DecodeObservation()
+    metadata.beam_decode_observer = observation
+    try:
+        yield observation
+    finally:
+        metadata.beam_decode_observer = None
 
 
 class DecodeStats:

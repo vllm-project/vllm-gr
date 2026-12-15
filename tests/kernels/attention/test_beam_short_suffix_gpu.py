@@ -6,14 +6,21 @@
 """Dense references and exact FA2 comparisons for short-suffix attention."""
 
 from collections.abc import Callable, Generator
+from itertools import product
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
 
+from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+    PrefixShape,
+    device_fingerprint,
+)
 from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     FUSED_CONFIG,
     BeamDecodeConfig,
+    resolve_fused_plan,
 )
 
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -158,7 +165,15 @@ def test_fused_beam_decode_against_dense(
     dtype: torch.dtype,
 ) -> None:
     _check_fused_beam_decode(
-        batch, width, heads, kv_heads, dim, page, max_prefix, graph_replay, dtype
+        batch,
+        width,
+        max_prefix,
+        graph_replay,
+        heads=heads,
+        kv_heads=kv_heads,
+        dim=dim,
+        page=page,
+        dtype=dtype,
     )
 
 
@@ -167,7 +182,7 @@ def test_fused_beam_decode_against_dense(
 @torch.inference_mode()
 def test_fused_beam_decode_onerec_page16(batch: int) -> None:
     # The two-request graph replays lengths on both sides of a 128-token tile boundary.
-    _check_fused_beam_decode(batch, 128, 16, 8, 128, 16, 257, batch == 2, torch.bfloat16)
+    _check_fused_beam_decode(batch, 128, 257, graph_replay=batch == 2)
 
 
 @pytest.mark.l2
@@ -185,47 +200,71 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
 def test_fused_beam_decode_replays_changing_prefix_and_suffix(
     fa_version: int, page: int, batch: int, capacity: int, max_prefix: int
 ) -> None:
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-        PrefixShape,
-        multi_processor_count,
-    )
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
-        resolve_fused_config,
-    )
-
-    capability = torch.cuda.get_device_capability()
-    if fa_version == 3 and capability != (9, 0):
-        pytest.skip("the fused FA3 kernel requires SM90")
-    config = FUSED_CONFIG
-    if fa_version == 3:
-        # Generic capture cannot select a tile from the initial host prefix lengths.
-        resolved = resolve_fused_config(
-            PrefixShape(batch, 128, 0, 16, 8, 128, "torch.bfloat16", page),
-            prefix_lengths=[],
-            suffix_length=1,
-            fa_version=3,
-            capability=capability,
-            sm_count=multi_processor_count(torch.accelerator.current_device_index()),
-        )
-        assert resolved is not None and resolved.fa_version == 3
-        config = resolved
+    # Generic capture cannot select a tile from the initial host prefix lengths.
+    shape = PrefixShape(batch, 128, 0, 16, 8, 128, "torch.bfloat16", page)
+    config = FUSED_CONFIG if fa_version == 2 else _fused_config(shape, fa_version, [], 1)
     # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
     _check_fused_beam_decode(
-        batch,
-        128,
-        16,
-        8,
-        128,
-        page,
-        max_prefix,
-        True,
-        torch.bfloat16,
-        config=config,
-        capacity=capacity,
+        batch, 128, max_prefix, graph_replay=True, page=page, config=config, capacity=capacity
     )
 
 
-def _capture_fused_graph(run: Callable[[], None]) -> torch.cuda.CUDAGraph:
+def _fused_config(
+    shape: PrefixShape, version: int, lengths: list[int], suffix: int
+) -> BeamDecodeConfig:
+    device = device_fingerprint(torch.accelerator.current_device_index())
+    if version == 3 and tuple(device["capability"]) != (9, 0):
+        pytest.skip("the fused FA3 kernel requires SM90")
+    plan = resolve_fused_plan(
+        shape, prefix_lengths=lengths, suffix_length=suffix, fa_version=version, fingerprint=device
+    )
+    if plan.reason == "unsupported_device":
+        pytest.skip("fused decode is not enabled on this device")
+    assert plan.config is not None and plan.config.fa_version == version, plan.reason
+    return plan.config
+
+
+def _fused_runner(
+    case: Case,
+    output: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    cu_q: torch.Tensor,
+    step: torch.Tensor,
+    *,
+    graph_replay: bool,
+    config: BeamDecodeConfig = FUSED_CONFIG,
+    slot: int = 1,
+    scale: float = 1.0,
+) -> Callable[[], None]:
+    """Bind stable buffers once, then run eager or replay with their updated contents."""
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
+
+    query, k, v, pk, pv, active = case
+
+    def run() -> None:
+        fused_beam_decode_attention_(
+            output=output,
+            query=query,
+            prefix_key=pk,
+            prefix_value=pv,
+            prefix_block_table=table,
+            prefix_lengths=lengths,
+            cu_query=cu_q,
+            suffix_key=k,
+            suffix_value=v,
+            slot=slot,
+            decode_step=step,
+            active_mask=active if graph_replay else None,
+            beam_width=query.shape[0] // lengths.numel(),
+            scale=scale,
+            config=config,
+        )
+
+    if not graph_replay:
+        return run
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -234,17 +273,13 @@ def _capture_fused_graph(run: Callable[[], None]) -> torch.cuda.CUDAGraph:
         with torch.cuda.graph(graph, stream=stream):
             run()
     torch.cuda.current_stream().wait_stream(stream)
-    return graph
+    return cast(Callable[[], None], graph.replay)
 
 
 @pytest.mark.l2
 @torch.inference_mode()
 def test_fused_fa2_private_suffix_fp32_weights() -> None:
     """Rounding exp(-0.5) to BF16 before multiplying V would erase the residual."""
-    from vllm_gr.v1.attention.backends.beam_fused_decode import (
-        fused_beam_decode_attention_,
-    )
-
     width, page = 17, 64  # Two query heads per KV head and a partial final tile.
     q, k, v, pk, pv, active = make_case(width, 4, 2, 128, 2, torch.bfloat16, prefix_len=page)
     # The paired query heads see scores (0, -0.5) and (0, 0).
@@ -264,26 +299,8 @@ def test_fused_fa2_private_suffix_fp32_weights() -> None:
     step_buf = table.new_full((1,), -1)
     output = torch.empty_like(q)
 
-    def run() -> None:
-        fused_beam_decode_attention_(
-            output=output,
-            query=q,
-            prefix_key=pk.unsqueeze(0),
-            prefix_value=pv.unsqueeze(0),
-            prefix_block_table=table,
-            prefix_lengths=lengths,
-            cu_query=cu_q,
-            suffix_key=k,
-            suffix_value=v,
-            slot=1,
-            decode_step=step_buf,
-            active_mask=active,
-            beam_width=width,
-            scale=1.0,
-            config=FUSED_CONFIG,
-        )
-
-    graph = _capture_fused_graph(run)
+    case = (q, k, v, pk[None], pv[None], active)
+    replay = _fused_runner(case, output, table, lengths, cu_q, step_buf, graph_replay=True)
     # Replay the cancellation twice with complementary masks and different
     # neighboring beam histories. The KV heads have opposite residuals.
     for step, length in ((0, page), (1, 0), (1, 0), (-1, page)):
@@ -291,7 +308,7 @@ def test_fused_fa2_private_suffix_fp32_weights() -> None:
         lengths.fill_(length)
         active.logical_not_()
         v[1, 1::2].neg_()
-        graph.replay()
+        replay()
         _, _, dense = reference(q, k, v, pk[:length], pv[:length], step, active, scale=1.0)
         torch.testing.assert_close(output, dense.bfloat16(), atol=0, rtol=0)
         if step == 1:
@@ -303,30 +320,10 @@ def test_fused_fa2_private_suffix_fp32_weights() -> None:
 @torch.inference_mode()
 def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
     """Two private positions with cancellation that exposes BF16 weight rounding."""
-    from vllm_gr.v1.attention.backends.beam_fused_decode import (
-        fused_beam_decode_attention_,
-    )
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
-        resolve_fused_config,
-    )
-
-    capability = torch.cuda.get_device_capability()
-    if capability != (9, 0):
-        pytest.skip("the fused FA3 kernel requires SM90")
     width, heads, kv_heads, dim = 33, 4, 2, 128
     rows = width * 2
-    config = resolve_fused_config(
-        PrefixShape(2, width, 1, heads, kv_heads, dim, "torch.bfloat16", page),
-        prefix_lengths=[0, 1],
-        suffix_length=2,
-        fa_version=3,
-        capability=capability,
-        sm_count=torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        ).multi_processor_count,
-    )
-    assert config is not None and config.fa_version == 3
+    shape = PrefixShape(2, width, 1, heads, kv_heads, dim, "torch.bfloat16", page)
+    config = _fused_config(shape, 3, [0, 1], 2)
     q, keys, values, _, _, active = make_case(rows, heads, kv_heads, dim, 2, torch.bfloat16)
     q.zero_()
     q[:, ::2, 0] = 1
@@ -338,28 +335,17 @@ def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
     cu_q = torch.tensor([0, width, rows], device="cuda", dtype=torch.int32)
     step_buf = torch.tensor([-1], device="cuda", dtype=torch.int32)
     output = q.new_full((rows + 1, heads, dim), 91)
-    mask = active if graph_replay else None
-
-    def run() -> None:
-        fused_beam_decode_attention_(
-            output=output[:rows],
-            query=q,
-            prefix_key=pk,
-            prefix_value=pv,
-            prefix_block_table=table,
-            prefix_lengths=lengths,
-            cu_query=cu_q,
-            suffix_key=keys,
-            suffix_value=values,
-            slot=1,
-            decode_step=step_buf,
-            active_mask=mask,
-            beam_width=width,
-            scale=1.0,
-            config=config,
-        )
-
-    graph = _capture_fused_graph(run) if graph_replay else None
+    case = (q, keys, values, pk, pv, active)
+    run = _fused_runner(
+        case,
+        output[:rows],
+        table,
+        lengths,
+        cu_q,
+        step_buf,
+        graph_replay=graph_replay,
+        config=config,
+    )
 
     # Closed forms for the four heads. The first score is +/-1, the second
     # is zero, and the second KV head negates both values. Compute the dense
@@ -375,7 +361,7 @@ def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
 
     for step in (1, 2, -1):
         active.logical_not_()
-        live = active if mask is not None else torch.ones_like(active)
+        live = active if graph_replay else torch.ones_like(active)
         step_buf.fill_(step)
         keys.fill_(float("nan"))
         values.fill_(float("nan"))
@@ -389,10 +375,7 @@ def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
             values[1, :rows, 1].neg_()
             keys[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
             values[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
-        if graph is None:
-            run()
-        else:
-            graph.replay()
+        run()
         for request, length in enumerate((0, 1)):
             sl = slice(request * width, (request + 1) * width)
             _, _, dense = reference(
@@ -427,47 +410,16 @@ def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
 @pytest.mark.parametrize("graph_replay", [False, True], ids=["eager", "graph"])
 @torch.inference_mode()
 def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
-    from itertools import product
-
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-        PrefixShape,
-        multi_processor_count,
-    )
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
-        resolve_fused_config,
-    )
-
-    capability = torch.cuda.get_device_capability()
-    sm_count = multi_processor_count(torch.accelerator.current_device_index())
     checked = set()
     # Check each distinct FA2 specialization selected on this device once.
     for length, batch, width, suffix in product(
         (128, 256, 512, 1024, 2048, 4096), (1, 2, 4), (128, 256), (1, 2)
     ):
         shape = PrefixShape(batch, width, length, 16, 8, 128, "torch.bfloat16", 16)
-        config = resolve_fused_config(
-            shape,
-            prefix_lengths=[length] * batch,
-            suffix_length=suffix,
-            fa_version=2,
-            capability=capability,
-            sm_count=sm_count,
-        )
-        if config is None:
-            pytest.skip("fused FA2 is not enabled on this device")
+        config = _fused_config(shape, 2, [length] * batch, suffix)
         if config not in checked:
             _check_fused_beam_decode(
-                batch,
-                width,
-                16,
-                8,
-                128,
-                16,
-                length,
-                graph_replay,
-                torch.bfloat16,
-                config=config,
-                suffix_length=suffix,
+                batch, width, length, graph_replay, config=config, suffix_length=suffix
             )
             checked.add(config)
 
@@ -475,23 +427,19 @@ def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
 def _check_fused_beam_decode(
     batch: int,
     width: int,
-    heads: int,
-    kv_heads: int,
-    dim: int,
-    page: int,
     max_prefix: int,
     graph_replay: bool,
-    dtype: torch.dtype,
     *,
+    heads: int = 16,
+    kv_heads: int = 8,
+    dim: int = 128,
+    page: int = 16,
+    dtype: torch.dtype = torch.bfloat16,
     config: BeamDecodeConfig = FUSED_CONFIG,
     suffix_length: int | None = None,
     capacity: int = 3,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
-    from vllm_gr.v1.attention.backends.beam_fused_decode import (
-        fused_beam_decode_attention_,
-    )
-
     rows = batch * width
     slot = 1 if batch == 1 else 0
     scale = 0.17  # Distinct from the default for both head dimensions.
@@ -511,28 +459,19 @@ def _check_fused_beam_decode(
     table = torch.zeros(batch, pages * 2, device="cuda", dtype=torch.int32)[:, 1::2]
     table.copy_(torch.randperm(batch * pages, device="cuda").reshape(batch, pages))
     step_buf = torch.zeros(2, device="cuda", dtype=torch.int32)[1:]
-    mask = active if graph_replay else None
-
-    def run() -> None:
-        fused_beam_decode_attention_(
-            output=outputs[:rows],
-            query=query,
-            prefix_key=pk,
-            prefix_value=pv,
-            prefix_block_table=table,
-            prefix_lengths=lengths,
-            cu_query=cu_q,
-            suffix_key=keys,
-            suffix_value=values,
-            slot=slot,
-            decode_step=step_buf,
-            active_mask=mask,
-            beam_width=width,
-            scale=scale,
-            config=config,
-        )
-
-    graph = _capture_fused_graph(run) if graph_replay else None
+    case = (query, keys, values, pk, pv, active)
+    run = _fused_runner(
+        case,
+        outputs[:rows],
+        table,
+        lengths,
+        cu_q,
+        step_buf,
+        graph_replay=graph_replay,
+        config=config,
+        slot=slot,
+        scale=scale,
+    )
 
     cases = [
         (0, [0, page + 1, page - 1, page]),
@@ -541,7 +480,7 @@ def _check_fused_beam_decode(
     ]
     if capacity > 3:
         cases.append((3, [0, page - 1, page + 1, max_prefix]))
-    if mask is not None:
+    if graph_replay:
         cases.append((-1, [page * 2 - 1, 0]))
     if suffix_length is not None:
         cases = [(suffix_length - 1, [max_prefix] * batch)]
@@ -557,10 +496,7 @@ def _check_fused_beam_decode(
         # Poison padding: a masked weight times an accidentally loaded NaN value is still NaN.
         keys[..., step + 1 :, :].fill_(float("nan"))
         values[..., step + 1 :, :].fill_(float("nan"))
-        if graph is None:
-            run()
-        else:
-            graph.replay()
+        run()
 
         for request, length in enumerate(host_lengths[:batch]):
             sl = slice(request * width, (request + 1) * width)
@@ -572,7 +508,7 @@ def _check_fused_beam_decode(
                 pk[page_ids].flatten(0, 1)[:length],
                 pv[page_ids].flatten(0, 1)[:length],
                 step,
-                active[sl] if mask is not None else torch.ones_like(active[sl]),
+                active[sl] if graph_replay else torch.ones_like(active[sl]),
                 slot=slot,
                 scale=scale,
             )

@@ -42,7 +42,7 @@ from vllm_gr.v1.worker.cuda.beam_decode_graph import (
     BeamDecodeCaptureUnsupported,
     attention_graph_variant,
 )
-from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeObservation, DecodeStats
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeStats, observe_decode
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
@@ -61,14 +61,10 @@ def _eager_decode(
 ) -> torch.Tensor | None:
     metadata = getattr(owner, "metadata", None)
     plan = getattr(metadata, "beam_decode_plan", None)
-    if metadata is None or plan is None:
+    if plan is None:
         return owner._forward()
-    observation = DecodeObservation()
-    metadata.beam_decode_observer = observation
-    try:
+    with observe_decode(metadata) as observation:
         logits = owner._forward()
-    finally:
-        metadata.beam_decode_observer = None
     actual, reason = observation.result(plan.kind, len(owner.attention))
     if strict and (actual != "fused" or reason):
         raise BeamDecodeStrictError(reason or actual, fa_version=plan.config.fa_version)
