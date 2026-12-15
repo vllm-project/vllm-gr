@@ -81,6 +81,11 @@ selects attention on eligible fresh prompts.
 
 ## Performance
 
+Each GR Prefill manager captures its buckets serially on one CUDA stream.
+Later captures can reuse free blocks in the graph pool from larger buckets,
+including those captured in PIECEWISE mode. FULL capture still checks each
+shape separately before making it available for replay.
+
 A token bucket can serve several nearby prompt lengths with one capture.
 Closer bucket spacing reduces padding and increases the number of graphs the
 worker may need to capture and keep. Prefix-cache hits can reduce the selected

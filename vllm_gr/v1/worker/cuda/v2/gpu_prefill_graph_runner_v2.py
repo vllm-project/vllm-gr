@@ -20,6 +20,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
+    CreateForwardFn,
+    CudaGraphManager,
     ModelCudaGraphManager,
 )
 
@@ -169,7 +171,26 @@ class PrefillCapturePlan:
         return result
 
 
-class GRPrefillCudaGraphManager(ModelCudaGraphManager):
+class _PrefillCaptureStream(CudaGraphManager):
+    """Reuse the manager's stream across serial sub-plans in one graph pool.
+
+    ModelCudaGraphManager builds the forward function and calls super().capture
+    without a stream. This override runs between it and CudaGraphManager so
+    later buckets can reuse free blocks in the graph pool on the same stream.
+    """
+
+    def capture(
+        self,
+        create_forward_fn: CreateForwardFn,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if stream is None:
+            stream = self.capture_stream
+        super().capture(create_forward_fn, progress_bar_desc, stream=stream)
+
+
+class GRPrefillCudaGraphManager(ModelCudaGraphManager, _PrefillCaptureStream):
     """Instance-local plan/dispatch adapter; capture mechanics remain native."""
 
     def __init__(self, runner: Any, plan: PrefillCapturePlan) -> None:
@@ -207,6 +228,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         self._graphs_captured = False
         self._prefill_scope = None
         self.graphs.clear()
+        self.capture_stream = None
         self.hidden_states = None
         self.aux_hidden_states.clear()
         self.intermediate_tensors = None
