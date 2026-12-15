@@ -102,6 +102,7 @@ class GREngineCore(EngineCore):
     pause = hot_update.pause
     resume = hot_update.resume
     reload_trie = hot_update.reload_trie
+    set_user_kv_hot_users = hot_update.set_user_kv_hot_users
 
     def __init__(
         self,

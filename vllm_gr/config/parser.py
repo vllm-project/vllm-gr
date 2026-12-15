@@ -228,7 +228,10 @@ def _decode_gr_config(
 
 def _primitive(value: object) -> object:
     if isinstance(value, UserKVConfig):
-        return asdict(value)
+        data = asdict(value)
+        if data["hot_users"] is not None:
+            data["hot_users"] = list(data["hot_users"])
+        return data
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, tuple):

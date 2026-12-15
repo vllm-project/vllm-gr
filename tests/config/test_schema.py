@@ -8,6 +8,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Callable
+from typing import Any, cast
 from dataclasses import FrozenInstanceError, dataclass, field
 
 import pytest
@@ -16,6 +17,7 @@ from vllm_gr.config import (
     ConstraintTableSpec,
     GRConfig,
     gr_config_from_mapping,
+    gr_config_to_mapping,
     validation,
 )
 from vllm_gr.config.models import UserKVConfig
@@ -103,6 +105,32 @@ def test_user_kv_mapping_accepts_declared_settings_and_rejects_unknown_keys() ->
     assert validation.validate_user_kv({}) == UserKVConfig()
     with pytest.raises(ValueError, match="mapping of user KV settings"):
         validation.validate_user_kv({**settings, "max_pages": 4})
+
+
+def test_user_kv_hot_allowlist_validates_and_round_trips_through_public_config() -> None:
+    config = gr_config_from_mapping(
+        {
+            "gr": {
+                "user_kv": {
+                    "enabled": True,
+                    "namespace": "test",
+                    "max_users": 2,
+                    "max_blocks": 4,
+                    "hot_users": ["a", "b"],
+                }
+            }
+        }
+    )
+    assert config.user_kv.hot_users == ("a", "b")
+    mapping = gr_config_to_mapping(config)
+    mapped_gr = cast(dict[str, Any], mapping["gr"])
+    assert cast(dict[str, Any], mapped_gr["user_kv"])["hot_users"] == ["a", "b"]
+    assert gr_config_from_mapping(mapping) == config
+
+    assert validation.validate_user_kv({"hot_users": []}).hot_users == ()
+    for hot_users in "a", [""], ["a", "a"], [1]:
+        with pytest.raises(ValueError, match="hot_users"):
+            validation.validate_user_kv({"hot_users": hot_users})
 
 
 def test_config_import_keeps_device_runtime_unloaded() -> None:

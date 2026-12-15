@@ -112,3 +112,23 @@ def _reload_trie(core: Any, path: str, version: str) -> dict[str, Any]:
 
 def reload_trie(core: Any, path: str, version: str) -> Any:
     return _guard(_reload_trie, core, path, version)
+
+
+def set_user_kv_hot_users(core: Any, hot_users: list[str] | None) -> Any:
+    """Update the live User KV allowlist without restarting the engine."""
+    from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
+
+    try:
+        cache = get_user_kv_cache(core.scheduler)
+        if cache is None:
+            raise ValueError("set_user_kv_hot_users requires gr.user_kv.enabled")
+        cache.set_hot_users(hot_users)
+        return {
+            "ok": True,
+            "all_users": cache.hot_users is None,
+            "hot_user_count": cache.hot_user_count,
+        }
+    except ValueError as error:
+        return {"ok": False, "error": str(error), "error_type": "invalid"}
+    except Exception as error:
+        return {"ok": False, "error": str(error), "error_type": "update_failed"}

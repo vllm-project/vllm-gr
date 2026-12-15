@@ -139,7 +139,13 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
 
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    for name in ("service_status", "pause", "resume", "reload_trie"):
+    for name in (
+        "service_status",
+        "pause",
+        "resume",
+        "reload_trie",
+        "set_user_kv_hot_users",
+    ):
         assert getattr(GREngineCoreProc, name) is getattr(hot_update, name)
     assert GREngineCoreProc.resume_scheduler is EngineCoreProc.resume_scheduler
     core = object.__new__(GREngineCoreProc)

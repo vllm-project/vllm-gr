@@ -28,8 +28,9 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture
-def directory() -> tuple[UserKVCache, SimpleNamespace]:
+def _make_directory(
+    hot_users: tuple[str, ...] | None = None,
+) -> tuple[UserKVCache, SimpleNamespace]:
     empty = KVCacheBlocks(([],))
     manager = SimpleNamespace(
         block_pool=BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2),
@@ -40,11 +41,16 @@ def directory() -> tuple[UserKVCache, SimpleNamespace]:
     manager.get_blocks = lambda _: manager.live_blocks
     cache = UserKVCache(
         cast(KVCacheManager, manager),
-        UserKVConfig(True, "test", 1, 1),
+        UserKVConfig(True, "test", 1, 1, hot_users=hot_users),
         2,
         Mock(spec=UserKVGraphPolicy),
     )
     return cache, manager
+
+
+@pytest.fixture
+def directory() -> tuple[UserKVCache, SimpleNamespace]:
+    return _make_directory()
 
 
 def _stage_history(
@@ -56,6 +62,7 @@ def _stage_history(
 ) -> UserKVSessionState:
     manager.live_blocks = KVCacheBlocks((blocks,))
     state = cache.admit(request, ref.to_wire(), 4)
+    assert state is not None
     assert request.prompt_token_ids is not None
     cache.plan_prefill(state, len(request.prompt_token_ids))
     cache.stage(state, request.request_id, tuple(block.block_id for block in blocks))
@@ -81,6 +88,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     assert (history.ref_cnt, tail.ref_cnt) == (1, 1)
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
     query = cache.admit(request, reuse.to_wire(), 4)
+    assert query is not None
     cache.plan_prefill(query, 3)
     assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
 
@@ -123,6 +131,7 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
 
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
     query = cache.admit(request, reuse.to_wire(), 4)
+    assert query is not None
     cache.plan_prefill(query, 3)
     assert query.source is not None
     assert not cache.evict_idle(query.source)
@@ -173,6 +182,7 @@ def test_user_kv_reset_restores_pins_on_native_failure(
     assert cache.epoch == 0 and history.ref_cnt == 1
     reuse = UserKVRef("a", "v1", 2, digest, "reuse")
     query = cache.admit(request, reuse.to_wire(), 4)
+    assert query is not None
     cache.plan_prefill(query, 3)
     blocks, computed, boundary = cache.computed_blocks(query)
     assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)
@@ -182,3 +192,73 @@ def test_user_kv_reset_restores_pins_on_native_failure(
     assert cache.epoch == 1 and history.ref_cnt == 0
     cache.plan_prefill(query, 3)
     assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
+
+
+def test_user_kv_hot_allowlist_gates_residency_and_can_change_at_runtime() -> None:
+    cache, manager = _make_directory(("a",))
+    pool = manager.block_pool
+    (history,) = pool.get_new_blocks(1)
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v1", 2, digest, "populate")
+    state = _stage_history(cache, manager, request, populate, [history])
+    pool.free_blocks((history,))
+    assert cache.publish(state)
+
+    non_hot = UserKVRef("b", "v1", 2, digest, "populate")
+    assert cache.admit(request, non_hot.to_wire(), 4) is None
+
+    reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+    query = cache.admit(request, reuse.to_wire(), 4)
+    assert query is not None
+    cache.plan_prefill(query, 3)
+    assert cache.computed_blocks(query)[1] == 2
+    cache.release(query)
+
+    with pytest.raises(ValueError, match="duplicate user IDs"):
+        cache.set_hot_users(["a", "a"])
+    cache.set_hot_users([])
+    assert cache.hot_user_count == 0
+    assert history.ref_cnt == 0
+    assert cache.admit(request, reuse.to_wire(), 4) is None
+
+    cache.set_hot_users(["a"])
+    assert cache.hot_user_count == 1
+    assert cache.admit(request, reuse.to_wire(), 4) is not None
+    cache.set_hot_users(None)
+    assert cache.hot_user_count is None
+    assert cache.admit(request, non_hot.to_wire(), 4) is not None
+
+
+def test_user_kv_hot_demotion_waits_for_active_history_and_drops_pending_pin() -> None:
+    cache, manager = _make_directory(("a",))
+    pool = manager.block_pool
+    history, pending = pool.get_new_blocks(2)
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v1", 2, digest, "populate")
+    state = _stage_history(cache, manager, request, populate, [history])
+    pool.free_blocks((history,))
+    assert cache.publish(state)
+    pool.touch((history,))  # A native request currently holds the history.
+
+    reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+    query = cache.admit(request, reuse.to_wire(), 4)
+    assert query is not None
+    cache.plan_prefill(query, 3)
+    cache.set_hot_users([])
+    assert cache.hot_user_count == 0
+    assert history.ref_cnt == 2  # Demotion cannot reclaim active pages.
+
+    pool.free_blocks((history,))
+    cache.release(query)
+    assert history.ref_cnt == 0
+
+    cache.set_hot_users(["a"])
+    staged = _stage_history(cache, manager, request, populate, [pending])
+    pool.free_blocks((pending,))
+    assert pending.ref_cnt == 1  # The staged populate pin has not been published.
+    cache.set_hot_users([])
+    assert cache.publish(staged)
+    assert pending.ref_cnt == 0
+    assert cache.admit(request, reuse.to_wire(), 4) is None

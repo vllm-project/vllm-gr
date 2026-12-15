@@ -219,6 +219,8 @@ retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
+The `set_user_kv_hot_users` utility replaces the live User KV allowlist through
+the same Core-thread serialization.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without

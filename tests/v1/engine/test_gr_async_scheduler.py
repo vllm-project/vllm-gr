@@ -1308,6 +1308,26 @@ def test_native_kv_dispatch_lease_survives_abort_until_receipt() -> None:
 
 
 @pytest.mark.l1
+def test_user_kv_hot_allowlist_admits_non_hot_ref_as_cold() -> None:
+    digest = history_token_digest([1, 2, 3])
+    ref = UserKVRef("cold", "v1", 3, digest, "populate")
+    batch = make_batch_request()
+    batch.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
+    cache = UserKVCache(
+        cast(Any, SimpleNamespace()),
+        UserKVConfig(True, "test", 1, 1, hot_users=("hot",)),
+        2,
+        AscendUserKVGraphPolicy({}, frozenset()),
+    )
+    scheduler = _scheduler()
+    scheduler._gr_user_kv_cache = cache
+
+    session = add_gr_session(scheduler, batch)
+
+    assert session.user_kv is None
+
+
+@pytest.mark.l1
 def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2)
     history, tail = pool.get_new_blocks(2)
@@ -1348,6 +1368,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         add_gr_session(scheduler, batch)
     scheduler._gr_user_kv_cache = cache
     state = cache.admit(request, populate.to_wire(), 4)
+    assert state is not None
     cache.plan_prefill(state, 3)
     cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     pool.free_blocks((history, tail))
@@ -1504,6 +1525,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     digest = history_token_digest([1, 2, 3, 4])
     populate = UserKVRef("a", "v1", 4, digest, "populate")
     published = cache.admit(request, populate.to_wire(), 4)
+    assert published is not None
     cache.plan_prefill(published, 4)
     cache.stage(published, request.request_id, tuple(block.block_id for block in history))
     pool.free_blocks(tables.pop(request.request_id))
@@ -1687,6 +1709,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     digest = history_token_digest([1, 2])
     old_ref = UserKVRef("a", "v1", 2, digest, "populate")
     old = cache.admit(request, old_ref.to_wire(), 4)
+    assert old is not None
     cache.plan_prefill(old, 3)
     cache.stage(old, request.request_id, (previous.block_id,))
     pool.free_blocks((previous,))
@@ -1785,6 +1808,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     for version, expected in (("v1", [previous]), ("v2", [])):
         reuse = UserKVRef("a", version, 2, digest, "reuse")
         query = cache.admit(request, reuse.to_wire(), 4)
+        assert query is not None
         cache.plan_prefill(query, 3)
         assert cache.computed_blocks(query)[0].blocks == (expected,)
 

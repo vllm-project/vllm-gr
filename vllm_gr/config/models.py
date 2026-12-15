@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 
 from vllm_gr.config.schema import ConfigFieldSpec
+from vllm_gr.user_kv import normalize_user_kv_hot_users
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
 MULTI_TRIE_CONSTRAINT_TABLE_FORMAT = "constraint_table_v2"
@@ -48,12 +49,13 @@ def absolute_config_path(value: str, name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class UserKVConfig:
-    """Capacity and trusted namespace for the offline history directory."""
+    """Capacity, trusted namespace, and optional hot-user allowlist."""
 
     enabled: bool = False
     namespace: str | None = None
     max_users: int | None = None
     max_blocks: int | None = None
+    hot_users: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -66,6 +68,11 @@ class UserKVConfig:
             value = getattr(self, name)
             if (self.enabled or value is not None) and (type(value) is not int or value < 1):
                 raise ValueError(f"gr.user_kv.{name} must be a positive integer")
+        object.__setattr__(
+            self,
+            "hot_users",
+            normalize_user_kv_hot_users(self.hot_users, name="gr.user_kv.hot_users"),
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,7 +10,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
-from vllm_gr.user_kv import UserKVRef, history_token_digest
+from vllm_gr.user_kv import (
+    UserKVRef,
+    history_token_digest,
+    normalize_user_kv_hot_users,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -48,7 +52,7 @@ class UserKVSessionState:
 
 
 class UserKVCache:
-    """Keep one published history version per user and account for its pins."""
+    """Keep one published history version per eligible user and account for its pins."""
 
     def __init__(
         self,
@@ -64,17 +68,46 @@ class UserKVCache:
         self.max_blocks = config.max_blocks
         self.block_size = block_size
         self.graph_policy = graph_policy
+        self.hot_users: frozenset[str] | None = (
+            None if config.hot_users is None else frozenset(config.hot_users)
+        )
         self.epoch = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
-    def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
+    @property
+    def hot_user_count(self) -> int | None:
+        """Number of allowlisted users, or None when every managed user is eligible."""
+        return None if self.hot_users is None else len(self.hot_users)
+
+    def _eligible(self, uid: str) -> bool:
+        return self.hot_users is None or uid in self.hot_users
+
+    def set_hot_users(self, hot_users: object) -> None:
+        """Replace the allowlist; None makes every managed user eligible again.
+
+        Histories of removed users stop being reused immediately. Idle entries are
+        reclaimed now; active entries are reclaimed when their last request releases
+        them.
+        """
+        users = normalize_user_kv_hot_users(hot_users)
+        self.hot_users = None if users is None else frozenset(users)
+        for key in tuple(self._entries):
+            history = self._entries[key]
+            if not self._eligible(key[2]) and self._idle(history):
+                self._remove(key)
+
+    def admit(
+        self, request: EngineCoreRequest, data: object, width: int
+    ) -> UserKVSessionState | None:
         ref = UserKVRef.from_wire(data)
         tokens = request.prompt_token_ids
         if tokens is None or ref.history_length > len(tokens):
             raise ValueError("user_kv history_length exceeds the real token prompt")
         if history_token_digest(tokens[: ref.history_length]) != ref.history_digest:
             raise ValueError("user_kv history_digest does not match the real token prompt")
+        if not self._eligible(ref.uid):
+            return None
         history_blocks = ref.history_length // self.block_size
         if ref.operation == "populate" and not 0 < history_blocks <= self.max_blocks:
             raise ValueError("user_kv populate requires complete history pages within its budget")
@@ -167,8 +200,15 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
+        if state.epoch != self.epoch:
+            return False
+        if not self._eligible(state.ref.uid):
+            # The user left the allowlist after admission. Drop the staged pin and
+            # let the request succeed through the cold path without retaining it.
+            self._release_pending(state)
+            return True
         pending = state.pending
-        if pending is None or state.epoch != self.epoch:
+        if pending is None:
             return False
         previous = self._entries.get(state.key)
         if previous is not None and previous.ref == pending.ref:
@@ -208,6 +248,9 @@ class UserKVCache:
     def release(self, state: UserKVSessionState) -> None:
         self._release_pending(state)
         state.source = None
+        history = self._entries.get(state.key)
+        if history is not None and not self._eligible(state.key[2]) and self._idle(history):
+            self._remove(state.key)
 
     def reset(self, reset_native: Callable[[], bool]) -> bool:
         """Release directory pins for an idle native reset and commit on success."""

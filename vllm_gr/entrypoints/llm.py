@@ -214,6 +214,34 @@ class GRLLM(LLM):
             run_beam_search(self._create_beam_search_client(), call),
         )
 
+    def set_user_kv_hot_users(self, hot_users: Sequence[str] | None) -> None:
+        """Replace the live User KV allowlist without restarting the engine.
+
+        ``None`` removes the allowlist, so every managed user can retain history
+        again. The engine must have been started with ``gr.user_kv.enabled=True``.
+        """
+        from vllm_gr.user_kv import normalize_user_kv_hot_users
+
+        users = normalize_user_kv_hot_users(hot_users)
+        payload = None if users is None else list(users)
+        client = getattr(self.llm_engine, "engine_core", None)
+        if client is None:
+            raise RuntimeError("User KV management requires an initialized engine core")
+        call_utility = getattr(client, "call_utility", None)
+        if callable(call_utility):
+            result = call_utility("set_user_kv_hot_users", payload)
+        else:
+            core = getattr(client, "engine_core", None)
+            method = getattr(core, "set_user_kv_hot_users", None)
+            if not callable(method):
+                raise RuntimeError("User KV management requires EngineCore support")
+            result = method(payload)
+        if isinstance(result, dict) and result.get("ok") is False:
+            message = str(result.get("error", "User KV update failed"))
+            if result.get("error_type") == "invalid":
+                raise ValueError(message)
+            raise RuntimeError(message)
+
     def _create_beam_search_client(self) -> "BeamSearchFrontend":
         """Create the offline A2 request/session adapter."""
         from vllm_gr.entrypoints.beam_search.client import (
