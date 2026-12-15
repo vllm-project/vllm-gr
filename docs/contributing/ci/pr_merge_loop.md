@@ -27,9 +27,17 @@ changed path is under `docs/`, ends in `.md`, or is the root `mkdocs.yml`.
 Changes to `docs/design/runtime_patch_inventory.md` or
 `docs/design/patch_inventory.yaml` use the usual Buildkite flow because the
 CUDA `ready` pipeline checks both files for consistency.
+Files under `docs/cli/patches/` also require CI because the images use them.
 Both paths of a rename must qualify. GitHub still runs the applicable
-documentation and static checks. Buildkite runs its usual steps for mixed
-changes, an unresolved diff, and pushes to `main`.
+documentation and static checks.
+
+After a PR merges into `main`, Buildkite can also skip the CUDA and NPU
+image builds and merge tests. For a push webhook, the selector checks the
+first-parent diff locally. Only if it contains documentation changes alone
+does the selector query GitHub's public repository activity to confirm that
+the diff covers the entire PR merge. Mixed changes, direct pushes, missing
+or ambiguous activity, and lookup failures keep the usual CI steps.
+Scheduled builds, nightly runs on `main`, and manual rebuilds still run.
 
 The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
 parity case on their respective devices. Both start separate engines with

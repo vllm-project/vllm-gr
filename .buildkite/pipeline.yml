@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
-  - label: "Check for docs-only PR"
+  - label: "Check for docs-only changes"
     key: select-ci-steps
     agents:
       queue: medium_cpu_queue_premerge

@@ -4,10 +4,13 @@
 """Select and expand Buildkite steps before uploading pipelines."""
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
 import sys
+import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +41,59 @@ def is_documentation(path: bytes) -> bool:
     )
 
 
-def is_docs_only_pr() -> bool:
-    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+def _git(*args: str) -> bytes:
+    return subprocess.run(["git", *args], check=True, capture_output=True, timeout=60).stdout
+
+
+def _is_docs_only_main_merge() -> bool:
+    env = os.environ
+    if (
+        env.get("BUILDKITE_BRANCH") != "main"
+        or env.get("BUILDKITE_SOURCE") != "webhook"
+        or env.get("BUILDKITE_GITHUB_EVENT") != "push"
+        or env.get("BUILDKITE_TAG")
+        or env.get("BUILDKITE_REBUILT_FROM_BUILD_ID")
+        or env.get("NIGHTLY") == "1"
+    ):
+        return False
+
+    try:
+        head, parent = _git("rev-parse", "HEAD", "HEAD^1").decode("ascii").split()
+        if head != env.get("BUILDKITE_COMMIT") or not _is_docs_only_diff(parent, head):
+            return False
+
+        # A push can contain earlier code commits. Only skip if GitHub confirms
+        # that the local diff spans the entire main branch update for a PR merge.
+        # This relies on main blocking non-fast-forward updates. Otherwise, a
+        # force-push back to an earlier merge could match its old activity record
+        # before GitHub reports the rewind.
+        url = "https://api.github.com/repos/vllm-project/vllm-gr/activity?ref=refs%2Fheads%2Fmain"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            events = json.load(response)
+        if not isinstance(events, list):
+            return False
+        matches = [
+            event
+            for event in events
+            if isinstance(event, dict)
+            and event.get("ref") == "refs/heads/main"
+            and event.get("after") == head
+        ]
+        return (
+            len(matches) == 1
+            and matches[0].get("activity_type") == "pr_merge"
+            and matches[0].get("before") == parent
+        )
+    except (OSError, HTTPException, subprocess.SubprocessError, ValueError) as error:
+        print(f"Cannot classify main merge, running normal CI: {error}", file=sys.stderr)
+        return False
+
+
+def is_docs_only_build() -> bool:
+    pr = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+    if pr == "false":
+        return _is_docs_only_main_merge()
+    if not pr.isdigit():
         return False
     if os.environ.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") != "main":
         return False
@@ -51,38 +105,22 @@ def is_docs_only_pr() -> bool:
             len(head) != 40 or any(c not in "0123456789abcdef" for c in head.lower())
         ):
             raise ValueError("invalid PR head SHA")
-        git_options = {"check": True, "capture_output": True, "timeout": 60}
-        if (
-            subprocess.run(
-                ["git", "rev-parse", "--is-shallow-repository"], **git_options
-            ).stdout.strip()
-            != b"false"
-        ):
+        if _git("rev-parse", "--is-shallow-repository").strip() != b"false":
             raise ValueError("shallow checkout")
-        subprocess.run(["git", "fetch", "--no-tags", "origin", "refs/heads/main"], **git_options)
-        bases = subprocess.run(
-            ["git", "merge-base", "--all", "FETCH_HEAD", head], **git_options
-        ).stdout.split()
+        _git("fetch", "--no-tags", "origin", "refs/heads/main")
+        bases = _git("merge-base", "--all", "FETCH_HEAD", head).split()
         if len(bases) != 1:
             raise ValueError("no unique PR merge base")
-        diff = subprocess.run(
-            [
-                "git",
-                "diff",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "--name-status",
-                "-z",
-                bases[0].decode("ascii"),
-                head,
-                "--",
-            ],
-            **git_options,
-        ).stdout
+        return _is_docs_only_diff(bases[0].decode("ascii"), head)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(f"Cannot classify PR diff, running normal CI: {error}", file=sys.stderr)
         return False
 
+
+def _is_docs_only_diff(base: str, head: str) -> bool:
+    diff = _git(
+        "diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z", base, head, "--"
+    )
     # With rename detection disabled, a move must qualify at both paths.
     if not diff.endswith(b"\0"):
         return False
@@ -231,8 +269,8 @@ def main() -> int:
     parser.add_argument("--upload", action="store_true", help="Upload instead of printing YAML")
     args = parser.parse_args()
 
-    if args.upload and args.pipeline.resolve() == CI_STEPS_PATH and is_docs_only_pr():
-        print("Skipping Buildkite CI steps for a documentation-only pull request.", file=sys.stderr)
+    if args.upload and args.pipeline.resolve() == CI_STEPS_PATH and is_docs_only_build():
+        print("Skipping Buildkite CI steps for documentation-only changes.", file=sys.stderr)
         return 0
 
     try:
