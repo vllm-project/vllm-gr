@@ -13,6 +13,32 @@ from vllm_gr.v1.attention.backends import beam_prefix_policy
 from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan, PrefixShape
 
 
+class BeamDecodeStrictError(RuntimeError):
+    """A requested fused Decode launch cannot be honored."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        fa_version: int | None = None,
+        requested_version: int | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.fa_version = fa_version
+        self.requested_version = requested_version
+
+    def __str__(self) -> str:
+        message = f"gr.beam_decode_strict requires fused Beam Decode, got {self.reason}"
+        if self.fa_version is not None:
+            message += f" (FA{self.fa_version})"
+        if self.requested_version is not None:
+            message += f", requested FA{self.requested_version}"
+        if self.reason == "segmented":
+            message += ". Set gr.prefix_policy to 'off' to disable segmentation."
+        return message
+
+
 @dataclass(frozen=True, slots=True)
 class BeamDecodeConfig:
     block_m: int
@@ -78,12 +104,33 @@ class BeamDecodePlan:
         """Remove specialization for startup capture or a rejected layer."""
         return BeamDecodePlan(reason=reason)
 
+    def require_fused(self, fa_version: int | None = None) -> None:
+        """Reject an incompatible plan before graph selection or dispatch."""
+        if self.config is None:
+            raise BeamDecodeStrictError(self.reason or self.kind, fa_version=fa_version)
+        if fa_version is not None and self.config.fa_version != fa_version:
+            raise BeamDecodeStrictError(
+                "fa_version_mismatch",
+                fa_version=self.config.fa_version,
+                requested_version=fa_version,
+            )
+
 
 _SUPPORTED_FA: dict[tuple[int, ...], tuple[int, ...]] = {
     (8, 0): (2,),
     (9, 0): (2, 3),
     (12, 0): (2,),
 }
+
+
+def fused_rejection_reason(capability: tuple[int, ...], fa_version: int) -> str:
+    """Explain a missing fused launch for either stage or generic dispatch."""
+    if capability not in _SUPPORTED_FA:
+        return "unsupported_device"
+    if fa_version not in _SUPPORTED_FA[capability]:
+        return "unsupported_fa_version"
+    return "unsupported_geometry"
+
 
 # The launcher passes M/N as constexpr arguments and warps/stages as compiler options.
 FUSED_CONFIG = BeamDecodeConfig(block_m=32, block_n=128, num_warps=4, num_stages=2)
@@ -225,9 +272,5 @@ def resolve_beam_decode_plan(
         sm_count=fingerprint["sm_count"],
     )
     if config is None:
-        if capability not in _SUPPORTED_FA:
-            return BeamDecodePlan(reason="unsupported_device")
-        if fa_version not in _SUPPORTED_FA[capability]:
-            return BeamDecodePlan(reason="unsupported_fa_version")
-        return BeamDecodePlan(reason="unsupported_geometry")
+        return BeamDecodePlan(reason=fused_rejection_reason(capability, fa_version))
     return BeamDecodePlan(shape=shape, config=config)

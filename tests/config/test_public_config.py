@@ -532,3 +532,29 @@ def test_platform_replaced_additional_config_receives_limits(
     assert host.additional_config is not original_additional
     assert "vllm_gr_limits" in host.additional_config
     assert "vllm_gr_limits" not in original_additional
+
+
+def test_strict_decode_startup_and_worker_round_trip(tmp_path: Path) -> None:
+    assert not GRConfig().beam_decode_strict
+    assert not load_gr_config(COMMON_ENGINE_CONFIG).beam_decode_strict
+    path = tmp_path / "strict.yaml"
+    path.write_text("gr:\n  enable_fused_beam_decode: true\n  beam_decode_strict: true\n")
+    cfg = load_gr_config(path)
+    assert cfg.beam_decode_strict
+    assert not load_gr_config(path, overrides={"beam_decode_strict": False}).beam_decode_strict
+    assert gr_config_from_mapping(gr_config_to_mapping(cfg)) == cfg
+    host = SimpleNamespace(additional_config={})
+    cfg.write_to_vllm_config(host)
+    snapshot = json.loads(json.dumps(host.additional_config))
+    assert GRConfig.from_vllm_config(SimpleNamespace(additional_config=snapshot)) == cfg
+
+
+@pytest.mark.parametrize("invalid", [None, 0, 1, "true", "false"])  # type: ignore[misc]
+def test_strict_decode_rejects_non_boolean(invalid: object) -> None:
+    with pytest.raises(TypeError, match="beam_decode_strict must be a boolean"):
+        gr_config_from_mapping({"gr": {"beam_decode_strict": invalid}})
+
+
+def test_strict_decode_requires_explicit_fusion() -> None:
+    with pytest.raises(ValueError, match="requires gr.enable_fused_beam_decode"):
+        GRConfig(beam_decode_strict=True)

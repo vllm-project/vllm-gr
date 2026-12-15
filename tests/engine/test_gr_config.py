@@ -611,6 +611,51 @@ def test_native_yaml_types_match_cli_and_python(
     assert from_cli.model == str(tmp_path)
 
 
+def test_strict_fa3_startup_matches_cli_and_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.entrypoints.cli import serve as native_serve
+
+    from vllm_gr.entrypoints.cli import main
+
+    captured: list[Any] = []
+
+    async def capture_server(args: Any) -> None:
+        captured.append(EngineArgs.from_cli_args(args))
+
+    monkeypatch.setattr(native_serve, "run_server", capture_server)
+    path = tmp_path / "strict.yaml"
+    path.write_text(
+        "attention-config: {backend: CUSTOM, flash_attn_version: 3}\n"
+        'gr: {enable_fused_beam_decode: true, prefix_policy: "off"}\n'
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "vllm",
+            "serve",
+            str(tmp_path),
+            "--gr",
+            "--config",
+            str(path),
+            "--gr.beam_decode_strict",
+            "true",
+        ],
+    )
+    main.dispatch_main()
+    (cli,) = captured
+    python = prepared_engine_args(model=str(tmp_path), config=path, gr={"beam_decode_strict": True})
+    for engine in (cli, python):
+        cfg = GRConfig.from_vllm_config(engine)
+        assert cfg.beam_decode_strict and cfg.enable_fused_beam_decode
+        assert cfg.deployment.prefix_policy == "off"
+        assert engine.attention_config.flash_attn_version == 3
+
+
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:
     base = tmp_path / "base.yaml"
     base.write_text("max-model-len: 4k\n")

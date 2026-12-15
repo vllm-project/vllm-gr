@@ -17,6 +17,7 @@ from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     FUSED_CONFIG,
     BeamDecodeConfig,
     BeamDecodePlan,
+    BeamDecodeStrictError,
     resolve_beam_decode_plan,
     resolve_fused_config,
 )
@@ -165,6 +166,8 @@ def test_calibrated_fa2_has_priority_only_when_the_split_is_usable():
     plan = _plan(shape, **settings)
     assert plan.kind == "segmented" and plan.prefix == PrefixPlan(2, 1, 5)
     assert plan.config is None and plan.prefix_length_bucket == 10240
+    with pytest.raises(BeamDecodeStrictError, match="beam_decode_strict.*segmented.*prefix_policy"):
+        plan.require_fused(2)
     assert plan.graph_variant == (10240, 2, 1, 5)
     assert replace(plan, prefix=PrefixPlan(2, 1, 4)).graph_variant != plan.graph_variant
     assert plan.as_native() == BeamDecodePlan()
@@ -201,11 +204,16 @@ def test_native_plan_keeps_rejection_out_of_graph_identity(options, reason):
     plan = _plan(**options)
     assert plan.kind == "native" and plan.reason == reason
     assert plan.graph_variant == () and plan.prefix_length_bucket == 0
+    with pytest.raises(BeamDecodeStrictError, match=reason or "native"):
+        plan.require_fused()
 
 
 def test_fused_plan_keeps_dynamic_lengths_out_of_graph_identity():
     plan = _plan(enable_fused=True)
     assert plan.kind == "fused" and plan.config == _SHORT
+    plan.require_fused(2)
+    with pytest.raises(BeamDecodeStrictError, match="fa_version_mismatch.*FA2.*requested FA3"):
+        plan.require_fused(3)
     assert plan.graph_variant == (0, *_SHORT.graph_key)
     assert _plan(replace(_SHAPE, length=127), enable_fused=True).graph_variant == plan.graph_variant
     ragged = _plan(prefix_lengths=[127, 128], enable_fused=True)
@@ -213,7 +221,14 @@ def test_fused_plan_keeps_dynamic_lengths_out_of_graph_identity():
 
 
 def _stage_metadata(
-    monkeypatch, *, sms=108, version=2, page=16, enable_fused=True, prefix_policy="off"
+    monkeypatch,
+    *,
+    sms=108,
+    version=2,
+    page=16,
+    enable_fused=True,
+    prefix_policy="off",
+    strict=False,
 ):
     import torch
 
@@ -239,6 +254,7 @@ def _stage_metadata(
     )
     context = SimpleNamespace(
         enable_fused_beam_decode=enable_fused,
+        beam_decode_strict=strict,
         enable_short_suffix_attention=True,
         decode_step_buf=torch.ones(1, dtype=torch.int32),
         max_decode_steps=3,
@@ -315,6 +331,43 @@ def test_stage_disabled_and_batch_invariant_skip_device_selection(monkeypatch, e
 
 
 @pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"enable_fused": False}, "fused_disabled"),
+        ({"version": 4}, "unsupported_fa_version"),
+        ({"version": 3, "page": 32}, "unsupported_geometry"),
+        ({"prefix_policy": "auto"}, "segmented"),
+        ({}, "batch_invariant"),
+    ],
+)
+def test_strict_stage_rejects_nonfused_plan_before_graph_lookup(monkeypatch, options, reason):
+    from vllm import envs
+
+    from vllm_gr.v1.attention.backends import beam_prefix_policy
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", reason == "batch_invariant")
+    monkeypatch.setattr(beam_prefix_policy, "available_prefix_versions", lambda device: (2,))
+    monkeypatch.setattr(
+        beam_prefix_policy, "resolve_prefix_plan", Mock(return_value=PrefixPlan(2, 1, 4))
+    )
+    with pytest.raises(BeamDecodeStrictError, match=f"beam_decode_strict.*{reason}"):
+        _stage_metadata(monkeypatch, strict=True, **options)
+
+
+def _cuda_query(rows, dtype):
+    import torch
+
+    class CudaQuery(torch.Tensor):  # type: ignore[misc]
+        # Slicing this CPU tensor retains its subclass. No CUDA context is needed.
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    return torch.empty(rows, 16, 128, dtype=dtype).as_subclass(CudaQuery)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
     "case,actual,reason",
     [
         ("fused", "fused", None),
@@ -330,7 +383,9 @@ def test_stage_disabled_and_batch_invariant_skip_device_selection(monkeypatch, e
         ("failed_launch", None, None),
     ],
 )
-def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, actual, reason):
+def test_stage_layers_execute_and_report_without_replanning(
+    monkeypatch, case, actual, reason, strict
+):
     """Exercise dispatch on CPU, replacing only the device operations."""
     import torch
 
@@ -343,15 +398,9 @@ def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, a
     )
     from vllm_gr.v1.attention.backends.cuda import beam_decode_dispatch
 
-    class CudaQuery(torch.Tensor):  # type: ignore[misc]
-        # Slicing this CPU tensor retains its subclass. No CUDA context is needed.
-        @property
-        def is_cuda(self) -> bool:
-            return True
-
     split = case == "segmented" or case.startswith("split_")
     version, page = (2, 16) if split else (3, 64)
-    metadata = _stage_metadata(monkeypatch, version=version, page=page)
+    metadata = _stage_metadata(monkeypatch, version=version, page=page, strict=strict)
     if split:
         metadata.beam_decode_plan = BeamDecodePlan(shape=_SHAPE, prefix=PrefixPlan(2, 1, 4))
         metadata.prefix_max_seq_len = _SHAPE.length
@@ -371,7 +420,7 @@ def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, a
     observer = metadata.beam_decode_observer = Mock()
     rows = metadata.num_actual_tokens
     dtype = torch.float16 if case == "wrong_dtype" else torch.bfloat16
-    q = torch.empty(rows, 16, 128, dtype=dtype).as_subclass(CudaQuery)
+    q = _cuda_query(rows, dtype)
     keys = torch.empty(16, page, 8, 128, dtype=dtype)
     if case == "unaligned":
         keys = keys.new_empty(keys.numel() + 1)[1:].view_as(keys)
@@ -407,6 +456,12 @@ def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, a
             run()
         observer.record.assert_not_called()
         return
+    if strict and actual != "fused":
+        with pytest.raises(BeamDecodeStrictError, match=reason or actual):
+            run()
+        for operation in (observer.record, launch, native, segmented, suffix):
+            operation.assert_not_called()
+        return
     run()
     run()
     assert metadata.beam_decode_plan is plan
@@ -435,3 +490,94 @@ def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, a
         )
         assert (segmented if actual == "segmented" else native).call_count == 3
         assert observer.record.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        None,
+        "mixed_batch",
+        "missing_beam_rows",
+        "fused_disabled",
+        "prefix_bucket",
+        "fa_version_mismatch",
+        "unsupported_fa_version",
+        "unsupported_geometry",
+        "fa3_alignment",
+    ],
+)
+def test_strict_unplanned_decode_never_falls_through_to_native(monkeypatch, reason):
+    import torch
+
+    from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_fused_decode
+
+    metadata = _stage_metadata(monkeypatch, version=3, page=64, strict=True)
+    metadata.beam_decode_plan = None
+    version = 3
+    rows = metadata.num_actual_tokens
+    q = _cuda_query(rows, torch.bfloat16)
+    keys = torch.empty(16, 64, 8, 128, dtype=q.dtype)
+    if reason == "mixed_batch":
+        metadata.std_indices = torch.tensor([0])
+    elif reason == "missing_beam_rows":
+        metadata.prefix_indices = None
+    elif reason == "fused_disabled":
+        metadata.beam_session.context.enable_fused_beam_decode = False
+    elif reason == "prefix_bucket":
+        metadata.prefix_length_bucket = 128
+    elif reason == "fa_version_mismatch":
+        version = 2
+    elif reason == "unsupported_fa_version":
+        metadata.explicit_fa_version = version = 4
+    elif reason == "unsupported_geometry":
+        keys = keys[:, :32]
+    elif reason == "fa3_alignment":
+        keys = keys.new_empty(keys.numel() + 1)[1:].view_as(keys)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    launch = Mock()
+    forbidden = Mock(side_effect=AssertionError("strict Decode entered a non-fused path"))
+    monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", launch)
+    monkeypatch.setattr(beam_attn_gpu, "flash_attn_varlen_func", forbidden)
+    monkeypatch.setattr(beam_attn_gpu, "prefix_attention", forbidden)
+
+    def run():
+        beam_attn_gpu.cascade_attention(
+            torch.empty_like(q), q, keys, torch.empty_like(keys), metadata, None, 1.0, 0.0, version
+        )
+
+    if reason is None:
+        run()
+        assert launch.call_args.kwargs["config"] == _HOPPER
+    else:
+        with pytest.raises(BeamDecodeStrictError, match=f"beam_decode_strict.*{reason}"):
+            run()
+        launch.assert_not_called()
+
+
+def test_strict_context_only_applies_to_beam_decode(monkeypatch):
+    import torch
+
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    metadata = _stage_metadata(monkeypatch, strict=True)
+    q = torch.empty(metadata.num_actual_tokens, 16, 128)
+    keys = torch.empty(16, 16, 8, 128)
+    with pytest.raises(BeamDecodeStrictError, match="prefix_only"):
+        beam_attn_gpu.prefix_attention(
+            q,
+            keys,
+            keys,
+            metadata,
+            scale=1.0,
+            fa_version=2,
+            sliding_window_size=None,
+            logits_soft_cap=0.0,
+        )
+    metadata.is_beam_decode = False
+    metadata.prefix_indices = None
+    metadata.std_indices = torch.arange(q.shape[0])
+    metadata.num_std_indices = q.shape[0]
+    standard = Mock(return_value=q)
+    monkeypatch.setattr(beam_attn_gpu, "flash_attn_varlen_func", standard)
+    beam_attn_gpu.cascade_attention(torch.empty_like(q), q, keys, keys, metadata, None, 1.0, 0.0, 2)
+    standard.assert_called_once()

@@ -121,6 +121,38 @@ layer before publishing a graph. A missing observation, mixed backends or
 a layer fallback rejects the capture. The existing recovery path checks
 device health before permitting eager execution. Unexpected errors propagate.
 
+### Strict fusion
+
+Use this startup YAML to require fused FA3 on a supported SM90 model.
+The native attention setting selects the Decode FA version. The GR Prefill
+override does not select the Decode version.
+
+```yaml
+attention-config:
+  backend: CUSTOM
+  flash_attn_version: 3
+gr:
+  enable_fused_beam_decode: true
+  beam_decode_strict: true
+  prefix_policy: "off"
+```
+
+The same boolean is available in the Python `gr` mapping and as
+`--gr.beam_decode_strict true` on `vllm serve --gr`. It defaults to
+`false`. Setting it without enabling fusion is a configuration error.
+Omit the FA version to require fusion with the automatically resolved version.
+
+Strict mode rejects a non-fused plan, an FA mismatch, a mixed batch or a
+layer that cannot use its fused launch. For example, an unaligned FA3
+cache raises an error with `fa3_alignment`. A winning calibrated FA2 split
+with `prefix_policy: auto` raises `segmented`. Set the policy to `off` for
+an isolated fusion test. Rejections can surface during startup capture or
+the first affected request. No rejected stage counts as a successful Decode.
+
+Strict mode applies to the attention backend. A recoverable graph refusal
+can still run fused attention eagerly. Check the replay counters separately
+when testing CUDA Graphs. Standard Prefill and ordinary attention are unchanged.
+
 ### Inspect actual dispatch
 
 Take two snapshots through `llm.llm_engine.collective_rpc("get_gr_beam_graph_runtime_stats")`
@@ -148,6 +180,7 @@ It does not imply GPU completion, a kernel count or a speedup.
 | `prefix_calibration_path`, `prefix_min_chain_us` | Select the calibration profile and the minimum predicted unsplit chain time for segmentation. |
 | `enable_short_suffix_attention` | Defaults to `true` on eligible CUDA CUSTOM engines. Set to `false` under `gr` at startup to use the packed path. |
 | `enable_fused_beam_decode` | Defaults to `false`. Allows a single launch for eligible pure CUDA Beam Decode when no calibrated split is selected. |
+| `beam_decode_strict` | Defaults to `false`. Requires fusion to be enabled and forbids Beam Decode attention fallback. |
 
 The fused kernel scans paged prefix KV and each beam's private suffix KV in one
 program. Both regions contribute to the same softmax state. The host selects

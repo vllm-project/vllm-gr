@@ -548,10 +548,23 @@ class GRConfig:
     )
     """Opt-in history residency for single-prompt offline Ascend requests."""
 
+    beam_decode_strict: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_beam_decode_strict",
+                canonical_path=("gr", "beam_decode_strict"),
+            )
+        },
+    )
+    """Require fused CUDA Beam Decode without attention backend fallback."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
+        if self.beam_decode_strict and not self.enable_fused_beam_decode:
+            raise ValueError("gr.beam_decode_strict requires gr.enable_fused_beam_decode=true")
         self._resolve_beam_widths()
         if self.deployment.beam_only and self.beam_max_width is None:
             raise ValueError("gr.beam_only requires a configured Beam width")

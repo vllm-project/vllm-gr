@@ -344,6 +344,7 @@ Change capture geometry and caching one at a time.
 | `gr.prefill_flash_attn_version` | Default `auto` can select FA3 for eligible FA2 Prefill shapes. Explicit 2 or 3 selects the version subject to support; `null` follows Decode. Compare supported versions with equal input shape and dtype and check actual backend dispatch. |
 | Native `attention-config.flash_attn_version` | Controls the Decode FlashAttention version. Eligible FA2 shapes allow the GR prefix segmentation strategy, while FA3 and FA4 use their native splitting. Test version changes together with their actual prefix execution mode. |
 | `gr.enable_fused_beam_decode` | Defaults to `false`. Allows a single launch for eligible CUDA Beam Decode after calibrated FA2 segmentation has been considered. Compare at the same resolved FA version and [check the actual backend](../design/feature/cuda_decode_attention.md#inspect-actual-dispatch). |
+| `gr.beam_decode_strict` | Require a fused launch on every Beam Decode layer. Set `enable_fused_beam_decode: true` and pin the native Decode FA version to test a specific implementation. [Strict fusion](../design/feature/cuda_decode_attention.md#strict-fusion) still permits fused eager execution. |
 | `gr.enable_short_suffix_attention` | Default true. Permits the fused short Decode suffix attention and prefix-state merge for eligible pure single-query Beam shapes. Its benefit depends on suffix length, KV/head geometry, backend version and kernel resources. Compare against the packed path when investigating Decode attention. |
 
 ### Shared prefix segmentation

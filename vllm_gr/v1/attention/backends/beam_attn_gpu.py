@@ -32,6 +32,8 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
 from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan
 from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     BeamDecodePlan,
+    BeamDecodeStrictError,
+    fused_rejection_reason,
     segmented_prefix_fits,
 )
 from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
@@ -610,22 +612,29 @@ def _try_fused_beam_decode(
     if not getattr(session.context, "enable_fused_beam_decode", False):
         return "fused_disabled"
     config = plan.config if plan is not None else None
-    if not _is_pure_beam_decode(metadata, session.beam_width) or not query.is_cuda:
+    pure = _is_pure_beam_decode(metadata, session.beam_width)
+    if not pure or not query.is_cuda:
+        if getattr(session.context, "beam_decode_strict", False):
+            return "non_uniform_beam_rows" if not pure else "not_cuda"
         return "ineligible_attention"
     # Planned launches already passed the layer feature checks. Generic
     # callers can carry an independent prefix bucket that must be preserved.
-    if plan is None and (
-        query.dtype not in (torch.float16, torch.bfloat16)
-        or fa_version not in (2, 3)
-        or envs.VLLM_BATCH_INVARIANT
-        or getattr(metadata, "prefix_length_bucket", 0)
-        or sliding_window not in (None, (-1, -1), [-1, -1])
-        or softcap
-        or alibi_slopes is not None
-        or sinks is not None
-    ):
-        return "ineligible_attention"
-
+    if plan is None:
+        if fa_version not in (2, 3):
+            return "unsupported_fa_version"
+        if envs.VLLM_BATCH_INVARIANT:
+            return "batch_invariant"
+        if getattr(metadata, "prefix_length_bucket", 0):
+            return "prefix_bucket"
+        if query.dtype not in (torch.float16, torch.bfloat16):
+            return "unsupported_dtype"
+        if (
+            sliding_window not in (None, (-1, -1), [-1, -1])
+            or softcap
+            or alibi_slopes is not None
+            or sinks is not None
+        ):
+            return "attention_features"
     rows, heads, dim = query.shape
     table = metadata.prefix_block_table
     lengths = metadata.prefix_seqlens_kv_device
@@ -691,6 +700,7 @@ def _try_fused_beam_decode(
             else (metadata.prefix_seqlens_kv_cpu or [])
         )
         fingerprint = device_fingerprint(query.device.index)
+        capability = tuple(fingerprint["capability"])
         config = resolve_fused_config(
             PrefixShape(
                 batch=batch,
@@ -705,10 +715,12 @@ def _try_fused_beam_decode(
             prefix_lengths=host_lengths,
             suffix_length=metadata.incremental_suffix_kv_len,
             fa_version=fa_version,
-            capability=tuple(fingerprint["capability"]),
+            capability=capability,
             sm_count=fingerprint["sm_count"],
         )
-    if config is None:
+        if config is None:
+            return fused_rejection_reason(capability, fa_version)
+    elif config is None:
         return "unsupported_launch"
     if config.fa_version == 3 and any(
         cache.stride(-1) != 1
@@ -763,6 +775,11 @@ def prefix_attention(
     ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> AttentionState:
     """Compute a canonical state; suffix fusion is independent of the plan."""
+    session = getattr(attn_metadata, "beam_session", None)
+    if getattr(attn_metadata, "is_beam_decode", False) and getattr(
+        getattr(session, "context", None), "beam_decode_strict", False
+    ):
+        raise BeamDecodeStrictError("prefix_only", fa_version=fa_version)
     plain = (
         attn_metadata.prefix_block_table is not None
         and alibi_slopes is None
@@ -921,8 +938,25 @@ def cascade_attention(
     prefill_flash_attn_version: int | None = None,
     ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> None:
+    strict = False
     if attn_metadata.is_beam_decode or attn_metadata.prefix_indices is not None:
         beam_session = require_beam_decode_session(attn_metadata)
+        strict = getattr(getattr(beam_session, "context", None), "beam_decode_strict", False)
+        if strict:
+            # Reject mixed batches before writing any standard attention rows.
+            if attn_metadata.prefix_indices is None:
+                raise BeamDecodeStrictError("missing_beam_rows")
+            if attn_metadata.std_indices is not None:
+                raise BeamDecodeStrictError("mixed_batch")
+            if not getattr(beam_session.context, "enable_fused_beam_decode", False):
+                raise BeamDecodeStrictError("fused_disabled")
+            requested = getattr(attn_metadata, "explicit_fa_version", None)
+            if requested is not None and requested != vllm_flash_attn_version:
+                raise BeamDecodeStrictError(
+                    "fa_version_mismatch",
+                    fa_version=vllm_flash_attn_version,
+                    requested_version=requested,
+                )
         if attn_metadata.prefix_indices is not None:
             pool = resolve_beam_pool(attn_metadata, beam_pool)
 
@@ -978,6 +1012,8 @@ def cascade_attention(
             alibi_slopes,
             s_aux,
         )
+        if strict and plan is not None:
+            plan.require_fused(vllm_flash_attn_version)
         # Unkeyed generic callers retain their previous opt-in dispatch. A
         # keyed stage must never opportunistically switch to a different tile.
         try_fused = (
@@ -1006,6 +1042,8 @@ def cascade_attention(
                 if observer is not None:
                     observer.record("fused", None)
                 return
+            if strict:
+                raise BeamDecodeStrictError(rejection, fa_version=vllm_flash_attn_version)
             if plan is not None:
                 plan = plan.as_native(rejection)
             if _is_pure_beam_decode(attn_metadata, beam_session.beam_width):

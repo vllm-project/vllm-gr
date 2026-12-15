@@ -237,6 +237,12 @@ def validate_enable_fused_beam_decode(value: object) -> bool:
     return value
 
 
+def validate_beam_decode_strict(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("gr.beam_decode_strict must be a boolean")
+    return value
+
+
 def validate_beam_sid_stage_vocab(value: object) -> bool:
     if not isinstance(value, bool):
         raise TypeError("beam.sid_stage_vocab must be a boolean")

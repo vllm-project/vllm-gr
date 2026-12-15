@@ -20,6 +20,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
 )
 from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     BeamDecodePlan,
+    BeamDecodeStrictError,
     resolve_beam_decode_plan,
 )
 from vllm_gr.v1.beam import BEAM_DATA_VAR
@@ -142,6 +143,10 @@ def build_async(
     blocks = views["blocks"].view(batch, -1)
     context = session.context
     enable_fused = getattr(context, "enable_fused_beam_decode", False)
+    strict = getattr(context, "beam_decode_strict", False)
+    version = explicit_fa_version
+    if strict and not enable_fused:
+        raise BeamDecodeStrictError("fused_disabled", fa_version=version)
     if not enable_fused and prefix_policy == "off":
         plan = BeamDecodePlan()
     elif envs.VLLM_BATCH_INVARIANT:
@@ -150,7 +155,6 @@ def build_async(
         device = blocks.device.index
         lengths = layout["prefix_lengths"]
         dim = context.pools[0].unshared_key.shape[-1]
-        version = explicit_fa_version
         if version is None:
             # Match CudaBeamAttentionImpl for plain Decode. A newer optional
             # backend can be installed without being the layer's default.
@@ -187,6 +191,8 @@ def build_async(
             prefix_min_chain_us=prefix_min_chain_us,
             prefix_calibrations=prefix_calibrations,
         )
+    if strict:
+        plan.require_fused(version)
     return CudaBeamAttentionMetadata(
         num_actual_tokens=rows,
         prefix_policy=prefix_policy,

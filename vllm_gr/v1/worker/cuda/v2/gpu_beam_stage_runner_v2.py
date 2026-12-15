@@ -33,6 +33,9 @@ from typing import Any, ClassVar
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    BeamDecodeStrictError,
+)
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.cuda.beam_decode_graph import (
@@ -54,7 +57,7 @@ logger = init_logger(__name__)
 
 
 def _eager_decode(
-    owner: GPUBeamStageRunner, stats: DecodeStats, graph_fallback: str | None = None
+    owner: GPUBeamStageRunner, stats: DecodeStats, graph_fallback: str | None, *, strict: bool
 ) -> torch.Tensor | None:
     metadata = getattr(owner, "metadata", None)
     plan = getattr(metadata, "beam_decode_plan", None)
@@ -67,6 +70,8 @@ def _eager_decode(
     finally:
         metadata.beam_decode_observer = None
     actual, reason = observation.result(plan.kind, len(owner.attention))
+    if strict and (actual != "fused" or reason):
+        raise BeamDecodeStrictError(reason or actual, fa_version=plan.config.fa_version)
     stats.record(
         plan.kind,
         actual,
@@ -150,11 +155,17 @@ class CudaStageHooksV2(CudaStageHooks):
         cfg = _get_gr_config(worker)
         metadata = getattr(owner, "metadata", None)
         plan = getattr(metadata, "beam_decode_plan", None)
+        strict = getattr(cfg, "beam_decode_strict", False)
+        if strict:
+            # Replays bypass Python attention, so validate before selecting any graph.
+            if plan is None:
+                raise BeamDecodeStrictError("missing_plan")
+            plan.require_fused(getattr(metadata, "explicit_fa_version", None))
         variant = attention_graph_variant(metadata)
         geometry = (batch_size, owner.inputs.width, *variant)
         if geometry in runtime.runtime_failures:
             owner.graph = None
-            return _eager_decode(owner, runtime.decode_stats, "runtime_capture")
+            return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
         startup_failed = runtime.capture_failed or batch_size in (runtime.startup_failures or {})
         enabled = (
             not worker.model_config.enforce_eager
@@ -196,7 +207,7 @@ class CudaStageHooksV2(CudaStageHooks):
                     owner.inputs.width,
                     error,
                 )
-                return _eager_decode(owner, runtime.decode_stats, "runtime_capture")
+                return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
         if should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
             logits = _hidden_logits(owner, owner.graph.replay())
             # The graph validated every layer before publishing this variant.
@@ -205,7 +216,10 @@ class CudaStageHooksV2(CudaStageHooks):
                 runtime.decode_stats.record(plan.kind, plan.kind, replay=True, reason=plan.reason)
             return logits
         return _eager_decode(
-            owner, runtime.decode_stats, "startup_capture" if startup_failed else None
+            owner,
+            runtime.decode_stats,
+            "startup_capture" if startup_failed else None,
+            strict=strict,
         )
 
     def consume_retirement_state(
