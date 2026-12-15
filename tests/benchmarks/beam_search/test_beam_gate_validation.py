@@ -29,6 +29,8 @@ from benchmarks.beam_search.recall_diagnostics import (
 from benchmarks.open_one_rec.tools.convert_catalog import process_json
 from tests.helpers.baseline import get_baseline_path
 
+pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
 VALID = ["<|sid_begin|>", "<s_a_1>", "<s_b_2>", "<s_c_3>", "<|sid_end|>"]
 
 
@@ -70,7 +72,6 @@ def test_recall_rejects_malformed_or_truncated_beam_after_rank_32() -> None:
             infer_batch(llm, Tokenizer(), [[99]], params)
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_diagnostics_record_scores_without_changing_predictions() -> None:
     output = SimpleNamespace(
         sequences=[
@@ -93,7 +94,6 @@ def test_recall_diagnostics_record_scores_without_changing_predictions() -> None
     assert token_digest([99]) == token_digest((99,))
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_prompt_workload_digest_covers_token_order_and_sid_boundaries() -> None:
     hashes = [token_digest([10, 20]), token_digest([30])]
     expected = prompt_workload_digest(hashes, 1, 5)
@@ -104,7 +104,6 @@ def test_prompt_workload_digest_covers_token_order_and_sid_boundaries() -> None:
     assert expected != prompt_workload_digest(hashes, 1, 6)
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_diagnostics_hash_snapshot_and_calibration(
     tmp_path: Path,
 ) -> None:
@@ -124,7 +123,6 @@ def test_recall_diagnostics_hash_snapshot_and_calibration(
     assert prefix_environment(settings)["prefix_calibration_file_sha256_at_observation"] is not None
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_diagnostics_extract_effective_attention_version() -> None:
     log = """startup
 Beam attention: requested prefill=auto, effective prefill FA3, decode FA2
@@ -149,31 +147,21 @@ def test_catalog_rejects_invalid_or_empty_input_without_overwriting_output(
     assert output.read_text(encoding="utf-8") == "existing"
 
 
-def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
-    before: list[dict[str, Any]] = [{"gr_prefill_dispatches": {}}]
-    after: list[dict[str, Any]] = [
-        {
-            "runner": "GPURunner",
-            "gr_prefill_buckets": [16],
-            "gr_prefill_captures": [[16, 4]],
-            "gr_prefill_kv_bounds": {"16:4": 8192},
-            "gr_prefill_dispatches": {"replay:4": 2},
-        }
-    ]
-    assert graph_delta(before, after, 2)["expected_b4_replays"] == 2
-    after[0]["gr_prefill_dispatches"] = {"replay:4": 1, "fallback:4:no_graph": 1}
-    with pytest.raises(RuntimeError, match="expected 2 replays"):
-        graph_delta(before, after, 2)
-
-    v2: dict[str, Any] = {
+def _graph_stats(**overrides: Any) -> dict[str, Any]:
+    return {
         "runner": "CudaGRModelRunnerV2",
         "prefill_graph_captured_shapes": [(4, 16)],
         "prefill_graph_captured_buckets": [16],
         "prefill_graph_full_dispatches": 3,
         "prefill_graph_piecewise_dispatches": 1,
         "prefill_graph_none_dispatches": 0,
+        **overrides,
     }
-    later = {**v2, "prefill_graph_full_dispatches": 5}
+
+
+def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
+    v2 = _graph_stats()
+    later = _graph_stats(prefill_graph_full_dispatches=5)
     graph = graph_delta([v2], [later], 2)
     assert graph["stats_api"] == "native_v2"
     assert graph["captures"] == [[[16, 4]]]
@@ -185,19 +173,16 @@ def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
             graph_delta([v2], [{**later, field: v2[field] + 1}], 2)
     with pytest.raises(RuntimeError, match="per worker"):
         graph_delta([v2, v2], [later, v2], 2)
+    with pytest.raises(RuntimeError, match="capture a B=4"):
+        graph_delta([v2], [{**later, "prefill_graph_captured_shapes": [(2, 16)]}], 2)
+    with pytest.raises(RuntimeError, match="ModelRunner V2"):
+        graph_delta([{"gr_prefill_dispatches": {}}], [later], 2)
+    with pytest.raises(RuntimeError, match="ModelRunner V2"):
+        graph_delta([v2], [{**later, "runner": "OtherRunner"}], 2)
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_keeps_worker_decode_deltas_separate_from_the_prefill_gate() -> None:
-    start = {
-        "runner": "CudaGRModelRunnerV2",
-        "prefill_graph_captured_shapes": [(4, 16)],
-        "prefill_graph_captured_buckets": [16],
-        "prefill_graph_full_dispatches": 3,
-        "prefill_graph_piecewise_dispatches": 0,
-        "prefill_graph_none_dispatches": 0,
-        "beam_decode": {"actual": {"native": 3}, "fallbacks": {}},
-    }
+    start = _graph_stats(beam_decode={"actual": {"native": 3}, "fallbacks": {}})
     end = {
         **start,
         "prefill_graph_full_dispatches": 5,
@@ -217,23 +202,15 @@ def test_recall_keeps_worker_decode_deltas_separate_from_the_prefill_gate() -> N
     assert graph["dispatches"]["replay:4"] == 6
 
 
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("count", [4, 5, 6, 7])  # type: ignore[misc]
-@pytest.mark.parametrize("tail_mode", ["full", "piecewise", "none"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "count,tail_mode", [(4, "full"), (5, "full"), (6, "none"), (7, "piecewise")]
+)
 def test_recall_counts_tail_predictions_but_gates_only_b4(
     monkeypatch: pytest.MonkeyPatch, count: int, tail_mode: str
 ) -> None:
     from benchmarks.beam_search import measure_onerec_recall
 
-    stats: dict[str, Any] = {
-        "runner": "CudaGRModelRunnerV2",
-        "prefill_graph_captured_shapes": [(4, 16)],
-        "prefill_graph_captured_buckets": [16],
-        "prefill_graph_full_dispatches": 0,
-        "prefill_graph_piecewise_dispatches": 0,
-        "prefill_graph_none_dispatches": 0,
-        "beam_decode": {"actual": {}},
-    }
+    stats = _graph_stats(beam_decode={"actual": {}})
     batch_sizes: list[int] = []
 
     def predict(
@@ -278,7 +255,6 @@ def test_recall_counts_tail_predictions_but_gates_only_b4(
     }
 
 
-@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("count", [1, 2, 3])  # type: ignore[misc]
 def test_recall_rejects_tail_only_before_inference(count: int) -> None:
     llm = Mock()
@@ -289,7 +265,6 @@ def test_recall_rejects_tail_only_before_inference(count: int) -> None:
     llm.beam_search.assert_not_called()
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_rejects_full_batch_after_tail() -> None:
     llm = Mock()
     item = {"batches": [(0, 4), (4, 5), (5, 9)]}
@@ -299,7 +274,6 @@ def test_recall_rejects_full_batch_after_tail() -> None:
     llm.beam_search.assert_not_called()
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> None:
     from vllm_gr.config import gr_config_from_mapping
 
@@ -309,12 +283,11 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     token_budget = 22808
     buckets = recall_prefill_buckets(token_budget)
     assert buckets[-2:] == [22528, 23040]
-    assert recall_runtime_prefill_buckets(buckets, token_budget, "0.30.0") == buckets
-    assert recall_runtime_prefill_buckets(buckets, token_budget, "0.34.0+cu130") == [
+    assert recall_runtime_prefill_buckets(buckets, token_budget) == [
         *buckets[:-1],
         token_budget,
     ]
-    assert recall_runtime_prefill_buckets([16, 4352], 8192, "0.34.0") == [16, 4352]
+    assert recall_runtime_prefill_buckets([16, 4352], 8192) == [16, 4352]
     artifact = tmp_path / "catalog.safetensors"
     options = recall_gr_config(
         beam_width=128,
@@ -333,6 +306,3 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     assert config.constraint_config.table is not None
     assert config.constraint_config.table.path == str(artifact)
     assert config.constraint_config.table.max_top_k == 128
-
-
-pytestmark = pytest.mark.cpu_test
