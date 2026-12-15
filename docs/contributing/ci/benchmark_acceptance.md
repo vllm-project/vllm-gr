@@ -419,6 +419,60 @@ beam sizes, runner, graph settings, commands, and raw output locations. Hold
 the workload constant and report latency, graph replay and Recall separately.
 Use [benchmark setup](../../benchmarking/README.md) for data preparation.
 
+## Review a baseline change
+
+For PRs changing `tests/baseline/`, the **Baseline review** workflow writes
+an advisory GitHub Actions job summary. It compares the PR base and merge
+checkout using the checkout's gate code. No GPU job is started and no
+acceptance threshold or blocking check is changed.
+
+The default report replays the proposed JSON's recorded calibration data
+against both policies. This shows the effect of changing the baseline on
+those samples. It is in-sample evidence and cannot establish the performance
+or accuracy of the PR revision. Provide independent results for acceptance.
+The report adds precision when rounding would make different limits or
+measurements in a row look identical.
+
+- Beam latency shows the maximum allowed milliseconds per batch and metric
+  for each recorded run. The existing comparator makes both decisions.
+  Historical replay uses the selected device's schema. Schema 1 replays only
+  its reference run, even if it inherits calibration data. Schema 2 replays
+  each calibration measurement.
+- OneRec shows each task's effective SID floor and the first three
+  observations in order. When these runs span commits, the report identifies
+  each source by calibration run number. Later samples can affect the floor
+  but are not replayed. A first miss with fewer than three observations
+  stays pending. A confirmed failure becoming a pass is highlighted.
+  Both profiles need valid PID references for diagnostics. Only SID is gated.
+- Review added or removed files and devices, unsupported baselines and
+  incomplete or incompatible results manually. For changes to model, inputs,
+  engine settings or hardware, include the reason and matched recalibration
+  artifacts. Do not infer a performance improvement from a threshold change.
+
+From the repository root with pytest installed, use the merge base and
+committed HEAD to reproduce the summary. To use fresh CUDA Ready results,
+supply the exact latency result file or the Recall output directory.
+Set the completed repeat count and the actual bucket grid for Recall.
+For `--recall-dir`, every task in every run must report `native_v2` graph
+statistics and the commit in the recording directory's `commit.txt`.
+That commit can differ from both baseline revisions.
+For 1,000 samples at batch size 4, the recorded batch histogram must show
+exactly 250 batches of four. Each worker needs a matching runner profile,
+FULL capture buckets and at least one B=4 capture. The requested grid may
+include buckets above the effective token budget, but every captured shape
+must fit within it. The expected and observed replay counts must both equal
+250 times the number of workers.
+Historical calibration replay does not require V2 recordings.
+
+```bash
+base=$(git merge-base origin/main HEAD)
+python -m tools.ci.review_baselines --base "$base"
+python -m tools.ci.review_baselines --base "$base" \
+  --latency-result "$LATENCY_RESULT_JSON" \
+  --recall-dir v1_recall_results --repeats 3 \
+  --prefill-bucket-grid 12288,16384,22808
+```
+
 ## Local validation
 
 ```bash
