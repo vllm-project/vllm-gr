@@ -138,7 +138,11 @@ def _capture_batch(
             # length buckets are captured lazily against real request buffers.
             if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):
                 assert owner.inputs is not None
-                owner.metadata.prefix_length_bucket = 0
+                plan = getattr(owner.metadata, "beam_decode_plan", None)
+                if plan is not None:
+                    owner.metadata.beam_decode_plan = plan.as_native()
+                else:
+                    owner.metadata.prefix_length_bucket = 0
                 owner.metadata.prefix_max_seq_len = (
                     (owner.inputs.max_model_len + owner.inputs.block_size - 1)
                     // owner.inputs.block_size

@@ -10,6 +10,7 @@ import torch
 
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeStats
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
@@ -48,6 +49,7 @@ class V2RuntimeState:
     capture_failed: bool = False
     capture_error: str | None = None
     graphs_discarded: bool = False
+    decode_stats: DecodeStats = field(default_factory=DecodeStats)
 
 
 def get_v2_runtime(worker: Any) -> V2RuntimeState:

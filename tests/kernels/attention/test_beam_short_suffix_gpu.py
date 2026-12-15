@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import FUSED_CONFIG, BeamDecodeConfig
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodeConfig,
+)
 
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -168,11 +171,20 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("fa_version", [2, 3])
+@pytest.mark.parametrize(
+    "fa_version,page,batch", [(2, 16, 1), (3, 16, 1), (3, 64, 2)], ids=["2", "3", "3-page64"]
+)
 @torch.inference_mode()
-def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -> None:
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, multi_processor_count
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
+def test_fused_beam_decode_replays_changing_prefix_and_suffix(
+    fa_version: int, page: int, batch: int
+) -> None:
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+        PrefixShape,
+        multi_processor_count,
+    )
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+        resolve_fused_config,
+    )
 
     capability = torch.cuda.get_device_capability()
     if fa_version == 3 and capability != (9, 0):
@@ -181,18 +193,18 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -
     if fa_version == 3:
         # Generic capture cannot select a tile from the initial host prefix lengths.
         resolved = resolve_fused_config(
-            PrefixShape(1, 128, 0, 16, 8, 128, "torch.bfloat16", 16),
+            PrefixShape(batch, 128, 0, 16, 8, 128, "torch.bfloat16", page),
             prefix_lengths=[],
             suffix_length=1,
             fa_version=3,
             capability=capability,
-            sm_count=multi_processor_count(torch.cuda.current_device()),
+            sm_count=multi_processor_count(torch.accelerator.current_device_index()),
         )
         assert resolved is not None and resolved.fa_version == 3
         config = resolved
     # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
     _check_fused_beam_decode(
-        1, 128, 16, 8, 128, 16, 513, True, torch.bfloat16, config=config, capacity=4
+        batch, 128, 16, 8, 128, page, 513, True, torch.bfloat16, config=config, capacity=4
     )
 
 
@@ -202,11 +214,16 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(fa_version: int) -
 def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
     from itertools import product
 
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape, multi_processor_count
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+        PrefixShape,
+        multi_processor_count,
+    )
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+        resolve_fused_config,
+    )
 
     capability = torch.cuda.get_device_capability()
-    sm_count = multi_processor_count(torch.cuda.current_device())
+    sm_count = multi_processor_count(torch.accelerator.current_device_index())
     checked = set()
     # Check each distinct FA2 specialization selected on this device once.
     for length, batch, width, suffix in product(
@@ -256,7 +273,9 @@ def _check_fused_beam_decode(
     capacity: int = 3,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
-    from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
 
     rows = batch * width
     slot = 1 if batch == 1 else 0

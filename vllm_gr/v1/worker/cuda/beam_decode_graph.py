@@ -17,6 +17,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeObservation
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 
 
@@ -26,11 +27,12 @@ class BeamDecodeCaptureUnsupported(RuntimeError):
 
 def attention_graph_variant(metadata: Any) -> tuple[int, ...]:
     """Extra registry key fields for attention programs with different captured launches."""
+    plan = getattr(metadata, "beam_decode_plan", None)
+    if plan is not None:
+        return cast(tuple[int, ...], plan.graph_variant)
+    # Generic metadata predates the persistent Decode plan.
     bucket = getattr(metadata, "prefix_length_bucket", 0)
-    if bucket:
-        return (bucket,)
-    config = getattr(metadata, "beam_decode_config", None)
-    return (0, *config.graph_key) if config is not None else ()
+    return (bucket,) if bucket else ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,13 +41,13 @@ class BeamDecodeGraphSignature:
     beam_width: int
     num_model_rows: int
     prefix_bucket: int = 0
-    fused_launch_key: tuple[int, ...] = ()
+    launch_key: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if (
             type(self.prefix_bucket) is not int
             or self.prefix_bucket < 0
-            or (self.prefix_bucket and self.fused_launch_key)
+            or (self.prefix_bucket and self.launch_key and len(self.launch_key) != 3)
             or type(self.batch_size) is not int
             or type(self.beam_width) is not int
             or self.batch_size < 1
@@ -53,6 +55,12 @@ class BeamDecodeGraphSignature:
             or self.num_model_rows != self.batch_size * self.beam_width
         ):
             raise ValueError("invalid Beam Decode graph signature")
+
+    @property
+    def variant(self) -> tuple[int, ...]:
+        if self.prefix_bucket or self.launch_key:
+            return (self.prefix_bucket, *self.launch_key)
+        return ()
 
 
 class BeamDecodeGraph:
@@ -110,19 +118,28 @@ class BeamDecodeGraph:
         signature = self._startup_signatures.get((batch_size, beam_width))
         if signature is None:
             return False
-        return self.select(
-            batch_size, beam_width, signature.prefix_bucket, *signature.fused_launch_key
-        ).ready
+        return self.select(batch_size, beam_width, *signature.variant).ready
+
+    def can_capture_native_variant(self) -> bool:
+        """Allow a first native capture alongside a live specialized startup graph."""
+        if self.signature.variant or self.signature in self._bindings:
+            return False
+        geometry = (self.signature.batch_size, self.signature.beam_width)
+        startup = self._startup_signatures.get(geometry)
+        if startup is None or startup == self.signature or startup not in self._bindings:
+            return False
+        entry = self._registries.get(startup, {}).get(self.descriptor)
+        return entry is not None and entry.cudagraph is not None
 
     def select(
         self,
         batch_size: int,
         beam_width: int,
         prefix_bucket: int = 0,
-        *fused_launch_key: int,
+        *launch_key: int,
     ) -> BeamDecodeGraph:
         signature = BeamDecodeGraphSignature(
-            batch_size, beam_width, batch_size * beam_width, prefix_bucket, fused_launch_key
+            batch_size, beam_width, batch_size * beam_width, prefix_bucket, launch_key
         )
         self.signature = signature
         self.wrapper.concrete_cudagraph_entries = self._registries.setdefault(signature, {})
@@ -133,15 +150,16 @@ class BeamDecodeGraph:
         """New input storage invalidates every length bucket for this geometry."""
         for signature in tuple(self._registries):
             if (signature.batch_size, signature.beam_width) == (batch_size, beam_width):
-                self.select(
-                    batch_size, beam_width, signature.prefix_bucket, *signature.fused_launch_key
-                ).discard_selected()
+                self.select(batch_size, beam_width, *signature.variant).discard_selected()
         self.select(batch_size, beam_width)
 
     def discard_selected(self) -> None:
         """Drop a capture whose fixed input addresses cannot be reused."""
         self.wrapper.concrete_cudagraph_entries.pop(self.descriptor, None)
         self._bindings.pop(self.signature, None)
+        geometry = (self.signature.batch_size, self.signature.beam_width)
+        if self._startup_signatures.get(geometry) == self.signature:
+            del self._startup_signatures[geometry]
         self.capture_inputs = self.capture_attention = None
         self.worker._beam_graph_keys = {signature.num_model_rows for signature in self._bindings}
 
@@ -274,6 +292,25 @@ class BeamDecodeGraph:
         if self.capturing:
             self.capture_inputs = (args, kwargs)
             self.capture_attention = context.attn_metadata
+            # Persistent Decode binds the same metadata to all attention
+            # layers. Only the FULL call is evidence for future replays.
+            metadata = next(iter(self.capture_attention.values()), None)
+            plan = getattr(metadata, "beam_decode_plan", None)
+            if self.signature.variant != attention_graph_variant(metadata):
+                raise BeamDecodeCaptureUnsupported("Beam Decode graph variant changed")
+            if metadata is not None and plan is not None:
+                observation = DecodeObservation()
+                metadata.beam_decode_observer = observation
+                try:
+                    output = CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)
+                finally:
+                    metadata.beam_decode_observer = None
+                actual, reason = observation.result(plan.kind, len(self.capture_attention))
+                if actual != plan.kind:
+                    raise BeamDecodeCaptureUnsupported(
+                        f"Beam Decode planned {plan.kind}, captured {actual} ({reason})"
+                    )
+                return output
         elif not self.ready:
             raise RuntimeError("Beam FULL dispatch requires successful startup capture")
         return CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)

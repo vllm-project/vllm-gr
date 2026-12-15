@@ -9,6 +9,11 @@ from unittest.mock import Mock
 import pytest
 from vllm.config import CUDAGraphMode
 
+from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodePlan,
+)
 from vllm_gr.v1.worker.cuda import beam_decode_graph as shared
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
     V2RuntimeState,
@@ -305,6 +310,90 @@ def test_only_supported_capture_phase_errors_can_request_recovery(
     if phase != "restore":
         assert graph.worker.model is graph.original_model
         assert not graph.installed
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "kinds,expected",
+    [
+        (("fused", "fused"), None),
+        (("native", "native"), "native"),
+        (("fused", "native"), "mixed"),
+        (("fused",), "unknown"),
+        ((), "unknown"),
+    ],
+)
+def test_graph_publishes_only_verified_attention(
+    monkeypatch: pytest.MonkeyPatch,
+    capture_graph: tuple[Any, Mock],
+    kinds: tuple[str, ...],
+    expected: str | None,
+) -> None:
+    graph, _ = capture_graph
+    plan = BeamDecodePlan(
+        shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16), config=FUSED_CONFIG
+    )
+    md = SimpleNamespace(beam_decode_plan=plan, beam_decode_observer=None)
+    graph.select(1, 4, *shared.attention_graph_variant(md))
+    context = SimpleNamespace(
+        batch_descriptor=graph.descriptor, attn_metadata={"layer0": md, "layer1": md}
+    )
+    monkeypatch.setattr(shared, "get_forward_context", lambda: context)
+
+    def register(wrapper: Any) -> str:
+        for kind in kinds:
+            md.beam_decode_observer.record(kind, "unsupported_layout" if kind == "native" else None)
+        wrapper.concrete_cudagraph_entries[graph.descriptor] = SimpleNamespace(
+            cudagraph=Mock(), output="hidden"
+        )
+        return "hidden"
+
+    monkeypatch.setattr(shared.CUDAGraphWrapper, "__call__", register)
+
+    def forward(capture: bool) -> None:
+        if capture:
+            assert graph.model_forward() == "hidden"
+        else:
+            assert md.beam_decode_observer is None
+
+    if expected:
+        with pytest.raises(shared.BeamDecodeCaptureUnsupported, match=f"captured {expected}"):
+            graph.capture(forward, persistent_install=False)
+        assert not graph.ready and not graph._bindings
+        assert not graph.worker._beam_graph_keys
+    else:
+        graph.capture(forward, persistent_install=False)
+        graph.mark_startup_ready()
+        assert graph.replay() == "hidden"
+        assert not graph.can_capture_native_variant()
+        assert not graph.select(2, 4).can_capture_native_variant()
+        graph.select(1, 4)
+        assert graph.can_capture_native_variant() and not graph.ready
+        assert graph.startup_ready(1, 4)
+        graph.discard_selected()
+        graph.capture(forward, persistent_install=False)
+        # Recapturing a discarded signature does not republish it for startup.
+        assert not graph.startup_ready(1, 4)
+        assert not graph.select(1, 4).can_capture_native_variant()
+    assert md.beam_decode_observer is None
+    assert graph.worker.model is graph.original_model
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_specialized_graph_requires_the_selected_plan(
+    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock]
+) -> None:
+    graph, _ = capture_graph
+    graph.select(1, 4, 0, *FUSED_CONFIG.graph_key)
+    context = SimpleNamespace(
+        batch_descriptor=graph.descriptor, attn_metadata={"layer": SimpleNamespace()}
+    )
+    monkeypatch.setattr(shared, "get_forward_context", lambda: context)
+    with pytest.raises(shared.BeamDecodeCaptureUnsupported, match="variant changed"):
+        graph.capture(
+            lambda capture: graph.model_forward() if capture else None, persistent_install=False
+        )
+    assert not graph.ready and not graph._bindings
 
 
 pytestmark = pytest.mark.cpu_test

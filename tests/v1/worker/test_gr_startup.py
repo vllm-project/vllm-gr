@@ -16,6 +16,11 @@ from tests.helpers.gr_config import (
 )
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT, DeploymentOptions
+from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan, PrefixShape
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodePlan,
+)
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
 from vllm_gr.v1.worker.cuda import stage_capture as startup
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
@@ -257,6 +262,30 @@ def test_success_publishes_only_after_release_and_sync(
     health.assert_not_called()
     graph.clear.assert_not_called()
     info.assert_not_called()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_startup_drops_the_entire_segmented_plan(capture_runtime: CaptureRuntime) -> None:
+    from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
+
+    worker, owner, graph, _, _ = capture_runtime
+    owner.inputs = SimpleNamespace(max_model_len=2050, block_size=16)
+    md = object.__new__(CudaBeamAttentionMetadata)
+    md.beam_decode_plan = BeamDecodePlan(
+        shape=PrefixShape(1, 4, 1024, 4, 2, 128, "torch.bfloat16", 16), prefix=PrefixPlan(2, 1, 4)
+    )
+    md.prefix_max_seq_len = 1024
+    owner.metadata = md
+
+    def capture() -> Any:
+        assert md.beam_decode_plan == BeamDecodePlan()
+        assert md.prefix_length_bucket == 0 and md.prefix_max_seq_len == 2064
+        return graph
+
+    owner.capture_forward.side_effect = capture
+    assert capture_multibatch_forward(worker)
+    graph.mark_startup_ready.assert_called_once_with()
+    assert not any(get_v2_runtime(worker).decode_stats.snapshot().values())
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -703,6 +732,71 @@ def test_graph_replay_consumes_hidden_through_shared_logits(sliced: bool) -> Non
         owner._decode_logits.assert_called_once_with(hidden)
     graph.replay.assert_called_once_with()
     owner._forward.assert_not_called()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_diagnostics_count_completed_decode_stages_only(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+    from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
+
+    worker, owner, graph, _, _ = capture_runtime
+    worker.gr_graph_runtime_stats = lambda: CudaGRModelRunnerV2.gr_graph_runtime_stats(worker)
+    rpc = SimpleNamespace(model_runner=worker)
+    assert not any(get_beam_graph_runtime_stats(rpc)["beam_decode"].values())
+    assert not hasattr(worker, "_gr_v2_runtime")
+    owner.bindings = (object(),)
+    owner.inputs = SimpleNamespace(width=4)
+    owner.dynamic = None
+    owner._head_slice_request = 0
+    owner._head_buffers = SimpleNamespace(release_slice=Mock())
+    owner._decode_logits = Mock(return_value="logits")
+    owner._forward_hidden = Mock()
+    md = SimpleNamespace(
+        beam_decode_plan=BeamDecodePlan(
+            shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16),
+            config=FUSED_CONFIG,
+        )
+    )
+    owner.metadata = md
+    owner.attention = {"layer0": md, "layer1": md}
+    hooks = CudaStageHooksV2(worker)
+    hooks.decode_graph = Mock(return_value=graph)
+    graph.select = Mock()
+    graph.replay = Mock(side_effect=[RuntimeError("replay failed"), "hidden"])
+    with pytest.raises(RuntimeError, match="replay failed"):
+        hooks.decode_logits(owner)
+    assert hooks.decode_logits(owner) == "logits"
+    before = get_beam_graph_runtime_stats(rpc)["beam_decode"]
+    assert before["replay"] == before["actual"] == before["planned"] == {"fused": 1}
+    assert not before["eager"]
+
+    def fallback() -> str:
+        md.beam_decode_observer.record("native", "tensor_layout")
+        md.beam_decode_observer.record("native", "tensor_layout")
+        return "eager"
+
+    graph.ready = False
+    graph.capture = Mock(side_effect=BeamDecodeCaptureUnsupported("capture refused"))
+    graph.discard_selected = Mock()
+    owner._forward = Mock(side_effect=[RuntimeError("forward failed")])
+    with pytest.raises(RuntimeError, match="forward failed"):
+        hooks.decode_logits(owner)
+    assert md.beam_decode_observer is None
+    owner._forward = fallback
+    assert hooks.decode_logits(owner) == "eager"
+    graph.capture.assert_called_once()
+    graph.discard_selected.assert_called_once()
+    assert get_beam_graph_runtime_stats(rpc)["beam_decode"] == {
+        "planned": {"fused": 2},
+        "actual": {"native": 1, "fused": 1},
+        "eager": {"native": 1},
+        "replay": {"fused": 1},
+        "fallbacks": {"tensor_layout": 1},
+        "graph_fallbacks": {"runtime_capture": 1},
+    }
+    assert before["planned"] == {"fused": 1}
 
 
 def test_mode_switch_releases_the_inactive_logits_buffer() -> None:

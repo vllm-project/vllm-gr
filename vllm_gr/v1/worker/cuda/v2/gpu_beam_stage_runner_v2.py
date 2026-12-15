@@ -39,6 +39,7 @@ from vllm_gr.v1.worker.cuda.beam_decode_graph import (
     BeamDecodeCaptureUnsupported,
     attention_graph_variant,
 )
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeObservation, DecodeStats
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
@@ -50,6 +51,30 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runti
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
+
+
+def _eager_decode(
+    owner: GPUBeamStageRunner, stats: DecodeStats, graph_fallback: str | None = None
+) -> torch.Tensor | None:
+    metadata = getattr(owner, "metadata", None)
+    plan = getattr(metadata, "beam_decode_plan", None)
+    if metadata is None or plan is None:
+        return owner._forward()
+    observation = DecodeObservation()
+    metadata.beam_decode_observer = observation
+    try:
+        logits = owner._forward()
+    finally:
+        metadata.beam_decode_observer = None
+    actual, reason = observation.result(plan.kind, len(owner.attention))
+    stats.record(
+        plan.kind,
+        actual,
+        replay=False,
+        reason=reason or plan.reason,
+        graph_fallback=graph_fallback,
+    )
+    return logits
 
 
 class CudaStageHooksV2(CudaStageHooks):
@@ -123,27 +148,36 @@ class CudaStageHooksV2(CudaStageHooks):
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
-        variant = attention_graph_variant(getattr(owner, "metadata", None))
+        metadata = getattr(owner, "metadata", None)
+        plan = getattr(metadata, "beam_decode_plan", None)
+        variant = attention_graph_variant(metadata)
         geometry = (batch_size, owner.inputs.width, *variant)
         if geometry in runtime.runtime_failures:
             owner.graph = None
-            return owner._forward()
+            return _eager_decode(owner, runtime.decode_stats, "runtime_capture")
+        startup_failed = runtime.capture_failed or batch_size in (runtime.startup_failures or {})
         enabled = (
             not worker.model_config.enforce_eager
             and cfg.beam_graph_enabled
             and batch_size in cfg.deployment.beam_batch_sizes
-            and not runtime.capture_failed
-            and batch_size not in (runtime.startup_failures or {})
+            and not startup_failed
         )
         owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
         if owner.graph is not None and variant:
             owner.graph.select(batch_size, owner.inputs.width, *variant)
         # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
         # changes, including the first fixed-width session following them.
+        # A fused startup can also leave the native variant uncaptured.
+        # A missing or damaged startup graph must still fail loudly.
         if (
             owner.graph is not None
             and not owner.graph.ready
-            and (variant or owner.dynamic is not None or runtime.graphs_discarded)
+            and (
+                variant
+                or owner.dynamic is not None
+                or runtime.graphs_discarded
+                or (plan is not None and owner.graph.can_capture_native_variant())
+            )
         ):
             try:
                 owner.graph.capture(owner._forward_hidden, persistent_install=False)
@@ -162,10 +196,17 @@ class CudaStageHooksV2(CudaStageHooks):
                     owner.inputs.width,
                     error,
                 )
-                return owner._forward()
+                return _eager_decode(owner, runtime.decode_stats, "runtime_capture")
         if should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
-            return _hidden_logits(owner, owner.graph.replay())
-        return owner._forward()
+            logits = _hidden_logits(owner, owner.graph.replay())
+            # The graph validated every layer before publishing this variant.
+            # Replays run no Python attention code.
+            if plan is not None:
+                runtime.decode_stats.record(plan.kind, plan.kind, replay=True, reason=plan.reason)
+            return logits
+        return _eager_decode(
+            owner, runtime.decode_stats, "startup_capture" if startup_failed else None
+        )
 
     def consume_retirement_state(
         self, scheduler_output: Any, bindings: tuple[BeamRequestBinding, ...]

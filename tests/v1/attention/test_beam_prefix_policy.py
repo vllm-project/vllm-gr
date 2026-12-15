@@ -10,7 +10,10 @@ from tests.helpers.gr_config import engine_config, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.attention.backends import beam_prefix_policy as policy
-from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import FUSED_CONFIG
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodePlan,
+)
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 
 
@@ -48,6 +51,8 @@ def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_
         (),
         (1024,),
         (16384,),
+        (1024, 2, 1, 2),
+        (1024, 2, 1, 4),
         (0, *FUSED_CONFIG.graph_key),
         (0, *replace(FUSED_CONFIG, block_m=16).graph_key),
         # Identical tiles with different kernels need distinct graph registry entries.
@@ -79,8 +84,10 @@ def test_length_and_attention_variants_do_not_alias_and_new_storage_invalidates_
     assert all(not entries for entries in graph._registries.values())
 
 
-@pytest.mark.parametrize("variant", [(1024,), (0, *FUSED_CONFIG.graph_key)])
-def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, variant):
+@pytest.mark.parametrize(
+    "launch", [{"prefix": policy.PrefixPlan(2, 1, 4)}, {"config": FUSED_CONFIG}]
+)
+def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, launch):
     from unittest.mock import Mock
 
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
@@ -96,14 +103,15 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
     graph.capture.side_effect = lambda *args, **kwargs: setattr(graph, "ready", True)
     hooks = CudaStageHooksV2(worker)
     monkeypatch.setattr(hooks, "decode_graph", Mock(return_value=graph))
+    plan = BeamDecodePlan(
+        shape=policy.PrefixShape(1, 128, 1024, 16, 8, 128, "torch.bfloat16", 16),
+        **launch,
+    )
     owner = SimpleNamespace(
         bindings=(None,),
         inputs=SimpleNamespace(width=128),
         dynamic=None,
-        metadata=SimpleNamespace(
-            prefix_length_bucket=variant[0],
-            beam_decode_config=SimpleNamespace(graph_key=variant[1:]) if not variant[0] else None,
-        ),
+        metadata=SimpleNamespace(beam_decode_plan=plan),
         # Vocabulary slicing is opt-in; a stage without a request keeps the
         # monolithic LM head.
         _head_slice_request=0,
@@ -114,7 +122,7 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, v
     )
     assert hooks.decode_logits(owner) == "logits"
     assert hooks.decode_logits(owner) == "logits"
-    graph.select.assert_called_with(1, 128, *variant)
+    graph.select.assert_called_with(1, 128, *plan.graph_variant)
     graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=False)
     assert graph.replay.call_count == 2
     owner._forward.assert_not_called()
@@ -132,7 +140,6 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     monkeypatch.setattr(
         policy, "device_fingerprint", lambda device: {"capability": [8, 0], "sm_count": 92}
     )
-    monkeypatch.setattr(policy, "multi_processor_count", lambda device: 92)
     context = SimpleNamespace(
         max_decode_steps=3,
         dtype=torch.bfloat16,
@@ -174,17 +181,22 @@ def test_metadata_buckets_only_when_a_segmented_plan_is_selected(monkeypatch):
     native = build(1025, None)
     assert native.prefix_length_bucket == 0 and native.prefix_max_seq_len == 16384
 
-    # An eligible fused request ignores the native prefix plan. Unsupported
-    # FA versions retain the native bucket even with the fused flag enabled.
-    assert native.beam_decode_config is None
+    # Calibrated FA2 gets first choice. Neither a segmented plan nor a
+    # native stage can be replaced by a different launch at layer dispatch.
+    assert native.beam_decode_plan.kind == "native"
     context.enable_fused_beam_decode = True
-    fused = build(1023, segmented)
-    assert fused.beam_decode_fa_version == 2
-    assert fused.beam_decode_config == FUSED_CONFIG
+    chosen = build(1023, segmented)
+    assert chosen.beam_decode_plan.prefix is segmented
+    assert chosen.beam_decode_plan.graph_variant == (1024, 2, 1, 4)
+    chosen.beam_decode_plan = chosen.beam_decode_plan.as_native()
+    assert chosen.prefix_length_bucket == 0
+    fused = build(1023, None)
+    assert fused.beam_decode_plan.config == FUSED_CONFIG
     assert fused.prefix_length_bucket == 0
     unsupported = build(1023, segmented, version=3)
-    assert unsupported.beam_decode_config is None
-    assert unsupported.prefix_length_bucket == 1024
+    assert unsupported.beam_decode_plan.reason == "unsupported_fa_version"
+    assert unsupported.prefix_length_bucket == 0
+    assert unsupported.prefix_max_seq_len == 16384
 
 
 def test_bucket_ladder_is_1024_aligned_and_splittable():

@@ -218,6 +218,23 @@ def graph_stats(llm):
     return stats
 
 
+def _decode_delta(previous, current):
+    """Worker-local diagnostics over the same full batches as the Prefill gate."""
+    before, after = previous.get("beam_decode"), current.get("beam_decode")
+    if before is None or after is None or before.keys() != after.keys():
+        return None
+    delta = {}
+    for name, counters in after.items():
+        changes = Counter(counters)
+        changes.subtract(before[name])
+        if any(value < 0 for value in changes.values()):
+            # A reset makes this worker's window unusable. Never silently
+            # truncate negative values or count stale warmup dispatches.
+            return None
+        delta[name] = dict(+changes)
+    return delta
+
+
 def graph_delta(before, after, expected_batches):
     if not after or len(before) != len(after):
         raise RuntimeError("prefill graph worker count changed during Recall run")
@@ -282,13 +299,19 @@ def graph_delta(before, after, expected_batches):
             f"Recall B=4 graph replay/fallback policy failed: "
             f"expected {expected_replays} replays, got {dict(dispatches)}"
         )
-    return {
+    result = {
         "stats_api": "native_v2" if native_v2 else "legacy_v1",
         "captures": captures,
         "effective_profiles": effective_profiles,
         "dispatches": dict(dispatches),
         "expected_b4_replays": expected_replays,
     }
+    if any("beam_decode" in worker for group in (before, after) for worker in group):
+        result["beam_decode"] = [
+            _decode_delta(previous, current)
+            for previous, current in zip(before, after, strict=True)
+        ]
+    return result
 
 
 def count_full_recall_batches(batches, batch_size):

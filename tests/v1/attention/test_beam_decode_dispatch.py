@@ -1,14 +1,23 @@
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
-from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+    PrefixCalibration,
+    PrefixPlan,
+    PrefixShape,
+    remember_calibration,
+)
 from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
     FUSED_CONFIG,
     BeamDecodeConfig,
+    BeamDecodePlan,
+    resolve_beam_decode_plan,
     resolve_fused_config,
 )
 
@@ -112,6 +121,12 @@ def test_hopper_unsupported_fa3_geometry_keeps_native_fallback(changes):
     assert _resolve(replace(_SHAPE, **changes), capability=(9, 0), version=3) is None
 
 
+@pytest.mark.parametrize("lengths", [[], [63, 129]])
+def test_hopper_fa3_page64_dispatch(lengths):
+    shape = replace(_SHAPE, block_size=64)
+    assert _resolve(shape, capability=(9, 0), version=3, lengths=lengths) == _HOPPER
+
+
 def test_graph_keys_track_specializations_and_ignore_dynamic_prefix_lengths():
     configs = [_resolve(sms=sms) for sms in (0, 129, 128, 64)]
     hopper = _resolve(capability=(9, 0), version=3, lengths=[])
@@ -120,28 +135,115 @@ def test_graph_keys_track_specializations_and_ignore_dynamic_prefix_lengths():
     assert len({config.graph_key for config in [*configs, hopper]}) == 5
 
 
-@pytest.mark.parametrize("sms,expected", [(108, _SHORT), (64, _WIDE)])
-def test_stage_graph_keys_use_the_device_launch(monkeypatch, sms, expected):
-    from types import SimpleNamespace
+def _plan(shape=_SHAPE, **overrides):
+    options = dict(
+        prefix_lengths=[shape.length] * shape.batch,
+        suffix_length=2,
+        max_model_len=16384,
+        block_table_columns=1024,
+        fa_version=2,
+        fingerprint={"capability": [8, 0], "sm_count": 108},
+        supported_versions=(2, 3),
+    )
+    return resolve_beam_decode_plan(shape, **(options | overrides))
 
+
+def test_calibrated_fa2_has_priority_only_when_the_split_is_usable():
+    fingerprint = {"capability": [8, 0], "sm_count": 92}
+    geometry = {"heads": 16, "kv_heads": 8, "dim": 128, "dtype": "torch.bfloat16", "block_size": 16}
+    shape = PrefixShape(batch=1, width=32, length=10239, **geometry)
+    calibrations: dict[tuple[str, str], PrefixCalibration] = {}
+    remember_calibration(
+        calibrations, fingerprint, geometry, PrefixCalibration(31.6, 9.3e-5, 6.8e-3, 4.0)
+    )
+    settings = dict(
+        fingerprint=fingerprint,
+        prefix_policy="auto",
+        prefix_calibrations=calibrations,
+        enable_fused=True,
+    )
+    plan = _plan(shape, **settings)
+    assert plan.kind == "segmented" and plan.prefix == PrefixPlan(2, 1, 5)
+    assert plan.config is None and plan.prefix_length_bucket == 10240
+    assert plan.graph_variant == (10240, 2, 1, 5)
+    assert replace(plan, prefix=PrefixPlan(2, 1, 4)).graph_variant != plan.graph_variant
+    assert plan.as_native() == BeamDecodePlan()
+    with pytest.raises(FrozenInstanceError):
+        plan.reason = "mutated"
+    with pytest.raises(ValueError):
+        replace(plan, config=FUSED_CONFIG)
+
+    # A bucket may need more columns than the current live prefix. Reject
+    # that split before capture, and do not pass its bucket to the fused path.
+    shorter = replace(shape, length=9900)
+    fused = _plan(shorter, block_table_columns=620, **settings)
+    assert fused.kind == "fused" and fused.prefix_length_bucket == 0
+    assert fused.shape == shorter
+    assert _plan(shape, **(settings | {"prefix_calibrations": {}})).kind == "fused"
+    assert _plan(shape, **(settings | {"prefix_policy": "off"})).kind == "fused"
+    assert _plan(replace(shape, width=1024), **settings).kind == "fused"
+    assert _plan(shape, **(settings | {"enable_fused": False})).kind == "segmented"
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({}, None),
+        ({"enable_fused": True, "fa_version": None}, "fa_unavailable"),
+        ({"enable_fused": True, "fa_version": 3}, "unsupported_fa_version"),
+        (
+            {"enable_fused": True, "fingerprint": {"capability": [8, 9], "sm_count": 92}},
+            "unsupported_device",
+        ),
+    ],
+)
+def test_native_plan_keeps_rejection_out_of_graph_identity(options, reason):
+    plan = _plan(**options)
+    assert plan.kind == "native" and plan.reason == reason
+    assert plan.graph_variant == () and plan.prefix_length_bucket == 0
+
+
+def test_fused_plan_keeps_dynamic_lengths_out_of_graph_identity():
+    plan = _plan(enable_fused=True)
+    assert plan.kind == "fused" and plan.config == _SHORT
+    assert plan.graph_variant == (0, *_SHORT.graph_key)
+    assert _plan(replace(_SHAPE, length=127), enable_fused=True).graph_variant == plan.graph_variant
+    ragged = _plan(prefix_lengths=[127, 128], enable_fused=True)
+    assert ragged.config == FUSED_CONFIG and ragged.graph_variant != plan.graph_variant
+
+
+def _stage_metadata(
+    monkeypatch, *, sms=108, version=2, page=16, enable_fused=True, prefix_policy="off"
+):
     import torch
 
     from vllm_gr.v1.attention.backends import beam_prefix_policy
-    from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import build_async_batch_layout
+    from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
+        build_async_batch_layout,
+    )
     from vllm_gr.v1.attention.backends.cuda.metadata import build_async
-    from vllm_gr.v1.worker.cuda.beam_decode_graph import attention_graph_variant
 
     monkeypatch.setattr(
         beam_prefix_policy,
         "device_fingerprint",
-        lambda device: {"capability": [8, 0], "sm_count": sms},
+        lambda device: {"capability": [9 if version == 3 else 8, 0], "sm_count": sms},
     )
     rows = _SHAPE.batch * _SHAPE.width
+    keys = torch.empty(1, rows, 8, 3, 128, dtype=torch.bfloat16)
+    pool = SimpleNamespace(
+        unshared_key=keys,
+        unshared_value=torch.empty_like(keys),
+        num_kv_heads=8,
+        head_dim=128,
+        max_decode_steps=3,
+    )
     context = SimpleNamespace(
-        enable_fused_beam_decode=True,
+        enable_fused_beam_decode=enable_fused,
+        enable_short_suffix_attention=True,
+        decode_step_buf=torch.ones(1, dtype=torch.int32),
         max_decode_steps=3,
         dtype=torch.bfloat16,
-        pools=[SimpleNamespace(unshared_key=torch.empty(1, rows, 8, 3, 128))],
+        pools=[pool],
     )
     layout = build_async_batch_layout(
         width=_SHAPE.width,
@@ -150,17 +252,186 @@ def test_stage_graph_keys_use_the_device_launch(monkeypatch, sms, expected):
         block_ids_by_request=[list(range(8)), list(range(8, 16))],
         max_blocks=8,
     )
-    metadata = build_async(
+    return build_async(
         layout=layout,
         views={key: torch.tensor(vals, dtype=torch.int32) for key, vals in layout.items()},
-        session=SimpleNamespace(is_active=True, context=context),
+        session=SimpleNamespace(
+            is_active=True, context=context, slot=0, beam_width=rows, pools=[pool]
+        ),
         mask=torch.ones(rows, dtype=torch.bool),
         slots=torch.full((rows,), -1),
-        block_size=16,
+        block_size=page,
         max_model_len=1024,
         num_heads=_SHAPE.heads,
         num_kv_heads=_SHAPE.kv_heads,
-        explicit_fa_version=2,
+        explicit_fa_version=version,
+        prefix_policy=prefix_policy,
     )
-    assert metadata.beam_decode_config == expected
+
+
+@pytest.mark.parametrize("sms,expected", [(108, _SHORT), (64, _WIDE)])
+def test_stage_graph_keys_use_the_device_launch(monkeypatch, sms, expected):
+    from vllm_gr.v1.worker.cuda.beam_decode_graph import attention_graph_variant
+
+    metadata = _stage_metadata(monkeypatch, sms=sms)
+    assert metadata.beam_decode_plan.config == expected
+    assert metadata.beam_decode_plan.graph_variant == attention_graph_variant(metadata)
     assert attention_graph_variant(metadata) == (0, *expected.graph_key)
+
+
+@pytest.mark.parametrize("enable_fused", [False, True])
+@pytest.mark.parametrize("version", [2, 3])
+def test_stage_default_uses_decode_selector_before_segmentation(monkeypatch, enable_fused, version):
+    from vllm_gr.v1.attention.backends import beam_attn_gpu, beam_prefix_policy
+
+    selector = Mock(return_value=version)
+    prefix = Mock(return_value=PrefixPlan(2, 1, 4))
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", selector)
+    monkeypatch.setattr(beam_prefix_policy, "available_prefix_versions", lambda device: (2, 3, 4))
+    monkeypatch.setattr(beam_prefix_policy, "resolve_prefix_plan", prefix)
+    metadata = _stage_metadata(
+        monkeypatch, version=None, enable_fused=enable_fused, prefix_policy="auto"
+    )
+    selector.assert_called_once_with(head_size=128)
+    assert prefix.call_count == (1 if version == 2 else 0)
+    # The fixture models SM80, so the optional FA3 launch is unsupported.
+    assert metadata.beam_decode_plan.kind == ("segmented" if version == 2 else "native")
+
+
+@pytest.mark.parametrize("enabled,reason", [(False, None), (True, "batch_invariant")])
+def test_stage_disabled_and_batch_invariant_skip_device_selection(monkeypatch, enabled, reason):
+    from vllm import envs
+
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+
+    selector = Mock(side_effect=AssertionError("unexpected selector call"))
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", selector)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    metadata = _stage_metadata(
+        monkeypatch, version=None, enable_fused=enabled, prefix_policy="auto" if enabled else "off"
+    )
+    assert metadata.beam_decode_plan == BeamDecodePlan(reason=reason)
+    assert metadata.prefix_max_seq_len == 1024
+
+
+@pytest.mark.parametrize(
+    "case,actual,reason",
+    [
+        ("fused", "fused", None),
+        ("native", "native", None),
+        ("segmented", "segmented", None),
+        ("split_layout", "native", "prefix_layout"),
+        ("split_columns", "native", "prefix_layout"),
+        ("split_lengths", "native", "prefix_layout"),
+        ("split_starts", "native", "prefix_layout"),
+        ("unaligned", "native", "fa3_alignment"),
+        ("wrong_fa", "native", "fa_version_mismatch"),
+        ("wrong_dtype", "native", "dtype_mismatch"),
+        ("failed_launch", None, None),
+    ],
+)
+def test_stage_layers_execute_and_report_without_replanning(monkeypatch, case, actual, reason):
+    """Exercise dispatch on CPU, replacing only the device operations."""
+    import torch
+
+    from vllm_gr.v1.attention.backends import (
+        beam_attn_gpu,
+        beam_fused_decode,
+        beam_prefix_kernels,
+        beam_prefix_policy,
+        beam_short_suffix,
+    )
+    from vllm_gr.v1.attention.backends.cuda import beam_decode_dispatch
+
+    class CudaQuery(torch.Tensor):  # type: ignore[misc]
+        # Slicing this CPU tensor retains its subclass. No CUDA context is needed.
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    split = case == "segmented" or case.startswith("split_")
+    version, page = (2, 16) if split else (3, 64)
+    metadata = _stage_metadata(monkeypatch, version=version, page=page)
+    if split:
+        metadata.beam_decode_plan = BeamDecodePlan(shape=_SHAPE, prefix=PrefixPlan(2, 1, 4))
+        metadata.prefix_max_seq_len = _SHAPE.length
+        # Padded rows are valid. Columns and metadata vectors need unit stride.
+        metadata.prefix_block_table = torch.empty(2, 16, dtype=torch.int32)[:, :8]
+        if case == "split_layout":
+            metadata.prefix_block_table = metadata.prefix_block_table[:, :-1]
+        elif case == "split_columns":
+            metadata.prefix_block_table = torch.empty(2, 16, dtype=torch.int32)[:, ::2]
+        elif case == "split_lengths":
+            metadata.prefix_seqlens_kv_device = torch.empty(4, dtype=torch.int32)[::2]
+        elif case == "split_starts":
+            metadata.prefix_cu_seqlens_q_device = torch.empty(6, dtype=torch.int32)[::2]
+    if case == "native":
+        metadata.beam_decode_plan = metadata.beam_decode_plan.as_native()
+    plan = metadata.beam_decode_plan
+    observer = metadata.beam_decode_observer = Mock()
+    rows = metadata.num_actual_tokens
+    dtype = torch.float16 if case == "wrong_dtype" else torch.bfloat16
+    q = torch.empty(rows, 16, 128, dtype=dtype).as_subclass(CudaQuery)
+    keys = torch.empty(16, page, 8, 128, dtype=dtype)
+    if case == "unaligned":
+        keys = keys.new_empty(keys.numel() + 1)[1:].view_as(keys)
+    state = (q, torch.empty(16, rows))
+    launch, suffix = Mock(), Mock()
+    segmented, native = Mock(return_value=state), Mock(return_value=state)
+    monkeypatch.setattr(beam_fused_decode, "fused_beam_decode_attention_", launch)
+    monkeypatch.setattr(beam_prefix_kernels, "segmented_prefix", segmented)
+    monkeypatch.setattr(beam_short_suffix, "merge_short_suffix_attention", suffix)
+    monkeypatch.setattr(beam_attn_gpu, "clear_empty_prefix_states", lambda state, *_: state)
+    monkeypatch.setattr(beam_attn_gpu, "flash_attn_varlen_func", native)
+    forbidden = Mock(side_effect=AssertionError("unexpected retuning or tensor scalar read"))
+    monkeypatch.setattr(beam_prefix_policy, "resolve_prefix_plan", forbidden)
+    monkeypatch.setattr(beam_decode_dispatch, "resolve_fused_config", forbidden)
+    monkeypatch.setattr(torch.Tensor, "item", forbidden)
+
+    def run():
+        beam_attn_gpu.cascade_attention(
+            torch.empty_like(q),
+            q,
+            keys,
+            torch.empty_like(keys),
+            metadata,
+            None,
+            128**-0.5,
+            0.0,
+            2 if case == "wrong_fa" else version,
+        )
+
+    if case == "failed_launch":
+        launch.side_effect = RuntimeError("launch failed")
+        with pytest.raises(RuntimeError, match="launch failed"):
+            run()
+        observer.record.assert_not_called()
+        return
+    run()
+    run()
+    assert metadata.beam_decode_plan is plan
+    assert observer.record.call_args_list == [call(actual, reason)] * 2
+    assert launch.call_count == (2 if actual == "fused" else 0)
+    assert segmented.call_count == (2 if actual == "segmented" else 0)
+    assert native.call_count == (2 if actual == "native" else 0)
+    assert suffix.call_count == (0 if actual == "fused" else 2)
+    if actual == "fused":
+        assert launch.call_args.kwargs["config"] is plan.config
+        assert launch.call_args.kwargs["prefix_lengths"] is metadata.prefix_seqlens_kv_device
+    if actual == "segmented":
+        assert segmented.call_args.kwargs["segments"] == plan.prefix.segments
+    if split:
+        # Prefix-only entry points get the same checks, without reporting a
+        # complete Decode layer or retrying selection after a rejection.
+        beam_attn_gpu.prefix_attention(
+            q,
+            keys,
+            torch.empty_like(keys),
+            metadata,
+            scale=128**-0.5,
+            fa_version=version,
+            sliding_window_size=None,
+            logits_soft_cap=0.0,
+        )
+        assert (segmented if actual == "segmented" else native).call_count == 3
+        assert observer.record.call_count == 2

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host-side static dispatch for the single-launch CUDA Beam decode kernels."""
+"""Host-side CUDA Beam Decode planning and fused launch selection."""
+
+from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
-from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+from vllm_gr.config.models import DEFAULT_DEPLOYMENT
+from vllm_gr.v1.attention.backends import beam_prefix_policy
+from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan, PrefixShape
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +28,55 @@ class BeamDecodeConfig:
     @property
     def graph_key(self) -> tuple[int, ...]:
         return (self.fa_version, self.block_m, self.block_n, self.num_warps, self.num_stages)
+
+
+@dataclass(frozen=True, slots=True)
+class BeamDecodePlan:
+    """One stage decision, shared by graph lookup and every attention layer.
+
+    Only a segmented prefix has a length bound. Fused selection may use live
+    host lengths, but its captured launch depends only on the chosen tile.
+    """
+
+    shape: PrefixShape | None = None
+    prefix: PrefixPlan | None = None
+    config: BeamDecodeConfig | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.prefix is not None and (
+            self.config is not None or self.prefix.fa_version != 2 or self.prefix.segments <= 1
+        ):
+            raise ValueError("Expected a segmented FA2 prefix without a fused launch")
+        if self.shape is None and (self.prefix is not None or self.config is not None):
+            raise ValueError("Optimized Beam Decode requires a planned geometry")
+
+    @property
+    def kind(self) -> Literal["native", "segmented", "fused"]:
+        if self.config is not None:
+            return "fused"
+        return "segmented" if self.prefix is not None else "native"
+
+    @property
+    def prefix_length_bucket(self) -> int:
+        return self.shape.length if self.prefix is not None and self.shape is not None else 0
+
+    @property
+    def graph_variant(self) -> tuple[int, ...]:
+        if self.config is not None:
+            return (0, *self.config.graph_key)
+        if self.prefix is not None:
+            return (
+                self.prefix_length_bucket,
+                self.prefix.fa_version,
+                self.prefix.num_splits,
+                self.prefix.segments,
+            )
+        return ()
+
+    def as_native(self, reason: str | None = None) -> BeamDecodePlan:
+        """Remove specialization for startup capture or a rejected layer."""
+        return BeamDecodePlan(reason=reason)
 
 
 _SUPPORTED_FA: dict[tuple[int, ...], tuple[int, ...]] = {
@@ -73,7 +127,7 @@ def _tile_size_sm90(shape: PrefixShape) -> BeamDecodeConfig | None:
     if (
         shape.dtype == "torch.bfloat16"
         and shape.dim == 128
-        and shape.block_size == 16
+        and shape.block_size in (16, 64)
         and shape.heads == 2 * shape.kv_heads
     ):
         return _HOPPER_FA3
@@ -110,3 +164,70 @@ def resolve_fused_config(
     ):
         return FUSED_CONFIG
     return _tile_size_sm80(shape, suffix_length, sm_count)
+
+
+def segmented_prefix_fits(shape: PrefixShape, segments: int, columns: int) -> bool:
+    """All virtual requests must fit in the allocated page table."""
+    pages = -(-shape.length // shape.block_size)
+    chunk = max(1, -(-pages // segments))
+    return chunk * segments <= columns
+
+
+def resolve_beam_decode_plan(
+    shape: PrefixShape,
+    *,
+    prefix_lengths: Sequence[int],
+    suffix_length: int,
+    max_model_len: int,
+    block_table_columns: int,
+    fa_version: int | None,
+    fingerprint: dict[str, Any],
+    enable_fused: bool = False,
+    supported_versions: tuple[int, ...] = (),
+    prefix_policy: str = DEFAULT_DEPLOYMENT.prefix_policy,
+    prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us,
+    prefix_calibrations: dict | None = None,
+) -> BeamDecodePlan:
+    """Prefer a measured FA2 split, then an explicitly enabled fused launch.
+
+    The calibration lookup uses a graph bucket. Fused tile selection must
+    instead see the actual prefix lengths, including ragged and empty rows.
+    """
+    reason = None
+    if prefix_policy == "auto" and fa_version == 2 and 2 in supported_versions:
+        bucket = beam_prefix_policy.prefix_bucket(shape.length, shape.block_size, max_model_len)
+        bounded = replace(shape, length=bucket)
+        prefix = beam_prefix_policy.resolve_prefix_plan(
+            bounded,
+            default_version=fa_version,
+            fingerprint=fingerprint,
+            supported_versions=supported_versions,
+            sm_count=fingerprint["sm_count"],
+            policy=prefix_policy,
+            min_chain_us=prefix_min_chain_us,
+            calibrations=prefix_calibrations,
+        )
+        if prefix is not None and prefix.segments > 1:
+            if segmented_prefix_fits(bounded, prefix.segments, block_table_columns):
+                return BeamDecodePlan(shape=bounded, prefix=prefix)
+            reason = "prefix_table_too_small"
+    if not enable_fused:
+        return BeamDecodePlan(reason=reason)
+    if fa_version is None:
+        return BeamDecodePlan(reason="fa_unavailable")
+    capability = tuple(fingerprint["capability"])
+    config = resolve_fused_config(
+        shape,
+        prefix_lengths=prefix_lengths,
+        suffix_length=suffix_length,
+        fa_version=fa_version,
+        capability=capability,
+        sm_count=fingerprint["sm_count"],
+    )
+    if config is None:
+        if capability not in _SUPPORTED_FA:
+            return BeamDecodePlan(reason="unsupported_device")
+        if fa_version not in _SUPPORTED_FA[capability]:
+            return BeamDecodePlan(reason="unsupported_fa_version")
+        return BeamDecodePlan(reason="unsupported_geometry")
+    return BeamDecodePlan(shape=shape, config=config)

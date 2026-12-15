@@ -161,8 +161,15 @@ can resolve.
 
 Run the [five-task Recall gate](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)
 and [Beam latency gate](../contributing/ci/benchmark_acceptance.md#beam-latency)
-with `gr.enable_fused_beam_decode` set to `false` for native and `true` for fused
-in the [startup configuration](../../vllm_gr/config/default_config.yaml).
+with `gr.prefix_policy` set to `off` in both runs. Toggle
+`gr.enable_fused_beam_decode` from `false` to `true` in the
+[startup configuration](../../vllm_gr/config/default_config.yaml).
 Use separate output directories and keep the model, samples, generation settings
-and FlashAttention version fixed. Check the logs for native fallback and verify
-the launch count with a GPU trace outside the timed run.
+and FlashAttention version fixed. Compare the per-worker
+[Decode counter deltas](../design/feature/cuda_decode_attention.md#inspect-actual-dispatch).
+The Recall report records these under `graph_runtime.beam_decode` for full
+batches only, in worker order. Older runners may omit this field. A `null`
+entry means the worker lacks comparable snapshots or a counter decreased.
+These diagnostics leave the Prefill replay gate unchanged. Report mixed or
+fallback execution separately and verify launch counts with a GPU trace
+outside the timed run.
