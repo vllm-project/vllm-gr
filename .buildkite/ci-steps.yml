@@ -89,6 +89,15 @@ steps:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-nightly.yml
 
+  - label: "Upload weekly OneRec accuracy jobs"
+    key: upload-weekly-recall
+    if: >-
+      build.branch == "main" && build.pull_request.id == null &&
+      build.env("WEEKLY_RECALL") == "1"
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/weekly-recall.yml
+
   - wait: ~
     continue_on_failure: true
 

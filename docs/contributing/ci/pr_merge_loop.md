@@ -59,6 +59,11 @@ targeting `main` with the `nightly-test` label. Nightly uploads depend on
 their corresponding CUDA or NPU CI image build. A Buildkite schedule must
 set `NIGHTLY=1` to select these pipelines.
 
+### Weekly OneRec accuracy
+
+See [weekly and on-demand full-split Recall](weekly_recall.md) for the
+independent CUDA and Ascend jobs.
+
 ### CPU usage charts
 
 CUDA and NPU test steps using `mirror_hardwares` sample CPU accounting in

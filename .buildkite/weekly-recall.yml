@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "OneRec full-split Recall on CUDA"
+    key: weekly-recall-cuda
+    depends_on: [upload-weekly-recall, cuda-image-build]
+    mirror_hardwares: l4_1
+    timeout_in_minutes: 1440
+    command: python3 -m tools.ci.weekly_recall --device cuda --output weekly-recall/cuda
+    artifact_paths:
+      - "weekly-recall/cuda/summary.*"
+      - "weekly-recall/cuda/*/*.log"
+      - "weekly-recall/cuda/*/*/*_bw128_bs4_*.json"
+
+  - label: "OneRec full-split Recall on Ascend"
+    key: weekly-recall-npu
+    depends_on: [upload-weekly-recall, npu-image-build]
+    mirror_hardwares: a2b3_npu_1
+    timeout_in_minutes: 1440
+    command: python3 -m tools.ci.weekly_recall --device npu --output weekly-recall/npu
+    artifact_paths:
+      - "weekly-recall/npu/summary.*"
+      - "weekly-recall/npu/*/*.log"
+      - "weekly-recall/npu/*/*/*_bw128_bs4_*.json"
