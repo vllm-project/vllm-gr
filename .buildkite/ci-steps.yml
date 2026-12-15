@@ -25,6 +25,16 @@ steps:
       VLLM_GR_NPU_PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
     command: bash .buildkite/common/scripts/build-ci-image.sh npu
 
+  - label: "Upload L1 CPU and L4 comparison"
+    key: upload-l1-parity
+    if: >-
+      build.branch == "main" && build.pull_request.id == null &&
+      build.env("L1_PARITY") == "1"
+    depends_on: cuda-image-build
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/l1-parity.yml
+
   - label: "Upload CUDA ready pipeline"
     key: upload-ready-pipeline
     if: &ready_condition >-

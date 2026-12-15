@@ -46,6 +46,8 @@ prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
 default capture batch sizes. The NPU case uses the vendor ModelRunner V2 with Ascend
 graph replay. Broader OneRec coverage runs in L3 Merge.
 
+See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
