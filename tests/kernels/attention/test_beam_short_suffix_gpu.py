@@ -172,11 +172,18 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
 
 @pytest.mark.l2
 @pytest.mark.parametrize(
-    "fa_version,page,batch", [(2, 16, 1), (3, 16, 1), (3, 64, 2)], ids=["2", "3", "3-page64"]
+    "fa_version,page,batch,capacity,max_prefix",
+    [
+        pytest.param(2, 16, 1, 4, 513, id="2"),
+        pytest.param(3, 16, 1, 4, 513, id="3"),
+        pytest.param(3, 64, 2, 4, 513, id="3-page64"),
+        pytest.param(3, 16, 1, 1, 2049, id="3-page16-cap1"),
+        pytest.param(3, 64, 2, 3, 2049, id="3-page64-cap3"),
+    ],
 )
 @torch.inference_mode()
 def test_fused_beam_decode_replays_changing_prefix_and_suffix(
-    fa_version: int, page: int, batch: int
+    fa_version: int, page: int, batch: int, capacity: int, max_prefix: int
 ) -> None:
     from vllm_gr.v1.attention.backends.beam_prefix_policy import (
         PrefixShape,
@@ -204,8 +211,148 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(
         config = resolved
     # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
     _check_fused_beam_decode(
-        batch, 128, 16, 8, 128, page, 513, True, torch.bfloat16, config=config, capacity=4
+        batch,
+        128,
+        16,
+        8,
+        128,
+        page,
+        max_prefix,
+        True,
+        torch.bfloat16,
+        config=config,
+        capacity=capacity,
     )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("page,graph_replay", [(16, False), (64, True)], ids=["eager", "graph"])
+@torch.inference_mode()
+def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
+    """Two private positions with cancellation that exposes BF16 weight rounding."""
+    from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+    from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
+
+    capability = torch.cuda.get_device_capability()
+    if capability != (9, 0):
+        pytest.skip("the fused FA3 kernel requires SM90")
+    width, heads, kv_heads, dim = 33, 4, 2, 128
+    rows = width * 2
+    config = resolve_fused_config(
+        PrefixShape(2, width, 1, heads, kv_heads, dim, "torch.bfloat16", page),
+        prefix_lengths=[0, 1],
+        suffix_length=2,
+        fa_version=3,
+        capability=capability,
+        sm_count=torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count,
+    )
+    assert config is not None and config.fa_version == 3
+    q, keys, values, _, _, active = make_case(rows, heads, kv_heads, dim, 2, torch.bfloat16)
+    q.zero_()
+    q[:, ::2, 0] = 1
+    q[:, 1::2, 0] = -1
+    pk = q.new_zeros((1, page, kv_heads, dim))
+    pv = torch.ones_like(pk)
+    table = torch.zeros((2, 1), dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    cu_q = torch.tensor([0, width, rows], device="cuda", dtype=torch.int32)
+    step_buf = torch.tensor([-1], device="cuda", dtype=torch.int32)
+    output = q.new_full((rows + 1, heads, dim), 91)
+    mask = active if graph_replay else None
+
+    def run() -> None:
+        fused_beam_decode_attention_(
+            output=output[:rows],
+            query=q,
+            prefix_key=pk,
+            prefix_value=pv,
+            prefix_block_table=table,
+            prefix_lengths=lengths,
+            cu_query=cu_q,
+            suffix_key=keys,
+            suffix_value=values,
+            slot=1,
+            decode_step=step_buf,
+            active_mask=mask,
+            beam_width=width,
+            scale=1.0,
+            config=config,
+        )
+
+    graph = None
+    if graph_replay:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+
+    # Closed forms for the four heads. The first score is +/-1, the second
+    # is zero, and the second KV head negates both values. Compute the dense
+    # answer and the two native BF16 rounding boundaries independently.
+    score = q.new_tensor([-1, 1, -1, 1], dtype=torch.float64)
+    sign = q.new_tensor([1, 1, -1, -1], dtype=torch.float64)
+    mass = score.exp() + 1
+    dense_sum = sign * (128 * score.exp() - 47)
+    maximum = score.clamp_min(0)
+    p0, p1 = (score - maximum).exp(), (-maximum).exp()
+    rounded_sum = sign * (128 * p0.bfloat16().double() - 47 * p1.bfloat16().double())
+    rounded_suffix = (rounded_sum / (p0 + p1)).bfloat16().double()
+
+    for step in (1, 2, -1):
+        active.logical_not_()
+        live = active if mask is not None else torch.ones_like(active)
+        step_buf.fill_(step)
+        keys.fill_(float("nan"))
+        values.fill_(float("nan"))
+        if step >= 0:
+            # For the first query head, BF16(exp(-1)) * 128 - 47 is exactly zero.
+            # FP32 weights leave a nonzero residual after normalization.
+            keys[1, :rows].zero_()
+            keys[1, :rows, :, 0, 0] = -1
+            values[1, :rows, :, 0] = 128
+            values[1, :rows, :, 1] = -47
+            values[1, :rows, 1].neg_()
+            keys[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
+            values[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
+        if graph is None:
+            run()
+        else:
+            graph.replay()
+        for request, length in enumerate((0, 1)):
+            sl = slice(request * width, (request + 1) * width)
+            _, _, dense = reference(
+                q[sl],
+                keys[:, sl],
+                values[:, sl],
+                pk[0, :length],
+                pv[0, :length],
+                step,
+                live[sl],
+                scale=1.0,
+            )
+            # A prefix token has score zero and value one. Masked suffix
+            # tokens have score zero and value zero, so still add unit mass.
+            valid = (live[sl] & (step >= 0))[:, None]
+            zero_kv = length / (length + (2 if step >= 0 else 1))
+            exact = torch.where(valid, (length + dense_sum) / (length + mass), zero_kv)
+            native = torch.where(valid, (length + rounded_suffix * mass) / (length + mass), zero_kv)
+            torch.testing.assert_close(
+                dense.bfloat16(), exact.bfloat16()[..., None].expand_as(dense), atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                output[sl], native.bfloat16()[..., None].expand_as(dense), atol=0, rtol=0
+            )
+            if step >= 0 and length == 0:
+                assert (dense[live[sl], 0] > 0).all()
+                assert (output[sl][live[sl], 0] == 0).all()
+        assert (output[rows] == 91).all()
 
 
 @pytest.mark.l2

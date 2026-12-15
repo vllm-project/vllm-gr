@@ -183,16 +183,38 @@ It does not imply GPU completion, a kernel count or a speedup.
 | `beam_decode_strict` | Defaults to `false`. Requires fusion to be enabled and forbids Beam Decode attention fallback. |
 
 The fused kernel scans paged prefix KV and each beam's private suffix KV in one
-program. Both regions contribute to the same softmax state. The host selects
+program. Both regions contribute to one attention distribution. The host selects
 a fixed launch configuration before dispatch. For short,
 uniform SM80 prefixes with two private tokens, it estimates the CTA count
 from the general tile, the number of KV heads and the GQA group size. It
 compares that count with the device's SM count to select a tile. Ragged
-and dynamic FA2 requests use the general tile. The SM90 FA3 path uses a
-fixed 64-by-128 WGMMA tile for BF16, head dimension 128, two query heads
-per KV head and 16- or 64-token pages. Prefix K and V must have a unit
+and dynamic FA2 requests use the general tile. The SM90 FA3 path scans
+the prefix with a fixed 64-by-128 WGMMA tile for BF16, head dimension 128,
+two query heads per KV head and 16- or 64-token pages. Prefix K and V must have a unit
 last stride, 16-byte aligned addresses and outer strides divisible by eight
 elements. An eligible shape alone does not guarantee a fused launch.
+
+The SM90 FA3 launcher bounds the number of prefix ranges using the packed
+query geometry, page table capacity and GPU streaming multiprocessor count.
+A limit of one compiles out the extra range handling. Otherwise a statically
+unrolled loop reads the live lengths of up to eight requests on each replay.
+Only lengths are shared across requests. Each thread block reads KV from its
+own request and normalizes each range separately. It combines partial outputs
+online using FP32 log-sum-exp (LSE) values and reuses one 32 KiB shared-memory
+buffer for the 64-by-128 FP32 result. This happens inside the fused launch,
+independently of the calibrated FA2 segmentation policy. Native FA3 can
+distribute splits across thread blocks, so the reduction order and resulting
+bits can differ.
+
+The suffix consumes the normalized BF16 prefix output and its FP32 LSE on
+chip. Four lanes reduce each private query-key dot product in FP32. The two
+query heads for a beam share its KV addresses. For pools with up to three
+positions, the kernel keeps the suffix normalizer in FP32, rounds the
+unnormalized weights to BF16 before multiplying by V, and rounds the
+normalized suffix output to BF16 before the LSE merge. With one position,
+the suffix output is V directly. Larger pools update the prefix state one
+token at a time in FP32. Each inactive position contributes zero K and V
+and unit softmax mass. A negative Decode step contributes one such position.
 
 A stage graph records the chosen launch configuration in its key. Generic
 capture uses a tile that can replay changing prefix lengths and suffix steps.

@@ -2,10 +2,41 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Launch the SM80 or SM90 fused Beam decode kernel."""
 
+from functools import lru_cache
+
 import torch
 import triton
 
 from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import BeamDecodeConfig
+
+
+@lru_cache(maxsize=128)
+def _fa3_prefix_schedule(
+    batch: int, width: int, group: int, kv_heads: int, capacity: int, sm_count: int
+) -> tuple[int, int, int, int]:
+    """Static bounds only. Real lengths are read on every device replay.
+
+    Use the paged FA3 packed-query geometry to bound the number of independent
+    softmax maxima. The fused CTA processes those regions itself. It never
+    launches split-KV work or materializes a global partial-output tensor.
+    """
+    # FA3 uses 128-query tiles (one 64-query tile for a small packed group).
+    blocks = kv_heads * triton.cdiv(width * group, 128)
+    tiles = triton.cdiv(capacity, 128)
+    # Limit the extra cross-request length reads to small grids. Large grids
+    # and small tables retain the ordinary one-pass online softmax.
+    if tiles <= 4 or blocks * 5 >= sm_count * 4 or batch > 8:
+        return batch, blocks, sm_count, 1
+
+    # Match the FA3 wave-efficiency criterion for the variable-length upper
+    # bound. A single long request can dominate all of the others.
+    waves = [
+        blocks * n / triton.cdiv(blocks * n, sm_count)
+        for n in range(1, min(tiles, sm_count, 128) + 1)
+    ]
+    cutoff = max(waves) * 0.85
+    limit = next(i for i, score in enumerate(waves, 1) if score >= cutoff)
+    return batch, blocks, sm_count, limit
 
 
 def fused_beam_decode_attention_(
@@ -38,11 +69,21 @@ def fused_beam_decode_attention_(
     group = heads // kv_heads
     batch = prefix_lengths.shape[0]
     grid = (config.query_tiles(beam_width, group), kv_heads, batch)
+    extra = {}
     if config.fa_version == 3:
         from vllm_gr.v1.attention.backends.beam_fused_decode_sm90 import (
             _fused_beam_decode_sm90_kernel,
         )
+        from vllm_gr.v1.attention.backends.beam_prefix_policy import multi_processor_count
 
+        extra["SCHEDULE"] = _fa3_prefix_schedule(
+            batch,
+            beam_width,
+            group,
+            kv_heads,
+            prefix_block_table.shape[1] * page_size,
+            multi_processor_count(query.device.index),
+        )
         kernel = _fused_beam_decode_sm90_kernel
     else:
         from vllm_gr.v1.attention.backends.beam_fused_decode_sm80 import (
@@ -84,4 +125,5 @@ def fused_beam_decode_attention_(
         max(16, triton.next_power_of_2(dim)),
         num_warps=config.num_warps,
         num_stages=config.num_stages,
+        **extra,
     )
