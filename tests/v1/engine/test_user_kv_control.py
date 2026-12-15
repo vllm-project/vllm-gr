@@ -14,6 +14,7 @@ from vllm_gr.entrypoints.llm import GRLLM
 from vllm_gr.v1.engine.hot_update import (
     install_core_hot_update_hooks,
     set_user_kv_hot_users,
+    update_user_kv_hot_users,
 )
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -26,35 +27,58 @@ def _core(cache: object | None) -> SimpleNamespace:
     return SimpleNamespace(scheduler=scheduler)
 
 
-def test_set_user_kv_hot_users_reports_the_live_allowlist() -> None:
+def _policy_cache(*, requested: frozenset[str] | None, pending: bool) -> Mock:
     cache = Mock()
-    cache.hot_users = frozenset({"a", "b"})
-    cache.hot_user_count = 2
-    core = _core(cache)
-
-    result = set_user_kv_hot_users(core, ["a", "b"])
-
-    cache.set_hot_users.assert_called_once_with(["a", "b"])
-    assert result == {"ok": True, "all_users": False, "hot_user_count": 2}
+    cache.requested_hot_users = requested
+    cache.requested_hot_user_count = None if requested is None else len(requested)
+    cache.has_pending_policy = pending
+    return cache
 
 
-def test_set_user_kv_hot_users_can_restore_all_user_residency() -> None:
-    cache = Mock()
-    cache.hot_users = None
-    cache.hot_user_count = None
+def test_set_user_kv_hot_users_queues_the_requested_policy() -> None:
+    cache = _policy_cache(requested=frozenset({"a", "b"}), pending=True)
+    result = set_user_kv_hot_users(_core(cache), ["a", "b"])
+    cache.request_hot_users.assert_called_once_with(["a", "b"])
+    assert result == {
+        "ok": True,
+        "hot_user_policy": True,
+        "hot_user_count": 2,
+        "pending": True,
+    }
 
+
+def test_set_user_kv_hot_users_can_disable_policy_residency() -> None:
+    cache = _policy_cache(requested=None, pending=False)
     result = set_user_kv_hot_users(_core(cache), None)
+    cache.request_hot_users.assert_called_once_with(None)
+    assert result == {
+        "ok": True,
+        "hot_user_policy": False,
+        "hot_user_count": None,
+        "pending": False,
+    }
 
-    cache.set_hot_users.assert_called_once_with(None)
-    assert result == {"ok": True, "all_users": True, "hot_user_count": None}
+
+def test_update_user_kv_hot_users_queues_promotions_and_demotions() -> None:
+    cache = _policy_cache(requested=frozenset({"b"}), pending=True)
+    result = update_user_kv_hot_users(_core(cache), ["b"], ["a"])
+    cache.request_hot_user_update.assert_called_once_with(add=["b"], remove=["a"])
+    assert result == {
+        "ok": True,
+        "hot_user_policy": True,
+        "hot_user_count": 1,
+        "pending": True,
+    }
 
 
-def test_set_user_kv_hot_users_reports_missing_directory_and_invalid_updates() -> None:
+def test_hot_user_updates_report_missing_directory_and_invalid_input() -> None:
     missing = set_user_kv_hot_users(_core(None), ["a"])
     assert missing["ok"] is False and missing["error_type"] == "invalid"
+    missing_update = update_user_kv_hot_users(_core(None), ["a"], [])
+    assert missing_update["ok"] is False and missing_update["error_type"] == "invalid"
 
     cache = Mock()
-    cache.set_hot_users.side_effect = ValueError("hot_users must not contain duplicates")
+    cache.request_hot_users.side_effect = ValueError("hot_users must not contain duplicates")
     invalid = set_user_kv_hot_users(_core(cache), ["a", "a"])
     assert invalid == {
         "ok": False,
@@ -62,16 +86,27 @@ def test_set_user_kv_hot_users_reports_missing_directory_and_invalid_updates() -
         "error_type": "invalid",
     }
 
+    cache = Mock()
+    cache.request_hot_user_update.side_effect = ValueError(
+        "user IDs cannot be added and removed in the same hot-user update"
+    )
+    invalid_update = update_user_kv_hot_users(_core(cache), ["a"], ["a"])
+    assert invalid_update["ok"] is False
+    assert invalid_update["error_type"] == "invalid"
+
 
 def test_install_core_hot_update_hooks_keeps_the_utility_identity() -> None:
     class Core:
         pass
 
     install_core_hot_update_hooks(Core)
-    first = getattr(Core, "set_user_kv_hot_users")
+    first_set = getattr(Core, "set_user_kv_hot_users")
+    first_update = getattr(Core, "update_user_kv_hot_users")
     install_core_hot_update_hooks(Core)
-    assert getattr(Core, "set_user_kv_hot_users") is first
-    assert first is set_user_kv_hot_users
+    assert getattr(Core, "set_user_kv_hot_users") is first_set
+    assert getattr(Core, "update_user_kv_hot_users") is first_update
+    assert first_set is set_user_kv_hot_users
+    assert first_update is update_user_kv_hot_users
 
 
 def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:
@@ -81,12 +116,22 @@ def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:
     GRLLM.set_user_kv_hot_users(cast(Any, llm), ["a"])
     client.call_utility.assert_called_once_with("set_user_kv_hot_users", ["a"])
 
+    client.reset_mock()
+    GRLLM.promote_user_kv_hot_users(cast(Any, llm), ["a", "b"])
+    client.call_utility.assert_called_once_with("update_user_kv_hot_users", ["a", "b"], [])
+    client.reset_mock()
+    GRLLM.demote_user_kv_hot_users(cast(Any, llm), ["a"])
+    client.call_utility.assert_called_once_with("update_user_kv_hot_users", [], ["a"])
+
     core = Mock()
     core.set_user_kv_hot_users.return_value = {"ok": True}
+    core.update_user_kv_hot_users.return_value = {"ok": True}
     inproc_client = SimpleNamespace(engine_core=core)
     llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=inproc_client))
     GRLLM.set_user_kv_hot_users(cast(Any, llm), None)
     core.set_user_kv_hot_users.assert_called_once_with(None)
+    GRLLM.promote_user_kv_hot_users(cast(Any, llm), ["a"])
+    core.update_user_kv_hot_users.assert_called_once_with(["a"], [])
 
     client.call_utility.return_value = {
         "ok": False,

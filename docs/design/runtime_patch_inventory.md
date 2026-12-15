@@ -219,8 +219,8 @@ retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
-The `set_user_kv_hot_users` utility replaces the live User KV allowlist through
-the same Core-thread serialization.
+The `set_user_kv_hot_users` and `update_user_kv_hot_users` utilities queue
+hot-user priority changes through the same Core-thread serialization.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without
@@ -252,8 +252,11 @@ During native scheduling, it supplies computed blocks and retries allocation
 after reclaiming idle history. If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one
 cold Prefill on the next schedule. An unserviceable request finishes through
-the User KV admission failure path. The lifecycle publishes staged history
-only after the Worker has retired and the session has succeeded. A busy reset is rejected,
+the User KV admission failure path. Each scheduling opportunity applies queued
+hot-user residency priority. A successful hot reuse may also stage complete
+history pages and publish them best-effort, without changing the request's
+success semantics. The lifecycle publishes required history only after the
+Worker has retired and the session has succeeded. A busy reset is rejected,
 and a failed native reset restores the directory pins.
 
 The MLU Beam scheduler combines the Cambricon scheduling policy with shared GR

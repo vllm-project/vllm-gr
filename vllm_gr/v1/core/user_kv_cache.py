@@ -49,10 +49,11 @@ class UserKVSessionState:
     source: _History | None = None
     pending: _History | None = None
     retry_cold_prefill: bool = False
+    auto_retain: bool = False
 
 
 class UserKVCache:
-    """Keep one published history version per eligible user and account for its pins."""
+    """Keep one published history version per user and apply hot-user priority."""
 
     def __init__(
         self,
@@ -68,46 +69,138 @@ class UserKVCache:
         self.max_blocks = config.max_blocks
         self.block_size = block_size
         self.graph_policy = graph_policy
-        self.hot_users: frozenset[str] | None = (
-            None if config.hot_users is None else frozenset(config.hot_users)
-        )
+        initial_hot_users = None if config.hot_users is None else frozenset(config.hot_users)
+        self._applied_hot_users = initial_hot_users
+        self._requested_hot_users = initial_hot_users
+        self._pending_evictions: set[_UserKey] = set()
         self.epoch = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
     @property
+    def hot_users(self) -> frozenset[str] | None:
+        """Applied hot-user priority; None means the priority policy is disabled."""
+        return self._applied_hot_users
+
+    @property
+    def requested_hot_users(self) -> frozenset[str] | None:
+        """Requested hot-user priority, before the next safe-point policy apply."""
+        return self._requested_hot_users
+
+    @property
     def hot_user_count(self) -> int | None:
-        """Number of allowlisted users, or None when every managed user is eligible."""
-        return None if self.hot_users is None else len(self.hot_users)
+        return None if self._applied_hot_users is None else len(self._applied_hot_users)
 
-    def _eligible(self, uid: str) -> bool:
-        return self.hot_users is None or uid in self.hot_users
+    @property
+    def requested_hot_user_count(self) -> int | None:
+        return None if self._requested_hot_users is None else len(self._requested_hot_users)
 
-    def set_hot_users(self, hot_users: object) -> None:
-        """Replace the allowlist; None makes every managed user eligible again.
+    @property
+    def has_pending_policy(self) -> bool:
+        return self._requested_hot_users != self._applied_hot_users or bool(self._pending_evictions)
 
-        Histories of removed users stop being reused immediately. Idle entries are
-        reclaimed now; active entries are reclaimed when their last request releases
-        them.
+    def is_hot_user(self, uid: str) -> bool:
+        return self._applied_hot_users is not None and uid in self._applied_hot_users
+
+    def should_auto_retain(self, state: UserKVSessionState) -> bool:
+        """Whether a successful reuse miss may establish hot HBM residency."""
+        if (
+            state.source is not None
+            or state.ref.operation != "reuse"
+            or not self.is_hot_user(state.ref.uid)
+        ):
+            return False
+        pages = state.ref.history_length // self.block_size
+        return bool(0 < pages <= self.max_blocks)
+
+    @staticmethod
+    def _required_policy_users(value: object, name: str) -> frozenset[str]:
+        users = normalize_user_kv_hot_users(value, name=name)
+        if users is None:
+            raise ValueError(f"{name} must be a list of nonempty user IDs")
+        return frozenset(users)
+
+    def request_hot_users(self, hot_users: object) -> None:
+        """Queue a hot-user priority change for the next scheduling safe point.
+
+        ``None`` disables hot priority without immediately evicting resident histories.
+        A list (including an empty list) enables it. Previously hot UIDs that are no
+        longer listed become eligible for asynchronous idle reclamation when this
+        request is applied.
         """
         users = normalize_user_kv_hot_users(hot_users)
-        self.hot_users = None if users is None else frozenset(users)
-        for key in tuple(self._entries):
-            history = self._entries[key]
-            if not self._eligible(key[2]) and self._idle(history):
-                self._remove(key)
+        requested = None if users is None else frozenset(users)
+        self._requested_hot_users = requested
+        if requested is None:
+            self._pending_evictions.clear()
+        else:
+            self._pending_evictions = {
+                key for key in self._pending_evictions if key[2] not in requested
+            }
 
-    def admit(
-        self, request: EngineCoreRequest, data: object, width: int
-    ) -> UserKVSessionState | None:
+    def request_hot_user_update(self, *, add: object = (), remove: object = ()) -> None:
+        """Queue promotions and demotions relative to the requested hot-user set."""
+        added = self._required_policy_users(add, "add")
+        removed = self._required_policy_users(remove, "remove")
+        if added & removed:
+            raise ValueError("user IDs cannot be added and removed in the same hot-user update")
+        if not added and not removed:
+            return
+        current = self._requested_hot_users
+        if current is None:
+            if not added:
+                return
+            target: set[str] = set()
+        else:
+            target = set(current)
+        target.update(added)
+        target.difference_update(removed)
+        self.request_hot_users(tuple(sorted(target)))
+
+    def apply_residency_policy(self) -> int:
+        """Apply a queued priority change at a scheduler-safe point.
+
+        Returns the number of idle HBM histories reclaimed from demoted users.
+        """
+        target = self._requested_hot_users
+        previous = self._applied_hot_users
+        if target is None:
+            self._applied_hot_users = None
+            self._pending_evictions.clear()
+            return 0
+        if previous is not None:
+            demoted = previous - target
+            if demoted:
+                for key in self._entries:
+                    if key[2] in demoted:
+                        self._pending_evictions.add(key)
+        self._pending_evictions = {key for key in self._pending_evictions if key[2] not in target}
+        self._applied_hot_users = target
+        return self._reclaim_demoted()
+
+    def _reclaim_demoted(self) -> int:
+        reclaimed = 0
+        for key in tuple(self._pending_evictions):
+            history = self._entries.get(key)
+            if history is None:
+                self._pending_evictions.discard(key)
+                continue
+            if self.is_hot_user(key[2]):
+                self._pending_evictions.discard(key)
+                continue
+            if self._idle(history):
+                self._remove(key)
+                self._pending_evictions.discard(key)
+                reclaimed += 1
+        return reclaimed
+
+    def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
         ref = UserKVRef.from_wire(data)
         tokens = request.prompt_token_ids
         if tokens is None or ref.history_length > len(tokens):
             raise ValueError("user_kv history_length exceeds the real token prompt")
         if history_token_digest(tokens[: ref.history_length]) != ref.history_digest:
             raise ValueError("user_kv history_digest does not match the real token prompt")
-        if not self._eligible(ref.uid):
-            return None
         history_blocks = ref.history_length // self.block_size
         if ref.operation == "populate" and not 0 < history_blocks <= self.max_blocks:
             raise ValueError("user_kv populate requires complete history pages within its budget")
@@ -177,10 +270,19 @@ class UserKVCache:
         self.manager.block_pool.free_blocks(reversed(history.blocks))
 
     def evict_idle(self, source: _History | None = None) -> bool:
+        """Reclaim one idle history, preferring non-hot entries over hot ones."""
+        hot_victim: _UserKey | None = None
         for key, history in self._entries.items():
-            if history is not source and self._idle(history):
+            if history is source or not self._idle(history):
+                continue
+            if not self.is_hot_user(key[2]):
                 self._remove(key)
                 return True
+            if hot_victim is None:
+                hot_victim = key
+        if hot_victim is not None:
+            self._remove(hot_victim)
+            return True
         return False
 
     def prepare_cold_prefill_retry(self, state: UserKVSessionState, prompt_length: int) -> bool:
@@ -202,11 +304,6 @@ class UserKVCache:
     def publish(self, state: UserKVSessionState) -> bool:
         if state.epoch != self.epoch:
             return False
-        if not self._eligible(state.ref.uid):
-            # The user left the allowlist after admission. Drop the staged pin and
-            # let the request succeed through the cold path without retaining it.
-            self._release_pending(state)
-            return True
         pending = state.pending
         if pending is None:
             return False
@@ -222,10 +319,16 @@ class UserKVCache:
         if previous is not None:
             blocks -= len(previous.blocks)
         victims = []
-        for key, history in self._entries.items():
+        for evict_hot in (False, True):
             if users <= self.max_users and blocks <= self.max_blocks:
                 break
-            if history is not previous and self._idle(history):
+            for key, history in self._entries.items():
+                if users <= self.max_users and blocks <= self.max_blocks:
+                    break
+                if key == state.key or not self._idle(history):
+                    continue
+                if self.is_hot_user(key[2]) != evict_hot:
+                    continue
                 victims.append(key)
                 users -= 1
                 blocks -= len(history.blocks)
@@ -248,9 +351,6 @@ class UserKVCache:
     def release(self, state: UserKVSessionState) -> None:
         self._release_pending(state)
         state.source = None
-        history = self._entries.get(state.key)
-        if history is not None and not self._eligible(state.key[2]) and self._idle(history):
-            self._remove(state.key)
 
     def reset(self, reset_native: Callable[[], bool]) -> bool:
         """Release directory pins for an idle native reset and commit on success."""
@@ -278,6 +378,7 @@ class UserKVCache:
         if succeeded:
             self._entries.clear()
             self._resident_blocks = 0
+            self._pending_evictions.clear()
             self.epoch += 1
         return succeeded
 

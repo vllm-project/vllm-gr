@@ -389,13 +389,16 @@ def _user_kv_allocation(
 @contextmanager
 def gr_admission(scheduler: Any) -> Iterator[None]:
     """Gate native selection and reserve the full logical KV extent on first allocation."""
+    cache = get_user_kv_cache(scheduler)
+    apply_policy = getattr(cache, "apply_residency_policy", None)
+    if callable(apply_policy):
+        apply_policy()
     # A paused step can drain an owner, but only an unpaused step admits one.
     if scheduler.pause_state == PauseState.UNPAUSED:
         owner = _admit_owner(scheduler)
     else:
         owner_id = getattr(scheduler, "_gr_owner", None)
         owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
-    cache = get_user_kv_cache(scheduler)
     if owner is None:
         with _user_kv_allocation(scheduler, None, cache):
             yield
@@ -1056,19 +1059,32 @@ def update_gr_from_output(
     user_kv = session.user_kv
     if (
         user_kv is not None
-        and user_kv.ref.operation == "populate"
         and metadata.kind is GRStageKind.PREFILL
         and produced == 1
         and (terminal_result is None or terminal_result.failure is None)
     ):
-        try:
-            cache = get_user_kv_cache(scheduler)
-            assert cache is not None
-            cache.stage(
-                user_kv, session.request_ids[0], metadata.kv_blocks[0] if metadata.kv_blocks else ()
-            )
-        except ValueError as error:
-            return _fail_gr_dispatch(scheduler, session, metadata, model_output, str(error))
+        cache = get_user_kv_cache(scheduler)
+        assert cache is not None
+        required = user_kv.ref.operation == "populate"
+        # A hot user's successful reuse miss can establish local HBM residency
+        # again. This is best-effort; it must not turn inference into a failure.
+        auto_retain = cache.should_auto_retain(user_kv)
+        if required or auto_retain:
+            try:
+                cache.stage(
+                    user_kv,
+                    session.request_ids[0],
+                    metadata.kv_blocks[0] if metadata.kv_blocks else (),
+                )
+            except ValueError as error:
+                if required:
+                    return _fail_gr_dispatch(scheduler, session, metadata, model_output, str(error))
+                logger.warning(
+                    "Could not stage hot-user history for automatic retention: %s", error
+                )
+            else:
+                if auto_retain:
+                    user_kv.auto_retain = True
 
     finished = worker_finished or terminal_result is not None
     if finished or metadata.is_last_stage:
@@ -1166,17 +1182,23 @@ def publish_user_kv_history(
 ) -> BeamBatchResult:
     """Publish staged history after a successful session has drained."""
     user_kv = session.user_kv
-    if user_kv is None or user_kv.ref.operation != "populate" or result.failure is not None:
+    if user_kv is None or result.failure is not None:
         return result
     cache = get_user_kv_cache(scheduler)
     assert cache is not None
-    if cache.publish(user_kv):
-        return result
-    return _make_failure_result(
-        session,
-        "user_kv_publish",
-        "Could not retain user history within the available KV capacity",
-    )
+    if user_kv.ref.operation == "populate":
+        if cache.publish(user_kv):
+            return result
+        return _make_failure_result(
+            session,
+            "user_kv_publish",
+            "Could not retain user history within the available KV capacity",
+        )
+    if user_kv.auto_retain and cache.is_hot_user(user_kv.ref.uid):
+        # Hot reuse retention is opportunistic. A capacity miss leaves inference
+        # successful and the staged pin is released with the session.
+        cache.publish(user_kv)
+    return result
 
 
 def _close_gr_session(scheduler: Any, session: GRSessionState) -> None:

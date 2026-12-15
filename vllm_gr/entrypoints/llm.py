@@ -214,33 +214,55 @@ class GRLLM(LLM):
             run_beam_search(self._create_beam_search_client(), call),
         )
 
-    def set_user_kv_hot_users(self, hot_users: Sequence[str] | None) -> None:
-        """Replace the live User KV allowlist without restarting the engine.
-
-        ``None`` removes the allowlist, so every managed user can retain history
-        again. The engine must have been started with ``gr.user_kv.enabled=True``.
-        """
-        from vllm_gr.user_kv import normalize_user_kv_hot_users
-
-        users = normalize_user_kv_hot_users(hot_users)
-        payload = None if users is None else list(users)
+    def _call_user_kv_utility(self, method: str, *args: Any) -> None:
         client = getattr(self.llm_engine, "engine_core", None)
         if client is None:
             raise RuntimeError("User KV management requires an initialized engine core")
         call_utility = getattr(client, "call_utility", None)
         if callable(call_utility):
-            result = call_utility("set_user_kv_hot_users", payload)
+            result = call_utility(method, *args)
         else:
             core = getattr(client, "engine_core", None)
-            method = getattr(core, "set_user_kv_hot_users", None)
-            if not callable(method):
+            function = getattr(core, method, None)
+            if not callable(function):
                 raise RuntimeError("User KV management requires EngineCore support")
-            result = method(payload)
+            result = function(*args)
         if isinstance(result, dict) and result.get("ok") is False:
             message = str(result.get("error", "User KV update failed"))
             if result.get("error_type") == "invalid":
                 raise ValueError(message)
             raise RuntimeError(message)
+
+    def set_user_kv_hot_users(self, hot_users: Sequence[str] | None) -> None:
+        """Queue a replacement of the hot-user priority without restarting the engine.
+
+        The engine applies the priority change at the next safe scheduling point.
+        ``None`` disables hot priority; a list, including an empty one, enables it.
+        The engine must have been started with ``gr.user_kv.enabled=True``.
+        """
+        from vllm_gr.user_kv import normalize_user_kv_hot_users
+
+        users = normalize_user_kv_hot_users(hot_users)
+        payload = None if users is None else list(users)
+        self._call_user_kv_utility("set_user_kv_hot_users", payload)
+
+    def promote_user_kv_hot_users(self, uids: Sequence[str]) -> None:
+        """Queue hot-user priority for existing or future residents."""
+        from vllm_gr.user_kv import normalize_user_kv_hot_users
+
+        users = normalize_user_kv_hot_users(uids, name="uids")
+        if users is None:
+            raise ValueError("uids must be a list of nonempty user IDs")
+        self._call_user_kv_utility("update_user_kv_hot_users", list(users), [])
+
+    def demote_user_kv_hot_users(self, uids: Sequence[str]) -> None:
+        """Queue removal of hot-user priority and idle HBM reclamation."""
+        from vllm_gr.user_kv import normalize_user_kv_hot_users
+
+        users = normalize_user_kv_hot_users(uids, name="uids")
+        if users is None:
+            raise ValueError("uids must be a list of nonempty user IDs")
+        self._call_user_kv_utility("update_user_kv_hot_users", [], list(users))
 
     def _create_beam_search_client(self) -> "BeamSearchFrontend":
         """Create the offline A2 request/session adapter."""

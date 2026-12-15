@@ -145,6 +145,7 @@ def test_core_hot_update_utility_contracts(monkeypatch: pytest.MonkeyPatch) -> N
         "resume",
         "reload_trie",
         "set_user_kv_hot_users",
+        "update_user_kv_hot_users",
     ):
         assert getattr(GREngineCoreProc, name) is getattr(hot_update, name)
     assert GREngineCoreProc.resume_scheduler is EngineCoreProc.resume_scheduler

@@ -396,12 +396,13 @@ namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 
-Set `gr.user_kv.hot_users` to a list to make residency an allowlist. The default
-`null` keeps every managed request eligible. With a list, including an empty one,
-only listed UIDs may retain history. Other requests still validate their
-`UserKVRef` and follow the existing user-KV admission rules, but execute cold
-and retain nothing. This changes residency, not cache identity: matched history
-still requires the same namespace, cache salt, UID, version, length, and digest.
+Set `gr.user_kv.hot_users` to a list to enable hot-user residency priority. This
+does not filter or disable user KV: every request with a valid `UserKVRef` may
+retain history in HBM and may use an external user-history snapshot store when
+one is configured. `null` disables the hot priority; a list, including an empty
+one, enables it and marks only listed UIDs as hot. Under capacity or allocator
+pressure, idle cold histories are evicted before idle hot histories. A hot
+history remains evictable when no idle cold history is available.
 
 ```yaml
 gr:
@@ -413,12 +414,27 @@ gr:
     hot_users: ["user-a", "user-b"]
 ```
 
-Change the live allowlist with `GRLLM.set_user_kv_hot_users(uids)`; pass `None`
-to make every managed user eligible again. Removing a UID stops future reuse and
-reclaims its idle history immediately. Allowlisted users are still bounded by
-`max_users` and `max_blocks`, and idle histories remain evictable under native
-allocator pressure. The policy does not prefetch histories that are not already
-resident.
+Change the priority at runtime with `GRLLM.set_user_kv_hot_users(uids)`,
+`promote_user_kv_hot_users(uids)`, or `demote_user_kv_hot_users(uids)`. The
+setter replaces the requested hot list; pass `None` to disable hot priority.
+Promote adds UIDs to the requested list and demote removes them. Updates are
+queued and applied at the next scheduling safe point, so they do not block
+active requests. Idle HBM histories of demoted UIDs are reclaimed; active
+histories are reclaimed at a later safe point after their last request releases
+them. Promotion cancels a pending reclamation for the UID before it runs.
+Re-promoting a UID whose HBM history has already been reclaimed does not load it
+back; a later request can restore it from the configured external store or
+recompute it.
+
+A successful reuse request for a hot UID can also publish complete history pages
+back into the local HBM directory when no local history was available. This
+local retention is best-effort: a capacity failure does not fail inference. Hot
+priority and this retention change only local HBM residency. Directory identity
+still requires the same namespace, cache salt, UID, version, length, and digest.
+An external user-history snapshot store remains available to every managed
+request, and this feature neither creates nor deletes its snapshots. Without an
+external store, the feature still manages local HBM priority and reclamation,
+but a reclaimed or evicted history must be recomputed by its next request.
 
 ## Constraint table
 

@@ -153,7 +153,7 @@ patches:
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
-    Hot-update utilities, including live replacement of the User KV allowlist, remain independent of the
+    Hot-update utilities, including User KV hot-user priority updates, remain independent of the
     optional management listener.
     GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
@@ -183,7 +183,7 @@ patches:
   process_roles:
   - engine_core
   target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and
-    GREngineCore.service_status/pause/resume/reload_trie/set_user_kv_hot_users
+    GREngineCore.service_status/pause/resume/reload_trie/set_user_kv_hot_users/update_user_kv_hot_users
   risk: critical
   contract: engine-core-signatures
   removal_condition: vLLM provides a configurable local EngineCore process class and startup hook
@@ -197,6 +197,8 @@ patches:
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    Each scheduling opportunity applies queued hot-user residency policy; a successful hot reuse may stage
+    complete history pages and publish them best-effort without changing operation semantics.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
   - tests/config/test_scheduler_selection.py

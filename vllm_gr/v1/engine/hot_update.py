@@ -114,20 +114,41 @@ def reload_trie(core: Any, path: str, version: str) -> Any:
     return _guard(_reload_trie, core, path, version)
 
 
+def _user_kv_policy_status(cache: Any) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "hot_user_policy": cache.requested_hot_users is not None,
+        "hot_user_count": cache.requested_hot_user_count,
+        "pending": cache.has_pending_policy,
+    }
+
+
 def set_user_kv_hot_users(core: Any, hot_users: list[str] | None) -> Any:
-    """Update the live User KV allowlist without restarting the engine."""
+    """Queue a hot-user priority replacement for the next safe scheduling point."""
     from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 
     try:
         cache = get_user_kv_cache(core.scheduler)
         if cache is None:
             raise ValueError("set_user_kv_hot_users requires gr.user_kv.enabled")
-        cache.set_hot_users(hot_users)
-        return {
-            "ok": True,
-            "all_users": cache.hot_users is None,
-            "hot_user_count": cache.hot_user_count,
-        }
+        cache.request_hot_users(hot_users)
+        return _user_kv_policy_status(cache)
+    except ValueError as error:
+        return {"ok": False, "error": str(error), "error_type": "invalid"}
+    except Exception as error:
+        return {"ok": False, "error": str(error), "error_type": "update_failed"}
+
+
+def update_user_kv_hot_users(core: Any, add: list[str], remove: list[str]) -> Any:
+    """Queue hot-user promotions and demotions without blocking on cache work."""
+    from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
+
+    try:
+        cache = get_user_kv_cache(core.scheduler)
+        if cache is None:
+            raise ValueError("update_user_kv_hot_users requires gr.user_kv.enabled")
+        cache.request_hot_user_update(add=add, remove=remove)
+        return _user_kv_policy_status(cache)
     except ValueError as error:
         return {"ok": False, "error": str(error), "error_type": "invalid"}
     except Exception as error:

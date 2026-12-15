@@ -263,6 +263,7 @@ def validate_engine_core_request_patch() -> str | None:
         "resume": hot_update.resume,
         "reload_trie": hot_update.reload_trie,
         "set_user_kv_hot_users": hot_update.set_user_kv_hot_users,
+        "update_user_kv_hot_users": hot_update.update_user_kv_hot_users,
     }
     if not all(
         getattr(cls, key, None) is fn

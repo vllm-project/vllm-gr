@@ -107,7 +107,7 @@ def test_user_kv_mapping_accepts_declared_settings_and_rejects_unknown_keys() ->
         validation.validate_user_kv({**settings, "max_pages": 4})
 
 
-def test_user_kv_hot_allowlist_validates_and_round_trips_through_public_config() -> None:
+def test_user_kv_hot_users_validate_and_round_trip_through_public_config() -> None:
     config = gr_config_from_mapping(
         {
             "gr": {
