@@ -17,7 +17,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from functools import partial
-from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,38 +33,20 @@ MAX_CANDIDATE_WIDTH = 256
 MAX_DECODE_STEPS = 3
 
 
-def requested_model_runner() -> str:
-    """Default to the current V2 worker, retaining explicit historical V1 runs."""
-    value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER", "1").strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return "v2"
-    if value in ("0", "false", "no", "off", ""):
-        return "v1"
-    raise ValueError(f"invalid VLLM_USE_V2_MODEL_RUNNER value: {value!r}")
-
-
 def runner_identity(worker: Any) -> str:
     """Read the actual worker class before timing; never infer it from the env."""
     cls = type(worker.model_runner)
     return f"{cls.__module__}.{cls.__name__}"
 
 
-def verify_model_runner(llm: Any, requested: str) -> list[str]:
+def verify_model_runner(llm: Any) -> list[str]:
     classes = llm.collective_rpc(runner_identity)
-    # GR now owns runner subclasses; older source snapshots use native classes.
-    expected = (
-        {
-            "vllm.v1.worker.gpu.model_runner.GPUModelRunner",
-            "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2",
-        }
-        if requested == "v2"
-        else {
-            "vllm.v1.worker.gpu_model_runner.GPUModelRunner",
-            "vllm_gr.v1.worker.cuda.v1.model_runner.CudaGRModelRunnerV1",
-        }
-    )
+    expected = {
+        "vllm.v1.worker.gpu.model_runner.GPUModelRunner",
+        "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2",
+    }
     if not classes or any(name not in expected for name in classes):
-        raise RuntimeError(f"requested Model Runner {requested}, actual workers: {classes}")
+        raise RuntimeError(f"CUDA requires ModelRunner V2, actual workers: {classes}")
     return [str(name) for name in classes]
 
 
@@ -351,23 +332,14 @@ def _measure_request_diagnostic_legacy(
     }
 
 
-def _import_beam_diagnostic_module(module: str, previous_module: str) -> Any:
-    try:
-        return import_module(module)
-    except ModuleNotFoundError as exc:
-        if not exc.name or (exc.name != module and not module.startswith(f"{exc.name}.")):
-            raise
-        return import_module(previous_module)
-
-
-def _measure_request_diagnostic_v1(
+def _measure_persistent_diagnostic(
     beam_call: Callable[..., list[Any]],
     prompt_token_ids_list: list[list[int]],
     params: Any,
 ) -> dict[str, Any]:
     """Measure persistent Beam Search phases on the CUDA device timeline.
 
-    V1 uses asynchronous scheduling: while the GPU still executes the full
+    With asynchronous scheduling, while the GPU still executes the full
     Prefill, the CPU has already prepared and enqueued the first Decode stage.
     Host-side boundaries therefore order enqueues rather than device work, so
     each stage is bracketed by a pair of ``enable_timing`` CUDA events recorded
@@ -388,8 +360,7 @@ def _measure_request_diagnostic_v1(
     overhead: frontend dispatch, EngineCore queueing, and terminal collection.
 
     ``decode_ms`` is a device-timeline span, so it absorbs any device idle
-    inside the Decode stage (for example the ``prepare_inputs_event`` wait
-    before the first Decode dispatch). That idle is not host overhead.
+    inside the Decode stage. That idle is not host overhead.
 
     Events stay outside the CUDA graph capture regions: both hook points are
     ordinary stream operations wrapping ``graph.replay()``.
@@ -401,39 +372,12 @@ def _measure_request_diagnostic_v1(
     the same decomposition applies unchanged; only the output-count assertion
     and the aggregation of the returned beams are batch aware.
     """
-    from vllm_gr.v1.worker.prefill_graph_runner import (
-        get_prefill_graph_runner,
-        is_prefill_graph_enabled,
+    from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
+    from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+        AsyncGPUBeamOutput,
+        GPUBeamStageRunner,
     )
-
-    BeamSearchClient = _import_beam_diagnostic_module(
-        "vllm_gr.entrypoints.beam_search.client",
-        "vllm_gr.entrypoints.beam_search_v1.client",
-    ).BeamSearchClient
-    stage_module = _import_beam_diagnostic_module(
-        "vllm_gr.v1.worker.cuda.gpu_beam_stage_runner",
-        "vllm_gr.v1.worker.gpu_beam_stage_runner",
-    )
-    AsyncGPUBeamOutput = stage_module.AsyncGPUBeamOutput
-    GPUBeamStageRunner = stage_module.GPUBeamStageRunner
-    BeamDecodeGraph = _import_beam_diagnostic_module(
-        "vllm_gr.v1.worker.cuda.beam_decode_graph",
-        "vllm_gr.v1.worker.beam_decode_graph",
-    ).BeamDecodeGraph
-    # Before unified startup configuration, this gate read a cached environment
-    # value. Newer versions need the actual ModelRunner's configuration.
-    prefill_graph_enabled = (
-        is_prefill_graph_enabled
-        if inspect.signature(is_prefill_graph_enabled).parameters
-        else lambda _runner: is_prefill_graph_enabled()
-    )
-    use_v2 = requested_model_runner() == "v2"
-    if not use_v2:
-        runner_module = _import_beam_diagnostic_module(
-            "vllm_gr.v1.worker.cuda.v1.model_runner",
-            "vllm.v1.worker.gpu_model_runner",
-        )
-        GPUModelRunner = getattr(runner_module, "CudaGRModelRunnerV1", runner_module.GPUModelRunner)
 
     original_submit = BeamSearchClient.submit_once
     original_wait = BeamSearchClient.wait_final
@@ -442,20 +386,6 @@ def _measure_request_diagnostic_v1(
     original_sample = GPUBeamStageRunner.sample
     original_forward = GPUBeamStageRunner._forward
     original_decode_replay = BeamDecodeGraph.replay
-    original_model_forward = None if use_v2 else GPUModelRunner._model_forward
-    # The Prefill anchor is only meaningful while it wraps GR's own interceptor:
-    # that interceptor is what picks between a Prefill CUDA graph replay and the
-    # eager forward, and it is installed on the runner class during engine
-    # startup. Keeping the timing wrapper outside it is what makes the anchor
-    # fire in graph mode; a reordering that leaves the timing wrapper innermost
-    # would silently time the eager fallback only, so fail here instead.
-    if not use_v2 and not getattr(
-        original_model_forward, "_vllm_gr_prefill_model_forward_patch", False
-    ):
-        raise RuntimeError(
-            "GPUModelRunner._model_forward is not wrapped by the vllm-gr prefill "
-            "graph interceptor; the Prefill timing anchor would miss graph replays"
-        )
     beam_started: int | None = None
     prefill_stage_start_event: Any | None = None
     prefill_end_event: Any | None = None
@@ -527,7 +457,7 @@ def _measure_request_diagnostic_v1(
             first_decode_started = time.perf_counter_ns()
             decode_start_event = record_timing_event(self)
         with ExitStack() as hooks:
-            if use_v2 and "prefill" in kinds:
+            if "prefill" in kinds:
                 prefill_model_start_event = None
                 worker = self.worker
                 manager = worker.cudagraph_manager
@@ -544,53 +474,17 @@ def _measure_request_diagnostic_v1(
                 handle = worker.model.register_forward_pre_hook(mark_prefill_forward)
                 hooks.callback(handle.remove)
             result = original_execute(self, scheduler_output, *a, **k)
-        if "prefill" in kinds and (use_v2 or prefill_execute_end_event is None):
+        if "prefill" in kinds:
             prefill_execute_end_event = record_timing_event(self)
-            if use_v2:
-                if prefill_model_start_event is None:
-                    raise RuntimeError(
-                        "Model Runner V2 Prefill forward or graph replay not observed"
-                    )
-                prefill_compute_pairs.append((prefill_model_start_event, prefill_execute_end_event))
-            # A bucket miss degrades Prefill to eager silently, which would make
-            # this sample's Prefill window incomparable with the trend. Capture
-            # itself is startup-only (``capture_prefill_graphs`` is guarded by
-            # ``_prefill_graphs_captured``), so a capture can never land inside
-            # the measured window; ``kv_length_exceeds_bound`` is a legitimate
-            # fallback, while a missing captured graph means the bucket grid and
-            # the measured prompt lengths disagree.
-            if (
-                not use_v2
-                and prefill_graph_enabled(self.worker)
-                and getattr(get_prefill_graph_runner(self.worker), "last_replay_reason", None)
-                == "graph_not_captured"
-            ):
-                raise RuntimeError(
-                    "Beam Search Prefill fell back to eager because no CUDA graph "
-                    "was captured for the scheduled bucket; the Prefill window is not "
-                    "comparable with the graph-replay trend"
-                )
+            if prefill_model_start_event is None:
+                raise RuntimeError("Model Runner V2 Prefill forward or graph replay not observed")
+            prefill_compute_pairs.append((prefill_model_start_event, prefill_execute_end_event))
         return result
 
     def mark_prefill_forward(*_args: Any) -> None:
         nonlocal prefill_model_start_event
         if prefill_model_start_event is None:
             prefill_model_start_event = record_timing_event()
-
-    def timed_model_forward(self: Any, *a: Any, **k: Any) -> Any:
-        scheduler_output = getattr(self, "_current_scheduler_output", None)
-        stages = getattr(scheduler_output, "gr_stage_metadata", {}) or {}
-        if prefill_model_start_event is None and any(
-            getattr(getattr(stage, "kind", None), "value", None) == "prefill"
-            for stage in stages.values()
-        ):
-            # This excludes dispatch and native input preparation but still
-            # covers model forward plus compute_logits until execute returns, so
-            # it is an upper bound on Prefill GPU busy time rather than the busy
-            # time itself.
-            mark_prefill_forward()
-        assert original_model_forward is not None
-        return original_model_forward(self, *a, **k)
 
     def timed_decode_replay(self: Any, *a: Any, **k: Any) -> Any:
         start = record_timing_event()
@@ -651,7 +545,6 @@ def _measure_request_diagnostic_v1(
 
     request_started = time.perf_counter_ns()
     with (
-        ExitStack() as hooks,
         mock.patch.object(BeamSearchClient, "submit_once", timed_submit),
         mock.patch.object(BeamSearchClient, "wait_final", timed_wait),
         mock.patch.object(AsyncGPUBeamOutput, "get_output", timed_get_output),
@@ -660,14 +553,6 @@ def _measure_request_diagnostic_v1(
         mock.patch.object(GPUBeamStageRunner, "_forward", timed_forward),
         mock.patch.object(BeamDecodeGraph, "replay", timed_decode_replay),
     ):
-        if not use_v2:
-            hooks.enter_context(
-                mock.patch.object(GPUModelRunner, "_model_forward", timed_model_forward)
-            )
-        # _run_beam_call takes the batch dimension explicitly, so the caller
-        # passes a list of prompts -- one entry for a single-request scenario --
-        # rather than a flat token list, which it would iterate as one prompt
-        # per token.
         outputs = _run_beam_call(beam_call, prompt_token_ids_list, params)
     request_finished = time.perf_counter_ns()
 
@@ -716,8 +601,6 @@ def _measure_request_diagnostic_v1(
         )
     prefill_ms = float(prefill_stage_start_event.elapsed_time(prefill_end_event))
     decode_ms = float(decode_start_event.elapsed_time(decode_end_event))
-    if not use_v2:
-        prefill_compute_pairs.append((prefill_model_start_event, prefill_execute_end_event))
     prefill_gpu_compute_ms = sum(
         float(start.elapsed_time(end))
         for start, end in [*prefill_compute_pairs, prefill_sample_pair]
@@ -770,7 +653,7 @@ def measure_request_diagnostic(
     beam_call: Callable[..., list[Any]],
 ) -> dict[str, Any]:
     if beam_api == "v1":
-        return _measure_request_diagnostic_v1(beam_call, prompt_token_ids_list, params)
+        return _measure_persistent_diagnostic(beam_call, prompt_token_ids_list, params)
     if len(prompt_token_ids_list) != 1:
         raise RuntimeError("the legacy beam_search diagnostic measures one request per call")
     return _measure_request_diagnostic_legacy(llm, prompt_token_ids_list[0], params)
@@ -919,7 +802,7 @@ def build_engine_kwargs(
     if not 0 < gpu_memory_utilization <= 1:
         raise ValueError("gpu_memory_utilization must be in (0, 1]")
     max_logprobs = beam_width if candidate_width is None else candidate_width
-    # V1 sizes the scheduler by the logical batch: the prefill CUDA graph grid
+    # Persistent Beam sizes the scheduler by the logical batch. The Prefill graph grid
     # is filtered by ``max_num_seqs`` (GPU captures the exact request counts in
     # PREFILL_GRAPH_CAPTURE_NUM_REQS, i.e. 1, 2 and 4), and the engine refuses to
     # schedule more requests than this at once. At batch size 1 this must stay
@@ -961,7 +844,6 @@ def build_engine_kwargs(
 def configure_prefill_graph(
     engine_kwargs: dict[str, Any],
     *,
-    model_runner: str,
     batch_size: int,
     input_length: int,
 ) -> dict[str, Any]:
@@ -976,50 +858,13 @@ def configure_prefill_graph(
         "no",
         "off",
     )
-    buckets: list[int] | None
-    if model_runner == "v2":
-        # Pre-gr versions let this environment grid override native V2 sizes.
-        os.environ.pop("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", None)
-        os.environ.pop("VLLM_GR_PREFILL_GRAPH_BUCKET_STEP", None)
-        # Capture the full batch plus small cached suffixes. A full V1 grid
-        # wastes the KV budget when V2 profiles native FULL graphs.
-        buckets = sorted(
-            {
-                1,
-                2,
-                4,
-                8,
-                16,
-                32,
-                64,
-                128,
-                ((batch_size * input_length + 127) // 128) * 128,
-            }
-        )
-        engine_kwargs["compilation_config"] = {"cudagraph_capture_sizes": buckets}
-        step = None
-    else:
-        # The daily shell widens this grid for batches above the usual 8192.
-        buckets = parse_int_list(
-            "VLLM_GR_PREFILL_GRAPH_BUCKETS", os.environ.get("VLLM_GR_PREFILL_GRAPH_BUCKETS")
-        )
-        if buckets is None:
-            step = int(os.environ.get("VLLM_GR_PREFILL_GRAPH_BUCKET_STEP", "128"))
-            limit = int(os.environ.get("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", "8192"))
-            if step <= 0 or limit < step or limit % step:
-                raise ValueError(
-                    "Prefill graph maximum bucket must be a positive multiple of its step"
-                )
-            buckets = list(range(step, limit + 1, step))
-        else:
-            if min(buckets) <= 0 or buckets != sorted(set(buckets)):
-                raise ValueError(
-                    "VLLM_GR_PREFILL_GRAPH_BUCKETS must be strictly increasing and positive"
-                )
-            step = None
-        if kv_bound is not None:
-            buckets = sorted(set(buckets) | {n for n in (1, 16) if n <= buckets[-1]})
-
+    # Capture the full batch plus small cached suffixes. Keep the GR bucket
+    # override unset so native V2 compilation owns the capture sizes.
+    os.environ.pop("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", None)
+    os.environ.pop("VLLM_GR_PREFILL_GRAPH_BUCKET_STEP", None)
+    full_batch = ((batch_size * input_length + 127) // 128) * 128
+    buckets = sorted({1, 2, 4, 8, 16, 32, 64, 128, full_batch})
+    engine_kwargs["compilation_config"] = {"cudagraph_capture_sizes": buckets}
     capture_batch_sizes = parse_int_list(
         "VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS",
         os.environ.get("VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS"),
@@ -1027,8 +872,7 @@ def configure_prefill_graph(
     if "gr" in engine_kwargs:
         engine_kwargs["gr"].update(
             prefill_graph_enabled=enabled,
-            # A GR list takes precedence over native V2 compilation settings.
-            prefill_token_buckets=None if model_runner == "v2" else buckets,
+            prefill_token_buckets=None,
             prefill_kv_bound=kv_bound,
             beam_batch_sizes=capture_batch_sizes,
         )
@@ -1036,7 +880,7 @@ def configure_prefill_graph(
         "prefill_graph_enabled": enabled,
         "prefill_token_buckets": buckets,
         "prefill_graph_max_bucket": max(buckets),
-        "prefill_graph_bucket_step": step,
+        "prefill_graph_bucket_step": None,
         "prefill_graph_kv_bound": kv_bound,
         "prefill_graph_capture_num_reqs": [b for b in capture_batch_sizes if b <= batch_size],
     }
@@ -1045,7 +889,6 @@ def configure_prefill_graph(
 def main() -> int:
     # CLI-only defaults: importing measurement helpers must not change pytest.
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1" if requested_model_runner() == "v2" else "0"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=Path("/opt/vllm-gr/data"))
@@ -1379,10 +1222,8 @@ def main() -> int:
         gpu_memory_utilization=args.gpu_memory_utilization,
     )
 
-    model_runner = "v2" if requested_model_runner() == "v2" else "v1"
     graph_config = configure_prefill_graph(
         engine_kwargs,
-        model_runner=model_runner,
         batch_size=args.batch_size,
         input_length=args.input_length,
     )
@@ -1390,8 +1231,8 @@ def main() -> int:
     with GRLLM(
         **engine_kwargs,
     ) as llm:
-        runner_classes = verify_model_runner(llm, model_runner)
-        print(f"Verified Model Runner {model_runner}: {runner_classes}", flush=True)
+        runner_classes = verify_model_runner(llm)
+        print(f"Verified ModelRunner V2: {runner_classes}", flush=True)
         beam_api, beam_call, output_mode = resolve_beam_call(llm, args.beam_api)
         endpoint = f"GRLLM.{beam_api}"
         # One logical batch per measured call. ``--num-prompts`` keeps counting
@@ -1450,14 +1291,13 @@ def main() -> int:
                 graph_execution = [{"unavailable": f"{type(exc).__name__}: {exc}"}]
 
     finished_at = datetime.now(UTC)
-    use_v2_runner = model_runner == "v2" and args.beam_api == "v1"
     fields: tuple[str, ...] = (
         "e2e_ms",
         "prefill_ms",
         "decode_ms",
     )
     if args.beam_api == "v1":
-        # Every V1 diagnostic sample carries the full cluster set, whatever the
+        # Every persistent Beam sample carries the full cluster set, whatever the
         # batch size, so the field list no longer depends on it.
         fields += (
             "prefill_gpu_compute_ms",
@@ -1583,8 +1423,6 @@ def main() -> int:
             "phase_definition": {
                 "version": (
                     "vllm-gr-model-runner-v2-gpu-compute-v1"
-                    if use_v2_runner
-                    else "vllm-gr-beam-search-v1-gpu-compute-v5"
                     if args.beam_api == "v1"
                     else "vllm-gr-serving-internal-v4-minimal"
                 ),
@@ -1663,7 +1501,7 @@ def main() -> int:
             "max_decode_steps": gr_config["max_decode_steps"]
             if gr_config
             else schedule["generated_steps"],
-            "model_runner": model_runner,
+            "model_runner": "v2",
             "model_runner_classes": runner_classes,
             "compilation_config": engine_kwargs.get("compilation_config"),
             "graph_execution": graph_execution,

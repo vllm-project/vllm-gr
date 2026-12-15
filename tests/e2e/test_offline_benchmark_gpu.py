@@ -235,10 +235,11 @@ def _run_scenario(
 
 def _scenario_env(spec: str) -> dict[str, str]:
     parsed = parse_scenario_spec(spec)
+    env = os.environ.copy()
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     return {
-        **os.environ,
+        **env,
         "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "VLLM_GR_LIGHTWEIGHT_TIMING": "0",
         "VLLM_GR_LIGHTWEIGHT_TIMING_DIR": "",
         "VLLM_GR_PREFILL_GRAPH_KV_BOUND": "4096",

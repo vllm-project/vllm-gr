@@ -7,8 +7,8 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -35,40 +35,22 @@ def load_module() -> Any:
 
 
 @pytest.mark.parametrize("existing", [None, "0", "1"])
-def test_import_does_not_set_runner_environment(monkeypatch: Any, existing: str | None) -> None:
-    keys = ("VLLM_USE_V2_MODEL_RUNNER", "VLLM_ENABLE_V1_MULTIPROCESSING")
-    for key in keys:
+def test_only_cli_sets_multiprocessing_default(monkeypatch: Any, existing: str | None) -> None:
+    runner = "VLLM_USE_V2_MODEL_RUNNER"
+    multiprocessing = "VLLM_ENABLE_V1_MULTIPROCESSING"
+    for key in (runner, multiprocessing):
         if existing is None:
             monkeypatch.delenv(key, raising=False)
         else:
             monkeypatch.setenv(key, existing)
-    load_module()
-    for key in keys:
-        assert os.environ.get(key) == existing
-
-
-@pytest.mark.parametrize("existing", [None, "1", "true", " YES ", "0", "false"])
-def test_cli_runner_defaults_preserve_explicit_environment(
-    monkeypatch: Any, existing: str | None
-) -> None:
     module = load_module()
-    keys = ("VLLM_USE_V2_MODEL_RUNNER", "VLLM_ENABLE_V1_MULTIPROCESSING")
-    for key in keys:
-        if existing is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, existing)
+    assert os.environ.get(multiprocessing) == os.environ.get(runner) == existing
     monkeypatch.setattr(sys, "argv", ["benchmark", "--help"])
     with pytest.raises(SystemExit) as exc:
         module.main()
     assert exc.value.code == 0
-    for key in keys:
-        expected = (
-            ("0" if existing in ("0", "false") else "1")
-            if key == "VLLM_USE_V2_MODEL_RUNNER"
-            else (existing or "0")
-        )
-        assert os.environ[key] == expected
+    assert os.environ[multiprocessing] == (existing or "0")
+    assert os.environ.get(runner) == existing
 
 
 def test_canonical_measurement_calls_beam_search_without_internal_patching() -> None:
@@ -96,26 +78,19 @@ def test_canonical_measurement_calls_beam_search_without_internal_patching() -> 
 
 
 @pytest.mark.parametrize(
-    "requested,identity",
+    "identity",
     [
-        ("v1", "vllm.v1.worker.gpu_model_runner.GPUModelRunner"),
-        ("v1", "vllm_gr.v1.worker.cuda.v1.model_runner.CudaGRModelRunnerV1"),
-        ("v2", "vllm.v1.worker.gpu.model_runner.GPUModelRunner"),
-        ("v2", "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2"),
+        "vllm.v1.worker.gpu.model_runner.GPUModelRunner",
+        "vllm_gr.v1.worker.cuda.v2.model_runner.CudaGRModelRunnerV2",
     ],
 )
-def test_runner_identity_accepts_native_and_gr_runners_without_silent_fallback(
-    requested: Any, identity: Any
-) -> None:
+def test_runner_identity_accepts_native_and_gr_v2(identity: str) -> None:
     module = load_module()
     worker_module, _, class_name = identity.rpartition(".")
     runner = type(class_name, (), {"__module__": worker_module})()
     worker = SimpleNamespace(model_runner=runner)
     llm = SimpleNamespace(collective_rpc=lambda fn: [fn(worker)])
-    assert module.verify_model_runner(llm, requested) == [identity]
-    other = "v1" if requested == "v2" else "v2"
-    with pytest.raises(RuntimeError, match=f"requested Model Runner {other}"):
-        module.verify_model_runner(llm, other)
+    assert module.verify_model_runner(llm) == [identity]
 
 
 @pytest.mark.parametrize(
@@ -134,8 +109,8 @@ def test_runner_identity_accepts_native_and_gr_runners_without_silent_fallback(
 def test_runner_identity_rejects_missing_unknown_and_mixed_workers(classes: Any) -> None:
     module = load_module()
     llm = SimpleNamespace(collective_rpc=lambda fn: classes)
-    with pytest.raises(RuntimeError, match="requested Model Runner v2"):
-        module.verify_model_runner(llm, "v2")
+    with pytest.raises(RuntimeError, match="requires ModelRunner V2"):
+        module.verify_model_runner(llm)
 
 
 @pytest.mark.parametrize("method_name", ["beam_search_v1", "beam_search"])
@@ -256,9 +231,7 @@ def test_gr_customer_config_keeps_v2_native_capture_at_16384(monkeypatch: Any) -
         candidate_width=schedule["candidate_width"],
         gr_config=gr,
     )
-    graphs = module.configure_prefill_graph(
-        kwargs, model_runner="v2", batch_size=4, input_length=4096
-    )
+    graphs = module.configure_prefill_graph(kwargs, batch_size=4, input_length=4096)
 
     assert "vllm_gr_config" not in kwargs
     assert kwargs["attention_config"] == {"backend": "CUSTOM"}
@@ -277,23 +250,6 @@ def test_gr_customer_config_keeps_v2_native_capture_at_16384(monkeypatch: Any) -
     assert graphs["prefill_graph_max_bucket"] == 16384
 
 
-def test_gr_v1_prefill_uses_the_daily_shell_grid(monkeypatch: Any) -> None:
-    module = load_module()
-    monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", "16384")
-    monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_BUCKET_STEP", "128")
-    monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_KV_BOUND", "4096")
-    kwargs: dict[str, Any] = {"gr": {}}
-
-    graphs = module.configure_prefill_graph(
-        kwargs, model_runner="v1", batch_size=4, input_length=4096
-    )
-
-    assert kwargs["gr"]["prefill_token_buckets"] == graphs["prefill_token_buckets"]
-    assert graphs["prefill_token_buckets"][:3] == [1, 16, 128]
-    assert graphs["prefill_token_buckets"][-1] == 16384
-    assert "compilation_config" not in kwargs
-
-
 @pytest.mark.parametrize("batch", [1, 2, 4])
 @pytest.mark.parametrize("length", [128, 512, 1024, 5120, 10240])
 def test_v2_capture_covers_every_dashboard_prefill_shape(
@@ -302,9 +258,7 @@ def test_v2_capture_covers_every_dashboard_prefill_shape(
     monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS", str(batch))
     module = load_module()
     kwargs: dict[str, Any] = {"gr": {}}
-    graphs = module.configure_prefill_graph(
-        kwargs, model_runner="v2", batch_size=batch, input_length=length
-    )
+    graphs = module.configure_prefill_graph(kwargs, batch_size=batch, input_length=length)
     buckets = kwargs["compilation_config"]["cudagraph_capture_sizes"]
     assert batch * length in buckets
     assert max(buckets) == batch * length
@@ -312,23 +266,8 @@ def test_v2_capture_covers_every_dashboard_prefill_shape(
     assert kwargs["gr"]["beam_batch_sizes"] == [batch]
 
 
-@pytest.mark.parametrize(
-    ("revision", "use_v2"),
-    [
-        ("27de4485", False),
-        ("539a30f2", False),
-        ("91f353d2", False),
-        ("c4733c62", False),
-        ("c4733c62", True),
-    ],
-)
 @pytest.mark.parametrize("decode_path", ["graph", "eager", "capture"])
-def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
-    revision: str,
-    use_v2: bool,
-    decode_path: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_v2_stage_measurement_decomposes_e2e_on_the_device_timeline(decode_path: str) -> None:
     """The device split must hold for every Decode dispatch path.
 
     ``"graph"`` replays a beam CUDA graph and is attributed through
@@ -338,7 +277,6 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
     side stream -- work that must stay out of the Decode cluster.
     """
     module = load_module()
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1" if use_v2 else "0")
     hooks = {"replay": 0, "forward": 0, "capture_forward": 0}
 
     class BeamSearchClient:
@@ -371,12 +309,11 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
             self.observed_kind = stage.kind.value
             entry = SimpleNamespace(metadata=SimpleNamespace(kind=stage.kind, produces_output=True))
             self.pending = (SimpleNamespace(entries=[entry]), 0)
-            worker._current_scheduler_output = scheduler_output
             if self.observed_kind == "prefill":
-                if use_v2:
-                    worker.cudagraph_manager.run_fullgraph()
+                if decode_path == "eager":
+                    worker.model.forward_hook()
                 else:
-                    worker._model_forward()
+                    worker.cudagraph_manager.run_fullgraph()
             elif decode_path == "graph":
                 decode_graph.replay()
             elif decode_path == "capture":
@@ -400,61 +337,22 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
             self.pending = None
             return output
 
-    class GPUModelRunner:
-        def __init__(self) -> None:
-            self._current_scheduler_output: Any = None
-            # The eager path also exists when graph mode is requested but the
-            # current geometry has fallen back to eager.
-            self.model_config = SimpleNamespace(enforce_eager=False)
-            self.cudagraph_manager = SimpleNamespace(run_fullgraph=lambda: None)
-            self.model = SimpleNamespace(
-                register_forward_pre_hook=lambda hook: SimpleNamespace(remove=lambda: None)
-            )
-
-        def _model_forward(self) -> Any:
-            return None
-
-    # The instrumentation refuses to time a Prefill whose anchor does not wrap
-    # GR's own prefill-graph interceptor.
-    cast(Any, GPUModelRunner._model_forward)._vllm_gr_prefill_model_forward_patch = True
-
     class BeamDecodeGraph:
         def replay(self) -> Any:
             hooks["replay"] += 1
 
-    class CudaGRModelRunnerV1(GPUModelRunner):
-        def _model_forward(self) -> Any:
-            return super()._model_forward()
+    def register_hook(hook: Any) -> Any:
+        worker.model.forward_hook = hook
+        return SimpleNamespace(remove=lambda: delattr(worker.model, "forward_hook"))
 
-    cast(Any, CudaGRModelRunnerV1._model_forward)._vllm_gr_prefill_model_forward_patch = True
-    worker = CudaGRModelRunnerV1() if revision == "c4733c62" else GPUModelRunner()
+    worker = SimpleNamespace(
+        cudagraph_manager=SimpleNamespace(run_fullgraph=lambda: None),
+        model=SimpleNamespace(register_forward_pre_hook=register_hook),
+    )
     decode_graph = BeamDecodeGraph()
 
-    api = "beam_search" if revision in {"91f353d2", "c4733c62"} else "beam_search_v1"
-    worker_base = "vllm_gr.v1.worker"
-    cuda_base = worker_base if revision == "27de4485" else f"{worker_base}.cuda"
-    client_module: Any = ModuleType(f"vllm_gr.entrypoints.{api}.client")
-    client_module.BeamSearchClient = BeamSearchClient
-    runner_module: Any = ModuleType(f"{cuda_base}.gpu_beam_stage_runner")
-    runner_module.AsyncGPUBeamOutput = AsyncGPUBeamOutput
-    runner_module.GPUBeamStageRunner = GPUBeamStageRunner
-    model_runner_module: Any = ModuleType("vllm.v1.worker.gpu_model_runner")
-    model_runner_module.GPUModelRunner = GPUModelRunner
-    decode_graph_module: Any = ModuleType(f"{cuda_base}.beam_decode_graph")
-    decode_graph_module.BeamDecodeGraph = BeamDecodeGraph
-    prefill_graph_module: Any = ModuleType("vllm_gr.v1.worker.prefill_graph_runner")
-    prefill_graph_module.get_prefill_graph_runner = lambda runner: None
-    prefill_graph_module.is_prefill_graph_enabled = lambda: False
-    if revision != "27de4485":
-
-        def configured_prefill_graph_enabled(model_runner: Any) -> Any:
-            assert model_runner is worker
-            return False
-
-        prefill_graph_module.is_prefill_graph_enabled = configured_prefill_graph_enabled
-
     class Llm:
-        def search(
+        def beam_search(
             self, prompts: Any, params: Any, *, concurrency_limit: Any, output_mode: Any
         ) -> Any:
             assert concurrency_limit == 1
@@ -467,7 +365,7 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
             runner.sample()
             decode = SimpleNamespace(kind=SimpleNamespace(value="decode"))
             runner.execute(SimpleNamespace(gr_stage_metadata={0: decode}))
-            # V1 look-ahead may start Decode before EngineCore consumes the
+            # Look-ahead may start Decode before EngineCore consumes the
             # output-producing Prefill result.
             AsyncGPUBeamOutput(kind="prefill").get_output()
             runner.sample()
@@ -475,28 +373,18 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
             sequence = SimpleNamespace(token_ids=[1, 2])
             return [SimpleNamespace(sequences=[sequence])]
 
-    setattr(Llm, api, Llm.search)
     _, beam_call, _ = module.resolve_beam_call(Llm(), "v1")
     fake_modules = {
-        fake.__name__: fake
-        for fake in (
-            client_module,
-            runner_module,
-            model_runner_module,
-            decode_graph_module,
-            prefill_graph_module,
-        )
+        "vllm_gr.entrypoints.beam_search.client": SimpleNamespace(
+            BeamSearchClient=BeamSearchClient
+        ),
+        "vllm_gr.v1.worker.cuda.gpu_beam_stage_runner": SimpleNamespace(
+            AsyncGPUBeamOutput=AsyncGPUBeamOutput, GPUBeamStageRunner=GPUBeamStageRunner
+        ),
+        "vllm_gr.v1.worker.cuda.beam_decode_graph": SimpleNamespace(
+            BeamDecodeGraph=BeamDecodeGraph
+        ),
     }
-    if revision == "c4733c62":
-        gr_runner_module: Any = ModuleType("vllm_gr.v1.worker.cuda.v1.model_runner")
-        gr_runner_module.GPUModelRunner = GPUModelRunner
-        gr_runner_module.CudaGRModelRunnerV1 = CudaGRModelRunnerV1
-        fake_modules[gr_runner_module.__name__] = gr_runner_module
-
-    def import_fake(name: str) -> Any:
-        if name not in fake_modules:
-            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-        return fake_modules[name]
 
     # Stage spans remain 20ms Prefill and 30ms Decode. The nested event pairs
     # isolate 17ms Prefill and 20ms Decode GPU enqueue clusters, leaving 3ms
@@ -553,15 +441,15 @@ def test_v1_stage_measurement_decomposes_e2e_on_the_device_timeline(
     ]
     with (
         mock.patch.dict(sys.modules, fake_modules),
-        mock.patch.object(module, "import_module", side_effect=import_fake),
         mock.patch.object(module.time, "perf_counter_ns", side_effect=clock),
     ):
         # The diagnostic takes the batch dimension explicitly; one prompt in,
         # one prompt list here.
-        result = module._measure_request_diagnostic_v1(
+        result = module._measure_persistent_diagnostic(
             beam_call, [[10, 11]], SimpleNamespace(max_tokens=2)
         )
 
+    assert not hasattr(worker.model, "forward_hook")
     assert device_clock == [], "unexpected extra CUDA events were recorded"
     # Exactly one Decode hook fired, and it is the one this path reaches.
     if decode_path == "graph":
