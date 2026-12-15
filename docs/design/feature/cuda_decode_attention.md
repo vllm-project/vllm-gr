@@ -188,7 +188,14 @@ a fixed launch configuration before dispatch. For short,
 uniform SM80 prefixes with two private tokens, it estimates the CTA count
 from the general tile, the number of KV heads and the GQA group size. It
 compares that count with the device's SM count to select a tile. Ragged
-and dynamic FA2 requests use the general tile. The SM90 FA3 path scans
+and dynamic FA2 requests use the general tile.
+
+The fused FA2 kernel extends the prefix softmax one private token at a time.
+Each query head reads only its beam's suffix KV. Both the query-key dot
+product and the weighted value update use FP32, preserving small residuals
+when contributions from different suffix positions nearly cancel.
+
+The SM90 FA3 path scans
 the prefix with a fixed 64-by-128 WGMMA tile for BF16, head dimension 128,
 two query heads per KV head and 16- or 64-token pages. Prefix K and V must have a unit
 last stride, 16-byte aligned addresses and outer strides divisible by eight

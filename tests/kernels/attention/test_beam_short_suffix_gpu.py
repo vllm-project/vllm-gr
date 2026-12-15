@@ -5,7 +5,7 @@
 # mypy: disallow-untyped-decorators=False
 """Dense references and exact FA2 comparisons for short-suffix attention."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from types import SimpleNamespace
 
 import pytest
@@ -225,14 +225,91 @@ def test_fused_beam_decode_replays_changing_prefix_and_suffix(
     )
 
 
+def _capture_fused_graph(run: Callable[[], None]) -> torch.cuda.CUDAGraph:
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    return graph
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_fused_fa2_private_suffix_fp32_weights() -> None:
+    """Rounding exp(-0.5) to BF16 before multiplying V would erase the residual."""
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
+
+    width, page = 17, 64  # Two query heads per KV head and a partial final tile.
+    q, k, v, pk, pv, active = make_case(width, 4, 2, 128, 2, torch.bfloat16, prefix_len=page)
+    # The paired query heads see scores (0, -0.5) and (0, 0).
+    q.zero_()
+    q[:, ::2, 0] = 1
+    k[1].zero_()
+    k[1, :, :, 1, 0] = -0.5
+    v[1, :, :, 0] = -0.60546875
+    v[1, :, :, 1] = 1
+    v[1, :, 1].neg_()
+    v[1, 1::2].mul_(2)
+    pk.zero_()
+    pv.fill_(1)
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    lengths = table.new_zeros((1,))
+    cu_q = table.new_tensor([0, width])
+    step_buf = table.new_full((1,), -1)
+    output = torch.empty_like(q)
+
+    def run() -> None:
+        fused_beam_decode_attention_(
+            output=output,
+            query=q,
+            prefix_key=pk.unsqueeze(0),
+            prefix_value=pv.unsqueeze(0),
+            prefix_block_table=table,
+            prefix_lengths=lengths,
+            cu_query=cu_q,
+            suffix_key=k,
+            suffix_value=v,
+            slot=1,
+            decode_step=step_buf,
+            active_mask=active,
+            beam_width=width,
+            scale=1.0,
+            config=FUSED_CONFIG,
+        )
+
+    graph = _capture_fused_graph(run)
+    # Replay the cancellation twice with complementary masks and different
+    # neighboring beam histories. The KV heads have opposite residuals.
+    for step, length in ((0, page), (1, 0), (1, 0), (-1, page)):
+        step_buf.fill_(step)
+        lengths.fill_(length)
+        active.logical_not_()
+        v[1, 1::2].neg_()
+        graph.replay()
+        _, _, dense = reference(q, k, v, pk[:length], pv[:length], step, active, scale=1.0)
+        torch.testing.assert_close(output, dense.bfloat16(), atol=0, rtol=0)
+        if step == 1:
+            assert (output[active, ::2] != 0).all()
+
+
 @pytest.mark.l2
 @pytest.mark.parametrize("page,graph_replay", [(16, False), (64, True)], ids=["eager", "graph"])
 @torch.inference_mode()
 def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
     """Two private positions with cancellation that exposes BF16 weight rounding."""
-    from vllm_gr.v1.attention.backends.beam_fused_decode import fused_beam_decode_attention_
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
     from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixShape
-    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import resolve_fused_config
+    from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+        resolve_fused_config,
+    )
 
     capability = torch.cuda.get_device_capability()
     if capability != (9, 0):
@@ -282,16 +359,7 @@ def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
             config=config,
         )
 
-    graph = None
-    if graph_replay:
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            run()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                run()
-        torch.cuda.current_stream().wait_stream(stream)
+    graph = _capture_fused_graph(run) if graph_replay else None
 
     # Closed forms for the four heads. The first score is +/-1, the second
     # is zero, and the second KV head negates both values. Compute the dense
@@ -464,16 +532,7 @@ def _check_fused_beam_decode(
             config=config,
         )
 
-    graph = None
-    if graph_replay:
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            run()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                run()
-        torch.cuda.current_stream().wait_stream(stream)
+    graph = _capture_fused_graph(run) if graph_replay else None
 
     cases = [
         (0, [0, page + 1, page - 1, page]),
