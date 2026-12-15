@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Shared Beam Forward capture and replay for both execution interfaces."""
+"""Scoped CUDA Beam Forward capture and explicit replay."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -66,9 +67,8 @@ class BeamDecodeGraphSignature:
 class BeamDecodeGraph:
     """One engine's fixed-width graph, with a Beam-only native graph registry.
 
-    Each interface prepares its own stable input/metadata buffers. The graph
-    retains their capture-time views and Beam context; replay updates values,
-    never addresses. LM head remains with the caller, as in legacy decode.
+    The graph retains capture-time input and metadata views and the Beam
+    context. Replay updates values at fixed addresses. The caller owns the LM head.
     """
 
     def __init__(self, worker: Any, width: int) -> None:
@@ -91,9 +91,6 @@ class BeamDecodeGraph:
         self._registries: dict[BeamDecodeGraphSignature, dict[Any, Any]] = {
             self.signature: self.wrapper.concrete_cudagraph_entries
         }
-        # The caller chooses whether this wrapper remains the native model
-        # entry (V1) or is installed only for the capture window (V2).
-        self.installed = False
 
     def captured_shapes(self) -> list[list[int]]:
         """Report live captured shapes without selecting or modifying a registry."""
@@ -167,24 +164,6 @@ class BeamDecodeGraph:
         if self.context is not self.worker._beam_context:
             raise RuntimeError("Beam graph context changed after capture")
 
-    def install(self) -> None:
-        """Take over ``worker.model`` so Beam FULL forwards route here."""
-        if self.installed:
-            return
-        if self.worker.model is not self.original_model:
-            raise RuntimeError("Beam graph install conflicts with a foreign model owner")
-        self.worker.model = self.wrapper
-        self.installed = True
-
-    def uninstall(self) -> None:
-        """Restore the native model; replay/eager decode no longer need it."""
-        if not self.installed:
-            return
-        if self.worker.model is not self.wrapper:
-            raise RuntimeError("Beam graph uninstall found an unexpected model owner")
-        self.worker.model = self.original_model
-        self.installed = False
-
     def clear(self) -> None:
         """Discard graph entries and captured views after an aborted startup."""
         for entries in self._registries.values():
@@ -196,9 +175,24 @@ class BeamDecodeGraph:
         self.capture_inputs = self.capture_attention = None
         self.worker._beam_graph_keys = set()
 
+    @contextmanager
+    def _capture_model(self) -> Iterator[None]:
+        """Route warmup and capture through the wrapper. Replay launches directly."""
+        if self.worker.model is not self.original_model:
+            raise RuntimeError("Beam graph capture conflicts with a foreign model owner")
+        self.worker.model = self.wrapper
+        self.capturing = True
+        try:
+            yield
+        finally:
+            self.capturing = False
+            if self.worker.model is not self.wrapper:
+                raise RuntimeError("Beam graph capture lost model ownership")
+            self.worker.model = self.original_model
+
     # Torch is external to the checked GR boundary.
     @torch.inference_mode()  # type: ignore[misc]
-    def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
+    def capture(self, forward: Callable[[bool], Any]) -> None:
         """Run the caller's input adapter twice eager, then capture Forward."""
         if self.ready:
             self._check_context()
@@ -213,38 +207,22 @@ class BeamDecodeGraph:
             for entry in entries.values()
         ):
             self.wrapper.graph_pool = torch.cuda.graph_pool_handle()
-        # V1 replays beam FULL graphs through the native execute_model FULL
-        # branch calling ``worker.model`` — the wrapper must STAY installed
-        # for the engine's lifetime (uninstalled only by shutdown).  V2
-        # (beam_search stage path) replays explicitly through
-        # ``BeamDecodeGraph.replay()`` and never routes via ``worker.model``,
-        # so the wrapper is scoped to the capture window there.
-        if persistent_install:
-            self.install()
         self.context = self.worker._beam_context
         stream = torch.cuda.current_stream(self.worker.device)
         side = torch.cuda.Stream(device=self.worker.device)
         side.wait_stream(stream)
-        self.capturing = True
         try:
-            with torch.cuda.stream(side):
-                if not persistent_install:
-                    self.install()
+            with torch.cuda.stream(side), self._capture_model():
+                forward(False)
+                forward(False)
                 try:
-                    forward(False)
-                    forward(False)
-                    try:
-                        forward(True)
-                    except RuntimeError as error:
-                        # Only the capture call can request V2's optional
-                        # fallback. Warmup, synchronization and restoration
-                        # failures must propagate, regardless of their text.
-                        if not persistent_install and is_recoverable_capture_error(error):
-                            raise BeamDecodeCaptureUnsupported(str(error)) from error
-                        raise
-                finally:
-                    if not persistent_install:
-                        self.uninstall()
+                    forward(True)
+                except RuntimeError as error:
+                    # Only a refused capture can fall back. Warmup, synchronization
+                    # and restoration failures propagate regardless of their text.
+                    if is_recoverable_capture_error(error):
+                        raise BeamDecodeCaptureUnsupported(str(error)) from error
+                    raise
             stream.wait_stream(side)
             stream.synchronize()
             if not self.ready:
@@ -266,8 +244,6 @@ class BeamDecodeGraph:
             else:
                 self.clear()
             raise
-        finally:
-            self.capturing = False
 
     def replay(self) -> torch.Tensor:
         binding = self._bindings.get(self.signature)
@@ -289,26 +265,25 @@ class BeamDecodeGraph:
         if context.batch_descriptor.num_tokens != self.signature.num_model_rows:
             raise RuntimeError("Beam FULL dispatch changed physical row geometry")
         self._check_context()
-        if self.capturing:
-            self.capture_inputs = (args, kwargs)
-            self.capture_attention = context.attn_metadata
-            # Persistent Decode binds the same metadata to all attention
-            # layers. Only the FULL call is evidence for future replays.
-            metadata = next(iter(self.capture_attention.values()), None)
-            plan = getattr(metadata, "beam_decode_plan", None)
-            if self.signature.variant != attention_graph_variant(metadata):
-                raise BeamDecodeCaptureUnsupported("Beam Decode graph variant changed")
-            if plan is not None:
-                with observe_decode(metadata) as observation:
-                    output = CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)
-                actual, reason = observation.result(plan.kind, len(self.capture_attention))
-                if actual != plan.kind:
-                    raise BeamDecodeCaptureUnsupported(
-                        f"Beam Decode planned {plan.kind}, captured {actual} ({reason})"
-                    )
-                return output
-        elif not self.ready:
-            raise RuntimeError("Beam FULL dispatch requires successful startup capture")
+        if not self.capturing:
+            raise RuntimeError("Beam FULL dispatch requires an active capture")
+        self.capture_inputs = (args, kwargs)
+        self.capture_attention = context.attn_metadata
+        # Persistent Decode binds the same metadata to all attention
+        # layers. Only the FULL call is evidence for future replays.
+        metadata = next(iter(self.capture_attention.values()), None)
+        plan = getattr(metadata, "beam_decode_plan", None)
+        if self.signature.variant != attention_graph_variant(metadata):
+            raise BeamDecodeCaptureUnsupported("Beam Decode graph variant changed")
+        if plan is not None:
+            with observe_decode(metadata) as observation:
+                output = CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)
+            actual, reason = observation.result(plan.kind, len(self.capture_attention))
+            if actual != plan.kind:
+                raise BeamDecodeCaptureUnsupported(
+                    f"Beam Decode planned {plan.kind}, captured {actual} ({reason})"
+                )
+            return output
         return CUDAGraphWrapper.__call__(self.wrapper, *args, **kwargs)
 
 
@@ -344,22 +319,3 @@ class _BeamDecodeModel(CUDAGraphWrapper):  # type: ignore[misc]
             ):
                 return self.graph.model_forward(*args, **kwargs)
         return self.graph.original_model(*args, **kwargs)
-
-
-def get_beam_decode_graph(
-    worker: Any,
-    *,
-    batch_size: int = 1,
-    beam_width: int | None = None,
-    graph_type: type[BeamDecodeGraph] = BeamDecodeGraph,
-) -> BeamDecodeGraph:
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
-
-    graph = getattr(worker, "_beam_decode_graph", None)
-    if graph is None:
-        graph = graph_type(worker, int(_get_gr_config(worker).beam_max_width))
-        worker._beam_decode_graph = graph
-    width = int(_get_gr_config(worker).beam_max_width) if beam_width is None else beam_width
-    return graph.select(batch_size, width)

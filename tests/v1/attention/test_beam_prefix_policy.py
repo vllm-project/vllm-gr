@@ -123,7 +123,7 @@ def test_fixed_width_runner_captures_and_reuses_attention_variant(monkeypatch, l
     assert hooks.decode_logits(owner) == "logits"
     assert hooks.decode_logits(owner) == "logits"
     graph.select.assert_called_with(1, 128, *plan.graph_variant)
-    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=False)
+    graph.capture.assert_called_once_with(owner._forward_hidden)
     assert graph.replay.call_count == 2
     owner._forward.assert_not_called()
 

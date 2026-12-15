@@ -176,13 +176,15 @@ def test_repeated_capture_preserves_published_decode_failure(
 
 
 def test_stage_hooks_require_native_prefill_output_and_scheduler_kv() -> None:
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
     from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
-    hooks = CudaStageHooksV2(SimpleNamespace())
+    worker = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]))
     with pytest.raises(RuntimeError, match="hidden states"):
-        hooks.prefill_logits(lambda worker, scheduled: object(), object())
+        CudaStageHooksV2(worker).prefill_logits(lambda worker, scheduled: object(), object())
+    owner = SimpleNamespace(worker=worker, dynamic=None)
     with pytest.raises(RuntimeError, match="kv_blocks"):
-        hooks.decode_block_ids("session")
+        GPUBeamStageRunner.prepare_cpu(owner, SimpleNamespace(session_id="s", kv_blocks=None), 0)
 
 
 @pytest.mark.parametrize("gr_plan", [False, True])  # type: ignore[misc]
@@ -400,7 +402,6 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
             "_beam_context",
         )
     )
-    graph.uninstall.assert_called_once()
     graph.clear.assert_called_once()
     assert workspace.radix_graphs == {}
     assert workspace.topk_scores is scores and workspace.radix_scratch is scratch

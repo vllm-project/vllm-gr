@@ -73,20 +73,11 @@ def is_prefill_phase_batch_v2(
     ``require_fresh`` additionally requires ``num_computed == 0`` for every
     request, as graphs captured with dense CUDA Prefill need.
 
-    Runs at DISPATCH time — before ``prepare_inputs`` builds this step's
-    ``InputBatch`` — so it reads the persistent ``req_states`` arrays (kept
-    current by the ``add_requests`` / ``update_requests`` calls at the top of
-    ``execute_model``) instead of the V1 per-batch InputBatchProxy.
-
-    Beam-decode rows (the cascade attention path), speculative-decoding and
-    encoder inputs are excluded; constraint-table prefill rows ARE admitted
-    (they carry no ``is_beam_decode`` flag and run the standard prefill
-    path the graph models).
+    Dispatch precedes construction of this step's InputBatch, so query the
+    runner's persistent request state. Legacy frames cannot enter GR Prefill.
     """
-    beam_data = getattr(scheduler_output, "beam_data", None) or {}
-    for mdata in beam_data.values():
-        if mdata and mdata.get("is_beam_decode", False):
-            return False
+    if getattr(scheduler_output, "beam_data", None):
+        return False
     if getattr(scheduler_output, "scheduled_spec_decode_tokens", None):
         return False
     if getattr(scheduler_output, "scheduled_encoder_inputs", None):

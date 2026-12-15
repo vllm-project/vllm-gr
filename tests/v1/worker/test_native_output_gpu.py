@@ -24,7 +24,7 @@ def test_finish_native_output_preserves_resources_and_bookkeeping(has_native_out
         "_gr_gpu_stage_runner_cache": {1: object()},
         "_beam_sessions": {"request": object()},
         "postprocess_num_computed_tokens": Mock(side_effect=AssertionError("counter update")),
-        "_update_states": Mock(side_effect=AssertionError("native bookkeeping")),
+        "update_requests": Mock(side_effect=AssertionError("native bookkeeping")),
     }
     worker = SimpleNamespace(**resources)
     expected = {**resources, "execute_model_state": None}

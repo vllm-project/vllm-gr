@@ -375,8 +375,12 @@ def test_capture_order_publication_registry_and_instance_scope(
     manager.capture()
     assert observed == [(m, k) for m in (Mode.PIECEWISE, Mode.FULL) for k in (512, 128, 16, 1)]
     assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
-    with pytest.raises(ValueError), manager.prefill_scope(scheduled()):
+    request = scheduled()
+    with pytest.raises(ValueError), manager.prefill_scope(request):
         assert manager.dispatch(1, 127, None).cg_mode == Mode.FULL
+        request.beam_data = {"r0": {}}
+        assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
+        request.beam_data = {}
         # A cached Prefill suffix can use FULL, while a Decode batch cannot.
         runner.req_states.num_computed_tokens_np[0] = 1024
         assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE

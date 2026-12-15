@@ -36,7 +36,7 @@ def release(owner):
 @torch.inference_mode()
 def test_native_output_completion_preserves_async_receipt(monkeypatch, case):
     n = 1 if case == "terminal" else 3
-    owner = runtime(n=n, hooks_cls=CudaStageHooksV2)
+    owner = runtime(n=n)
     worker = make_native_v2_worker(list(range(7)))
     worker._beam_sessions = owner.worker._beam_sessions
     get_v2_runtime(worker).inputs = owner.inputs
@@ -177,7 +177,7 @@ def test_running_cancel_drains_queued_stage_without_changing_beam_state(dtype, n
 def test_v2_runtime_cleanup_preserves_unconsumed_receipt(cancelled):
     from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import close_v2_runtime
 
-    owner = runtime(n=3 if cancelled else 1, hooks_cls=CudaStageHooksV2)
+    owner = runtime(n=3 if cancelled else 1)
     worker = make_native_v2_worker(list(range(7)))
     worker._beam_sessions = owner.worker._beam_sessions
     worker._gr_gpu_stage_runner = owner

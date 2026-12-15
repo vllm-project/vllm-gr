@@ -25,9 +25,10 @@ before constrained selection.
 
 ## CUDA stage hooks contract
 
-The [CUDA hooks](../../../vllm_gr/v1/worker/cuda/gpu_stage_hooks.py) bind
-runner-specific input preparation, native output completion and graph policy.
-The shared stage runner owns pending dispatches, cancellation and retirement.
+The [CUDA hooks](../../../vllm_gr/v1/worker/cuda/gpu_stage_hooks.py) bind V2
+input storage, native output completion and graph replay. The shared stage
+runner owns pending dispatches, cancellation and retirement. Each Decode
+dispatch requires the scheduler to publish KV blocks for every request.
 Native output bookkeeping completes after submission and before pending state
 is cleared. An asynchronous consumer keeps its owner alive until it consumes
 the output. Retirement removes all native request IDs in the batch.
@@ -43,8 +44,11 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
-V2 Decode replay checks the captured model, context and input storage. It selects
-a graph by batch size, beam width and the [Decode plan's static variant](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
+[BeamDecodeGraph](../../../vllm_gr/v1/worker/cuda/beam_decode_graph.py) installs
+its model wrapper only for warmup and capture. It restores the original model
+on success or failure and rejects a change of model ownership. Replay calls
+the captured graph directly after checking the model, context and input storage.
+It selects a graph by batch size, beam width and the [Decode plan's static variant](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
 The variant includes the segmented prefix bound and split parameters or the
 fused launch configuration. Capture checks actual layer dispatch against the
 plan before publication. Each runtime generation owns its
@@ -88,7 +92,7 @@ The entry points use this runner without a setting; see the
 
 | File | Responsibility |
 | --- | --- |
-| [Stage hooks](../../../vllm_gr/v1/worker/cuda/gpu_stage_hooks.py) | Define runner-specific input, output and graph policy. |
+| [Stage hooks](../../../vllm_gr/v1/worker/cuda/gpu_stage_hooks.py) | Bind V2 input, output and graph operations. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Owns pending dispatches, status copies and retirement. |
 | [V2 resources](../../../vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py) | Owns the V2 runtime, Decode graphs and cleanup checks. |
 | [V2 ModelRunner](../../../vllm_gr/v1/worker/cuda/v2/model_runner.py) | Owns the concrete GR Runner subclass and its native lifecycle integration. |

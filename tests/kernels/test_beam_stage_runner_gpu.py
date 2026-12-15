@@ -81,6 +81,22 @@ def test_admission_accepts_full_attention(dtype):
     owner.release(owner.binding, consumer_done=done)
 
 
+@pytest.mark.l2
+def test_admission_requires_constraint_rows_for_every_beam():
+    worker = admission_worker(max_rows=7)
+    batch = replace(
+        metadata(),
+        request_ids=("session-0", "session-1"),
+        num_prompt_tokens=14,
+        num_prompt_tokens_by_request=(7, 7),
+    )
+    scheduled = dispatch(batch)
+    scheduled.num_scheduled_tokens = dict.fromkeys(batch.request_ids, 7)
+    with pytest.raises(ValueError, match="constraint backend capacity"):
+        get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    assert not hasattr(worker, "_beam_context")
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.l2
 def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
@@ -116,7 +132,7 @@ def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
 def test_failed_hooks_construction_preserves_admission(failure, stale_cache):
     class Incomplete(CudaStageHooksV2):  # type: ignore[misc]
         @abstractmethod
-        def decode_block_ids(self, session_id):
+        def decode_logits(self, owner):
             raise NotImplementedError
 
     class BrokenConstructor(CudaStageHooksV2):  # type: ignore[misc]
@@ -251,7 +267,6 @@ def test_continuous_dispatch_snapshots_and_resource_isolation(dtype, n):
     assert owner.final_output.final_d2h_count == 1
     assert owner.closed
     assert not owner.beam.session.context.registry.has_session("session-0")
-    # V2 retires the request through the native Worker surface, not _update_states.
     native = owner.worker
     native.finish_requests.assert_called_once()
     native.free_states.assert_called_once()
@@ -841,7 +856,6 @@ def test_transposed_head_allocation_requires_slicing(monkeypatch, slice_setting)
     owner = runtime(
         unconstrained=True,
         gr_options={"unconstrained_head_layout": "transposed", "head_slice": slice_setting},
-        hooks_cls=CudaStageHooksV2,
     )
     if slice_setting == 0:
         get_layout.assert_not_called()

@@ -138,17 +138,13 @@ def test_common_entry_rejects_persistent_frames_before_dispatch(
     retire.assert_not_called()
 
 
-def test_active_owner_keeps_bound_hooks_without_reading_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_active_owner_keeps_bound_hooks_without_reading_config() -> None:
     worker = SimpleNamespace(constraint_backend=object())
     hooks = CudaStageHooksV2(worker)
     owner = SimpleNamespace(closed=False, hooks=hooks, backend=worker.constraint_backend)
     worker._gr_gpu_stage_runner = owner
-    for flag in ("0", "1"):
-        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", flag)
-        assert stages.get_stage_runner(worker, object(), hooks_type=CudaStageHooksV2) is owner
-        assert owner.hooks is hooks
+    assert stages.get_stage_runner(worker, object(), hooks_type=CudaStageHooksV2) is owner
+    assert owner.hooks is hooks
 
 
 @pytest.mark.parametrize("closed", [False, True])  # type: ignore[misc]
@@ -159,27 +155,18 @@ def test_owner_hooks_cannot_change_on_active_or_released_owner(closed: bool) -> 
         stages.get_stage_runner(worker, object(), hooks_type=CudaStageHooksV2)
 
 
-@pytest.mark.parametrize("input_width", [None, 2])  # type: ignore[misc]
-def test_stage_capture_passes_bound_model_install_policy(
-    monkeypatch: pytest.MonkeyPatch,
-    input_width: int | None,
-) -> None:
-    from vllm_gr.v1.worker.cuda import beam_decode_graph
-
-    worker = SimpleNamespace()
+def test_stage_capture_uses_bound_input_width() -> None:
+    graph = Mock()
+    registry = SimpleNamespace(select=Mock(return_value=graph))
+    worker = SimpleNamespace(_beam_decode_graph=registry)
     owner = object.__new__(stages.GPUBeamStageRunner)
-    owner.worker = worker
     owner.hooks = CudaStageHooksV2(worker)
     owner.bindings = (object(),)
-    owner.beam = SimpleNamespace(state=SimpleNamespace(beam_width=4))
-    owner.inputs = None if input_width is None else SimpleNamespace(width=input_width)
-    graph = Mock()
-    get_graph = Mock(return_value=graph)
-    monkeypatch.setattr(beam_decode_graph, "get_beam_decode_graph", get_graph)
+    owner.inputs = SimpleNamespace(width=2)
     owner.graph = None
     assert owner.capture_forward() is graph
-    assert get_graph.call_args.kwargs["beam_width"] == (input_width or 4)
-    graph.capture.assert_called_once_with(owner._forward_hidden, persistent_install=False)
+    registry.select.assert_called_once_with(1, 2)
+    graph.capture.assert_called_once_with(owner._forward_hidden)
     assert owner.graph is None
 
 

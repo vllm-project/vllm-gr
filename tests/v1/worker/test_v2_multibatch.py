@@ -103,7 +103,6 @@ def test_retirement_preserves_runner_policy_and_scheduler_output() -> None:
     scheduled.gr_retire_metadata = GRRetireMetadata("a", 0, 1)
     scheduled.finished_req_ids = {"a", "unrelated"}
     hooks = CudaStageHooksV2(SimpleNamespace())
-    hooks.prefill_stage_fence = Mock()
     hooks.consume_native_state = Mock()
     owner = SimpleNamespace(
         closed=False,
@@ -118,17 +117,6 @@ def test_retirement_preserves_runner_policy_and_scheduler_output() -> None:
     assert cleanup is not scheduled
     owner.request_release.assert_called_once()
     assert scheduled.finished_req_ids == {"a", "unrelated"}
-
-
-def test_stage_replacement_and_capacity_are_runner_specific() -> None:
-    graph = Mock()
-    worker = SimpleNamespace(_beam_decode_graph=graph)
-    hooks = CudaStageHooksV2(worker)
-    hooks.prepare_new_adapter(SimpleNamespace(batch_size=2, beam_width=4))
-    # Every V2 adapter shares the Worker storage, so captures survive.
-    graph.discard_geometry.assert_not_called()
-    assert hooks.required_constraint_rows(2, 4) == 8
-    assert hooks.specialize_constraint_steps is True
 
 
 def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:

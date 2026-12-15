@@ -116,8 +116,7 @@ def _capture_batch(
     owner.previous = m
     # The null block is a safe capture prefix. Real requests replace its
     # contents and actual length while the device table address stays fixed.
-    # Both runner surfaces consume the same published KV metadata, without
-    # creating a fake entry in native request state.
+    # Publish KV metadata directly without creating a fake native request.
     graph = None
     fallback_error = None
     try:
@@ -137,7 +136,6 @@ def _capture_batch(
             # Keep the startup fallback graph at model capacity. Measured
             # length buckets are captured lazily against real request buffers.
             if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):
-                assert owner.inputs is not None
                 plan = getattr(owner.metadata, "beam_decode_plan", None)
                 if plan is not None:
                     owner.metadata.beam_decode_plan = plan.as_native()
