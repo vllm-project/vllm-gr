@@ -50,6 +50,31 @@ graph replay. Broader OneRec coverage runs in L3 Merge.
 
 See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
+### Additional Ready tests for runtime changes
+
+On a non-draft PR targeting `main` with the `ready` label, the
+[Buildkite selector](../../../.buildkite/common/scripts/upload_pipeline.py)
+uses the same PR diff as the documentation check to add L3 jobs. All
+existing Ready tests still run.
+
+| Changed code | Additional Ready coverage |
+| --- | --- |
+| Scheduler, engine, configuration, runtime initialization or shared Beam, worker, attention, operator or constraint code | Both jobs below |
+| Beam requests and sessions under `vllm_gr/entrypoints/beam_search/` or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
+| CUDA worker, backend, operator, platform or Beam prefix calibration and policy | [OneRec scheduler](../../../.buildkite/test-cuda-merge.yml) on L4 |
+| Ascend or NPU worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2B3 |
+
+For example, a change to `vllm_gr/v1/core/sched/scheduler_patch.py` selects
+both jobs. A change under `vllm_gr/v1/worker/cuda/` selects only the extra
+CUDA job. The selector considers both sides of a rename and combines
+platforms across files. If Git cannot resolve the PR diff, Ready includes
+both jobs. A path match alone cannot start device tests on an unlabeled PR.
+
+When Merge runs, it supplies both L3 jobs. With `ready` and `nightly-test`
+but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests.sh)
+already covers the NPU Merge tests. Ready still adds the CUDA scheduler job
+for CUDA or shared changes because CUDA Nightly omits it.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and

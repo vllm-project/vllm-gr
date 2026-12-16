@@ -54,6 +54,9 @@ def validate(root: Path = ROOT) -> list[str]:
                             f"{path.relative_to(root)}: select-ci-steps requires a nonempty command or commands"
                         )
             else:
+                if path == root / ".buildkite/ci-steps.yml":
+                    # Validate the largest Ready selection, including its Merge job references.
+                    uploader["add_ready_e2e"](pipeline["steps"], set(uploader["READY_E2E"]))
                 uploader["expand_steps"](pipeline["steps"], presets)
             for error in validator.iter_errors(pipeline):
                 leaves = []

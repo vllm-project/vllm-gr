@@ -3,6 +3,8 @@
 
 """Select and expand Buildkite steps before uploading pipelines."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -29,6 +31,33 @@ PATCH_INVENTORY_PATHS = {
     b"docs/design/patch_inventory.yaml",
     b"docs/design/runtime_patch_inventory.md",
 }
+READY_E2E = {"cuda": "l3-gpu-onerec-v1-scheduler", "npu": "l3-npu-e2e"}
+CUDA_PATHS = (
+    b"vllm_gr/v1/worker/cuda/",
+    b"vllm_gr/v1/attention/backends/cuda/",
+    b"vllm_gr/ops/cuda/",
+    b"vllm_gr/platforms/cuda/",
+)
+NPU_PATHS = (
+    b"vllm_gr/v1/worker/npu/",
+    b"vllm_gr/v1/attention/backends/ascend/",
+    b"vllm_gr/ops/npu/",
+    b"vllm_gr/platforms/ascend/",
+    b"vllm_gr/platforms/npu/",
+    b"tools/npu/",
+)
+SHARED_PATHS = (
+    b"vllm_gr/config/",
+    b"vllm_gr/engine/",
+    b"vllm_gr/entrypoints/beam_search/",
+    b"vllm_gr/v1/core/",
+    b"vllm_gr/v1/engine/",
+    b"vllm_gr/v1/beam/",
+    b"vllm_gr/v1/attention/",
+    b"vllm_gr/v1/worker/",
+    b"vllm_gr/ops/",
+    b"vllm_gr/constraints/",
+)
 
 
 def is_documentation(path: bytes) -> bool:
@@ -59,7 +88,7 @@ def _is_docs_only_main_merge() -> bool:
 
     try:
         head, parent = _git("rev-parse", "HEAD", "HEAD^1").decode("ascii").split()
-        if head != env.get("BUILDKITE_COMMIT") or not _is_docs_only_diff(parent, head):
+        if head != env.get("BUILDKITE_COMMIT") or not _docs_only(_changed_paths(parent, head)):
             return False
 
         # A push can contain earlier code commits. Only skip if GitHub confirms
@@ -89,14 +118,51 @@ def _is_docs_only_main_merge() -> bool:
         return False
 
 
-def is_docs_only_build() -> bool:
+def _ready_e2e_platforms(paths: list[bytes]) -> set[str]:
+    """Select additional L3 coverage without filtering any existing Ready jobs."""
+    platforms: set[str] = set()
+    for path in paths:
+        if is_documentation(path) or path.startswith(b"vllm_gr/v1/worker/musa/"):
+            continue
+        # Match device-specific paths before their shared parent directories.
+        if path.startswith(CUDA_PATHS) or path in {
+            b"vllm_gr/v1/attention/backends/beam_attn_gpu.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_calibrate.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_kernels.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_policy.py",
+            b"vllm_gr/v1/attention/backends/beam_short_suffix.py",
+            b"vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py",
+            b"vllm_gr/constraints/cuda_backend.py",
+            b"vllm_gr/platforms/cuda_family.py",
+        }:
+            platforms.add("cuda")
+        elif path.startswith(NPU_PATHS) or path in {
+            b"vllm_gr/v1/attention/backends/ascend_v2.py",
+            b"vllm_gr/constraints/npu_backend.py",
+            b"vllm_gr/constraints/npu_tables.py",
+        }:
+            platforms.add("npu")
+        elif path.startswith(SHARED_PATHS) or path in {
+            b"vllm_gr/patch.py",
+            b"vllm_gr/plugin.py",
+            b"vllm_gr/platforms/__init__.py",
+            b"vllm_gr/platforms/compat.py",
+            b"vllm_gr/platforms/interface.py",
+            b"vllm_gr/sampling_params.py",
+            b"vllm_gr/user_kv.py",
+            b"vllm_gr/v1/forward_context.py",
+        }:
+            return set(READY_E2E)
+    return platforms
+
+
+def select_ci_steps() -> set[str] | None:
+    """Return extra Ready platforms, or None to skip a verified docs-only build."""
     pr = os.environ.get("BUILDKITE_PULL_REQUEST", "")
     if pr == "false":
-        return _is_docs_only_main_merge()
-    if not pr.isdigit():
-        return False
-    if os.environ.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") != "main":
-        return False
+        return None if _is_docs_only_main_merge() else set()
+    if not pr.isdigit() or os.environ.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") != "main":
+        return set()
 
     try:
         # Buildkite can check out GitHub's synthetic merge instead of the PR head.
@@ -111,24 +177,65 @@ def is_docs_only_build() -> bool:
         bases = _git("merge-base", "--all", "FETCH_HEAD", head).split()
         if len(bases) != 1:
             raise ValueError("no unique PR merge base")
-        return _is_docs_only_diff(bases[0].decode("ascii"), head)
+        paths = _changed_paths(bases[0].decode("ascii"), head)
+        return None if _docs_only(paths) else _ready_e2e_platforms(paths)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        print(f"Cannot classify PR diff, running normal CI: {error}", file=sys.stderr)
-        return False
+        print(f"Cannot classify PR diff, keeping both Ready E2E jobs: {error}", file=sys.stderr)
+        return set(READY_E2E)
 
 
-def _is_docs_only_diff(base: str, head: str) -> bool:
+def _changed_paths(base: str, head: str) -> list[bytes]:
     diff = _git(
         "diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z", base, head, "--"
     )
     # With rename detection disabled, a move must qualify at both paths.
     if not diff.endswith(b"\0"):
-        return False
+        raise ValueError("empty or incomplete diff")
     fields = diff[:-1].split(b"\0")
-    return len(fields) % 2 == 0 and all(
-        status in {b"A", b"D", b"M"} and is_documentation(path)
-        for status, path in zip(fields[::2], fields[1::2])
-    )
+    if len(fields) % 2 or not all(fields) or any(s not in {b"A", b"D", b"M"} for s in fields[::2]):
+        raise ValueError("unexpected diff record")
+    return fields[1::2]
+
+
+def _docs_only(paths: list[bytes]) -> bool:
+    return bool(paths) and all(map(is_documentation, paths))
+
+
+def add_ready_e2e(steps: list[dict[str, Any]], platforms: set[str]) -> None:
+    """Reuse the Merge commands, hardware and artifacts ahead of the summary barrier."""
+    uploads = {step["key"]: step for step in steps if "key" in step}
+    barrier = next((i for i, step in enumerate(steps) if "wait" in step), None)
+    if barrier is None:
+        raise ValueError("missing wait before CI summary")
+    extra = []
+    for platform in sorted(platforms):
+        prefix = "upload-npu-" if platform == "npu" else "upload-"
+        ready = uploads[prefix + "ready-pipeline"]
+        merge = uploads[prefix + "merge-pipeline"]
+        key = READY_E2E[platform]
+        source = CI_STEPS_PATH.with_name(f"test-{platform}-merge.yml")
+        pipeline = yaml.safe_load(source.read_text(encoding="utf-8"))
+        matches = [
+            job
+            for step in pipeline["steps"]
+            for job in step.get("steps", [step])
+            if job.get("key") == key
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"expected one {key} job in {source.name}")
+        job = matches[0]
+        # A skipped dependency is satisfied in Buildkite. Gate the job itself,
+        # and avoid repeating it when Merge already runs in the same build.
+        job["if"] = f"({ready['if']}) && !({merge['if']})"
+        if platform == "npu":
+            # Native NPU Nightly includes Merge coverage. CUDA Nightly omits the scheduler.
+            nightly = uploads["upload-npu-nightly-pipeline"]
+            job["if"] += f" && !({nightly['if']})"
+        job["depends_on"] = ready["depends_on"]
+        job["key"] = f"ready-{key}"
+        job["label"] = f"Ready L3: {job['label']}"
+        extra.append(job)
+    steps[barrier:barrier] = extra
 
 
 def _preset_uses_scoped_hf_token(preset: dict[str, Any]) -> bool:
@@ -269,13 +376,19 @@ def main() -> int:
     parser.add_argument("--upload", action="store_true", help="Upload instead of printing YAML")
     args = parser.parse_args()
 
-    if args.upload and args.pipeline.resolve() == CI_STEPS_PATH and is_docs_only_build():
-        print("Skipping Buildkite CI steps for documentation-only changes.", file=sys.stderr)
-        return 0
-
     try:
+        platforms: set[str] | None = set()
+        if args.upload and args.pipeline.resolve() == CI_STEPS_PATH:
+            platforms = select_ci_steps()
+            if platforms is None:
+                print(
+                    "Skipping Buildkite CI steps for documentation-only changes.", file=sys.stderr
+                )
+                return 0
         presets = yaml.safe_load(HARDWARE_PATH.read_text(encoding="utf-8"))["mirror_hardwares"]
         pipeline = yaml.safe_load(args.pipeline.read_text(encoding="utf-8"))
+        if platforms:
+            add_ready_e2e(pipeline["steps"], platforms)
         expand_steps(pipeline["steps"], presets)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))

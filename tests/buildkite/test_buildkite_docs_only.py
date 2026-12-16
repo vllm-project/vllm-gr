@@ -22,7 +22,8 @@ def classify(monkeypatch: pytest.MonkeyPatch) -> Callable[[], bool]:
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", "a" * 40)
     script = REPO_ROOT / ".buildkite/common/scripts/upload_pipeline.py"
-    return cast(Callable[[], bool], runpy.run_path(str(script))["is_docs_only_build"])
+    select = cast(Callable[[], set[str] | None], runpy.run_path(str(script))["select_ci_steps"])
+    return lambda: select() is None
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
