@@ -1,8 +1,18 @@
 # Worked vLLM-GR review cases
 
-Use the case that matches the changed boundary. Each starts with a
-hypothetical edit. Locate the corresponding changed line in the actual diff
-and check that the reviewed runner reaches it before reporting a finding.
+These cases illustrate a few regression risks. Follow other paths the diff
+affects, too. For example, if configuration serialization changes, check
+whether a [worker can recover the same settings](../../../../tests/engine/test_gr_config_transport.py)
+after the driver removes the original file.
+
+Each case starts with a hypothetical edit. Before reporting a finding,
+locate the corresponding line in the actual diff and verify that the
+reviewed runner reaches it.
+
+When a new feature or recurring regression exposes a distinct risk, add a
+case here and link it from the relevant section of the [review skill](../SKILL.md).
+Trace a concrete input through the implementation and show which assertion
+would catch the failure. Link to the code and the regression test.
 
 ## Beam candidate scores
 

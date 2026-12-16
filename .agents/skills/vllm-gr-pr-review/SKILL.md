@@ -24,7 +24,11 @@ Read the [project instructions](../../../AGENTS.md). Use
 [development navigation](../../../docs/contributing/development.md) to locate
 the producer, its live consumers, the design contract and regression tests.
 For a documentation-only change, verify the changed claims, links or commands
-against their owners. Select the following checks when the diff warrants them.
+against their owners.
+
+Choose checks based on the diff, the execution paths it affects and the
+risks on each path. Review those paths even when none of the worked cases
+apply.
 
 ### Upstream compatibility and runtime patches
 
