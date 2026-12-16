@@ -231,6 +231,9 @@ def test_multibatch_native_sort_and_reused_slots_preserve_member_results():
     assert states.num_computed_tokens.gpu[states.req_id_to_index["session-0"]].item() == 0
 
 
+# The V2 surface shares the stage-runner core: ``CudaStageHooksV2`` only
+# replaces the native execution surface, so the dispatch-session record has to
+# be built, carried and re-checked here exactly as on the V1 surface.
 @pytest.mark.l2
 def test_v2_hooked_admission_records_the_session_once():
     worker = admission_worker()

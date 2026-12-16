@@ -20,6 +20,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import regex as re
+from packaging.version import Version
 
 from benchmarks.beam_search.compare_latency_ab import artifact_workload_digest
 from benchmarks.beam_search.recall_diagnostics import (
@@ -56,9 +57,13 @@ def recall_prefill_buckets(token_budget: int) -> list[int]:
     return list(RECALL_PREFILL_BUCKETS[: end + 1])
 
 
-def recall_runtime_prefill_buckets(buckets: list[int], token_limit: int) -> list[int]:
-    # V2 skips oversized buckets. Capture the budget boundary while retaining
-    # the requested grid in the calibration profile.
+def recall_runtime_prefill_buckets(
+    buckets: list[int], token_limit: int, vllm_version: str
+) -> list[int]:
+    if Version(vllm_version).release < (0, 34):
+        return buckets
+    # V1 clamped oversized buckets to the cap. V2 skips them, so pass the
+    # effective V1 capture sizes while retaining the requested calibration grid.
     return sorted({min(bucket, token_limit) for bucket in buckets})
 
 
@@ -203,29 +208,13 @@ def infer_batch(llm, tokenizer, token_rows, params, diagnostics=None):
     return predictions
 
 
-_PREFILL_COUNTERS = {
-    "replay:4": "prefill_graph_full_dispatches",
-    "fallback:4:piecewise": "prefill_graph_piecewise_dispatches",
-    "fallback:4:none": "prefill_graph_none_dispatches",
-}
-
-
-def _require_v2_stats(worker):
-    if (
-        worker.get("runner") != "CudaGRModelRunnerV2"
-        or "prefill_graph_captured_shapes" not in worker
-        or "prefill_graph_captured_buckets" not in worker
-        or any(field not in worker for field in _PREFILL_COUNTERS.values())
-    ):
-        raise RuntimeError("Recall requires CUDA ModelRunner V2 Prefill graph statistics")
-
-
 def graph_stats(llm):
     stats = llm.llm_engine.collective_rpc("get_gr_beam_graph_runtime_stats")
-    if not stats:
+    if not stats or any(
+        "gr_prefill_dispatches" not in worker and "prefill_graph_captured_shapes" not in worker
+        for worker in stats
+    ):
         raise RuntimeError("prefill graph runtime statistics are unavailable")
-    for worker in stats:
-        _require_v2_stats(worker)
     return stats
 
 
@@ -252,39 +241,70 @@ def graph_delta(before, after, expected_batches):
     captures = []
     effective_profiles = []
     dispatches = Counter()
+    native_v2 = "prefill_graph_captured_shapes" in after[0]
     for previous, current in zip(before, after, strict=True):
-        _require_v2_stats(previous)
-        _require_v2_stats(current)
-        # The snapshot window contains only synchronous B=4 batches. Check
-        # workers separately so excess replays cannot mask a missing replay.
-        shapes = current["prefill_graph_captured_shapes"]
-        if not any(batch == 4 for batch, _ in shapes):
-            raise RuntimeError("Recall run did not capture a B=4 prefill graph on every worker")
-        counts = {key: current[field] - previous[field] for key, field in _PREFILL_COUNTERS.items()}
-        if counts != {
-            "replay:4": expected_batches,
-            "fallback:4:piecewise": 0,
-            "fallback:4:none": 0,
-        }:
-            raise RuntimeError(
-                f"Recall V2 B=4 graph policy requires {expected_batches} FULL replays "
-                f"per worker with zero fallbacks, got {counts}"
-            )
-        dispatches.update(counts)
-        captures.append([[tokens, batch] for batch, tokens in shapes])
+        if any(
+            ("prefill_graph_captured_shapes" in worker) != native_v2
+            for worker in (previous, current)
+        ):
+            raise RuntimeError("prefill graph statistics format changed during Recall run")
+        if native_v2:
+            # This snapshot window contains only synchronous B=4 Beam batches.
+            # Require each worker to replay every batch with FULL Prefill.
+            worker_captures = [
+                [tokens, count] for count, tokens in current["prefill_graph_captured_shapes"]
+            ]
+            counts = {}
+            for mode, key in (
+                ("full", "replay:4"),
+                ("piecewise", "fallback:4:piecewise"),
+                ("none", "fallback:4:none"),
+            ):
+                field = f"prefill_graph_{mode}_dispatches"
+                counts[key] = current[field] - previous[field]
+            if counts["replay:4"] != expected_batches or any(
+                count for key, count in counts.items() if key.startswith("fallback:")
+            ):
+                raise RuntimeError(
+                    f"Recall V2 B=4 graph policy requires {expected_batches} FULL replays "
+                    f"per worker with zero fallbacks, got {counts}"
+                )
+            dispatches.update(counts)
+        else:
+            worker_captures = current.get("gr_prefill_captures", [])
+            for key, value in current["gr_prefill_dispatches"].items():
+                change = value - previous["gr_prefill_dispatches"].get(key, 0)
+                if change < 0:
+                    raise RuntimeError("prefill graph counters moved backwards")
+                dispatches[key] += change
+        captures.append(worker_captures)
         effective_profiles.append(
             {
                 "runner": current["runner"],
-                "buckets": current["prefill_graph_captured_buckets"],
-                "kv_bounds": {},
+                "buckets": (
+                    current["prefill_graph_captured_buckets"]
+                    if native_v2
+                    else current.get("gr_prefill_buckets", [])
+                ),
+                "kv_bounds": current.get("gr_prefill_kv_bounds", {}),
             }
         )
+    if not all(any(width == 4 for _, width in worker) for worker in captures):
+        raise RuntimeError("Recall run did not capture a B=4 prefill graph on every worker")
+    expected_replays = expected_batches * len(after)
+    if dispatches["replay:4"] != expected_replays or any(
+        key.startswith("fallback:4:") and value for key, value in dispatches.items()
+    ):
+        raise RuntimeError(
+            f"Recall B=4 graph replay/fallback policy failed: "
+            f"expected {expected_replays} replays, got {dict(dispatches)}"
+        )
     result = {
-        "stats_api": "native_v2",
+        "stats_api": "native_v2" if native_v2 else "legacy_v1",
         "captures": captures,
         "effective_profiles": effective_profiles,
         "dispatches": dict(dispatches),
-        "expected_b4_replays": expected_batches * len(after),
+        "expected_b4_replays": expected_replays,
     }
     if any("beam_decode" in worker for group in (before, after) for worker in group):
         result["beam_decode"] = [
@@ -632,7 +652,7 @@ def main():
             # PIECEWISE grid as well can exhaust memory before FULL warmup.
             engine_config["compilation_config"] = {"cudagraph_mode": "FULL"}
         runtime_buckets = recall_runtime_prefill_buckets(
-            buckets, engine_config["max_num_batched_tokens"]
+            buckets, engine_config["max_num_batched_tokens"], vllm_version
         )
         if runtime_buckets != buckets:
             logger.info("Effective native Prefill capture buckets: %s", runtime_buckets)

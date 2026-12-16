@@ -40,6 +40,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     GPUBeamStageRunner,
 )
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
+from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
@@ -110,6 +111,7 @@ def runtime(
     *,
     unconstrained=False,
     gr_options=None,
+    hooks_cls=CudaStageHooksV2,
 ):
     context = BeamAttentionContext(3, 4, 1, 5, 8, 2, torch.device("cuda"), dtype)
     top_k = 4 if candidate_width is None else candidate_width
@@ -156,13 +158,14 @@ def runtime(
         add_requests=Mock(),
         update_requests=Mock(),
         block_tables=SimpleNamespace(apply_staged_writes=Mock()),
+        _update_states=Mock(),
     )
     owner = GPUBeamStageRunner(
         worker,
         beam,
         (BeamRequestBinding("session-0", 0, "session-0", 0, 0, 0),),
         None if unconstrained else backend,
-        hooks=CudaStageHooksV2(worker),
+        hooks=hooks_cls(worker),
     )
     owner.metadata = SimpleNamespace(
         suffix_cu_seqlens_q_device=torch.arange(5, device="cuda", dtype=torch.int32),
@@ -176,6 +179,8 @@ def runtime(
 
 def prepare_binding(owner, entry):
     """Prime the CPU/upload contract for tests that isolate device binding."""
+    if owner.inputs is None:
+        owner.inputs = GRInputBuffers(owner.beam.state.beam_width, 64, 16, owner.beam.state.device)
     slot = owner.pending[1] if owner.pending is not None else 0
     owner.prepared = owner.inputs.prepare_cpu(
         entry.metadata, entry.binding, block_ids=[[1]], slot=slot
@@ -267,6 +272,7 @@ def admission_worker(
         add_requests=Mock(),
         update_requests=Mock(),
         block_tables=SimpleNamespace(apply_staged_writes=Mock()),
+        _update_states=Mock(),
     )
 
 
