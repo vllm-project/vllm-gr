@@ -76,6 +76,13 @@ def _fused_beam_decode_sm80_kernel(
         if PAGE % BN == 0:
             # The entire tile belongs to one page, even on the ragged last tile.
             page = tl.load(page_table + (first // PAGE) * table_stride[1])
+        elif BN == 2 * PAGE:
+            # Only the second page can be absent in a partial tile.
+            first_page = tl.load(page_table + (first // PAGE) * table_stride[1])
+            second_page = tl.load(
+                page_table + (first // PAGE + 1) * table_stride[1], first + PAGE < length, other=0
+            )
+            page = tl.where(tl.arange(0, BN) < PAGE, first_page, second_page)
         else:
             page = tl.load(page_table + (token // PAGE) * table_stride[1], valid_token, other=0)
         page = page.to(tl.int64)
@@ -87,7 +94,9 @@ def _fused_beam_decode_sm80_kernel(
         scores = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
         if SCALE <= 0:
             scores *= SCALE
-        scores = tl.where(valid_token[None, :], scores, -float("inf"))
+        # Reverse traversal visits the only potentially partial tile first.
+        if tile_index == 0:
+            scores = tl.where(valid_token[None, :], scores, -float("inf"))
         next_max = tl.maximum(maximum, tl.max(scores, axis=1))
         old = tl.exp2((maximum - next_max) * LOG2_SCALE)
         weights = tl.exp2(tl.fma(scores, LOG2_SCALE, -(next_max * LOG2_SCALE)[:, None]))
