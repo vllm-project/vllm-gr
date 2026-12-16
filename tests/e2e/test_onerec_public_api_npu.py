@@ -60,7 +60,9 @@ def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
 def _graph_test_settings(env: Mapping[str, str]) -> dict[str, list[int]]:
     if _padded_prefill_requested(env):
         return {"prefill_token_buckets": [384]}
-    return {"prefill_token_buckets": [128, 256]}
+    # B=5 now fits the Prefill graph batch limit. Match eager's five 32-token
+    # prompts plus one SID begin token each, without padding 165 tokens to 256.
+    return {"prefill_token_buckets": [128, 165, 256]}
 
 
 def _comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]]:
@@ -704,6 +706,10 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
             assert after["full_dispatches"] == before["full_dispatches"]
             assert after["fallbacks"] - before["fallbacks"] == 2
             _assert_batch_equal(eager_large_outputs[batch_size], outputs, f"eager B={batch_size}")
+            if exact_prefill:
+                # B=5 replays the exact Prefill graph. B=8 (264 tokens) still falls back.
+                tnd_replays = after["replays"]["TND"] - before["replays"]["TND"]
+                assert tnd_replays == (1 if batch_size == 5 else 0), (batch_size, after)
         after_large = _run_case(llm, tokenizer, comparison_prompts[:1], legal, steps=3)
         _assert_batch_equal(before_large, after_large, "B=1 after B=5 and B=8")
         print("NPU large batches: B=5 and B=8 match eager, B=1 remains stable", flush=True)

@@ -43,7 +43,7 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
     legacy = helpers["_comparison_prompts"](None, exact_prefill=False)
     assert [len(prompt) + 1 for prompt in legacy] == [129, 161]
     settings = helpers["_graph_test_settings"]
-    assert settings({}) == {"prefill_token_buckets": [128, 256]}
+    assert settings({}) == {"prefill_token_buckets": [128, 5 * (32 + 1), 256]}
     assert settings({"VLLM_GR_TEST_PADDED_PREFILL": "1"}) == {
         "prefill_token_buckets": [384],
     }
