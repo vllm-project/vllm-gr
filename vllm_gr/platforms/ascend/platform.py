@@ -46,7 +46,7 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         return {**self.check_environment(), **check_fla_runtime()}
 
     def prepare_gr_engine(self) -> int:
-        from .spawn_patch import apply_npu_spawn_patch
+        from vllm_gr.platforms.npu.spawn_patch import apply_npu_spawn_patch
 
         spawn_count = int(apply_npu_spawn_patch())
         from vllm.v1.engine.core import EngineCoreProc

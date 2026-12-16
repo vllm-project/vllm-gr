@@ -233,8 +233,8 @@ patches:
 - id: GR-PATCH-016
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/ascend/spawn_patch.py
-  installer: vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch
+  owner: vllm_gr/platforms/npu/spawn_patch.py
+  installer: vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch
   activation: the selected Ascend integration installs or repairs spawn protection before importing the native worker
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings
@@ -294,6 +294,7 @@ patches:
   activation: Ascend GR runtime initialization and Ascend Worker device initialization
   validator_or_test:
   - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
   process_roles:
   - main
   - engine_core

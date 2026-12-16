@@ -86,6 +86,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
 
     from vllm_gr import platforms
     from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms.errors import UnsupportedBackendError
 
     original = native.AscendGRPlatform.native_platform_type()
     for name in ("_current_gr_platform", "_native_platform", "_vendor_platform"):
@@ -96,12 +97,9 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
         {"_enum": PlatformEnum.OOT, "device_type": "npu", "__module__": "vllm_ascend.platform"},
     )()
     monkeypatch.setattr(vllm_platforms, "current_platform", legacy)
-    assert platforms.ascend_platform_plugin() == (
-        "vllm_gr.platforms.ascend.platform.AscendGRPlatform"
-    )
-    assert platforms.npu_platform_plugin() is None
+    with pytest.raises(UnsupportedBackendError, match="No GR integration"):
+        platforms.get_current_gr_platform()
     monkeypatch.setattr(vllm_platforms, "current_platform", original)
-    assert platforms.ascend_platform_plugin() is None
     assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr_platform.AscendGRPlatform")
     config = SimpleNamespace(
         additional_config={},
@@ -136,16 +134,23 @@ def test_platform_limits_and_eager_stage_receipts(
 ) -> None:
     v = native
     from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
 
     config = SimpleNamespace(
-        additional_config={"ascend_gr": {"decode_graph_widths": [2, 4]}},
+        additional_config={},
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128)
+            hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128),
+            enforce_eager=True,
+            max_model_len=512,
+            get_vocab_size=lambda: 8,
         ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
     )
     GRConfig(
-        beam_max_width=4, beam_max_decode_steps=3, beam_graph_enabled=False
+        beam_max_width=4,
+        beam_max_decode_steps=3,
+        beam_graph_enabled=False,
+        deployment=DeploymentOptions(prefill_graph_enabled=False),
     ).write_to_vllm_config(config)
     platform = v.AscendGRPlatform()
     platform.check_and_update_gr_config(config)
@@ -157,7 +162,7 @@ def test_platform_limits_and_eager_stage_receipts(
         "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
     )
     assert platform.get_attention_execution().__name__ == "vllm_gr.platforms.npu.ops.xattention"
-    assert v.resolve_options(config) == {"decode_graph_widths": [2, 4]}
+    assert platform.requires_beam_only
 
     calls = []
     ops: Any = ModuleType("custom_ops_lib")
@@ -197,7 +202,16 @@ def test_platform_limits_and_eager_stage_receipts(
     monkeypatch.setitem(__import__("sys").modules, "custom_ops_lib", ops)
     monkeypatch.setitem(__import__("sys").modules, "torch_npu", None)
 
-    runner = v.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    runner = v.AscendModelRunner(config, torch.device("cpu"))
+    runner.model = torch.nn.Identity()
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+    runner._initialize_gr()
+    assert runner.graph_manager is None
+    assert runner.graph_reserved_bytes() == 0
+    assert not runner.capture_startup_graphs()
+    status = runner.gr_graph_status()
+    assert status["mode"] == "eager"
+    assert status["full_dispatches"] == status["fallbacks"] == 0
     runner._weights_valid = True  # The fixture substitutes the loaded model.
     runner.synchronize = lambda: None
     cache = torch.zeros((2, 10, 128, 1, 128), dtype=torch.float16)
@@ -236,9 +250,6 @@ def test_platform_limits_and_eager_stage_receipts(
         return torch.arange(8, dtype=torch.float32).repeat(len(logits_indices), 1)
 
     runner._forward = forward
-    runner.beam_execution = v.AscendBeamExecution(
-        runner, SimpleNamespace(beam_sid_stage_vocab=False), {}
-    )
     event_waits = []
     monkeypatch.setattr(
         runner.beam_execution,
@@ -738,18 +749,15 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
     config = SimpleNamespace(additional_config={})
     GRConfig(beam_max_width=4, beam_max_decode_steps=3).write_to_vllm_config(config)
     assert native.resolve_options(config) == {}
-    valid = {
-        "decode_graph_widths": [2, 4],
-        "bsnd_capture_specs": "128,1",
-    }
+    valid = {"enable_static_kernel": True, "enable_super_kernel": False}
     config.additional_config["ascend_gr"] = valid
     assert native.resolve_options(config) == valid
     for options, message in (
         ({"sid_stage_vocab": True}, "Unknown Ascend"),
         ({"stage_lm_head": 1}, "must be a boolean"),
         ({"stage_lm_head": True}, "needs a constraint or SID"),
-        ({"decode_graph_widths": [5]}, "within Beam capacity"),
-        ({"bsnd_capture_specs": []}, "must use T,B"),
+        ({"decode_graph_widths": [2, 4]}, "Unknown Ascend"),
+        ({"bsnd_capture_specs": "128,1"}, "Unknown Ascend"),
         ({"unknown": True}, "Unknown Ascend"),
     ):
         config.additional_config["ascend_gr"] = options
@@ -1068,3 +1076,50 @@ def test_postprocessing_warmup_uses_admitted_shapes(
     warmup.warmup_beam_ops(runner)
     assert shapes == [shape for b, w in expected for shape in ((b, w), (b * w, w), (b * w, w))]
     assert sync == [True]
+
+
+def test_check_env_accepts_native_npu(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from argparse import Namespace
+
+    import vllm.platforms
+    import vllm.triton_utils.importing
+
+    from vllm_gr import platforms
+    from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
+    from vllm_gr.platforms.compat import SUPPORTED_TRITON_ASCEND_VERSION
+    from vllm_gr.platforms.npu.platform import AscendPlatform
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", AscendPlatform())
+    integration = native.AscendGRPlatform()
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda: integration)
+    monkeypatch.setattr(integration, "check_environment", lambda: {"platform": "ascend"})
+    driver = SimpleNamespace(is_active=lambda: True)
+    backends = {"ascend": SimpleNamespace(driver=driver)}
+    monkeypatch.setattr(vllm.triton_utils.importing, "backends", backends, raising=False)
+    monkeypatch.setattr(vllm.triton_utils.importing, "HAS_TRITON", True)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: SUPPORTED_TRITON_ASCEND_VERSION)
+    CheckEnvSubcommand.cmd(Namespace(npu=True))
+    assert "platform: ascend" in capsys.readouterr().out
+    with monkeypatch.context() as patch:
+        patch.setattr("importlib.metadata.version", lambda name: "3.2.1")
+        with pytest.raises(RuntimeError, match="Unsupported triton-ascend version"):
+            CheckEnvSubcommand.cmd(Namespace(npu=True))
+    with monkeypatch.context() as patch:
+        patch.setattr(vllm.triton_utils.importing, "HAS_TRITON", False)
+        with pytest.raises(RuntimeError, match="active Ascend driver"):
+            CheckEnvSubcommand.cmd(Namespace(npu=True))
+    driver.is_active = lambda: False
+    with pytest.raises(RuntimeError, match="active Ascend driver"):
+        CheckEnvSubcommand.cmd(Namespace(npu=True))
+    backends.clear()
+    with pytest.raises(RuntimeError, match="lacks the Ascend backend"):
+        CheckEnvSubcommand.cmd(Namespace(npu=True))
+    monkeypatch.delattr(vllm.triton_utils.importing, "backends")
+    with pytest.raises(RuntimeError, match="Install the native Triton-Ascend overlay"):
+        CheckEnvSubcommand.cmd(Namespace(npu=True))
+    legacy = type("NPUPlatform", (), {"__module__": "vllm_ascend.platform", "device_type": "npu"})
+    monkeypatch.setattr(vllm.platforms, "current_platform", legacy())
+    with pytest.raises(RuntimeError, match="native Ascend"):
+        CheckEnvSubcommand.cmd(Namespace(npu=True))

@@ -225,7 +225,7 @@ def test_constraint_artifact_reuse_and_identity(
     catalog, artifact = tmp_path / "triples.json", tmp_path / "table.safetensors"
     catalog.write_text('{"triples": [{"a": "a", "b": "b", "c": "c"}]}')
 
-    def build() -> tuple[dict[str, Any], dict[str, str]]:
+    def build(execution: str = "graph") -> tuple[dict[str, Any], dict[str, str]]:
         return driver.build_v1_constraint_config(
             catalog=catalog,
             tokenizer=None,
@@ -245,7 +245,7 @@ def test_constraint_artifact_reuse_and_identity(
             ),
             max_decode_steps=3,
             batch_size=1,
-            execution="graph",
+            execution=execution,
             reuse_artifact=True,
         )
 
@@ -259,6 +259,9 @@ def test_constraint_artifact_reuse_and_identity(
     assert build() == first
     assert compiler.call_count == save.call_count == load.call_count == 1
     assert load.call_args.kwargs["expected_tokenizer_digest"] == "sha256:tokenizer"
+    assert config["beam_graph_enabled"] and config["prefill_graph_enabled"]
+    eager, _ = build("eager")
+    assert not eager["beam_graph_enabled"] and not eager["prefill_graph_enabled"]
     catalog.write_text('{"triples": []}')
     with pytest.raises(ValueError, match="catalog digest mismatch"):
         build()
@@ -331,7 +334,7 @@ def test_v2_diagnostic_and_drain(generated_steps: int, monkeypatch: pytest.Monke
 
     for module, member, value in [
         ("vllm_gr.entrypoints.beam_search.client", "BeamSearchClient", Client),
-        ("vllm_gr.v1.worker.npu.v2.beam_runner", "AscendBeamExecution", Runner),
+        ("vllm_gr.platforms.npu.beam_runner", "AscendBeamExecution", Runner),
     ]:
         monkeypatch.setitem(sys.modules, module, SimpleNamespace(**{member: value}))
     state: list[str] = []
@@ -625,20 +628,20 @@ def test_matrix_rejects_obsolete_runner_before_download(
 
 def test_verified_runner_uses_native_ascend_v2() -> None:
     vendor = type("NPUModelRunner", (), {"__module__": "vllm_ascend.worker.v2.model_runner"})
-    gr = type("AscendGRModelRunner", (vendor,), {"__module__": "vllm_gr.v1.worker.npu.v2.runner"})
+    gr = type("AscendModelRunner", (), {"__module__": "vllm_gr.platforms.npu.model_runner"})
     info = driver.runner_identity(
         SimpleNamespace(worker=SimpleNamespace(model_runner=gr(), device="npu:0"))
     )
     llm = SimpleNamespace(collective_rpc=Mock(return_value=[info]))
-    assert driver.verify_npu_runner(llm) == ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"]
+    assert driver.verify_npu_runner(llm) == ["vllm_gr.platforms.npu.model_runner.AscendModelRunner"]
     assert driver.verify_npu_workers(llm) == [
         {
-            "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
+            "runner": "vllm_gr.platforms.npu.model_runner.AscendModelRunner",
             "device": "npu:0",
             "native_v2": True,
         }
     ]
-    legacy = driver.runner_identity(SimpleNamespace(model_runner=object(), device="npu:0"))
+    legacy = driver.runner_identity(SimpleNamespace(model_runner=vendor(), device="npu:0"))
     llm.collective_rpc.return_value = [legacy]
     with pytest.raises(RuntimeError, match="Ascend ModelRunner V2"):
         driver.verify_npu_runner(llm)

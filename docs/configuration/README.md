@@ -9,12 +9,11 @@ the upstream vLLM defaults.
 For CUDA workloads, see the [GPU performance tuning guide](gpu_tuning.md)
 to choose settings and device-specific starting points.
 
-Set `gr.beam_only: true` for a deployment that exclusively serves GR Beam
-requests. This requires a configured Beam width. The engine rejects ordinary
-generation requests in this mode, and the Ascend V2 worker skips native
-sampler profiling during startup. Beam warmup and KV memory profiling still
-run. The default is `false`, which preserves ordinary generation and native
-sampler profiling.
+Native Ascend serves only GR Beam requests. It requires a configured Beam
+width and enforces `gr.beam_only: true` even if the setting is omitted or
+set to `false`. The scheduler rejects ordinary generation before dispatch
+to the worker. Other platforms default to `false` and can opt in to Beam-only
+admission by setting `gr.beam_only: true`.
 
 ## Load and override a configuration
 
@@ -150,8 +149,8 @@ integration's worker-decision default before that validation.
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
-on CUDA and ROCm, and the vendor ModelRunner V2 on Ascend with vLLM-Ascend
-0.34.0rc1. No runner needs to be selected. vLLM 0.34.0 has removed Model
+on CUDA and ROCm. On Ascend, set `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend` to
+select the native GR Worker and ModelRunner V2. vLLM 0.34.0 has removed Model
 Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.
@@ -210,6 +209,28 @@ corresponding arguments are `async_scheduling=True` and
 `enable_chunked_prefill=False`. See the [catalog-constrained example](constraint_tables.md#validate-and-troubleshoot)
 or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 
+### Graph execution for native Ascend Beam
+
+Both GR switches default to `true`. `gr.prefill_graph_enabled` enables
+Prefill graphs and `gr.beam_graph_enabled` enables FULL Beam Decode graphs.
+If either is enabled, GR logs a warning for `enforce_eager=True` and passes
+`False` to vLLM before it builds the engine configuration. This keeps the
+other stage eligible for replay when you disable just one stage. Replay
+still requires a supported shape and a matching capture.
+
+For a graph-free reference, use all three settings together.
+
+```yaml
+enforce-eager: true
+gr:
+  beam_graph_enabled: false
+  prefill_graph_enabled: false
+```
+
+With both GR switches off, the engine keeps the native setting. Leaving
+`enforce_eager=False` can still allow piecewise execution. These precedence
+rules apply only to native Ascend Beam.
+
 ### Batch sizes and token budgets
 
 `gr.beam_batch_sizes` is the engine-wide allowlist of **exact prompt counts**
@@ -236,8 +257,9 @@ HTTP checks the original count before considering fallback. Separate HTTP
 requests are never combined to fill a batch.
 
 Workers can use the list to plan storage, warmup and graph capture. CUDA
-ModelRunner V2 uses it for Prefill and Decode capture. Ascend's
-`gr.decode_graph_batch_size` selects a graph shape. Graph settings cannot
+ModelRunner V2 uses it for Prefill and Decode capture. Native Ascend plans
+FULL Decode for the admitted batch sizes. `gr.decode_graph_batch_size`
+selects the PIECEWISE Decode shape. Graph settings cannot
 admit another size. Listed sizes remain subject to these capacity limits.
 
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For

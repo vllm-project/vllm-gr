@@ -86,7 +86,7 @@ def recall_gr_config(
         "beam_batch_sizes": batch_sizes,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": device,
+            "backend": "platform" if device == "npu" else device,
             "max_top_k": beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",
@@ -658,7 +658,6 @@ def main():
             provenance = {
                 "accelerator": torch_npu.npu.get_device_name(0),
                 "torch_npu": torch_npu.__version__,
-                "vllm_ascend": version("vllm-ascend"),
             }
         else:
             engine_config["gpu_memory_utilization"] = resolve_memory_utilization(

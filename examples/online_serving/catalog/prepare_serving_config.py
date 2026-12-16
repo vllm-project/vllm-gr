@@ -78,7 +78,7 @@ def prepare_serving_config(
                 "max_decode_steps": 3,
                 "constraint_mode": "table",
                 "constraint_table": {
-                    "backend": backend,
+                    "backend": "platform" if backend == "npu" else backend,
                     "max_top_k": 128,
                     "path": str(table_path),
                     "format": "constraint_table_v1",

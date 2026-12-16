@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "L1 parity on CPU"
+    key: l1-parity-cpu
+    depends_on: upload-l1-parity
+    agents:
+      queue: medium_cpu_queue_premerge
+    timeout_in_minutes: 35
+    plugins:
+      - kubernetes:
+          podSpec:
+            automountServiceAccountToken: false
+            containers:
+              - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-${BUILDKITE_COMMIT?}"
+                resources:
+                  requests:
+                    cpu: "10"
+                    memory: 40Gi
+                volumeMounts:
+                  - name: devshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: devshm
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 24Gi
+    command: python3 -m tools.ci.l1_parity cpu
+    artifact_paths: "l1-parity/cpu.json"
+
+  - label: "L1 parity on L4"
+    key: l1-parity-l4
+    depends_on: upload-l1-parity
+    timeout_in_minutes: 35
+    mirror_hardwares: l4_1
+    command: python3 -m tools.ci.l1_parity l4
+    artifact_paths: "l1-parity/l4.json"
+
+  - label: "Compare CPU and L4 outcomes"
+    key: l1-parity-compare
+    depends_on: [l1-parity-cpu, l1-parity-l4]
+    allow_dependency_failure: true
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: |
+      buildkite-agent artifact download l1-parity/cpu.json . --step l1-parity-cpu &&
+      buildkite-agent artifact download l1-parity/l4.json . --step l1-parity-l4 &&
+      python3 -m tools.ci.l1_parity compare
+    artifact_paths: "l1-parity/comparison.json"

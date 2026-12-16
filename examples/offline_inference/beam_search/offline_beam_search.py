@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -146,6 +147,8 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     args = parser.parse_args()
     if args.cot and args.enable_thinking:
         parser.error("--cot and --enable-thinking are separate modes; choose one")
+    if args.constraint_backend == "npu" and (args.enable_thinking or args.cot):
+        parser.error("Native Ascend supports Beam Search only, without --enable-thinking or --cot")
     if args.cot and args.cot_max_tokens <= 0:
         parser.error("--cot-max-tokens must be positive")
     if args.cot and args.catalog is None:
@@ -331,11 +334,18 @@ def execute_beam_batch(
 
 
 def benchmark_beam_search(
-    llm: Any, args: argparse.Namespace, prompts: list[Any], params: Any
+    llm: Any,
+    args: argparse.Namespace,
+    prompts: list[Any],
+    params: Any,
+    *,
+    start_measurement: Callable[[], None] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     for iteration in range(args.warmup_runs):
         execute_beam_batch(llm, args, isolate_prompts(prompts, f"warmup-{iteration}"), params)
 
+    if start_measurement is not None:
+        start_measurement()
     latencies_ms: list[float] = []
     returned_beams: list[int] = []
     outputs: list[Any] = []
@@ -409,11 +419,18 @@ def benchmark_beam_search(
 
 
 def run_beam_search(
-    llm: Any, args: argparse.Namespace, prompts: list[Any], params: Any
-) -> list[Any]:
+    llm: Any,
+    args: argparse.Namespace,
+    prompts: list[Any],
+    params: Any,
+    *,
+    start_measurement: Callable[[], None] | None = None,
+) -> tuple[list[Any], int]:
     if args.profile_dir is None:
+        if start_measurement is not None:
+            start_measurement()
         outputs: list[Any] = execute_beam_batch(llm, args, prompts, params)
-        return outputs
+        return outputs, 1
 
     def run_once(iteration: int) -> list[Any]:
         isolated = isolate_prompts(prompts, f"profile-{iteration}")
@@ -422,15 +439,19 @@ def run_beam_search(
 
     for iteration in range(args.profile_warmup_runs):
         run_once(iteration)
+    if start_measurement is not None:
+        start_measurement()
     llm.start_profile(f"offline_beam_v1_{args.execution}_b{args.batch_size}_w{args.beam_width}")
+    measured_runs = 0
     try:
         for iteration in range(
             args.profile_warmup_runs, args.profile_warmup_runs + args.profile_runs
         ):
             outputs = run_once(iteration)
+            measured_runs += 1
     finally:
         llm.stop_profile()
-    return outputs
+    return outputs, measured_runs
 
 
 def make_prompt(tokenizer: Any, path: Path | None, input_len: int | None) -> list[int]:
@@ -587,7 +608,6 @@ def run_thinking(args: argparse.Namespace) -> None:
         "candidate_width": None,
         "constraint_mode": "none",
     }
-    device_kwargs = {"block_size": 128} if args.constraint_backend == "npu" else {}
     print(
         f"mode=thinking batch_size={args.batch_size} input_tokens={len(prompt_ids)} "
         f"max_tokens={args.max_tokens}; ordinary LLM generation, constraints disabled"
@@ -605,7 +625,6 @@ def run_thinking(args: argparse.Namespace) -> None:
         max_num_seqs=max(4, args.batch_size),
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.execution == "eager",
-        **device_kwargs,
         **profiler_engine_kwargs(args),
     ) as llm:
 
@@ -751,7 +770,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         table_config = {
             "path": str(artifact_path.resolve()),
             "format": "constraint_table_v1",
-            "backend": args.constraint_backend,
+            "backend": "platform" if is_npu else args.constraint_backend,
             "max_top_k": max_candidates,
             "digests": {"artifact": artifact_digest, "tokenizer": tokenizer_digest},
         }
@@ -765,7 +784,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         "constraint_mode": "table" if table_config is not None else "none",
         "constraint_table": table_config,
     }
-    if getattr(args, "no_prefill_graph", False):
+    if (is_npu and args.execution == "eager") or getattr(args, "no_prefill_graph", False):
         beam_config["prefill_graph_enabled"] = False
     dynamic_widths = getattr(args, "dynamic_beam_widths", None)
     result_width = getattr(args, "result_width", None)
@@ -821,10 +840,21 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
             for request_index in range(args.batch_size)
         ]
         benchmark = None
+        before: dict[str, Any] = {}
+
+        def snapshot_graph_stats() -> None:
+            before.update(llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0])
+
+        start_measurement = snapshot_graph_stats if is_npu and args.execution == "graph" else None
         if args.repeat is not None:
-            outputs, benchmark = benchmark_beam_search(llm, args, request_prompts, params)
+            outputs, benchmark = benchmark_beam_search(
+                llm, args, request_prompts, params, start_measurement=start_measurement
+            )
+            runs = len(benchmark["runs"])
         else:
-            outputs = run_beam_search(llm, args, request_prompts, params)
+            outputs, runs = run_beam_search(
+                llm, args, request_prompts, params, start_measurement=start_measurement
+            )
         if getattr(args, "cot", False):
             print(json.dumps({"cot_beam": args.cot_last_report}, ensure_ascii=False))
             if any(row["thinking_truncated"] for row in args.cot_last_report["requests"]):
@@ -834,6 +864,27 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
                 )
         if is_npu and args.execution == "graph":
             stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            expected_full = runs * (args.generated_steps - 1)
+            full = stats["full_dispatches"] - before["full_dispatches"]
+            fallbacks = None
+            if "fallbacks" in before and "fallbacks" in stats:
+                fallbacks = stats["fallbacks"] - before["fallbacks"]
+            elif args.generated_steps > 1:
+                raise RuntimeError("NPU Beam Decode fallback counter missing from graph statistics")
+            replays = {
+                name: stats.get("replays", {}).get(name, 0) - before.get("replays", {}).get(name, 0)
+                for name in ("TND", "BSND", "piecewise_decode")
+            }
+            stats = {
+                **stats,
+                "measured": {
+                    "runs": runs,
+                    "full_dispatches": full,
+                    "expected_full_dispatches": expected_full,
+                    "fallbacks": fallbacks,
+                    **replays,
+                },
+            }
             print(
                 json.dumps(
                     {"npu_beam_graph": stats},
@@ -845,10 +896,22 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
             expected_shapes = {(args.batch_size, width) for width in decode_widths}
             captured_shapes = {tuple(shape) for shape in stats.get("captured_shapes", ())}
             # N=1 finishes in Prefill and must not require a Decode graph.
-            if args.generated_steps > 1 and (
-                not expected_shapes.issubset(captured_shapes) or not stats["full_dispatches"]
-            ):
-                raise RuntimeError("NPU Beam graph capture/replay was not observed")
+            missing_shapes = sorted(expected_shapes - captured_shapes)
+            if args.generated_steps > 1 and missing_shapes:
+                raise RuntimeError(
+                    f"NPU Beam Decode graph missing captured shapes: {missing_shapes}"
+                )
+            if args.generated_steps > 1 and full != expected_full:
+                raise RuntimeError(
+                    f"NPU Beam Decode replay mismatch over {runs} measured run(s): "
+                    f"expected {expected_full} FULL dispatches, observed {full} "
+                    f"(delta {full - expected_full:+d})"
+                )
+            if args.generated_steps > 1 and fallbacks:
+                raise RuntimeError(
+                    f"NPU Beam Decode fallback count changed by {fallbacks:+d} "
+                    f"over {runs} measured run(s); expected zero"
+                )
             if benchmark is not None:
                 benchmark["npu_beam_graph"] = stats
 

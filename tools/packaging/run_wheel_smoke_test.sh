@@ -91,9 +91,13 @@ for module in (
     "v1.worker.cuda.gpu_stage_hooks",
     "v1.worker.cuda.v2.gpu_model_runner_v2_patch",
     "v1.worker.cuda.v2.gpu_model_runner_v2_resources",
-    "v1.worker.npu.v2.runner",
-    "ops.npu.beam_ops",
-    "ops.npu.rec_constrained_topk",
+    "platforms.npu.platform",
+    "platforms.npu.gr_platform",
+    "platforms.npu.worker",
+    "platforms.npu.model_runner",
+    "platforms.npu.acl_graph",
+    "platforms.npu.ops.xllm",
+    "platforms.npu.ops.xattention",
 ):
     if not origin.parent.joinpath(*module.split(".")).with_suffix(".py").is_file():
         raise SystemExit(f"module missing from installed wheel: {module}")
@@ -137,15 +141,25 @@ elif not overridden:
         raise SystemExit(f"CUDA wheel has wrong version suffix: {version}")
 if "regex" not in requirements:
     raise SystemExit("wheel is missing its direct regex dependency")
-if target == "cuda":
+if target in {"cuda", "npu"}:
     pin = next(
         line.split("#", 1)[0].strip()
-        for line in (Path(os.environ["SOURCE_DIR"]) / "requirements/cuda.txt").read_text().splitlines()
+        for line in (Path(os.environ["SOURCE_DIR"]) / f"requirements/{target}.txt").read_text().splitlines()
         if line.startswith("vllm==")
     )
     if requirements.get("vllm") != pin.removeprefix("vllm"):
-        raise SystemExit(f"CUDA wheel has wrong vLLM requirement: {requirements.get('vllm')}")
-if target in {"cpu", "npu"} and "vllm" in requirements:
+        raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
+if target == "npu":
+    for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
+        if requirements.get(name) != pin:
+            raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
+    if "vllm-ascend" in requirements or "triton-ascend" in requirements:
+        raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
+    if not any(ep.group == "vllm.platform_plugins" and ep.name == "vllm_gr_ascend"
+               and ep.value == "vllm_gr.platforms.npu:register"
+               for ep in metadata.distribution("vllm-gr").entry_points):
+        raise SystemExit("native Ascend platform entry point missing from installed wheel")
+if target == "cpu" and "vllm" in requirements:
     raise SystemExit(f"{target} wheel unexpectedly depends on vLLM")
 print(f"vllm-gr {version} from {origin}")
 PY

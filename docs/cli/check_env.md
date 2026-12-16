@@ -2,7 +2,7 @@
 
 `vllm check-env --gr` runs the selected GR platform's environment check and
 reports the runtime versions and platform. The built-in Ascend integration also
-checks the vendor runtime packages.
+checks the active NPU runtime and required xLLM operators.
 
 ## Usage
 
@@ -19,16 +19,12 @@ GR plugin handles it. See
 [runtime compatibility](../getting_started/installation.md#runtime-compatibility)
 for the supported built-in runtime versions.
 
-The built-in Ascend platform checks `vllm-ascend` and `triton-ascend`. It imports
-the FLA operators for the installed vendor hardware family and the active `triton` module
-to verify that it exposes `triton._C.libtriton.ascend`. A standard `triton`
-wheel can replace the top-level module installed by `triton-ascend`, so the
-check probes the module that Python actually loads.
-
-On Atlas A2 the command checks the version of `flash-linear-attention-npu-a2`
-and loads the three GDN operators that vLLM-Ascend imports from
-`fla_npu.ops.ascendc`. It reports the installed wheel version and
-`fla_npu.ops.ascendc: available` when those imports succeed.
+Select the native Ascend platform with `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend`.
+The check verifies the vLLM, Torch, torch-npu and CANN versions, NPU
+availability, HCCL support, the active Triton-Ascend backend and all six
+required xLLM Python bindings.
+See [Ascend installation](../getting_started/installation/npu.md) for the
+Triton-Ascend overlay and the device tests that exercise the operators.
 
 ## Output and exit status
 

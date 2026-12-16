@@ -16,7 +16,7 @@ INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "scenario", ["legacy-parent-absent", "dependency-absent", "preloaded-runner"]
+    "scenario", ["legacy-parent-absent", "dependency-absent", "preloaded-runner", "native-ascend"]
 )
 def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
     checkout = tmp_path / "checkout"
@@ -48,6 +48,36 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
             "import sitecustomize\n"
             "assert runner.run_beam_decision_candidates() == 'legacy'\n"
         )
+    elif scenario == "native-ascend":
+        files["vllm_gr/platforms/__init__.py"] = "def npu_platform_plugin(): return 'native'\n"
+        files["vllm_gr/platforms/npu/__init__.py"] = ""
+        files["vllm_gr/platforms/npu/beam_runner.py"] = (
+            "def advance_beams(): return 'gather'\ndef select_xllm_beams(): return 'xllm'\n"
+        )
+        files["vllm_gr/platforms/npu/model_runner.py"] = """
+from types import SimpleNamespace
+from . import beam_runner
+
+class AscendModelRunner:
+    def execute_model(self, scheduler_output):
+        stage = scheduler_output.gr_stage_metadata['session']
+        self.beam_execution = SimpleNamespace(pending=(stage, None, None, False))
+    def sample_tokens(self, fused):
+        self.beam_execution.pending = None
+        return beam_runner.select_xllm_beams() if fused else beam_runner.advance_beams()
+    def shutdown(self): pass
+"""
+        invoke = """
+import sitecustomize, sys
+from types import SimpleNamespace
+from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+assert 'vllm_gr.v1.beam.beam_decision' not in sys.modules
+runner = AscendModelRunner()
+for kind, fused in [('prefill', False), ('decode', False), ('decode', True)]:
+    runner.execute_model(SimpleNamespace(gr_stage_metadata={'session': SimpleNamespace(kind=kind)}))
+    assert runner.sample_tokens(fused) == ('xllm' if fused else 'gather')
+runner.shutdown()
+"""
     elif scenario == "dependency-absent":
         files.update(
             {
@@ -85,4 +115,8 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
         assert not receipt.exists()
     else:
         timing = json.loads(receipt.read_text(encoding="utf-8"))
-        assert timing["metrics"]["beam_worker_decision"]["count"] == 1
+        if scenario == "native-ascend":
+            for name in ("execute_model", "sample_tokens", "beam_worker_decision"):
+                assert timing["metrics"][name]["count"] == 2
+        else:
+            assert timing["metrics"]["beam_worker_decision"]["count"] == 1

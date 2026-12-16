@@ -60,6 +60,28 @@ git diff --check
 including filenames for deletion-only PRs. Verify changed links, anchors, and example commands as
 described in the [documentation guide](docs_guide.md#checks).
 
+## Runtime imports
+
+Run `pre-commit run check-runtime-imports --all-files` to check direct
+Python imports under `vllm_gr/`, including function-local imports. The
+existing pickle and regex checks keep their own scope. Tests, examples and
+download tools can prepare datasets without these library restrictions.
+
+- Use `pybase64` for fast encoding and decoding in the runtime.
+- Use `vllm.tilelang_utils` for platform-specific TileLang loading. On CUDA,
+  vLLM 0.34.0 imports TileLang when the helper is imported. Keep that import
+  in the code path that needs TileLang.
+- Use `vllm.triton_utils` in shared modules. Direct Triton imports are
+  confined to `ops/cuda/`, `ops/npu/` and the individual kernels listed in
+  [the hook](../../tools/pre_commit/check_runtime_imports.py). These kernels
+  rely on the device's Triton distribution, including Triton-Ascend.
+- Keep Hub access behind vLLM's repository helpers or outside the runtime
+  so model downloads share the runtime's cache and request policy.
+  The hook checks direct imports of the names in `HUB_APIS` and wildcard
+  imports from `huggingface_hub` and its submodules. Other Hub symbols are
+  allowed. This static import check does not trace attribute calls or
+  dynamic imports.
+
 ## Mypy coverage
 
 The default group checks Python source and stubs under `vllm_gr/` with

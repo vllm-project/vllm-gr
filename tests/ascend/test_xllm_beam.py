@@ -19,7 +19,7 @@ from vllm_gr.ops.onerec_decode import (
     _beam_search_rec_final_select_torch,
     _select_unshared_kv_torch,
 )
-from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV
+from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV, advance_beams
 from vllm_gr.platforms.npu.ops import xllm
 from vllm_gr.platforms.npu.ops.xllm_beam import (
     reorder_xllm_suffix,
@@ -117,6 +117,7 @@ def _expected_step(
     scores = scores.reshape(batch, width)
     valid = torch.isfinite(scores)
     safe_parents = parents.long().masked_fill(~valid, 0)
+    assert previous.parent_history is not None
     histories = previous.parent_history.gather(
         1, safe_parents.unsqueeze(-1).expand(-1, -1, previous.steps)
     )
@@ -130,12 +131,13 @@ def _expected_step(
     return state, parents, prefix
 
 
-def _exercise_fixed_width(device: torch.device, *, invalid: bool) -> None:
+def _exercise_fixed_width(device: torch.device, *, invalid: bool, track_parents: bool) -> None:
     batch, width = 2, 32
     tokens = torch.arange(batch * width, dtype=torch.int32).reshape(batch, width, 1)
     scores = -torch.arange(batch * width, dtype=torch.float32).reshape(batch, width) / 32
     valid = torch.ones((batch, width), dtype=torch.bool)
     host_state = BeamState(tokens, scores, torch.zeros_like(tokens, dtype=torch.int64), valid)
+    assert host_state.parent_history is not None
     state = BeamState(*(t.to(device) for t in (tokens, scores, host_state.parent_history, valid)))
     suffix = PackedSuffixKV(
         ("first", "second"), batch, width, 2, 2, 128, device=device, dtype=torch.float16
@@ -147,13 +149,27 @@ def _exercise_fixed_width(device: torch.device, *, invalid: bool) -> None:
     for step in (1, 2):
         is_last = step == 2
         inputs = _candidates(host_state, step, invalid)
+        if not track_parents:
+            # Match the native unconstrained/SID scores contract.
+            ids, scores, valid = inputs
+            inputs = ids, scores.masked_fill(~valid, -float("inf")), valid
         host_state, expected_parents, expected_prefix = _expected_step(
             host_state, *inputs, is_last=is_last
         )
         state, parents, prefix = select_xllm_beams(
-            state, *(t.to(device) for t in inputs), is_last=is_last
+            state,
+            *(t.to(device) for t in inputs),
+            is_last=is_last,
+            track_parents=track_parents,
+            mask_candidates=track_parents,
         )
-        for field in ("sequences", "scores", "parent_history", "valid_mask"):
+        fields = ["sequences", "scores", "valid_mask"]
+        if track_parents:
+            fields.append("parent_history")
+        else:
+            assert state.parent_history is None
+            assert state.results(width).parent_history is None
+        for field in fields:
             torch.testing.assert_close(
                 getattr(state, field).cpu(), getattr(host_state, field), atol=0, rtol=0
             )
@@ -176,8 +192,10 @@ def _exercise_fixed_width(device: torch.device, *, invalid: bool) -> None:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("track_parents", [True, False])  # type: ignore[misc]
 def test_xllm_group_reorder_and_terminal_with_invalid_candidates(
     monkeypatch: pytest.MonkeyPatch,
+    track_parents: bool,
 ) -> None:
     binding = SimpleNamespace(
         beam_search_group=Mock(side_effect=_beam_search_group_torch),
@@ -185,18 +203,41 @@ def test_xllm_group_reorder_and_terminal_with_invalid_candidates(
         beam_search_rec_final_select=Mock(side_effect=_beam_search_rec_final_select_torch),
     )
     monkeypatch.setattr(xllm, "custom_ops", lambda: binding)
-    _exercise_fixed_width(torch.device("cpu"), invalid=True)
+    _exercise_fixed_width(torch.device("cpu"), invalid=True, track_parents=track_parents)
     binding.beam_search_group.assert_called_once()
     binding.select_unshared_kv.assert_called_once()
     binding.beam_search_rec_final_select.assert_called_once()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_group_preserves_history_for_unaligned_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    binding = SimpleNamespace(beam_search_group=_beam_search_group_torch)
+    monkeypatch.setattr(xllm, "custom_ops", lambda: binding)
+    tokens = torch.arange(16, dtype=torch.int32).view(1, 16, 1)
+    state = BeamState(
+        tokens,
+        torch.zeros(1, 16),
+        torch.zeros_like(tokens, dtype=torch.long),
+        torch.ones(1, 16, dtype=torch.bool),
+    )
+    decision = select_xllm_beams(
+        state, *_candidates(state, 1, False), is_last=False, track_parents=False
+    )
+    final, parents = advance_beams(
+        decision.state, *_candidates(decision.state, 2, False), batch_size=1, output_width=16
+    )
+    assert final.parent_history is not None
+    assert torch.equal(final.parent_history[..., 1], decision.parent_indices.gather(1, parents))
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
-def test_real_xllm_group_reorder_and_terminal() -> None:
+@pytest.mark.parametrize("track_parents", [True, False])  # type: ignore[misc]
+def test_real_xllm_group_reorder_and_terminal(track_parents: bool) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
     # The native runtime must provide all three operators. Do not skip if a
     # required binding is absent or replace real NPU calls with the CPU oracle.
-    _exercise_fixed_width(torch.device("npu:0"), invalid=False)
+    _exercise_fixed_width(torch.device("npu:0"), invalid=False, track_parents=track_parents)

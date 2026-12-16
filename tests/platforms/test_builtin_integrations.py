@@ -283,7 +283,8 @@ def test_ascend_default_kv_block_size(explicit: bool, hybrid: bool, expected: in
 
 
 def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.ascend import config_compat, spawn_patch
+    from vllm_gr.platforms.ascend import config_compat
+    from vllm_gr.platforms.npu import spawn_patch
 
     events = []
 

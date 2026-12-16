@@ -86,7 +86,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "native_ascend", "musa"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform
@@ -207,7 +207,7 @@ import sys
 # CUDA integration initializes.
 blocked = (
     "vllm_gr.platforms.ascend.config_compat",
-    "vllm_gr.platforms.ascend.spawn_patch",
+    "vllm_gr.platforms.npu.spawn_patch",
     "vllm_gr.v1.worker.npu.v2.kv_cache",
     "vllm_gr.v1.worker.npu.v2.runner",
 )

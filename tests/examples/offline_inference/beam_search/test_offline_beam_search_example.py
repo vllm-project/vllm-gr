@@ -5,6 +5,7 @@
 import json
 import os
 import sys
+from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -33,12 +34,11 @@ def _cli_args(tmp_path: Path) -> list[str]:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
 def test_npu_missing_catalog_explains_preparation_before_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + mode)
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path))
 
     def unexpected_run(*args: Any, **kwargs: Any) -> None:
         pytest.fail("A missing catalog must not start inference or fall back to unconstrained Beam")
@@ -66,6 +66,8 @@ def test_missing_input_matching_catalog_reports_the_input(
     (tmp_path / "prompt.txt").write_text("Recommend the next video.", encoding="utf-8")
     missing = tmp_path / "catalog.json"
     argv = _cli_args(tmp_path) + mode
+    if mode:
+        argv[argv.index("--constraint-backend") + 1] = "cuda"
     argv[argv.index(argument) + 1] = str(missing)
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(FileNotFoundError) as exc:
@@ -73,6 +75,7 @@ def test_missing_input_matching_catalog_reports_the_input(
     assert exc.value.args == (missing,)
 
 
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "options,message",
     [
@@ -84,9 +87,11 @@ def test_missing_input_matching_catalog_reports_the_input(
         (["--result-width", "0"], "last-stage-width"),
         (["--constraint-backend", "cuda", "--dynamic-beam-widths", "8,4,2"], "NPU backend"),
         (["--constraint-backend", "cuda", "--result-width", "2"], "NPU backend"),
+        (["--enable-thinking"], "Beam Search only"),
+        (["--cot"], "Beam Search only"),
     ],
 )
-def test_dynamic_beam_cli_rejects_invalid_options(
+def test_beam_cli_rejects_invalid_options(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
@@ -101,9 +106,10 @@ def test_dynamic_beam_cli_rejects_invalid_options(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize("mode", [[], ["--cot"]])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend,mode", [("npu", []), ("cuda", []), ("cuda", ["--cot"])]
+)
 def test_constrained_example_rejects_incomplete_sid_at_cli(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -119,11 +125,13 @@ def test_constrained_example_rejects_incomplete_sid_at_cli(
     assert exc.value.code == 2
     assert "requires --generated-steps 3" in capsys.readouterr().err
 
-    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
-    assert example.parse_args().generated_steps == steps
+    if backend == "cuda" and not mode:
+        monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
+        assert example.parse_args().generated_steps == steps
 
 
 @pytest.mark.parametrize("with_catalog", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize("fallback_after_warmup", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "widths,graph_widths", [([8, 4, 2], [4, 8]), ([2, 4, 8], [2, 4])]
 )
@@ -133,6 +141,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     widths: list[int],
     graph_widths: list[int],
     with_catalog: bool,
+    fallback_after_warmup: bool,
 ) -> None:
     output_path = tmp_path / "benchmark.json"
     cli_args = _cli_args(tmp_path)
@@ -159,7 +168,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
             "--repeat",
             "1",
             "--warmup-runs",
-            "0",
+            "1",
             "--output-json",
             str(output_path),
         ],
@@ -171,9 +180,15 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
         tokens=[1, 2, 3, 4, 5], cum_logprob=-1.0, finish_reason="length", stop_reason=None
     )
     outputs = [SimpleNamespace(sequences=[sequence, sequence]) for _ in range(2)]
-    stats = {"captured_shapes": [[2, width] for width in graph_widths], "full_dispatches": 2}
+    graph_shapes = [[2, width] for width in graph_widths]
+    full_dispatches = 0
+    calls = 0
 
     def beam_search(prompts: list[Any], params: Any, *, output_mode: str) -> list[Any]:
+        nonlocal calls, full_dispatches
+        calls += 1
+        if calls == 1 or not fallback_after_warmup:
+            full_dispatches += 2
         assert output_mode == "full"
         assert len(prompts) == 2
         assert params.dynamic_beam_widths == widths and params.result_width == 2
@@ -189,7 +204,14 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     llm = SimpleNamespace(
         get_tokenizer=lambda: SimpleNamespace(encode=encode, convert_ids_to_tokens=lambda ids: ids),
         beam_search=beam_search,
-        collective_rpc=lambda name: [stats],
+        collective_rpc=lambda name: [
+            {
+                "captured_shapes": graph_shapes,
+                "full_dispatches": full_dispatches,
+                "replays": {"TND": calls},
+                "fallbacks": 2 * calls - full_dispatches,
+            }
+        ],
     )
 
     def make_llm(**kwargs: Any) -> Any:
@@ -222,6 +244,11 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
         SimpleNamespace(build_single_trie_artifact=build_single_trie_artifact),
     )
 
+    if fallback_after_warmup:
+        with pytest.raises(RuntimeError, match="expected 2 FULL dispatches, observed 0"):
+            example.run(args, artifact_path if with_catalog else None)
+        assert calls == 2
+        return
     example.run(args, artifact_path if with_catalog else None)
 
     assert params_kwargs["beam_width"] == 8
@@ -234,6 +261,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     report = json.loads(output_path.read_text())
     assert config["constraint_mode"] == ("table" if with_catalog else "none")
     if with_catalog:
+        assert config["constraint_table"]["backend"] == "platform"
         assert artifact_builds == [(tmp_path, tmp_path / "catalog.json", artifact_path)]
         assert report["catalog"] == str(tmp_path / "catalog.json")
         assert report["prompt"] == str(tmp_path / "prompt.txt")
@@ -244,18 +272,27 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
         assert report["prompt"] is None
     assert report["dynamic_beam_widths"] == widths and report["result_width"] == 2
     assert report["runs"][0]["returned_beams"] == 4
-    assert report["npu_beam_graph"] == stats
+    assert report["npu_beam_graph"]["measured"]["full_dispatches"] == 2
+    assert report["npu_beam_graph"]["measured"]["TND"] == 1
+    assert report["npu_beam_graph"]["full_dispatches"] == 4
+    assert report["npu_beam_graph"]["captured_shapes"] == graph_shapes
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "steps,captured,dispatches,fails",
+    "steps,captured,dispatches,fallback_counters,fails",
     [
-        (1, True, 0, False),
-        (1, False, 0, False),
-        (2, True, 1, False),
-        (3, True, 2, False),
-        (2, True, 0, True),
-        (2, False, 1, True),
+        (1, True, 0, (1, None), False),
+        (1, False, 0, (None, 1), False),
+        (1, False, 0, (1, 1), False),
+        (2, True, 1, (1, 1), False),
+        (3, True, 2, (1, 1), False),
+        (3, True, 2, (1, 2), True),
+        (3, True, 2, (1, None), True),
+        (3, True, 2, (None, 1), True),
+        (3, True, 1, (1, 1), True),
+        (3, True, 3, (1, 1), True),
+        (2, True, 0, (1, 1), True),
+        (2, False, 1, (1, 1), True),
     ],
 )
 def test_npu_graph_example_requires_replay_only_for_decode(
@@ -265,6 +302,7 @@ def test_npu_graph_example_requires_replay_only_for_decode(
     steps: int,
     captured: bool,
     dispatches: int,
+    fallback_counters: tuple[int | None, int | None],
     fails: bool,
 ) -> None:
     import sys
@@ -295,11 +333,22 @@ def test_npu_graph_example_requires_replay_only_for_decode(
         tokens=[1, 2, 3, 4, 5], cum_logprob=-1.0, finish_reason="length", stop_reason=None
     )
     outputs = [SimpleNamespace(sequences=[sequence]) for _ in range(args.batch_size)]
-    stats = {"captured_shapes": [[2, 128]] if captured else [], "full_dispatches": dispatches}
+    stats: dict[str, Any] = {
+        "captured_shapes": [[2, 128]] if captured else [],
+        "full_dispatches": dispatches,
+    }
+    # A warmup fallback must not disqualify measured replays.
+    baseline = {**stats, "full_dispatches": 0}
+    before, after = fallback_counters
+    if before is not None:
+        baseline["fallbacks"] = before
+    if after is not None:
+        stats["fallbacks"] = after
+    snapshots = iter([baseline, stats])
     llm = SimpleNamespace(
         get_tokenizer=lambda: SimpleNamespace(convert_ids_to_tokens=lambda ids: ids),
         beam_search=lambda prompts, params, *, output_mode: outputs,
-        collective_rpc=lambda name: [stats],
+        collective_rpc=lambda name: [next(snapshots)],
     )
     modules: dict[str, dict[str, Any]] = {
         "vllm.inputs": {"tokens_input": lambda ids, **kw: dict(prompt_token_ids=ids, **kw)},
@@ -317,13 +366,61 @@ def test_npu_graph_example_requires_replay_only_for_decode(
     )
     monkeypatch.setattr(example, "make_prompt", lambda *args: [11, 12])
     if fails:
-        with pytest.raises(RuntimeError, match="capture/replay was not observed"):
+        with pytest.raises(RuntimeError) as exc:
             example.run(args, tmp_path / "unused.safetensors")
+        if None in fallback_counters:
+            assert "fallback counter missing" in str(exc.value)
+        elif before != after:
+            assert "fallback count changed by +1 over 1 measured run(s)" in str(exc.value)
+        elif captured:
+            expected = steps - 1
+            assert str(exc.value) == (
+                "NPU Beam Decode replay mismatch over 1 measured run(s): "
+                f"expected {expected} FULL dispatches, observed {dispatches} "
+                f"(delta {dispatches - expected:+d})"
+            )
+        else:
+            assert str(exc.value) == "NPU Beam Decode graph missing captured shapes: [(2, 128)]"
     else:
         example.run(args, tmp_path / "unused.safetensors")
         output = capsys.readouterr().out
-        assert '"npu_beam_graph"' in output
+        graph = next(
+            json.loads(line)["npu_beam_graph"]
+            for line in output.splitlines()
+            if line.startswith('{"npu_beam_graph":')
+        )
+        assert graph["measured"]["fallbacks"] == (None if None in fallback_counters else 0)
         assert "request=0 returned_beams=1" in output and "request=1 returned_beams=1" in output
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_npu_profile_snapshots_after_warmup_before_profiler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    llm = SimpleNamespace(
+        start_profile=lambda name: events.append("start"),
+        stop_profile=lambda: events.append("stop"),
+    )
+    args = Namespace(
+        profile_dir="profile",
+        profile_warmup_runs=2,
+        profile_runs=2,
+        execution="graph",
+        batch_size=1,
+        beam_width=128,
+    )
+
+    def execute_batch(*args: Any) -> list[Any]:
+        events.append("beam")
+        return []
+
+    monkeypatch.setattr(example, "execute_beam_batch", execute_batch)
+    _, measured_runs = example.run_beam_search(
+        llm, args, [], None, start_measurement=lambda: events.append("snapshot")
+    )
+    assert events == ["beam", "beam", "snapshot", "start", "beam", "beam", "stop"]
+    assert measured_runs == 2
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

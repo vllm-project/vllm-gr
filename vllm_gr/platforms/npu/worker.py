@@ -67,6 +67,8 @@ class AscendWorker(WorkerBase):
                 install_gr_platform_on_worker(vllm_config)
         self.model_runner: AscendModelRunner | None = None
         self._resources = ExitStack()
+        self._kv_budget: int | None = None
+        self._save_kv_plan = False
 
     def _make_model_runner(self) -> AscendModelRunner:
         assert self.device is not None
@@ -187,10 +189,46 @@ class AscendWorker(WorkerBase):
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self._require_runner().get_kv_cache_spec()
 
+    def _apply_kv_plan(self, runner: AscendModelRunner, suffix: int) -> None:
+        from vllm import envs
+
+        if not envs.VLLM_ENABLE_STARTUP_PLAN:
+            return
+        from vllm.v1.worker.startup_plan import maybe_apply_startup_plan
+
+        from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
+
+        graph = runner.graph_manager
+        self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = {
+            "backend": "native_ascend",
+            "requested_memory_bytes": int(self.requested_memory),
+            "suffix_bytes": suffix,
+            "workspace_bytes": runner.postprocessing_memory_bytes(),
+            "graph": graph.startup_plan_factors() if graph is not None else None,
+        }
+        maybe_apply_startup_plan(self)
+        self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None
+
     def determine_available_memory(self) -> int:
         runner = self._require_runner()
         assert self.device is not None
+        if self._kv_budget is not None:
+            return self._kv_budget
         suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
+        original = self.cache_config.kv_cache_memory_bytes
+        try:
+            if original is None:
+                self._apply_kv_plan(runner, suffix)
+            self._kv_budget = self._measure_kv_budget(runner, suffix)
+        except BaseException:
+            self.cache_config.kv_cache_memory_bytes = original
+            self._save_kv_plan = False
+            raise
+        return self._kv_budget
+
+    def _measure_kv_budget(self, runner: AscendModelRunner, suffix: int) -> int:
+        # Explicit KV and a cache hit both give the final scheduler budget.
+        # Warm the compiler and ops without charging the graph plan twice.
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
@@ -218,6 +256,11 @@ class AscendWorker(WorkerBase):
         # Memory profiling has already executed and warmed the model at
         # its configured compile sizes before allocating persistent KV.
         self._require_runner().capture_startup_graphs()
+        if self._save_kv_plan and self._kv_budget is not None:
+            from vllm.v1.worker.startup_plan import maybe_save_startup_plan
+
+            maybe_save_startup_plan(self, self._kv_budget)
+            self._save_kv_plan = False
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             encoder=0.0,
@@ -237,3 +280,5 @@ class AscendWorker(WorkerBase):
             self._resources.close()
         finally:
             self.device = None
+            self._kv_budget = None
+            self._save_kv_plan = False

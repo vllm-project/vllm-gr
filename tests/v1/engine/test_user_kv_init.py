@@ -3,12 +3,13 @@
 # mypy: disable-error-code="misc,no-untyped-call"
 """User KV validation before Worker startup and binding after readiness."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
 from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.gr_config import config_host
@@ -66,7 +67,7 @@ def engine() -> SimpleNamespace:
         kv_cache_manager=SimpleNamespace(
             enable_caching=True,
             block_pool=SimpleNamespace(num_gpu_blocks=8),
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)]),
         ),
     )
     return SimpleNamespace(
@@ -138,16 +139,42 @@ def test_user_kv_init_accepts_ascend_normalized_config(
     engine.model_executor.shutdown.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["prefix-caching-disabled", "no-free-block-budget"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "no-groups",
+        "multiple-groups",
+        "sliding-window",
+        "chunked-attention",
+        "non-causal",
+        "block-size-mismatch",
+        "prefix-caching-disabled",
+        "no-free-block-budget",
+    ],
+)
 def test_user_kv_native_kv_validation_precedes_graph_probe(
     monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace, reason: str
 ) -> None:
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
     manager = engine.scheduler.kv_cache_manager
-    if reason == "prefix-caching-disabled":
+    groups = manager.kv_cache_config.kv_cache_groups
+    group = groups[0]
+    message = "dense KV group"
+    if reason == "no-groups":
+        groups.clear()
+    elif reason == "multiple-groups":
+        groups.append(KVCacheGroupSpec(["other"], group.kv_cache_spec))
+    elif reason == "sliding-window":
+        group.kv_cache_spec = replace(group.kv_cache_spec, sliding_window=32)
+    elif reason == "chunked-attention":
+        group.kv_cache_spec = replace(group.kv_cache_spec, attention_chunk_size=32)
+    elif reason == "non-causal":
+        group.kv_cache_spec = replace(group.kv_cache_spec, non_causal=True)
+    elif reason == "block-size-mismatch":
+        engine.scheduler.cache_config.block_size = 32
+    elif reason == "prefix-caching-disabled":
         manager.enable_caching = False
-        message = "dense KV group"
-    else:
+    elif reason == "no-free-block-budget":
         manager.block_pool.num_gpu_blocks = 3
         message = "must leave native KV capacity"
 

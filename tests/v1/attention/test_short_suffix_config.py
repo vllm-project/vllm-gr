@@ -12,7 +12,7 @@ from typing import Any, Literal
 import pytest
 import torch
 
-from tests.helpers.gr_config import engine_args_from_file, test_platform
+from tests.helpers.gr_config import config_host, engine_args_from_file, test_platform
 from vllm_gr.config import GRConfig, gr_config_from_mapping, gr_config_to_mapping
 from vllm_gr.v1.attention.backends.beam_attn_gpu import (
     GPUBeamAttentionBatch,
@@ -164,20 +164,15 @@ def _short_suffix_engine_config(
     options: dict[str, object] = {"beam_width": widths, "candidate_width": widths}
     if enabled is not None:
         options["enable_short_suffix_attention"] = enabled
-    config = SimpleNamespace(
-        additional_config={},
-        attention_config=AttentionConfig(
-            backend="CUSTOM" if custom else None, flash_attn_version=fa_version
-        ),
-        cache_config=CacheConfig(enable_prefix_caching=False),
-        device_config=SimpleNamespace(device="cuda" if cuda else "npu"),
-        parallel_config=ParallelConfig(),
-        scheduler_config=SimpleNamespace(
-            async_scheduling=True, enable_chunked_prefill=False, max_num_batched_tokens=8192
-        ),
-        model_config=SimpleNamespace(is_hybrid=False),
-        use_v2_model_runner=False,
+    device = "cuda" if cuda else "npu"
+    config = config_host(device=device)
+    config.attention_config = AttentionConfig(
+        backend="CUSTOM" if custom else None, flash_attn_version=fa_version
     )
+    config.cache_config = CacheConfig(enable_prefix_caching=False)
+    config.device_config = SimpleNamespace(device=device)
+    config.parallel_config = ParallelConfig()
+    config.scheduler_config.enable_chunked_prefill = False
     from vllm_gr.config import load_gr_config
 
     args = (
@@ -188,11 +183,7 @@ def _short_suffix_engine_config(
         )
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: config)
-    monkeypatch.setattr(
-        arg_utils_gr,
-        "get_current_gr_platform",
-        lambda: test_platform("cuda" if cuda else "npu"),
-    )
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(device))
     return config, args
 
 

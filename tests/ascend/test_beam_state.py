@@ -83,6 +83,7 @@ def test_beam_state_matches_scalar_reference(
         assert state.steps == step + 1
         assert state.batch_size == batch_size
         assert state.sequences.tolist() == [[list(path) for path, _, _, _ in row] for row in oracle]
+        assert state.parent_history is not None
         assert state.parent_history.tolist() == [
             [list(lineage) for _, _, lineage, _ in row] for row in oracle
         ]
@@ -123,6 +124,7 @@ def test_repeated_parent_history_and_invalid_parent_cannot_revive() -> None:
     assert state.valid_mask.tolist() == [[True, True, True]]
     # Equal scores rank the lower candidate index first.
     assert state.sequences.tolist() == [[[11, 21], [11, 22], [11, 23]]]
+    assert state.parent_history is not None
     assert state.parent_history.tolist() == [[[0, 0], [0, 0], [0, 0]]]
 
 

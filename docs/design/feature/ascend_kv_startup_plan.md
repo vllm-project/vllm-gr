@@ -1,57 +1,38 @@
 # Ascend Beam KV startup plans
 
-The Ascend V2 Beam worker adds its resolved memory plan to the native vLLM
-startup-plan fingerprint. vLLM owns the persisted schema and lookup, including
-the device, rank and free-memory checks. vLLM-Ascend converts a physical byte
-budget into the value consumed by the engine.
+With `VLLM_ENABLE_STARTUP_PLAN=1`, the native Ascend Worker can reuse a
+previously measured KV budget. vLLM owns the on-disk format, device and
+rank matching, and the free-memory check.
 
 ## Resolved plan
 
-After model load, the Beam runtime has allocated its workspace and resolved
-its capture shapes. The worker adds the following factors before the native
-budget call when startup plans are enabled and KV memory is automatic.
+After model load, the [Worker](../../../vllm_gr/platforms/npu/worker.py)
+adds the native backend identity, requested memory, runtime suffix
+reservation, postprocessing workspace size and resolved graph plan to
+vLLM's configuration fingerprint. This separates native plans from plans
+produced by the previous provider.
 
-| Factor | Source |
-| --- | --- |
-| Requested memory in bytes | The Ascend worker's resolved device memory target |
-| Beam batch limit | The allocated Beam workspace capacity |
-| Reserved bytes | Workspace, constraint tables, stage and suffix buffers, and private Prefill KV pages |
-| Graph plan | Ordered TND workspace groups, BSND and Decode shapes, and layout dimensions |
-
-Every TND group captures in order and shares one FIA workspace candidate
-list. Each capture pass owns its own lists. The ascending bucket sequence
-still serves replay matching. BSND capture has separate scratch. For nonempty
-Prefill plans the private page count is the largest TND bucket rounded up in
-128-token blocks, plus the graph batch limit. The native scheduler only sees
-its logical blocks.
-
-The graph accounting policy is a compatibility marker for changes to
-measurement semantics that are absent from the exported factors. Eager Beam
-uses a null graph plan. An empty graph plan has a null accounting policy.
-The snapshot is held through warmup. vLLM computes the complete fingerprint
-at lookup and save, so a later change in effective model length can cause a
-safe miss.
+The graph plan includes FULL and PIECEWISE Decode shapes, BSND shapes,
+TND buckets, batch and KV limits, step capacity, table dimensions, private
+page count and resolved options. TND capture starts with the largest bucket
+to share compatible FIA workspaces. Replay searches in ascending bucket order.
+BSND uses separate storage. Private Prefill pages cover the largest TND
+bucket rounded up to 128-token pages plus the graph batch limit.
+The scheduler sees only its own logical pages.
 
 ## Budget and capture
 
-1. On an automatic miss the native worker accounts for the static GR
-   reservation. The GR worker then measures the free-memory delta of a
-   temporary capture before persistent KV allocation and deducts it once.
-2. On a hit or with explicit KV bytes, the native worker applies its usual
-   conversion. The GR worker skips its temporary capture.
-3. A startup with graphs binds persistent KV and captures the graphs it will
-   replay. Native warmup can save its own physical budget recommendation
-   using the measured formal capture and the static reservation.
-
-The worker logs its source and temporary capture count once per successful
-budget decision. A probe that measures zero bytes still counts. The model
-load phase resets the decision. Weight updates drain work, close graphs, and
-refresh and recapture using the existing persistent KV.
-
-Failed probes restore the original KV views after synchronization. If
-synchronization fails, the graph manager retains the temporary resources
-until cleanup can be retried. After a failed budget decision, retry startup
-with a fresh worker and model configuration. The worker rejects both another
-budget call and a model reload because the native attention layer
-registrations still belong to its compilation configuration. Formal capture
-requires persistent KV.
+1. An explicit `kv_cache_memory_bytes` bypasses plan lookup and saving.
+   A matching plan supplies the final KV budget if the current free memory
+   meets the recorded baseline. Both paths still warm the model and operators.
+2. On an automatic miss, the Worker profiles non-KV memory and reserves the
+   runtime suffix buffers. It binds temporary KV and measures the change in
+   free memory while capturing the same graphs used at startup. This covers
+   the graph pool, Decode banks and Prefill workspaces. Private KV pages
+   are counted separately because the probe allocates them before measurement.
+3. The graph manager synchronizes before resetting the probe graphs and
+   restoring the original layer bindings. If synchronization fails, it
+   retains those resources until cleanup can be retried.
+4. The Worker binds persistent KV and captures the serving graphs. Only a
+   successful automatic startup can save a new plan. Weight reload refreshes
+   derived projections and recaptures graphs when their bindings change.

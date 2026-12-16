@@ -122,9 +122,57 @@ def _check_ascend_graph(metrics, task):
             for worker in workers
         )
         or metrics.get("batch_counts") != {"4": 250}
-        or any(type(metrics[k]) not in (int, float) for k in ("recall@32", "pid_recall@32"))
     ):
         raise ValueError(f"{task}: Ascend V2 B=4 Decode replay was not verified")
+
+
+def _valid_cuda_captures(runtime, effective_budget):
+    captures = runtime.get("captures")
+    profiles = runtime.get("effective_profiles")
+    if not captures or not profiles:
+        return False
+    if runtime.get("stats_api") != "native_v2":
+        return all(any(width == 4 for _, width in worker) for worker in captures)
+
+    # graph_delta records one profile and one list of FULL shapes per worker.
+    if (
+        type(effective_budget) is not int
+        or not isinstance(captures, list)
+        or not isinstance(profiles, list)
+        or len(captures) != len(profiles)
+    ):
+        return False
+    for shapes, profile in zip(captures, profiles, strict=True):
+        if not isinstance(shapes, list) or not isinstance(profile, dict):
+            return False
+        runner = profile.get("runner")
+        buckets = profile.get("buckets")
+        if (
+            not isinstance(runner, str)
+            or not runner.strip()
+            or not isinstance(buckets, list)
+            or not all(type(bucket) is int for bucket in buckets)
+            or not isinstance(profile.get("kv_bounds", {}), dict)
+        ):
+            return False
+        for shape in shapes:
+            if not isinstance(shape, list) or len(shape) != 2:
+                return False
+            tokens, width = shape
+            if type(tokens) is not int or type(width) is not int:
+                return False
+            if not 0 < width <= tokens <= effective_budget:
+                return False
+        if not any(width == 4 for _, width in shapes):
+            return False
+        if buckets != sorted({tokens for tokens, _ in shapes}):
+            return False
+    return True
+
+
+def _valid_recall(value):
+    # JSON booleans compare equal to 0 and 1, but are not Recall measurements.
+    return type(value) in (int, float) and 0 <= value <= 1
 
 
 def _task_result(run_dir, task, device):
@@ -148,12 +196,7 @@ def _task_result(run_dir, task, device):
         or metrics.get("beam_width") != 128
         or metrics.get("temperature") != 0.6
         or len(metrics.get("sample_ids", [])) != 1000
-        or not all(
-            isinstance(metrics.get(key), (int, float))
-            and math.isfinite(metrics[key])
-            and 0 <= metrics[key] <= 1
-            for key in ("recall@32", "pid_recall@32")
-        )
+        or not all(_valid_recall(metrics.get(key)) for key in ("recall@32", "pid_recall@32"))
         or not isinstance(metrics.get("elapsed_time"), (int, float))
         or not math.isfinite(metrics["elapsed_time"])
         or metrics["elapsed_time"] < 0
@@ -180,6 +223,7 @@ def _task_result(run_dir, task, device):
     }
     graph_profile = metrics.get("graph_profile")
     graph_runtime = metrics.get("graph_runtime")
+    effective_budget = metrics.get("effective_max_num_batched_tokens")
     if device == "npu":
         _check_ascend_graph(metrics, task)
     elif (
@@ -192,10 +236,9 @@ def _task_result(run_dir, task, device):
             "v1_startup_capture_batch_size",
         }
         or not isinstance(graph_runtime, dict)
-        or not graph_runtime.get("captures")
-        or not graph_runtime.get("effective_profiles")
-        or any(not any(width == 4 for _, width in worker) for worker in graph_runtime["captures"])
-        or graph_runtime.get("dispatches", {}).get("replay:4", 0)
+        or not _valid_cuda_captures(graph_runtime, effective_budget)
+        or not isinstance(graph_runtime.get("dispatches"), dict)
+        or graph_runtime["dispatches"].get("replay:4", 0)
         != graph_runtime.get("expected_b4_replays", -1)
         or graph_runtime.get("expected_b4_replays", 0) <= 0
         or any(
@@ -204,7 +247,18 @@ def _task_result(run_dir, task, device):
         )
     ):
         raise ValueError(f"{run_dir.name}/{task}: B=4 graph execution was not verified")
-    effective_budget = metrics.get("effective_max_num_batched_tokens")
+    elif graph_runtime.get("stats_api") == "native_v2":
+        # Cross-check the measured batches before scaling by the number of workers.
+        batches = metrics["total_samples"] // metrics["batch_size"]
+        counts = metrics.get("batch_counts")
+        if counts != {"4": batches} or type(counts["4"]) is not int:
+            raise ValueError(f"{run_dir.name}/{task}: expected {batches} B=4 batches")
+        expected_replays = batches * len(graph_runtime["captures"])
+        if graph_runtime["expected_b4_replays"] != expected_replays:
+            raise ValueError(
+                f"{run_dir.name}/{task}: expected {expected_replays} B=4 graph replays, "
+                f"got {graph_runtime['expected_b4_replays']}"
+            )
     if (
         graph_runtime.get("stats_api") in ("native_v2", "ascend_v2")
         and effective_budget != identity["engine_config"]["max_num_batched_tokens"]
@@ -280,6 +334,95 @@ def _check_ascend_inputs(candidate, workload):
                 raise ValueError(f"{task}: fixed Recall input differs: {key}")
 
 
+def recall_floors(baseline, candidate, *, keys=IDENTITY_KEYS, prefill_bucket_grid=None):
+    """Validate workload identity and calibration before using any SID floors."""
+    graph_profile = baseline.get("graph_profile")
+    if prefill_bucket_grid is not None and isinstance(graph_profile, dict):
+        graph_profile = {**graph_profile, "prefill_bucket_grid": prefill_bucket_grid}
+    if (
+        baseline.get("schema_version") != 1
+        or baseline.get("batch_size") != 4
+        or baseline.get("beam_width") != 128
+        or baseline.get("temperature") != 0.6
+        or baseline.get("sample_count_per_task") != 1000
+        or baseline.get("execution_groups") != candidate["execution_groups"]
+        or graph_profile != candidate["graph_profile"]
+        or baseline.get("engine_policy") != candidate["engine_policy"]
+        or set(baseline.get("tasks", {})) != set(TASKS)
+    ):
+        raise ValueError("invalid B=4 1000-sample Recall baseline")
+    calibration = baseline.get("calibration_sid_recall32")
+    if not isinstance(calibration, dict) or set(calibration) != set(TASKS):
+        raise ValueError("baseline must contain SID calibration results for every task")
+    source_ci = baseline.get("source_ci", {})
+    if not isinstance(source_ci, dict):
+        raise ValueError("baseline source_ci must be an object")
+    # Legacy baselines without provenance used ten measurements. New
+    # calibrations declare their actual count; never duplicate samples.
+    calibration_repeats = source_ci.get("calibration_repeats", 10)
+    if type(calibration_repeats) is not int or calibration_repeats < 3:
+        raise ValueError("baseline must declare at least three calibration measurements")
+    floor_overrides = baseline.get("sid_recall32_floor_overrides", {})
+    if not isinstance(floor_overrides, dict) or any(
+        task not in TASKS or not _valid_recall(floor) for task, floor in floor_overrides.items()
+    ):
+        raise ValueError("invalid SID Recall@32 floor overrides")
+    floors = {}
+    for task in TASKS:
+        expected = baseline["tasks"][task]
+        # PID is required for the diagnostic summary, but only SID has a floor.
+        if not _valid_recall(expected.get("pid_recall@32")):
+            raise ValueError(f"{task}: missing or invalid baseline pid_recall@32")
+        if prefill_bucket_grid is not None:
+            expected = {**expected, "prefill_graph_buckets": prefill_bucket_grid}
+        for key in keys:
+            if candidate["tasks"][task][key] != expected.get(key):
+                raise ValueError(f"{task}: baseline input differs: {key}")
+        values = calibration[task]
+        if (
+            not isinstance(values, list)
+            or len(values) != calibration_repeats
+            or not all(_valid_recall(value) for value in values)
+            or not _valid_recall(expected.get("recall@32"))
+            or values[0] != expected["recall@32"]
+        ):
+            raise ValueError(f"{task}: invalid historical SID calibration")
+        floors[task] = floor_overrides.get(task, min(values))
+    return floors, calibration_repeats
+
+
+def recall_verdict(values, floor):
+    """Apply screening and confirmation to one task in measurement order."""
+    if values[0] >= floor:
+        return "PASS"
+    if len(values) < 3:
+        return "PENDING"
+    return "FAIL" if all(value < floor for value in values[:3]) else "PASS"
+
+
+def check_run_commit(run, commit):
+    """Require each task to identify the revision recorded in commit.txt."""
+    if not commit:
+        raise ValueError("Empty results commit in commit.txt")
+    for task in TASKS:
+        recorded = run["tasks"][task]["commit"]
+        if recorded != commit:
+            raise ValueError(
+                f"run {run['number']}/{task}: metrics commit {recorded!r} does not match "
+                f"the results commit {commit!r}"
+            )
+
+
+def has_ready_graph_stats(runs, device):
+    """Check every task, including confirmation runs, against the Ready runner."""
+    expected_api = "ascend_v2" if device == "npu" else "native_v2"
+    return all(
+        run["tasks"][task]["graph_runtime"].get("stats_api") == expected_api
+        for run in runs
+        for task in TASKS
+    )
+
+
 def summarize(
     root, repeats, baseline_path=None, *, prefill_bucket_grid=None, device="cuda", workload=None
 ):
@@ -321,13 +464,7 @@ def summarize(
             "tasks": {task: _task_result(run_dir, task, device) for task in TASKS},
         }
         if npu:
-            for task in TASKS:
-                recorded = run["tasks"][task]["commit"]
-                if recorded != candidate["commit"]:
-                    raise ValueError(
-                        f"run {index}/{task}: metrics commit {recorded!r} does not match "
-                        f"the results commit {candidate['commit']!r}"
-                    )
+            check_run_commit(run, candidate["commit"])
         if index == 1:
             candidate["graph_profile"] = run["tasks"][TASKS[0]]["graph_profile"]
             candidate["engine_policy"] = run["tasks"][TASKS[0]]["engine_policy"]
@@ -405,69 +542,18 @@ def summarize(
             read_baseline(baseline_path),
             (candidate["runtime_provenance"] or {}).get("accelerator"),
         )
-        graph_profile = baseline.get("graph_profile")
-        if prefill_bucket_grid is not None and isinstance(graph_profile, dict):
-            graph_profile = {**graph_profile, "prefill_bucket_grid": prefill_bucket_grid}
-        if (
-            baseline.get("schema_version") != 1
-            or baseline.get("batch_size") != 4
-            or baseline.get("beam_width") != 128
-            or baseline.get("temperature") != 0.6
-            or baseline.get("sample_count_per_task") != 1000
-            or baseline.get("execution_groups") != candidate["execution_groups"]
-            or graph_profile != candidate["graph_profile"]
-            or baseline.get("engine_policy") != candidate["engine_policy"]
-            or set(baseline.get("tasks", {})) != set(TASKS)
-        ):
-            raise ValueError("invalid B=4 1000-sample Recall baseline")
-        calibration = baseline.get("calibration_sid_recall32")
-        if not isinstance(calibration, dict) or set(calibration) != set(TASKS):
-            raise ValueError("baseline must contain SID calibration results for every task")
-        source_ci = baseline.get("source_ci", {})
-        if not isinstance(source_ci, dict):
-            raise ValueError("baseline source_ci must be an object")
-        # Legacy baselines without provenance used ten measurements. New
-        # calibrations declare their actual count; never duplicate samples.
-        calibration_repeats = source_ci.get("calibration_repeats", 10)
-        if type(calibration_repeats) is not int or calibration_repeats < 3:
-            raise ValueError("baseline must declare at least three calibration measurements")
-        floor_overrides = baseline.get("sid_recall32_floor_overrides", {})
-        if not isinstance(floor_overrides, dict) or any(
-            task not in TASKS or type(floor) not in (int, float) or not 0 <= floor <= 1
-            for task, floor in floor_overrides.items()
-        ):
-            raise ValueError("invalid SID Recall@32 floor overrides")
-        floors = {}
+        floors, calibration_repeats = recall_floors(
+            baseline, candidate, keys=keys, prefill_bucket_grid=prefill_bucket_grid
+        )
         for task in TASKS:
-            expected = baseline["tasks"][task]
-            if prefill_bucket_grid is not None:
-                expected = {**expected, "prefill_graph_buckets": prefill_bucket_grid}
-            for key in keys:
-                if candidate["tasks"][task][key] != expected.get(key):
-                    raise ValueError(f"{task}: baseline input differs: {key}")
-            values = calibration[task]
-            if (
-                not isinstance(values, list)
-                or len(values) != calibration_repeats
-                or any(
-                    not isinstance(value, (int, float))
-                    or not math.isfinite(value)
-                    or not 0 <= value <= 1
-                    for value in values
-                )
-                or values[0] != expected["recall@32"]
-            ):
-                raise ValueError(f"{task}: invalid historical SID calibration")
-            floors[task] = floor_overrides.get(task, min(values))
-            if runs[0]["tasks"][task]["recall@32"] < floors[task]:
+            values = [run["tasks"][task]["recall@32"] for run in runs]
+            if values[0] < floors[task]:
                 suspected_tasks.append(task)
-        if repeats >= 3:
-            for task in suspected_tasks:
-                if all(run["tasks"][task]["recall@32"] < floors[task] for run in runs[:3]):
-                    failures.append(
-                        f"{task}: SID Recall@32 below committed baseline "
-                        f"{floors[task]:.4%} in all three measurements"
-                    )
+            if recall_verdict(values, floors[task]) == "FAIL":
+                failures.append(
+                    f"{task}: SID Recall@32 below committed baseline "
+                    f"{floors[task]:.4%} in all three measurements"
+                )
     confirmation_required = bool(suspected_tasks) and repeats < 3
     result = {
         "schema_version": 1,
@@ -487,11 +573,7 @@ def summarize(
         "confirmation_runs": 3 if baseline is not None else None,
         "baseline_failures": failures,
     }
-    uses_native_v2 = all(
-        run["tasks"][task]["graph_runtime"].get("stats_api") == "native_v2"
-        for run in runs
-        for task in TASKS
-    )
+    uses_native_v2 = not npu and has_ready_graph_stats(runs, device)
     runner_label = "ModelRunner V2" if uses_native_v2 else "ModelRunner V1"
     if npu:
         runner_label = "Ascend ModelRunner V2"

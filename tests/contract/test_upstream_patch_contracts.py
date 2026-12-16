@@ -11,8 +11,8 @@ import pytest
 import regex as re
 import yaml
 
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.native_platform import native_platform
+from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
 
 def _parameter_names(callable_obj: object) -> list[str]:

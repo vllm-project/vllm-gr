@@ -10,8 +10,13 @@ def register_ir_ops() -> str:
     return IR_PROVIDER
 
 
+def register_compilation_ops() -> None:
+    from .. import qkv_fusion  # noqa: F401 - register the fusion op
+
+
 def register_model_ops(model_type: str) -> None:
     """Register the model's operators before native model construction."""
     register_ir_ops()
+    register_compilation_ops()
     if model_type == "qwen3_moe":
         from . import moe  # noqa: F401 - register the native OOT MoE method

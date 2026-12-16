@@ -43,7 +43,7 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
     legacy = helpers["_comparison_prompts"](None, exact_prefill=False)
     assert [len(prompt) + 1 for prompt in legacy] == [129, 161]
     settings = helpers["_graph_test_settings"]
-    assert settings({}) == {"prefill_token_buckets": [128, 256]}
+    assert settings({}) == {"prefill_token_buckets": [128, 5 * (32 + 1), 256]}
     assert settings({"VLLM_GR_TEST_PADDED_PREFILL": "1"}) == {
         "prefill_token_buckets": [384],
     }
@@ -135,10 +135,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
 
     owner = SimpleNamespace(execute=execute)
     runtime.beam_execution = owner
-    runner = SimpleNamespace(
-        _gr_ascend_beam=runtime, model_config=SimpleNamespace(enforce_eager=False)
-    )
-    probe = NPUV2BeamTrace(runner, capture_prefill_inputs=True)
+    runtime.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+    probe = NPUV2BeamTrace(runtime, capture_prefill_inputs=True)
     metadata = SimpleNamespace(
         session_init=None,
         session_id="batch",

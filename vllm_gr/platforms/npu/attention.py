@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
+    from .acl_graph import PrefillGraph
+
 
 @dataclass
 class AscendAttentionMetadata(AttentionMetadata):
@@ -31,6 +33,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     block_table: torch.Tensor | None
     slot_mapping: torch.Tensor | None
     causal_mask: torch.Tensor | None = None
+    graph_prefill: PrefillGraph | None = None
 
 
 @dataclass
@@ -77,10 +80,17 @@ class AscendMetadataBuilder(AttentionMetadataBuilder[AscendAttentionMetadata]):
         block_table: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         causal_mask: torch.Tensor,
+        *,
+        graph_prefill: PrefillGraph | None = None,
     ) -> AscendAttentionMetadata:
         """Build from the native Runner's host lengths and device buffers."""
         return AscendAttentionMetadata(
-            query_start_loc, seq_lens, block_table, slot_mapping, causal_mask
+            query_start_loc,
+            seq_lens,
+            block_table,
+            slot_mapping,
+            causal_mask,
+            graph_prefill=graph_prefill,
         )
 
 
@@ -220,6 +230,39 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             block_size = key_cache.shape[1]
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
+
+        if metadata.graph_prefill is not None:
+            entry = metadata.graph_prefill
+            if entry.layout == "BSND":
+                shape = (entry.batch, entry.capacity // entry.batch)
+                kwargs = {
+                    "query": query.reshape(*shape, self.num_heads, query.shape[-1]).contiguous(),
+                    "key": key.reshape(*shape, self.num_kv_heads, key.shape[-1]).contiguous(),
+                    "value": value.reshape(*shape, self.num_kv_heads, value.shape[-1]).contiguous(),
+                    "input_layout": "BSND",
+                }
+                graph_output = output.view(*shape, self.num_heads, output.shape[-1])
+            else:
+                kwargs = {
+                    "query": query.contiguous(),
+                    "key": flat_key,
+                    "value": flat_value,
+                    "input_layout": "TND",
+                    "block_table": metadata.block_table,
+                    "block_size": block_size,
+                    "actual_seq_qlen": list(metadata.query_start_loc[1:]),
+                    "actual_seq_kvlen": list(metadata.seq_lens),
+                }
+                graph_output = output
+            kwargs.update(
+                atten_mask=metadata.causal_mask,
+                num_query_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                softmax_scale=self.scale,
+                sparse_mode=3,
+            )
+            entry.fia(kwargs, graph_output)
+            return output
 
         mask = metadata.causal_mask
         for i, seq_len in enumerate(metadata.seq_lens):

@@ -28,38 +28,30 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 | Platform | What the runner executes |
 | --- | --- |
 | CUDA | Runs `pre-commit run --all-files` on the selected devices, including the test hook. |
-| Ascend NPU | Checks the vendor runtime, probes and builds xllm-ops as needed, loads the custom operators, then runs the test hook directly. Run other [pre-commit checks](../pre_commit_setup.md#choose-the-scope) separately when needed. |
+| Ascend NPU | Checks the prepared native runtime and runs the Ascend Ready tests. The wheel option selects the Merge tests. |
 
 ### Ascend test runtime
 
-For local NPU validation, use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
-and build xllm-ops for its CANN version. If the job activates Conda, check
-that `CONDA_PREFIX`, `PATH` and the CANN environment select that runtime.
-Use the vendor stack listed in the
-[runtime compatibility table](../../getting_started/installation.md#runtime-compatibility).
-
-From the repository root, check the selected Python against the versions
-declared by the checkout before installing the GR developer extras. The
-resolver reads package metadata without allocating an NPU.
+Use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
+or an equivalent native runtime with the xLLM operators already installed.
+Run from the checkout root on a device assigned by the scheduler.
 
 ```bash
-python3 tools/ci/resolve_runtime.py resolve --device npu \
-  --output /tmp/vllm-gr-npu-runtime.json
-VLLM_GR_TARGET_DEVICE=npu python3 -m pip install -e ".[dev]" --no-build-isolation
+export VLLM_GR_TARGET_DEVICE=npu
+export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
+bash tools/ci/run_native_npu_tests.sh ready
 ```
 
-Run the suite on your assigned devices as described above. The runner also
-checks the vendor runtime before its resource tests and operator setup.
-The xllm-ops installer checks the Python bindings for the required operators,
-including `rec_constrained_topk`, before and after a build. The runner loads
-the vendor's `bin/set_env.bash` when present. The fallback requires a single
-`set_env.bash` elsewhere in the vendor directory.
+The native runner preserves `ASCEND_RT_VISIBLE_DEVICES`. An explicit
+`--device-id` for `tools/run_test.sh` must match an existing allocation.
+For Merge or Nightly tests, set `ONEREC_MODEL` to the checkpoint directory
+to avoid downloading the model.
 
 ## Select devices and test levels
 
 On shared machines, pass the IDs allocated to your job. The runner uses
 `--device-id` to set `CUDA_VISIBLE_DEVICES` or `ASCEND_RT_VISIBLE_DEVICES`
-for the tests, replacing any inherited value. Without that option, the runner
+for the tests. On CUDA without that option, the runner
 first runs resource probes, then waits for an idle device from the visible
 set. A probe on multi-GPU hosts can temporarily select GPU 1. Automatic
 selection gives no exclusive reservation for the suite.

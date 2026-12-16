@@ -246,9 +246,9 @@ must stay valid across native weight reload.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/ascend/spawn_patch.py`
+Owner: `vllm_gr/platforms/npu/spawn_patch.py`
 
-Installer: `vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch`
+Installer: `vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch`
 
 Risk: `medium`; process roles: `main`, `engine_core`
 
@@ -266,6 +266,9 @@ Installer: `vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sani
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+This hook applies only to the legacy vendor integration. Native Ascend
+preserves the GR configuration directly.
+
 The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
 retains GR settings while filtering keys passed to the native configuration
 reader. Fresh EngineCore processes install the common plan before native
@@ -279,7 +282,8 @@ Owner: `vllm_gr/v1/worker/npu/v2/kv_cache.py`
 
 Installer: `vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy`
 
-`AscendGRModelRunner.initialize_kv_cache` installs the policy before the
+Native Ascend allocates its own KV cache and skips this hook.
+In the legacy integration, `AscendGRModelRunner.initialize_kv_cache` installs the policy before the
 vendor V2 runner allocates its Beam KV cache. The policy wraps
 `vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache`.
 

@@ -12,7 +12,8 @@ from tests.helpers.native_platform import native_platform
 from vllm_gr import patch, plugin
 from vllm_gr.engine import startup
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.ascend import config_compat, environment, spawn_patch
+from vllm_gr.platforms.ascend import config_compat, environment
+from vllm_gr.platforms.npu import spawn_patch
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 

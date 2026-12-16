@@ -23,6 +23,10 @@ class BeamDecision(NamedTuple):
     group_prefix_sums: torch.Tensor | None = None
 
 
+def _final_width_aligned(width: int) -> bool:
+    return width % 32 == 0
+
+
 def supports_xllm_beam(
     gr: GRConfig,
     batch_size: int,
@@ -48,7 +52,7 @@ def supports_xllm_beam(
         return False
     if is_last:
         # K == W == R, so the final selector's merge buffer fits. No KV copy.
-        return width % 32 == 0
+        return _final_width_aligned(width)
     if width > 128 or width % 8:
         return False
     # SelectUnsharedKV tiles by head but copies the full physical history.
@@ -66,16 +70,25 @@ def select_xllm_beams(
     valid_mask: torch.Tensor,
     *,
     is_last: bool,
+    track_parents: bool = True,
+    mask_candidates: bool = True,
 ) -> BeamDecision:
     """Keep native grouped order until the last, score-ranked stage."""
     batch, width, step = previous.sequences.shape
-    base = previous.scores.masked_fill(~previous.valid_mask, -float("inf"))
-    candidates = logprobs.float().masked_fill(
-        ~valid_mask | ~torch.isfinite(logprobs), -float("inf")
-    )
+    # BeamState already encodes invalid cumulative scores as -inf. Native
+    # unconstrained/SID candidate selection does the same for candidate scores;
+    # the external constraint operator exposes a separate validity mask.
+    candidates = logprobs.float()
+    if mask_candidates:
+        candidates = candidates.masked_fill(~valid_mask | ~torch.isfinite(logprobs), -float("inf"))
     # xLLM reads history using the exact physical current_step + 1 stride.
     sequence = F.pad(previous.sequences, (0, 1)).contiguous()
-    args = (base.reshape(-1, 1), token_ids.contiguous(), candidates.contiguous(), sequence)
+    args = (
+        previous.scores.reshape(-1, 1),
+        token_ids.contiguous(),
+        candidates.contiguous(),
+        sequence,
+    )
     prefix = None
     if is_last:
         ops = require_ops("beam_search_rec_final_select")
@@ -98,12 +111,17 @@ def select_xllm_beams(
         & previous.valid_mask.gather(1, safe_parents)
     )
     scores = scores.masked_fill(~valid, -float("inf"))
-    history = previous.parent_history.gather(1, safe_parents.unsqueeze(-1).expand(-1, -1, step))
-    history = torch.cat((history, safe_parents.unsqueeze(-1)), dim=-1)
+    history = None
+    # Unaligned widths finish with advance_beams, which consumes parent history.
+    if track_parents or (not is_last and not _final_width_aligned(width)):
+        assert previous.parent_history is not None
+        history = previous.parent_history.gather(1, safe_parents.unsqueeze(-1).expand(-1, -1, step))
+        history = torch.cat((history, safe_parents.unsqueeze(-1)), dim=-1)
+        history = history.masked_fill(~valid.unsqueeze(-1), 0)
     state = BeamState(
         sequences.masked_fill(~valid.unsqueeze(-1), 0),
         scores,
-        history.masked_fill(~valid.unsqueeze(-1), 0),
+        history,
         valid,
     )
     # Retain the physical group mapping even for invalid logical winners: the

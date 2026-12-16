@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -30,25 +31,13 @@ def resolve_options(config, *, model=None):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if not isinstance(options, Mapping) or options.keys() - {
         "stage_lm_head",
-        "decode_graph_widths",
-        "bsnd_capture_specs",
+        "enable_static_kernel",
+        "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    if type(options.get("stage_lm_head", False)) is not bool:
-        raise ValueError("Ascend stage_lm_head must be a boolean")
-    widths = options.get("decode_graph_widths", ())
-    if not isinstance(widths, (list, tuple)) or any(
-        type(width) is not int
-        or width < 1
-        or gr.beam_max_width is None
-        or width > gr.beam_max_width
-        for width in widths
-    ):
-        raise ValueError("decode_graph_widths must be positive and within Beam capacity")
-    if len(set(widths) | {gr.beam_max_width}) > 8:
-        raise ValueError("At most eight Beam graph widths may be captured")
-    if not isinstance(options.get("bsnd_capture_specs", ""), str):
-        raise ValueError("bsnd_capture_specs must use T,B;T,B format")
+    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+        if type(options.get(key, False)) is not bool:
+            raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
     if (
         gr.deployment.beam_width is None
@@ -90,6 +79,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     beam_attention_backend_cls = "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
     default_use_v2_model_runner = True
     default_worker_decision = True
+    requires_beam_only = True
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
@@ -101,9 +91,16 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
-        gr = GRConfig.from_vllm_config(config)
-        if gr.beam_graph_active or gr.user_kv.enabled:
-            raise ValueError("Native Ascend currently supports eager Beam execution only")
+
+    def validate_user_kv_startup(self, config) -> None:
+        from .user_kv import validate_ascend_user_kv_startup
+
+        validate_ascend_user_kv_startup(config)
+
+    def get_user_kv_graph_policy(self, executor):
+        from .user_kv import load_ascend_user_kv_graph_policy
+
+        return load_ascend_user_kv_graph_policy(executor)
 
     def validate_gr_request(self, config, request) -> None:
         if request is None:
@@ -153,6 +150,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         return replace(
             super().get_beam_limits(config),
             runner_generation="v2",
+            retain_candidate_widths=True,
             max_decode_rows=config.scheduler_config.max_num_batched_tokens,
             local_kv_heads=heads,
             head_size=size,
@@ -165,10 +163,35 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         require_ops(*REQUIRED_OPS)
         return report
 
+    def check_cli_environment(self):
+        from vllm_gr.platforms.compat import (
+            SUPPORTED_TRITON_ASCEND_VERSION,
+            require_runtime_version,
+        )
+
+        report = self.check_environment()
+        try:
+            from vllm.triton_utils.importing import HAS_TRITON, backends
+        except ImportError as error:
+            raise RuntimeError("Install the native Triton-Ascend overlay after Triton") from error
+        report["triton-ascend"] = require_runtime_version(
+            "triton-ascend", SUPPORTED_TRITON_ASCEND_VERSION
+        )
+        backend = backends.get("ascend")
+        if backend is None:
+            raise RuntimeError("The active Triton installation lacks the Ascend backend")
+        if not HAS_TRITON or backend.driver is None or not backend.driver.is_active():
+            raise RuntimeError("Triton requires an active Ascend driver")
+        return report
+
     def prepare_gr_engine(self) -> int:
         from .runtime import install_npu_allocator_compat
+        from .spawn_patch import apply_npu_spawn_patch
 
-        return int(install_npu_allocator_compat())
+        # A zero request drain timeout still needs a process cleanup window.
+        # The vLLM 0.34 API server reads this override before joining EngineCore.
+        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "15")
+        return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
 
     def get_attention_execution(self):
         from .ops import xattention

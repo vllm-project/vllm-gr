@@ -347,6 +347,49 @@ def test_base_runner_explicit_buckets_clamp_to_max_model_len() -> None:
     assert StubPrefillRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(("max_model_len", "expected"), [(32, 2), (33, 3)])  # type: ignore[misc]
+def test_v1_prefill_stages_unaligned_block_count(max_model_len: int, expected: int) -> None:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)]),
+    )
+    table = StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf
+    assert table is not None
+    assert table.shape[1] == expected
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(("max_model_len", "expected"), [(128, 8), (129, 16)])  # type: ignore[misc]
+def test_cuda_v2_block_table_width_includes_token_alignment(
+    max_model_len: int, expected: int
+) -> None:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, get_block_table_width
+
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    config: Any = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
+    blocks = spec.max_num_blocks_per_req(config, max_model_len)
+    width = get_block_table_width(
+        blocks, spec.block_size, token_alignment=spec.block_table_token_alignment
+    )
+    assert width == expected
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_v1_prefill_defers_block_table_allocation_without_cache_groups() -> None:
+    runner = SimpleNamespace(
+        device=torch.device("cpu"), model_config=SimpleNamespace(max_model_len=33)
+    )
+    assert StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf is None
+
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    assert StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf is None
+
+
 def test_get_max_context_len() -> None:
     from types import SimpleNamespace
 

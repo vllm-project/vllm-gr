@@ -18,8 +18,8 @@ class BeamState:
     """Active paths in request-major execution order, ranked at terminal selection."""
 
     sequences: torch.Tensor  # [B, W, steps], token ids
-    scores: torch.Tensor  # [B, W], cumulative FP32 log probabilities
-    parent_history: torch.Tensor  # [B, W, steps], request-local parent indices
+    scores: torch.Tensor  # [B, W], cumulative FP32 log probabilities; invalid = -inf
+    parent_history: torch.Tensor | None  # [B, W, steps], only needed when tracked
     valid_mask: torch.Tensor  # [B, W]
 
     @property
@@ -45,7 +45,7 @@ class BeamState:
         return BeamState(
             self.sequences[:, :result_width],
             self.scores[:, :result_width],
-            self.parent_history[:, :result_width],
+            self.parent_history[:, :result_width] if self.parent_history is not None else None,
             self.valid_mask[:, :result_width],
         )
 
@@ -119,6 +119,7 @@ def advance_beams(
         sequences = tokens.unsqueeze(-1)
         parent_history = parents.unsqueeze(-1)
     else:
+        assert previous.parent_history is not None
         history_indices = parents.unsqueeze(-1).expand(-1, -1, previous.steps)
         sequences = torch.cat(
             (previous.sequences.gather(1, history_indices), tokens.unsqueeze(-1)), dim=-1

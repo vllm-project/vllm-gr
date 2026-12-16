@@ -227,7 +227,11 @@ def advance_beams_npu(
         previous, batch_size, output_width, steps, sequence_dtype
     )
     previous_sequences = token_ids if previous is None else previous.sequences.contiguous()
-    previous_parents = parents if previous is None else previous.parent_history.contiguous()
+    if previous is None:
+        previous_parents = parents
+    else:
+        assert previous.parent_history is not None
+        previous_parents = previous.parent_history.contiguous()
     # One lane owns a beam and reuses the rank/parent for its whole history.
     finalize_block = 32
     _finalize_beams[(triton.cdiv(scores.numel(), finalize_block),)](

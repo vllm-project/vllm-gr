@@ -242,12 +242,9 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
             device=device,
             workload=workload,
         )
-        expected_api = "ascend_v2" if npu else "native_v2"
-        assert all(
-            task["graph_runtime"].get("stats_api") == expected_api
-            for run in result["runs"]
-            for task in run["tasks"].values()
-        ), "Recall gate requires native ModelRunner V2 graph statistics"
+        assert compare_recall_baseline.has_ready_graph_stats(result["runs"], device), (
+            "Recall gate requires native ModelRunner V2 graph statistics"
+        )
         return result, failures
 
     if repeats == 1:

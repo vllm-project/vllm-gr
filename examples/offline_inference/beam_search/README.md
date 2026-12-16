@@ -18,7 +18,7 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 ```
 
 CUDA uses ModelRunner V2. On Ascend A2, add
-`--constraint-backend npu --execution eager` on the matching vendor stack.
+`--constraint-backend npu --execution eager` in the native Ascend environment.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -236,8 +236,8 @@ different constraint data or a different tokenizer.
 ### Engine configuration
 
 With `--catalog`, the script builds the CUDA configuration below in memory.
-Save the same mapping as YAML for other applications. For NPU, set
-`gr.constraint_table.backend: npu`.
+Save the same mapping as YAML for other applications. On native Ascend,
+`--constraint-backend npu` sets `gr.constraint_table.backend` to `platform`.
 
 ```yaml
 attention-config:
@@ -376,25 +376,17 @@ Choose either `--cot` or `--enable-thinking` with a checkpoint that
 supports thinking. The combined mode also requires dedicated `<think>` and `</think>`
 tokenizer tokens and a compatible SID catalog.
 
-#### NPU setup and commands
+#### CUDA setup and commands
 
-Run from the repository root in the configured vLLM-Ascend environment. Set
-`ASCEND_ENV` to the installed CANN environment script, and replace the model and
-prompt paths. All three examples below use the same input file.
+Native Ascend supports direct Beam Search only. Both thinking modes require
+ordinary generation. Run these examples in the CUDA environment with a
+checkpoint that supports thinking.
 
 ```bash
-ASCEND_ENV=/absolute/path/to/CANN/set_env.sh
-source "$ASCEND_ENV"
-# Preserve paths installed by CANN, including the Python acl module.
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export VLLM_WORKER_MULTIPROC_METHOD=spawn
-export USE_TF=0
-
 MODEL=/absolute/path/to/OneRec_Qwen3_1.7B
 PROMPT=/absolute/path/to/recommendation_prompt.txt
 BATCH_SIZE=1
 mkdir -p results/cot
-python -c "import acl; print(acl.__file__)"
 ```
 
 Set `BATCH_SIZE=4` to run four requests instead. This CLI repeats the supplied
@@ -406,7 +398,7 @@ Direct full-vocabulary Beam Search uses fixed-length input preparation.
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend cuda --execution eager \
   --batch-size "$BATCH_SIZE" --beam-width 128 \
   --input-len 128 --generated-steps 3 --print-beams 5
 ```
@@ -419,7 +411,7 @@ complete generated continuation, including any thinking and final answer:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend cuda --execution eager \
   --batch-size "$BATCH_SIZE" --enable-thinking \
   --max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 \
@@ -433,7 +425,7 @@ your own catalog using the [Constraint Table instructions](#constraint-table-art
 ONEREC_TRIPLES=/absolute/path/to/constraint_triples.json
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --catalog "$ONEREC_TRIPLES" --prompt "$PROMPT" \
-  --constraint-backend npu --execution eager \
+  --constraint-backend cuda --execution eager \
   --batch-size "$BATCH_SIZE" --beam-width 128 --generated-steps 3 \
   --cot --cot-max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 --print-beams 5 \
@@ -524,8 +516,10 @@ of the combined workflow is not included.
 
 With three generated steps, the NPU run performs Prefill followed by two
 Decode stages. Graph mode checks that the requested Beam graph shape was
-captured and replayed. The `fallbacks` counter includes dispatches on the
-native PIECEWISE path and other dispatches that did not use Beam FULL graphs.
+captured and replayed. A successful V2 PIECEWISE Decode replay increments
+`replays.piecewise_decode`. Check `fallbacks` separately for Decode graph
+fallbacks. For a Prefill-only run, `measured.fallbacks` is `null` if either
+snapshot lacks that counter.
 
 The focused CPU tests cover flat EngineArgs B=1/2/4 preservation, Prefill-only
 example output, native NONE/PIECEWISE/FULL shape misses, and captured-context
@@ -618,8 +612,11 @@ done
 Keep the model, prompt, generation budget, memory setting and device identical
 across B values. Request throughput is `B * repeat / total_timed_seconds`; batch
 latency divided by B is only amortized cost, not individual request latency.
-NPU graph counters saved in the report include both warmup and measured runs;
-check the captured shape and `fallbacks` when comparing graph performance.
+The `npu_beam_graph.measured` counters cover only measured runs. For multi-step
+generation, the example requires one FULL Decode replay per measured Decode
+stage and zero Decode fallbacks during measurement. Check `TND` and `BSND` for
+actual Prefill graph replays. The surrounding worker counters include warmup
+and are retained for diagnostics.
 
 ### Per-stage Beam widths through the Python API
 

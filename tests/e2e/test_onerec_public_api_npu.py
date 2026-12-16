@@ -60,7 +60,9 @@ def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
 def _graph_test_settings(env: Mapping[str, str]) -> dict[str, list[int]]:
     if _padded_prefill_requested(env):
         return {"prefill_token_buckets": [384]}
-    return {"prefill_token_buckets": [128, 256]}
+    # B=5 now fits the Prefill graph batch limit. Match eager's five 32-token
+    # prompts plus one SID begin token each, without padding 165 tokens to 256.
+    return {"prefill_token_buckets": [128, 165, 256]}
 
 
 def _comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]]:
@@ -182,7 +184,7 @@ def _print_comparison(
 
 def _graph_context_signature(worker: Any) -> tuple[int, tuple[int, ...]]:
     """Observe captured V2 graphs and their buffers without changing them."""
-    graph = worker.model_runner._gr_ascend_beam.graph_manager
+    graph = worker.model_runner.graph_manager
     addresses: list[int] = []
     for key in sorted(graph.decode):
         entry = graph.decode[key]
@@ -207,16 +209,10 @@ class OneRecNPUGraphTestWorkerExtension:
         return _graph_context_signature(self)
 
     def onerec_npu_check_rejected_weight_updates(self) -> None:
-        from vllm_ascend.ascend_config import get_ascend_config
-
-        start = getattr(self, "start_weight_update")
-        ascend_config = get_ascend_config()
-        with patch.object(ascend_config, "weight_nz_mode", 1):
-            with pytest.raises(ValueError, match="FRACTAL_NZ mode is enabled"):
-                start()
-        with patch.object(ascend_config, "weight_nz_mode", 0):
-            with pytest.raises(RuntimeError, match="Weight transfer not configured"):
-                start()
+        runner = getattr(self, "model_runner")
+        with patch.object(runner.beam_execution, "session", object()):
+            with pytest.raises(RuntimeError, match="drained GR session"):
+                getattr(self, "reload_weights")(weights_iterator=iter(()))
 
     def onerec_npu_trace_start(self, *, trace_user_kv: bool = False) -> None:
         if getattr(self, "_onerec_trace", None) is not None:
@@ -236,7 +232,7 @@ class OneRecNPUGraphTestWorkerExtension:
             self._onerec_trace = None
 
     def onerec_npu_reject_next_prefill(self) -> None:
-        graph = getattr(self, "model_runner")._gr_ascend_beam.graph_manager
+        graph = getattr(self, "model_runner").graph_manager
         original = graph._replay_prefill
 
         def reject(*args: Any, **kwargs: Any) -> Any:
@@ -311,13 +307,12 @@ def _onerec_setup(
     )
     config: dict[str, Any] = {
         "beam_only": True,
-        "beam_graph_enabled": False,
         "worker_decision": True,
         "beam_width": [_BEAM_WIDTH] * 3,
         "max_decode_steps": 3,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "npu",
+            "backend": "platform",
             "max_top_k": _BEAM_WIDTH,
             "path": str(work_dir / "onerec_npu_constraints.safetensors"),
             "format": "constraint_table_v1",
@@ -327,7 +322,7 @@ def _onerec_setup(
     }
 
     if graph:
-        from vllm_gr.v1.attention.backends.ascend import xattention
+        from vllm_gr.platforms.npu.ops import xattention
 
         if not xattention.is_available():
             raise RuntimeError("XAttention operators are required for the Ascend Beam graph test")
@@ -488,7 +483,10 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         )
     with (
         GRLLM(
-            attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=True
+            attention_config={"backend": "CUSTOM"},
+            gr={**config, "beam_graph_enabled": False, "prefill_graph_enabled": False},
+            **engine_kwargs,
+            enforce_eager=True,
         ) as llm,
     ):
         staged_prompt = comparison_prompts[0]
@@ -522,9 +520,15 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         )
 
         if graph:
-            batched_outputs, _ = _run_traced_case(
+            batched_outputs, eager_trace = _run_traced_case(
                 llm, tokenizer, comparison_prompts, legal, "eager-reference-n3"
             )
+            assert all(
+                event["enforce_eager"] and event["runtime_mode"] == "NONE" for event in eager_trace
+            )
+            eager_stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            assert eager_stats["mode"] == "eager"
+            assert eager_stats["full_dispatches"] == eager_stats["fallbacks"] == 0
             eager_repeat, _ = _run_traced_case(
                 llm,
                 tokenizer,
@@ -579,7 +583,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
             **engine_kwargs,
             enforce_eager=False,
             compilation_config={
-                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                "cudagraph_mode": "PIECEWISE",
                 "cudagraph_capture_sizes": [_BEAM_WIDTH, 2 * _BEAM_WIDTH],
             },
         ) as llm,
@@ -597,7 +601,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
             native_outputs,
             "eager/native control B=2 N=3",
         )
-        assert not native_after["beam_graph_enabled"]
+        assert not native_after["captured_shapes"]
         assert native_after["full_dispatches"] == native_before["full_dispatches"] == 0
         assert native_after["fallbacks"] == native_before["fallbacks"]
         assert (
@@ -611,9 +615,10 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                 assert event["runtime_mode"] == "PIECEWISE"
 
     config.update(beam_graph_enabled=True, decode_graph_batch_size=2)
+    # Keep the same native setting as the reference to exercise GR precedence.
     with (
         GRLLM(
-            attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
+            attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=True
         ) as llm,
     ):
         stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
@@ -628,6 +633,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                 outputs, graph_trace = _run_traced_case(
                     llm, tokenizer, prompts, legal, f"graph-switch-{index}"
                 )
+                assert all(not event["enforce_eager"] for event in graph_trace)
                 assert all(event["runtime_mode"] == "FULL" for event in graph_trace[1:]), (
                     "B=2 Decode must retain Beam FULL replay"
                 )
@@ -653,16 +659,9 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                     outputs,
                     f"eager/graph B=2 N=3 W={_BEAM_WIDTH} iteration={index}",
                 )
-            expected_full = 2 if batch_size == 2 else 0
-            assert current["full_dispatches"] - stats["full_dispatches"] == expected_full
-            assert current["fallbacks"] - stats["fallbacks"] == (0 if batch_size == 2 else 2)
-            if batch_size == 1:
-                assert (
-                    current["fallback_reasons"].get("shape_miss", 0)
-                    - stats["fallback_reasons"].get("shape_miss", 0)
-                    == 2
-                )
-            else:
+            assert current["full_dispatches"] - stats["full_dispatches"] == 2
+            assert current["fallbacks"] == stats["fallbacks"]
+            if batch_size == 2:
                 if index == 0:
                     graph_repeat, _ = _run_traced_case(
                         llm, tokenizer, prompts, legal, "graph-repeat-n3"
@@ -701,9 +700,13 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
             before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
             outputs = _run_case(llm, tokenizer, large_batch_prompts[:batch_size], legal, steps=3)
             after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
-            assert after["full_dispatches"] == before["full_dispatches"]
-            assert after["fallbacks"] - before["fallbacks"] == 2
+            assert after["full_dispatches"] - before["full_dispatches"] == 2
+            assert after["fallbacks"] == before["fallbacks"]
             _assert_batch_equal(eager_large_outputs[batch_size], outputs, f"eager B={batch_size}")
+            if exact_prefill:
+                # B=5 replays the exact Prefill graph. B=8 (264 tokens) still falls back.
+                tnd_replays = after["replays"]["TND"] - before["replays"]["TND"]
+                assert tnd_replays == (1 if batch_size == 5 else 0), (batch_size, after)
         after_large = _run_case(llm, tokenizer, comparison_prompts[:1], legal, steps=3)
         _assert_batch_equal(before_large, after_large, "B=1 after B=5 and B=8")
         print("NPU large batches: B=5 and B=8 match eager, B=1 remains stable", flush=True)

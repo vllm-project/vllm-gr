@@ -286,7 +286,7 @@ def build_v1_constraint_config(
     )
     max_candidates = max(candidate_widths)
     constraint_table: dict[str, Any] = {
-        "backend": "npu",
+        "backend": "platform",
         "max_top_k": max_candidates,
         "path": str(artifact.resolve()),
         "format": "constraint_table_v1",
@@ -294,6 +294,7 @@ def build_v1_constraint_config(
     }
     config: dict[str, Any] = {
         "beam_graph_enabled": execution == "graph",
+        "prefill_graph_enabled": execution == "graph",
         "worker_decision": True,
         "beam_width": retained,
         "result_width": (schedule or {}).get("result_width"),
@@ -690,7 +691,7 @@ def measure_request_diagnostic(
     calibrated on Ascend 910B1. Treat the split as indicative.
     """
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
-    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
 
     npu = _get_npu()
     has_decode = int(params.max_tokens) > 3
@@ -1314,13 +1315,14 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         "engine_config": {
             "attention_backend": "CUSTOM",
             "beam_graph_enabled": args.execution == "graph",
+            "prefill_graph_enabled": args.execution == "graph",
             "beam_max_width": args.beam_width,
             "beam_graph_batch_size": args.batch_size,
             "max_logprobs": candidate_width,
             "candidate_width": schedule["candidate_width"],
             "max_decode_steps": schedule["generated_steps"],
-            "constraint_backend": "npu",
-            "constraint_table_backend": "npu",
+            "constraint_backend": "platform",
+            "constraint_table_backend": "platform",
             "npu_execution": args.execution,
             "catalog_path": str(args.catalog.resolve()),
             "constraint_resource": v1_resource,

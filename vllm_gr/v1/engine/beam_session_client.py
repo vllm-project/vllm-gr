@@ -229,21 +229,23 @@ _FRONTEND_NATIVE: dict[str, Callable[..., Any]] = {}
 
 
 def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
-    """Roll back frontend registration when EngineCore is dead.
+    """Roll back frontend registration on a failed hand-off to EngineCore.
 
     Native ``LLMEngine.add_request`` registers each request (and, with n > 1,
     each child and its parent) with the output processor before handing it to
     EngineCore. A dead engine rejects the hand-off with EngineDeadError, which
-    would leave the registration behind on every retry. Only the entries added
-    by this call are removed; other errors keep native behavior.
+    would leave the registration behind on every retry. In-process admission
+    rejections are synchronous and need the same cleanup.
     """
     from vllm.v1.engine.exceptions import EngineDeadError
+
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 
     processor = self.output_processor
     states, parents = len(processor.request_states), len(processor.parent_requests)
     try:
         return _FRONTEND_NATIVE["llm_engine_add_request"](self, *args, **kwargs)
-    except EngineDeadError:
+    except (EngineDeadError, GRAdmissionError):
         # Dicts keep insertion order, so this call's entries are the tail.
         added = list(processor.request_states)[states:]
         added += list(processor.parent_requests)[parents:]

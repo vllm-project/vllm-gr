@@ -139,7 +139,7 @@ def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
     """A catalog-free NPU deployment uses full-vocabulary generation."""
     from vllm_gr.engine.arg_utils_gr import create_engine_config
 
-    vllm_config = config_host()
+    vllm_config = config_host(device="npu")
     vllm_config.device_config = SimpleNamespace(device="npu")
     with (
         mock.patch(
@@ -184,6 +184,36 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
     assert config.beam_worker_decision is True
 
 
+@pytest.mark.parametrize("native_eager", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "settings,graphs",
+    [
+        ({}, True),
+        ({"beam_graph_enabled": False}, True),
+        ({"prefill_graph_enabled": False}, True),
+        ({"beam_graph_enabled": False, "prefill_graph_enabled": False}, False),
+    ],
+)
+def test_ascend_beam_graph_precedence(
+    tmp_path: Path, native_eager: bool, settings: dict[str, bool], graphs: bool
+) -> None:
+    from vllm_gr.engine import arg_utils
+
+    args = prepared_engine_args(model=str(tmp_path), gr=settings, enforce_eager=native_eager)
+    with (
+        mock.patch.object(
+            arg_utils, "origin_create_engine_config", return_value=config_host(device="npu")
+        ) as create,
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("npu")),
+    ):
+        config = parse_gr_config(arg_utils.create_engine_config(args))
+
+    assert args.enforce_eager is native_eager
+    assert create.call_args.args[0].enforce_eager is (native_eager and not graphs)
+    assert config.beam_graph_enabled is settings.get("beam_graph_enabled", True)
+    assert config.deployment.prefill_graph_enabled is settings.get("prefill_graph_enabled", True)
+
+
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
 def test_engine_config_preserves_explicit_decision_controls(
@@ -197,19 +227,22 @@ def test_engine_config_preserves_explicit_decision_controls(
         beam_max_width=32,
         beam_worker_decision=worker_decision,
     )
-    vllm_config = config_host()
+    vllm_config = config_host(device=platform)
     vllm_config.device_config = SimpleNamespace(device=platform)
     engine_args = engine_args_from_file(tmp_path, gr_config_to_mapping(initial))
+    engine_args.enforce_eager = True
     with (
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.origin_create_engine_config", return_value=vllm_config
-        ),
+        ) as create,
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.get_current_gr_platform",
             return_value=test_platform(platform),
         ),
     ):
         result = GRConfig.from_vllm_config(create_engine_config(engine_args))
+    assert create.call_args.args[0].enforce_eager is (platform != "npu")
+    assert result.deployment.beam_only is (platform == "npu")
     expected_worker = worker_decision
     if platform != "cpu" and expected_worker is None:
         expected_worker = True
@@ -417,7 +450,7 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     from vllm_gr.entrypoints.cli.serve_config import GRArgumentParser
 
     table = fixed_beam_mapping(str(tmp_path / "table.safetensors"))["gr"]["constraint_table"]
-    table["backend"] = device
+    table["backend"] = "platform" if device == "npu" else device
     overrides = {
         "constraint_table": table,
         "beam_width": [128] * 3,
@@ -457,7 +490,12 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
             max_num_batched_tokens=8192,
         ),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
-        model_config=SimpleNamespace(is_hybrid=False, dtype=torch.float16, enforce_eager=False),
+        model_config=SimpleNamespace(
+            is_hybrid=False,
+            dtype=torch.float16,
+            enforce_eager=False,
+            hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+        ),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
@@ -469,7 +507,10 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     # Suffix fusion must leave hardware-dependent prefix selection automatic.
     assert result.attention_config.flash_attn_version is None
     assert result.additional_config[GR_CONFIG_KEY].get("attention_backend") is None
-    assert result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]["backend"] == device
+    assert (
+        result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]["backend"]
+        == table["backend"]
+    )
 
 
 def test_engine_creation_serializes_cuda_decision_defaults(tmp_path: Path) -> None:

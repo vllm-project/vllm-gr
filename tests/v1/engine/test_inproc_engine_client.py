@@ -426,13 +426,18 @@ def test_ordinary_async_requests_to_a_dead_engine_leave_no_frontend_state() -> N
     asyncio.run(run())
 
 
-def test_frontend_rollback_keeps_a_live_registration_on_other_errors() -> None:
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("admission", [True, False])  # type: ignore[misc]
+def test_frontend_rollback_on_admission_error(admission: bool) -> None:
     from vllm.v1.engine.llm_engine import LLMEngine
 
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
 
     def reject(request: Any) -> None:
-        raise ValueError("not a dead engine")
+        if admission:
+            raise GRAdmissionError("beam only")
+        raise ValueError("other error")
 
     apply_async_llm_patches()
     engine = object.__new__(LLMEngine)
@@ -440,10 +445,9 @@ def test_frontend_rollback_keeps_a_live_registration_on_other_errors() -> None:
     engine.input_processor = _input_processor()
     engine.engine_core = SimpleNamespace(add_request=reject)
     request = _ordinary_request()
-    with pytest.raises(ValueError, match="not a dead engine"):
+    with pytest.raises(ValueError, match="beam only" if admission else "other error"):
         engine.add_request(request.request_id, request, request.sampling_params)
-    # Native behavior: only a dead engine triggers the rollback.
-    assert _frontend_state(engine.output_processor) == (1, 1, 0)
+    assert _frontend_state(engine.output_processor) == ((0, 0, 0) if admission else (1, 1, 0))
 
 
 pytestmark = pytest.mark.cpu_test

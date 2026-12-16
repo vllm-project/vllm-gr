@@ -112,16 +112,35 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
-    # An explicit CUSTOM on the native side selects GR attention as well;
-    # vllm-ascend resets that field during config creation, so the intent
-    # travels in the GR settings from here on.
     service = get_current_gr_platform()
-    # The Ascend V2 runner supplies per-beam metadata that the vendor's plain
-    # backend cannot execute. Its Beam subclass delegates ordinary requests.
+    # Publish the worker's actual capability to the shared admission path.
+    if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
+        effective_gr_config = replace(
+            effective_gr_config, deployment=replace(effective_gr_config.deployment, beam_only=True)
+        )
+    ascend_beam = service.backend_id == "ascend" and effective_gr_config.beam_max_width is not None
+    # Resolve this before vLLM derives its model and compilation settings.
+    # Either GR stage can still need graphs when the other is disabled.
+    if (
+        ascend_beam
+        and getattr(native_args, "enforce_eager", False)
+        and (
+            effective_gr_config.beam_graph_enabled
+            or effective_gr_config.deployment.prefill_graph_enabled
+        )
+    ):
+        native_args.enforce_eager = False
+        logger.warning(
+            "Ascend Beam overrides enforce_eager=True because gr.beam_graph_enabled=%s "
+            "and gr.prefill_graph_enabled=%s. Set both GR flags to false for pure eager execution.",
+            effective_gr_config.beam_graph_enabled,
+            effective_gr_config.deployment.prefill_graph_enabled,
+        )
+    # The Ascend runner requires per-beam attention metadata.
     gr_custom = (
         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
         or requested_custom
-        or (service.backend_id == "ascend" and effective_gr_config.beam_max_width is not None)
+        or ascend_beam
     )
     explicit_native = _explicit_native_backends(self)
     if explicit_native and gr_custom:
@@ -157,8 +176,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # Beam attention travels in effective_gr_config: nothing is registered or
     # restored at engine construction. The GR Worker writes the CUSTOM choice
     # into ``attention_config.backend`` (part of vLLM's selector cache key)
-    # right before building its runner; vllm-ascend clears that field during
-    # VllmConfig creation, CUDA configs keep theirs untouched.
+    # right before building its runner.
     config.additional_config.pop("vllm_gr_limits", None)
     if effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_user_kv_startup

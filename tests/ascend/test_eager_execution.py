@@ -101,6 +101,20 @@ def test_partial_prefix_hit_writes_only_uncached_suffix() -> None:
     assert batch.logits_indices == (131,)
 
 
+@pytest.mark.parametrize("start", [0, 1, 127, 128, 129, 257])  # type: ignore[misc]
+def test_prefill_slots_follow_physical_pages_from_cached_offset(start: int) -> None:
+    prompt = list(range(258))
+    pages = [4, 0, 2]
+    output = frame(
+        new=[new_request("partial", prompt, start, pages), new_request("fresh", [8, 9], 0, [3])],
+        counts={"fresh": 2, "partial": len(prompt) - start},
+    )
+    _, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=5)
+    expected = tuple(pages[pos // 128] * 128 + pos % 128 for pos in range(start, len(prompt)))
+    assert batch.slot_mapping == (384, 385) + expected
+    assert batch.token_ids == (8, 9, *prompt[start:])
+
+
 def test_complete_prefill_is_required() -> None:
     output = frame(new=[new_request("chunk", [1, 2, 3], 0, [0])], counts={"chunk": 2})
     with pytest.raises(ValueError, match="complete uncached prompt"):
@@ -291,6 +305,17 @@ def test_paged_fia_prefix_suffix_and_mixed_batch(
         rtol=0.02,
     )
     assert native.calls[-1] == (1, 132)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])  # type: ignore[misc]
+def test_upload_ints_at_bulk_threshold(
+    native_attention: SimpleNamespace, dtype: torch.dtype
+) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    for size in (8191, 8192, 8193):
+        values = tuple(range(-1, size - 1))
+        actual = runner._upload_ints(values, dtype)
+        torch.testing.assert_close(actual, torch.tensor(values, dtype=dtype))
 
 
 def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> None:

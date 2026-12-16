@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
     from vllm_gr import GRLLM
     from vllm_gr.platforms.npu.ops import xllm_beam
     from vllm_gr.sampling_params import BeamSearchParams
@@ -42,7 +45,10 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
     with GRLLM(
         model=model,
         dtype="bfloat16",
-        enforce_eager=True,
+        enforce_eager=False,
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
         max_model_len=512,
         max_num_seqs=8,
         max_num_batched_tokens=1024,
@@ -52,9 +58,11 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
         gr={
             "beam_width": [32] * 3,
             "candidate_width": [32] * 3,
-            "beam_batch_sizes": [1, 2, 4, 8],
-            "beam_graph_enabled": False,
-            "prefill_graph_enabled": False,
+            "beam_batch_sizes": [8],
+            "beam_graph_enabled": True,
+            "decode_graph_batch_size": 8,
+            "prefill_graph_enabled": True,
+            "prefill_token_buckets": [128],
             "npu_xllm_beam_decision": False,
             "worker_decision": True,
             "constraint_mode": "none",
@@ -62,16 +70,47 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
         },
     ) as llm:
         params = BeamSearchParams(beam_width=32, max_tokens=3, temperature=0.0, ignore_eos=True)
+        before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]["replays"]
         outputs = llm.beam_search(
             [{"prompt_token_ids": [1, 2, 3, i + 10]} for i in range(8)],
             params,
             output_mode="compact",
         )
+        after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+        assert [tuple(shape) for shape in after["decode_shapes"]] == [(8, 32)]
+        assert after["replays"]["TND"] - before["TND"] == 1
+        assert after["replays"]["decode"] - before["decode"] == 2
         assert len(outputs) == 8
         for i, output in enumerate(outputs):
             assert output.prompt_token_ids == (1, 2, 3, i + 10)
             assert len(output.sequences) == 32
             assert all(len(seq.token_ids) == 3 for seq in output.sequences)
+
+
+@pytest.mark.l3  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("compile_model", "capture_graph"),
+    [(True, False), (False, True), (True, True)],
+    ids=["compile-only", "graph-only", "compile-and-graph"],
+)
+def test_onerec_gr_beam_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+    compile_model: bool,
+    capture_graph: bool,
+) -> None:
+    evidence = _run_onerec_gr_beam(monkeypatch, compile_model, capture_graph)
+    record_property("execution_evidence", str(evidence))
+
+
+@pytest.mark.l3  # type: ignore[misc]
+def test_onerec_gr_beam_piecewise_decode(
+    monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None]
+) -> None:
+    evidence = _run_onerec_gr_beam(
+        monkeypatch, compile_model=True, capture_graph=False, capture_piecewise=True
+    )
+    record_property("execution_evidence", str(evidence))
 
 
 @pytest.mark.l3  # type: ignore[misc]
@@ -94,6 +133,7 @@ def _run_onerec_gr_beam(
     capture_graph: bool,
     online_reload_path: Path | None = None,
     stage_lm_head: bool = True,
+    capture_piecewise: bool = False,
 ) -> dict[str, Any]:
     model_path = os.environ.get("ONEREC_MODEL")
     if not model_path or not Path(model_path).is_dir():
@@ -163,7 +203,8 @@ def _run_onerec_gr_beam(
     backends_before = compilation_counter.num_backend_compilations
     compilation = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE if compile_model else CompilationMode.NONE,
-        cudagraph_mode=CUDAGraphMode.NONE,
+        cudagraph_mode=CUDAGraphMode.PIECEWISE if capture_piecewise else CUDAGraphMode.NONE,
+        cudagraph_capture_sizes=[64] if capture_piecewise else [],
         compile_sizes=[2, 32, 64, 128, 514, 640] if compile_model else [],
     )
     config = EngineArgs(
@@ -190,6 +231,27 @@ def _run_onerec_gr_beam(
         worker.load_model()
         runner = worker.model_runner
         runner.beam_workspace = BeamAdvanceWorkspace(2, 32, 32, 3, runner.device)
+        if capture_graph or capture_piecewise:
+            from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+
+            gr = GRConfig(
+                beam_max_width=32,
+                beam_max_decode_steps=3,
+                beam_graph_enabled=capture_graph,
+                beam_graph_batch_size=2,
+                beam_graph_widths=(16, 32),
+                deployment=DeploymentOptions(
+                    beam_batch_sizes=(2,),
+                    prefill_graph_enabled=capture_graph,
+                    prefill_token_buckets=(128, 640),
+                    npu_bsnd_capture_specs="640,2" if capture_graph else "",
+                ),
+            )
+            gr.write_to_vllm_config(config)
+            runner.graph_manager = AscendGraphManager(runner, gr, {})
+            if capture_piecewise:
+                assert config.compilation_config.is_attention_compiled_piecewise()
+                assert runner.graph_manager.piecewise_shape == (2, 32)
         memory = worker.determine_available_memory()
         register_all_kvcache_specs(config)
         specs = worker.get_kv_cache_spec()
@@ -516,7 +578,23 @@ def _run_onerec_gr_beam(
             assert graphs_seen > 0 and backend_calls > 0
         else:
             assert graphs_seen == backend_calls == 0
-        assert graph_status == {"mode": "eager"}
+        if capture_piecewise:
+            assert graph_status["piecewise_decode_shape"] == (2, 32)
+            assert graph_status["piecewise_fragments"] > 0
+            assert graph_status["piecewise_fragment_replays"] > 0
+            assert graph_status["replays"]["piecewise_decode"] == 3
+        elif capture_graph:
+            assert graph_status["mode"] == "acl_graph"
+            assert graph_status["decode_shapes"] == [(2, 16), (2, 32)]
+            assert graph_status["prefill_shapes"] == [
+                ("BSND", 640, 2),
+                ("TND", 128, 0),
+                ("TND", 640, 0),
+            ]
+            assert graph_status["replays"] == {"decode": 4, "TND": 1, "BSND": 1}
+            assert graph_status["misses"] == 0
+        else:
+            assert graph_status == {"mode": "eager"}
         return {
             "graph_status": graph_status,
             "compiler_graphs": graphs_seen,

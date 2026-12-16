@@ -48,6 +48,7 @@ class GRPlatform(Platform):
     canonical_constraint_backend = "platform"
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
+    requires_beam_only = False
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False

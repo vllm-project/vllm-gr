@@ -32,14 +32,18 @@ def check_runtime() -> dict[str, str]:
     return {"platform": "ascend", "cann": cann, **{name: actual for name, actual, _ in versions}}
 
 
+def is_a2_soc(soc: int) -> bool:
+    return 220 <= soc <= 225
+
+
 def check_device() -> None:
-    """Validate the bound device against the supported A2 hardware family."""
+    """Validate the bound device against A2 or Ascend 950 hardware."""
     import torch
 
     # SoC codes for the A2 family in the reference Ascend hardware table.
     soc = torch.npu.get_soc_version()
-    if not 220 <= soc <= 225:
-        raise RuntimeError(f"The independent Ascend backend requires A2, found SoC {soc}")
+    if not (is_a2_soc(soc) or soc == 260):
+        raise RuntimeError(f"The independent Ascend backend requires A2 or 950, found SoC {soc}")
 
 
 def install_npu_allocator_compat() -> bool:
