@@ -190,10 +190,13 @@ from the general tile, the number of KV heads and the GQA group size. It
 compares that count with the device's SM count to select a tile. Ragged
 and dynamic FA2 requests use the general tile.
 
-The fused FA2 kernel extends the prefix softmax one private token at a time.
-Each query head reads only its beam's suffix KV. Both the query-key dot
-product and the weighted value update use FP32, preserving small residuals
-when contributions from different suffix positions nearly cancel.
+The fused FA2 kernel rounds the normalized prefix output to the query dtype
+and retains its FP32 log-sum-exp. Each beam computes private QK scores in
+FP32. For pools of up to three positions, the kernel rounds the suffix
+weights for multiplication by V, keeps the denominator in FP32 and rounds
+the normalized suffix output before the FP32 log-sum-exp merge. This matches
+the native FA2 rounding boundaries. Reduction order can still change output
+bits. Larger pools use streaming FP32 updates after prefix normalization.
 
 The SM90 FA3 path scans
 the prefix with a fixed 64-by-128 WGMMA tile for BF16, head dimension 128,

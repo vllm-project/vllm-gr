@@ -190,6 +190,7 @@ def test_fused_beam_decode_onerec_page16(batch: int) -> None:
     "fa_version,page,batch,capacity,max_prefix",
     [
         pytest.param(2, 16, 1, 4, 513, id="2"),
+        pytest.param(2, 64, 2, 3, 513, id="2-page64"),
         pytest.param(3, 16, 1, 4, 513, id="3"),
         pytest.param(3, 64, 2, 4, 513, id="3-page64"),
         pytest.param(3, 16, 1, 1, 2049, id="3-page16-cap1"),
@@ -278,19 +279,58 @@ def _fused_runner(
 
 @pytest.mark.l2
 @torch.inference_mode()
-def test_fused_fa2_private_suffix_fp32_weights() -> None:
-    """Rounding exp(-0.5) to BF16 before multiplying V would erase the residual."""
-    width, page = 17, 64  # Two query heads per KV head and a partial final tile.
-    q, k, v, pk, pv, active = make_case(width, 4, 2, 128, 2, torch.bfloat16, prefix_len=page)
-    # The paired query heads see scores (0, -0.5) and (0, 0).
+def test_fused_fa2_output_rounding() -> None:
+    """For zero scores, rounding a three-token mean before merging leaves a residual."""
+    q, k, v, pk, pv, active = make_case(1, 2, 1, 128, 3, torch.bfloat16, prefix_len=64)
+    q.zero_()
+    pv.zero_()
+    v.zero_()
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    length = table.new_zeros((1,))
+    step = table.new_zeros((1,))
+    output = torch.empty_like(q)
+    case = (q, k, v, pk[None], pv[None], active)
+    cu_q = table.new_tensor([0, 1])
+    replay = _fused_runner(case, output, table, length, cu_q, step, graph_replay=True)
+    # BF16(1/3) = 171/512. Test each side of the merge with the same cancellation.
+    for n, pos in ((3, 0), (1, 2)):
+        length.fill_(n)
+        step.fill_(pos)
+        pv[0] = 1 if n == 3 else -1
+        v[1, :, :, 0] = -pv[0]
+        replay()
+        torch.testing.assert_close(output, torch.full_like(q, 2**-11), atol=4e-6, rtol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("scale", [0.0, -0.17], ids=["zero", "negative"])
+@torch.inference_mode()
+def test_fused_fa2_nonpositive_scale(scale: float) -> None:
+    _check_fused_beam_decode(2, 17, 135, True, heads=4, kv_heads=2, dim=64, scale=scale)
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_fused_fa2_private_suffix_rounding() -> None:
+    """Compare controlled BF16 boundaries with the native FA2 merge and dense attention."""
+    from vllm_gr.v1.attention.backends.beam_short_suffix_fa2 import merge_short_suffix_fa2
+
+    width = 17  # Two Q heads per KV head, with a partial final tile.
+    q, k, v, pk, pv, active = make_case(width, 4, 2, 128, 3, torch.bfloat16, prefix_len=64)
     q.zero_()
     q[:, ::2, 0] = 1
+    q[:, 1::2, 0] = -1
     k[1].zero_()
     k[1, :, :, 1, 0] = -0.5
-    v[1, :, :, 0] = -0.60546875
-    v[1, :, :, 1] = 1
+    k[1, :, :, 2, 0] = 0.5
+    # Even heads see scores (0, -0.5, 0.5). Channels 0 and 3 cancel
+    # BF16(exp(-0.5)) and BF16(exp(-1)) at the second and third token.
+    v[1].zero_()
+    v[1, :, :, 0, :4] = v.new_tensor([-0.60546875, 7 / 8, 255 / 256, 0])
+    v[1, :, :, 1, :4] = v.new_tensor([1, 0, 0, 1])
+    v[1, :, :, 2, 3] = -0.3671875
     v[1, :, 1].neg_()
-    v[1, 1::2].mul_(2)
+    v[1, 1::2].neg_()
     pk.zero_()
     pv.fill_(1)
     table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
@@ -298,21 +338,28 @@ def test_fused_fa2_private_suffix_fp32_weights() -> None:
     cu_q = table.new_tensor([0, width])
     step_buf = table.new_full((1,), -1)
     output = torch.empty_like(q)
+    native = torch.empty_like(q)
 
     case = (q, k, v, pk[None], pv[None], active)
     replay = _fused_runner(case, output, table, lengths, cu_q, step_buf, graph_replay=True)
-    # Replay the cancellation twice with complementary masks and different
-    # neighboring beam histories. The KV heads have opposite residuals.
-    for step, length in ((0, page), (1, 0), (1, 0), (-1, page)):
+    for step, length in ((0, 1), (1, 0), (2, 0), (1, 1), (-1, 1)):
         step_buf.fill_(step)
         lengths.fill_(length)
         active.logical_not_()
-        v[1, 1::2].neg_()
         replay()
-        _, _, dense = reference(q, k, v, pk[:length], pv[:length], step, active, scale=1.0)
-        torch.testing.assert_close(output, dense.bfloat16(), atol=0, rtol=0)
-        if step == 1:
-            assert (output[active, ::2] != 0).all()
+        prefix, lse, dense = reference(q, k, v, pk[:length], pv[:length], step, active, scale=1.0)
+        merge_short_suffix_fa2(native, q, prefix.bfloat16(), lse, k, v, 1, step_buf, 1.0, active)
+        torch.testing.assert_close(output, native, atol=0, rtol=0)
+        torch.testing.assert_close(output.float(), dense, atol=0.002, rtol=0)
+        if length == 0 and step == 1:
+            # Dividing by 1 + exp(-0.5) gives 139/256 and 159/256 after BF16
+            # rounding. Rounding the weights or their sum changes one of them.
+            expected = q.new_tensor([0, 139 / 256, 159 / 256])
+            assert (output[active, ::2, :3].abs() == expected).all()
+        if length == 0 and step == 2:
+            # The third token raises the maximum, so all three weights must
+            # use that maximum before their conversion to BF16.
+            assert (output[active, ::2, 3] == 0).all()
 
 
 @pytest.mark.l2
@@ -438,11 +485,11 @@ def _check_fused_beam_decode(
     config: BeamDecodeConfig = FUSED_CONFIG,
     suffix_length: int | None = None,
     capacity: int = 3,
+    scale: float = 0.17,
 ) -> None:
     """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
     rows = batch * width
     slot = 1 if batch == 1 else 0
-    scale = 0.17  # Distinct from the default for both head dimensions.
     query, source_keys, source_values, _, _, active = make_case(
         rows, heads, kv_heads, dim, capacity, dtype
     )
