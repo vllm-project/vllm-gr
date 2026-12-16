@@ -76,6 +76,7 @@ class PolicyWorkerExtension:
         graph = getattr(runner, "_beam_decode_graph", None)
         runtime = getattr(runner, "_gr_v2_runtime", None)
         inputs = runtime.inputs if runtime is not None else None
+        states = getattr(runner, "req_states", None)
         return {
             "source": str(Path(model_runner_patch.__file__).resolve()),
             "runner_class": f"{type(runner).__module__}.{type(runner).__name__}",
@@ -90,7 +91,7 @@ class PolicyWorkerExtension:
             else {},
             "backend_rows": runner.constraint_backend.current.info.max_rows,
             "owner_closed": owner is None or owner.closed,
-            "native_requests": runner.req_states.num_reqs,
+            "native_requests": states.num_reqs if states is not None else len(runner.requests),
             "pending_native_output": getattr(runner, "execute_model_state", None) is not None,
             "sessions": len(getattr(runner, "_beam_sessions", {})),
             "resources_released": owner is None
@@ -116,7 +117,7 @@ def check_idle(value: dict[str, Any]) -> None:
 
 
 def startup_expectations(
-    *, config: dict[str, Any], max_num_seqs: int, enforce_eager: bool
+    *, runner: str, config: dict[str, Any], max_num_seqs: int, enforce_eager: bool
 ) -> tuple[int, list[int]]:
     """Keep persistent Backend capacity separate from the selected graph set."""
     from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
@@ -124,6 +125,7 @@ def startup_expectations(
 
     cfg = load_gr_config(overrides=config)
     assert cfg.beam_max_width is not None
+    assert runner == "v2", runner
 
     max_batch = max(SUPPORTED_BEAM_BATCH_SIZES)
     batches = [b for b in cfg.deployment.beam_batch_sizes if b <= max_num_seqs]
@@ -160,6 +162,7 @@ def run(args: argparse.Namespace) -> None:
         shutdown_timeout=10,
     )
     expected_rows, expected_batches = startup_expectations(
+        runner=args.runner,
         config=config,
         max_num_seqs=kwargs["max_num_seqs"],
         enforce_eager=kwargs["enforce_eager"],

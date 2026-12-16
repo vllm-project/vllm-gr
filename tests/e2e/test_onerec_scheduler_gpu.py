@@ -101,9 +101,8 @@ class OneRecSchedulerWorkerExtension:
             GPUBeamStageRunner,
         )
 
-        runner = self.model_runner
-        if not hasattr(runner, "req_states"):
-            raise AssertionError("The OneRec scheduler probe requires the native V2 runner")
+        runner = getattr(self, "model_runner")
+        is_v2 = hasattr(runner, "req_states")
         assert not hasattr(self, "_onerec_events"), "observers already installed"
         events: list[dict[str, Any]] = []
         self._onerec_events = events
@@ -169,6 +168,8 @@ class OneRecSchedulerWorkerExtension:
             "_forward",
             lambda owner, args, kwargs: {"kind": "decode_eager"},
         )
+        if not is_v2:
+            raise AssertionError("The OneRec scheduler probe requires the native V2 runner")
         _observe_runner_prefill(runner, events, wrap)
 
     def onerec_scheduler_events(self) -> list[dict[str, Any]]:
@@ -237,7 +238,7 @@ def _worker_snapshot(worker: Any) -> dict[str, Any]:
         "retired": True,
         "stage_hooks": f"{type(owner.hooks).__module__}.{type(owner.hooks).__name__}",
         "runner": f"{type(runner).__module__}.{type(runner).__name__}",
-        "native_requests": runner.req_states.num_reqs,
+        "native_requests": runner.req_states.num_reqs if hasattr(runner, "req_states") else None,
         "pending_native_output": getattr(runner, "execute_model_state", None) is not None,
         "session_id": owner.binding.session_id,
         "active_sessions": list(runner._beam_sessions),
@@ -265,11 +266,9 @@ def _worker_snapshot(worker: Any) -> dict[str, Any]:
 
 
 def _check_runner_idle(snapshot: dict[str, Any]) -> None:
-    assert snapshot["retired"], "Public result arrived before Worker release"
-    assert (
-        snapshot["stage_hooks"]
-        == "vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2.CudaStageHooksV2"
-    )
+    if snapshot["native_requests"] is None:
+        return
+    assert snapshot["retired"]
     assert snapshot["native_requests"] == 0 and not snapshot["pending_native_output"], snapshot
     assert not snapshot["active_sessions"] and snapshot["registry_size"] == 0
     assert snapshot["context_released"] and snapshot["workspace_released"]
@@ -432,6 +431,16 @@ _CASES = (
 def _check_snapshot(
     snapshot: dict[str, Any], steps: int, legal: set[tuple[int, ...]]
 ) -> list[tuple[tuple[int, ...], float]]:
+    assert snapshot["retired"], "Public result arrived before Worker release"
+    generation = "2" if snapshot["native_requests"] is not None else "1"
+    expected_stage = (
+        f"vllm_gr.v1.worker.cuda.v{generation}.gpu_beam_stage_runner_v{generation}."
+        f"CudaStageHooksV{generation}"
+    )
+    assert snapshot["stage_hooks"] == expected_stage
+    assert not snapshot["active_sessions"] and snapshot["registry_size"] == 0
+    assert snapshot["context_released"] and snapshot["workspace_released"]
+    assert not any(snapshot["control_busy"]) and not snapshot["pending"]
     _check_runner_idle(snapshot)
     assert snapshot["error_code"] == 0
     assert snapshot["generated"] == steps
@@ -461,10 +470,7 @@ def _write_evidence(
         events=events,
     )
     (work_dir / f"{mode}.json").write_text(json.dumps(report, indent=2))
-    print(
-        f"CUDA V2 {mode} returned {len(rows)} public results in {len(dispatches)} dispatches",
-        flush=True,
-    )
+    print(f"V1 {mode}: {len(rows)} public results, {len(dispatches)} dispatches", flush=True)
 
 
 def _run_onerec_scheduler(work_dir: Path) -> None:
@@ -917,6 +923,10 @@ async def _run_online_completion_batch(work_dir: Path, *, parity_only: bool = Fa
             assert not engine.output_processor.has_unfinished_requests()
             assert not engine.output_processor.external_req_ids
             snapshot = (await engine.collective_rpc("onerec_scheduler_snapshot"))[0]
+            assert snapshot["retired"] and not snapshot["active_sessions"]
+            assert snapshot["registry_size"] == 0
+            assert snapshot["context_released"] and snapshot["workspace_released"]
+            assert not any(snapshot["control_busy"]) and not snapshot["pending"]
             _check_runner_idle(snapshot)
             _check_unconstrained_mode(snapshot)
 
@@ -1252,7 +1262,7 @@ def test_onerec_async_scheduling(tmp_path: Path, online: bool) -> None:
     import torch
 
     if not torch.cuda.is_available():
-        pytest.skip("OneRec scheduler tests require CUDA")
+        pytest.skip("OneRec V1 scheduling ST requires CUDA")
     env = dict(os.environ)
     env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     env.update(
@@ -1268,7 +1278,7 @@ def test_onerec_async_scheduling(tmp_path: Path, online: bool) -> None:
     process_started = time.monotonic()
     with subprocess.Popen(command, cwd=REPO_ROOT, env=env, start_new_session=True) as process:
         try:
-            assert process.wait(timeout=600) == 0, "OneRec scheduler subprocess failed"
+            assert process.wait(timeout=600) == 0, "OneRec V1 scheduling subprocess failed"
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)

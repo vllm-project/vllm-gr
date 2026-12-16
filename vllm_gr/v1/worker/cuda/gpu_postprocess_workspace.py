@@ -256,8 +256,8 @@ def initialize_beam_postprocess_workspaces(
 ):
     """Prewarm the configured CUDA Beam postprocess bucket on ``runner``.
 
-    The default capacity covers every supported logical batch size with
-    the same fixed-address state and selection storage.
+    V1 reserves the largest supported logical batch so every admitted size
+    reuses the same fixed-address state and selection storage.
     """
 
     device = torch.device(getattr(runner, "device", "cpu"))

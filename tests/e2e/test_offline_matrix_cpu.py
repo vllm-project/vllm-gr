@@ -22,7 +22,6 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 def test_dashboard_workloads_and_customer_schedule(monkeypatch: Any) -> None:
     monkeypatch.delenv("GPU_BENCHMARK_SPECS", raising=False)
     monkeypatch.delenv("GPU_BENCHMARK_BATCH_SIZE", raising=False)
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     specs = matrix._selected_specs()
     expected = {
         f"{beam}:{length}:{batch}"
@@ -65,7 +64,7 @@ def test_dashboard_workloads_and_customer_schedule(monkeypatch: Any) -> None:
             ):
                 assert flag not in argv
         env = matrix._scenario_env(spec)
-        assert "VLLM_USE_V2_MODEL_RUNNER" not in env
+        assert env["VLLM_USE_V2_MODEL_RUNNER"] == "1"
         assert env["VLLM_GR_PREFILL_GRAPH_KV_BOUND"] == "4096"
         assert env["VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS"] == str(
             parse_scenario_spec(spec)["batch"]

@@ -216,6 +216,7 @@ def run(args: argparse.Namespace) -> int:
         "worker_extension_cls": "tests.e2e.model_runner_policy_isolation.PolicyWorkerExtension",
     }
     expected_rows, expected_batches = startup_expectations(
+        runner="v2",
         config=config,
         max_num_seqs=kwargs["max_num_seqs"],
         enforce_eager=kwargs["enforce_eager"],

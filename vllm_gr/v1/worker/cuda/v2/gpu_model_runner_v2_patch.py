@@ -47,9 +47,20 @@ def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
 def make_patched_execute_model_v2(
     _orig_execute_model: Callable[..., Any],
 ) -> Callable[..., Any]:
-    """Dispatch GR retirement and stage frames, rejecting legacy Beam requests.
+    """Slim execute_model wrapper for the V2 ModelRunner (beam_search only).
 
-    Ordinary requests keep the native execute_model path.
+    Refactor design §4.2: under V2 the beam surface is the persistent GR
+    stage path; the LEGACY ``beam_data`` frame stack (M1 remap / M2 inline
+    sample / session refresh) is not supported.  The
+    wrapper therefore:
+
+    - dispatches retirement and stage control frames (shared helpers);
+    - FAILS FAST on a ``beam_data`` frame — the historical alternative was a
+      silent wrong-beam-results mode when the retired V1/V2 flag resolved
+      differently than the patch layer assumed (ISSUES §1.1); a loud error
+      names the remediation (configure gr.beam_width);
+
+    Everything else is the untouched native ``execute_model``.
     """
     if getattr(_orig_execute_model, _WORKER_EXECUTE_PATCH_MARKER, False):
         return _orig_execute_model
@@ -88,7 +99,8 @@ def make_patched_execute_model_v2(
     def patched_execute_model_v2(
         self: Any, scheduler_output: Any, *args: Any, **kwargs: Any
     ) -> Any:
-        # GC freeze waits for in-flight executions to drain before collecting.
+        # Same quiescent-boundary tracking as the V1 wrapper: the GC-freeze
+        # daemon waits for in-flight executions to drain before collecting.
         gr_gc._enter_worker_execute()
         try:
             return _patched_execute_model_step_v2(self, scheduler_output, *args, **kwargs)
@@ -108,10 +120,15 @@ def make_patched_sample_tokens_v2(
 
     @wraps(_orig_sample_tokens)
     def patched_sample_tokens(self: Any, grammar_output: Any, *args: Any, **kwargs: Any) -> Any:
-        # The stage runner owns sampling and the asynchronous output copy.
+        # Persistent GR stage execution (beam_search contract): the stage
+        # runner produced the dispatch's outputs on the compute stream and
+        # owns the async D2H; bypass the native sampler entirely (V1 parity
+        # with make_patched_sample_tokens_gpu).
         stage_runner = getattr(self, "_gr_gpu_stage_runner", None)
         if stage_runner is not None and stage_runner.pending is not None:
             return stage_runner.sample(grammar_output)
+        # No legacy beam_data frame under V2 (fail-fast in the slim execute
+        # wrapper); ordinary frames sample natively.
         return _orig_sample_tokens(self, grammar_output, *args, **kwargs)
 
     setattr(patched_sample_tokens, _WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER, True)
@@ -214,7 +231,8 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
 
         # All applicable CUDA graphs are now captured and the serving-time
         # heap is fully built. Freeze it so long-lived post-startup objects
-        # are not rescanned by gen-1/gen-2 GC during serving.
+        # are not rescanned by gen-1/gen-2 GC during serving (V1 parity;
+        # measured 29-36ms collected=0 pauses when missing).
         from vllm_gr.v1.worker.gr_gc import (
             freeze_gc_after_graph_capture,
         )

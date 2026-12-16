@@ -39,6 +39,7 @@ def test_probe_separates_capture_policy_from_backend_capacity(
         "candidate_width": [128] * 3,
     }
     assert startup_expectations(
+        runner="v2",
         config={**beam, **deployment},
         max_num_seqs=max_seqs,
         enforce_eager=eager,

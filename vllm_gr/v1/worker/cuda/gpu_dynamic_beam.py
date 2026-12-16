@@ -113,8 +113,8 @@ class GPUDynamicBeam:
     def pack_final(self, output: Any) -> None:
         """Fill the existing compact payload, preserving its async lifecycle.
 
-        All beams finish at the fixed horizon, so ``length_penalty`` needs
-        no separate ranking pass. The native ratio
+        ``length_penalty`` needs no separate ranking pass: V1 always finishes
+        at the fixed horizon, so the native ratio
         ``(prompt + max_tokens) / effective_length`` is exactly 1 and the
         retained order is already the native ranking order.
         """
