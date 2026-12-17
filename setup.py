@@ -97,6 +97,12 @@ def detect_target_device() -> str:
         _cached_device = "cpu"
         return _cached_device
 
+    logger.warning(
+        "VLLM_GR_TARGET_DEVICE is not set; auto-detecting the target device "
+        "from the ambient torch install. Set it explicitly for reproducible "
+        "wheels."
+    )
+
     try:
         import torch
 
