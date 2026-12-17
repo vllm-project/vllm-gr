@@ -68,6 +68,7 @@ class BeamDecodePlan:
     prefix: PrefixPlan | None = None
     config: BeamDecodeConfig | None = None
     reason: str | None = None
+    native_graph: Literal["startup", "always"] | None = None
 
     def __post_init__(self) -> None:
         if self.prefix is not None and (
@@ -104,6 +105,12 @@ class BeamDecodePlan:
         """Remove specialization for startup capture or a rejected layer."""
         return BeamDecodePlan(reason=reason)
 
+    def for_graph(self, *, strict: bool = False, startup: bool = False) -> BeamDecodePlan:
+        """Choose the replay backend only when a graph is actually enabled."""
+        if strict or self.native_graph is None:
+            return self
+        return self.as_native() if startup or self.native_graph == "always" else self
+
     def require_fused(self, fa_version: int | None = None) -> None:
         """Reject an incompatible plan before graph selection or dispatch."""
         if self.config is None:
@@ -129,6 +136,12 @@ _SMALL_GRID = BeamDecodeConfig(block_m=16, block_n=128, num_warps=4, num_stages=
 _SHORT_PREFIX = BeamDecodeConfig(block_m=16, block_n=64, num_warps=4, num_stages=1)
 _EIGHT_WARPS = BeamDecodeConfig(block_m=32, block_n=128, num_warps=8, num_stages=2)
 _HOPPER_FA3 = BeamDecodeConfig(block_m=64, block_n=128, num_warps=4, num_stages=2, fa_version=3)
+_SHORT_PREFIX_LIMIT = 2 * FUSED_CONFIG.block_n
+
+
+def _sm80_ctas_per_request(shape: PrefixShape) -> int:
+    group = shape.heads // shape.kv_heads
+    return shape.kv_heads * FUSED_CONFIG.query_tiles(shape.width, group)
 
 
 def _tile_size_sm80(shape: PrefixShape, suffix_length: int, sm_count: int) -> BeamDecodeConfig:
@@ -150,9 +163,7 @@ def _tile_size_sm80(shape: PrefixShape, suffix_length: int, sm_count: int) -> Be
 
     # Estimate parallelism with the general tile, before choosing a smaller M.
     # Compare CTA counts to SM count, not to a particular batch or beam width.
-    if shape.length > 2 * FUSED_CONFIG.block_n:
-        return FUSED_CONFIG
-    ctas = shape.batch * shape.kv_heads * FUSED_CONFIG.query_tiles(shape.width, group)
+    ctas = shape.batch * _sm80_ctas_per_request(shape)
     if ctas < sm_count:
         return _SMALL_GRID
     if shape.length <= FUSED_CONFIG.block_n:
@@ -203,6 +214,7 @@ def resolve_fused_plan(
             return BeamDecodePlan(reason="unsupported_geometry")
     elif (
         capability == (8, 0)
+        and shape.length <= _SHORT_PREFIX_LIMIT
         and len(prefix_lengths) == shape.batch
         and all(n == shape.length for n in prefix_lengths)
     ):
@@ -260,10 +272,31 @@ def resolve_beam_decode_plan(
             reason = "prefix_table_too_small"
     if not enable_fused:
         return BeamDecodePlan(reason=reason)
-    return resolve_fused_plan(
+    plan = resolve_fused_plan(
         shape,
         prefix_lengths=prefix_lengths,
         suffix_length=suffix_length,
         fa_version=fa_version,
         fingerprint=fingerprint,
     )
+    if (
+        plan.config is not FUSED_CONFIG
+        or tuple(fingerprint["capability"]) != (8, 0)
+        or len(prefix_lengths) != shape.batch
+    ):
+        return plan
+
+    # Graph replay removes the eager launch savings. Count only CTAs
+    # that keep scanning after the short prefix window, even for ragged KV.
+    ctas = _sm80_ctas_per_request(shape)
+    sms = fingerprint.get("sm_count", 0)
+    if not 0 < sms < shape.batch * ctas:
+        return plan
+    if shape.length > _SHORT_PREFIX_LIMIT:
+        long_requests = sum(n > _SHORT_PREFIX_LIMIT for n in prefix_lengths)
+        if long_requests * ctas > sms:
+            return replace(plan, native_graph="always")
+    # Startup binds a dummy one-token prefix. Warm the capacity case.
+    if max_model_len > _SHORT_PREFIX_LIMIT:
+        return replace(plan, native_graph="startup")
+    return plan

@@ -149,6 +149,28 @@ def _plan(shape=_SHAPE, **overrides):
     return resolve_beam_decode_plan(shape, **(options | overrides))
 
 
+def test_sm80_graph_counts_only_long_prefix_ctas():
+    # Each request needs eight query tiles per KV head, including a partial tile.
+    shape = replace(_SHAPE, width=113, length=257)
+    device = {"capability": [8, 0], "sm_count": 127}
+    plan = _plan(shape, enable_fused=True, fingerprint=device)
+    assert plan.kind == "fused" and plan.for_graph(strict=True) is plan
+    assert plan.for_graph() == BeamDecodePlan()
+    for lengths in ([256, 257], [257], []):
+        mixed = _plan(shape, enable_fused=True, prefix_lengths=lengths)
+        assert mixed.for_graph() is mixed
+    for changes in ({"width": 64}, {"length": 256}, {"batch": 1}):
+        assert _plan(replace(shape, **changes), enable_fused=True).for_graph().kind == "fused"
+    for capability, sms in (([8, 0], 128), ([8, 0], 0), ([9, 0], 108)):
+        device = {"capability": capability, "sm_count": sms}
+        assert _plan(shape, enable_fused=True, fingerprint=device).for_graph().kind == "fused"
+
+    startup = _plan(replace(shape, length=1), enable_fused=True)
+    assert startup.for_graph() is startup
+    assert startup.for_graph(startup=True) == BeamDecodePlan()
+    assert startup.for_graph(startup=True, strict=True) is startup
+
+
 def test_calibrated_fa2_has_priority_only_when_the_split_is_usable():
     fingerprint = {"capability": [8, 0], "sm_count": 92}
     geometry = {"heads": 16, "kv_heads": 8, "dim": 128, "dtype": "torch.bfloat16", "block_size": 16}

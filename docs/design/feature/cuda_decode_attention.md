@@ -107,8 +107,9 @@ width. The runtime uses the same key for capture failures.
 
 Segmented lengths round up to a page through 1024 tokens and then to the
 1024-token ladder, capped at page-aligned model capacity. Startup replaces a
-segmented plan with a native plan at model capacity. A fused startup plan
-retains its launch key. If a later stage needs native attention, it can
+segmented plan with a native plan at model capacity. For SM80 FA2, startup
+also uses model capacity to choose which backend to warm up because its
+dummy prefix contains one token. If a later stage needs native attention, it can
 capture the native variant alongside the live fused startup graph. Losing
 a published graph is still an error. New variants can cost capture time and
 graph memory on first use. Replay reads changing lengths, page IDs, Decode
@@ -189,6 +190,14 @@ uniform SM80 prefixes with two private tokens, it estimates the CTA count
 from the general tile, the number of KV heads and the GQA group size. It
 compares that count with the device's SM count to select a tile. Ragged
 and dynamic FA2 requests use the general tile.
+
+For SM80 FA2 graph replay, each request whose prefix spans more than two
+general KV tiles contributes `kv_heads * ceil(width * group / block_m)` long
+CTAs. When their total exceeds the device's SM count, the planner selects
+native attention to limit repeated prefix scans. This choice does not
+increment the fallback counter. Eager execution keeps fusion to save kernel
+launches, including after a graph refusal. Strict mode keeps eligible
+launches fused in both modes.
 
 The fused FA2 kernel rounds the normalized prefix output to the query dtype
 and retains its FP32 log-sum-exp. Each beam computes private QK scores in

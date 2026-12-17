@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Startup graph publication is conditional on capture, release and GPU health."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -741,13 +742,18 @@ def test_diagnostics_count_completed_decode_stages_only(
         md.beam_decode_observer.record("native", "tensor_layout")
         return "eager"
 
+    # The next stage prefers the native graph but should still retry fused in eager.
+    md.beam_decode_plan = replace(md.beam_decode_plan, native_graph="always")
     graph.ready = False
+    graph.can_capture_native_variant = Mock(return_value=True)
     graph.capture = Mock(side_effect=BeamDecodeCaptureUnsupported("capture refused"))
     graph.discard_selected = Mock()
     owner._forward = Mock(side_effect=[RuntimeError("forward failed")])
     with pytest.raises(RuntimeError, match="forward failed"):
         hooks.decode_logits(owner)
     assert md.beam_decode_observer is None
+    assert md.beam_decode_plan.kind == "fused"
+    assert get_v2_runtime(worker).runtime_failures == {(1, 4): "capture refused"}
     owner._forward = fallback
     assert hooks.decode_logits(owner) == "eager"
     graph.capture.assert_called_once()

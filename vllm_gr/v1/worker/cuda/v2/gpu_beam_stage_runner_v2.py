@@ -126,11 +126,6 @@ class CudaStageHooksV2(CudaStageHooks):
             if plan is None:
                 raise BeamDecodeStrictError("missing_plan")
             plan.require_fused(getattr(metadata, "explicit_fa_version", None))
-        variant = attention_graph_variant(metadata)
-        geometry = (batch_size, owner.inputs.width, *variant)
-        if geometry in runtime.runtime_failures:
-            owner.graph = None
-            return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
         startup_failed = runtime.capture_failed or batch_size in (runtime.startup_failures or {})
         enabled = (
             not worker.model_config.enforce_eager
@@ -138,6 +133,16 @@ class CudaStageHooksV2(CudaStageHooks):
             and batch_size in cfg.deployment.beam_batch_sizes
             and not startup_failed
         )
+        eager_plan = plan
+        if enabled and plan is not None:
+            plan = plan.for_graph(strict=strict)
+        variant = plan.graph_variant if plan is not None else attention_graph_variant(metadata)
+        geometry = (batch_size, owner.inputs.width, *variant)
+        if enabled and geometry in runtime.runtime_failures:
+            owner.graph = None
+            return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
+        if plan is not eager_plan:
+            metadata.beam_decode_plan = plan
         owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
         if owner.graph is not None and variant:
             owner.graph.select(batch_size, owner.inputs.width, *variant)
@@ -166,6 +171,8 @@ class CudaStageHooksV2(CudaStageHooks):
                 owner.graph.discard_selected()
                 runtime.runtime_failures[geometry] = str(error)
                 owner.graph = None
+                if plan is not eager_plan:
+                    metadata.beam_decode_plan = eager_plan
                 logger.warning(
                     "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
                     batch_size,
