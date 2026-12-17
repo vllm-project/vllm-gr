@@ -35,7 +35,7 @@ def _capture_batches(
     *,
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
-    log_radix_summary: bool = True,
+    profile_only: bool = False,
 ) -> dict[int, str]:
     from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
         ensure_prefix_calibration,
@@ -45,7 +45,7 @@ def _capture_batches(
     # The probe needs the GPU to itself and degrades to no calibration on failure.
     ensure_prefix_calibration(worker)
     failures = {}
-    radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
+    radix_capture_rows: dict[tuple[int, int], bool] | None = None if profile_only else {}
     for batch in batches:
         error = _capture_batch(
             worker,
@@ -53,6 +53,7 @@ def _capture_batches(
             hooks_type=hooks_type,
             allow_eager_fallback=allow_eager_fallback,
             radix_capture_rows=radix_capture_rows,
+            profile_only=profile_only,
         )
         if error is not None:
             failures[batch] = error
@@ -73,10 +74,12 @@ def _capture_batch(
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
     radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+    profile_only: bool = False,
 ) -> str | None:
     """Capture the explicit batch selected by the V2 entry point."""
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+        _batch_finished,
         get_stage_runner,
     )
     from vllm_gr.v1.worker.gr_context import (
@@ -94,6 +97,13 @@ def _capture_batch(
     request_ids = (
         (name,) if batch_size == 1 else tuple(f"{name}_{index}" for index in range(batch_size))
     )
+    # Reuse the largest existing startup owner. The compiler needs the serving
+    # history stride and completed capacity, even though capture only runs one
+    # Decode forward. Smaller batches use a prefix of the same row layouts.
+    pool = getattr(worker, "_beam_postprocess_workspaces", None)
+    warmup_size = getattr(pool, "kernel_warmup_batch", 0)
+    warmup_batch = warmup_size == batch_size
+    steps = cfg.beam_max_decode_steps if warmup_batch else 2
     m = GRStageMetadata(
         session_id=name,
         dispatch_id=0,
@@ -104,7 +114,7 @@ def _capture_batch(
         input_device_state=None,
         output_device_state=GRDeviceStateRef(name, 0),
         # The capture includes Decode step 0 after the first Prefill token.
-        beam_params=BeamBatchParams(width, 2, 0.0, (), True),
+        beam_params=BeamBatchParams(width, steps, 0.0, (), True),
         output_options=BeamOutputOptions(width, True, True, True),
         num_prompt_tokens=batch_size,
         request_ids=request_ids,
@@ -127,7 +137,7 @@ def _capture_batch(
                 kind=GRStageKind.DECODE,
                 stage_index=1,
                 decode_step=0,
-                is_last_stage=True,
+                is_last_stage=steps == 2,
                 input_device_state=GRDeviceStateRef(name, 0),
                 output_device_state=GRDeviceStateRef(name, 1),
                 kv_blocks=((0,),) * batch_size,
@@ -144,10 +154,19 @@ def _capture_batch(
                     // owner.inputs.block_size
                     * owner.inputs.block_size
                 )
-            owner.input_ids.zero_()
-            owner.positions.zero_()
-            owner.execution_mask.zero_()
-            owner.beam.session.context.decode_step_buf.fill_(-1)
+            if warmup_batch and not profile_only:
+                from vllm_gr.v1.worker.cuda.gr_inputs import bind_device_inputs
+
+                # Finished rows give capture its usual zero inputs and inactive
+                # mask while loading the actual Decode binding kernels. A
+                # new session resets the state before reusing this owner.
+                owner.beam.state.is_finished[:batch_size].fill_(True)
+                bind_device_inputs(owner.prepared, owner)
+            else:
+                owner.input_ids.zero_()
+                owner.positions.zero_()
+                owner.execution_mask.zero_()
+                owner.beam.session.context.decode_step_buf.fill_(-1)
             try:
                 graph = owner.capture_forward()
             except BeamDecodeCaptureUnsupported as error:
@@ -159,6 +178,32 @@ def _capture_batch(
                 # the dummy session; a device error here aborts startup.
                 torch.accelerator.synchronize(worker.device)
                 fallback_error = error
+            if warmup_size and not profile_only:
+                owner.warmup_slice_projection()
+            # Profile the same state size but only compile against the final
+            # owner's addresses, outside graph capture and before release.
+            if warmup_batch and not profile_only:
+                from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
+
+                for runner in owner.beam.runners:
+                    runner.warmup_kernels()
+                # Admission takes the token maximum before Prefill can launch.
+                # Load both control reductions using read-only capture rows.
+                state = owner.beam.state
+                state.num_generated_tokens[:batch_size].amax()
+                _batch_finished(state.is_finished[:batch_size], state.error_code[:batch_size])
+                output = GPUBeamFinalOutput(owner, owner.bindings, m.beam_params, m.output_options)
+                output.warmup_kernels(owner)
+                if width >= 64:
+                    # The fixed-column layout uses a different Top-K capacity and pack kernel.
+                    output.reset(
+                        owner,
+                        owner.bindings,
+                        m.beam_params,
+                        BeamOutputOptions(width, True, True, False),
+                    )
+                    output.warmup_kernels(owner)
+                logger.info("Warmed CUDA Beam kernels for %d rows and %d steps", batch_size, steps)
             workspace = owner.beam.workspace
             if workspace.radix_scratch is not None:
                 for runner in owner.beam.runners:

@@ -1478,3 +1478,27 @@ def test_mcap_i32_interleaved_and_defensive_guards() -> None:
     assert torch.equal(big_ids[-1], expected_ids)
     assert bool(big_valid.all().item())
     assert bool((big_counts == small_k).all().item())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("tail", [13, LOCAL_TILE_SIZE + 13])  # type: ignore[misc]
+def test_flash_sliced_prewarm_covers_alternate_first_slices(
+    monkeypatch: pytest.MonkeyPatch, tail: int
+) -> None:
+    from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
+
+    cols = 3 * LOCAL_TILE_SIZE
+    calls = _flash_backend("reference_topk", monkeypatch)
+    mcap.prewarm_sliced_topk(
+        rows=2048,
+        vocab_size=2 * cols + tail,
+        top_k=128,
+        slice_cols=cols,
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+    )
+    # The two full slices can both lead, but a short tail can only be merged.
+    assert sorted(width for _, width in calls) == sorted(
+        [cols, cols] + ([tail] if tail >= LOCAL_TILE_SIZE else [])
+    )
+    assert all(256 < rows < 2048 and rows % 16 == 0 for rows, _ in calls)

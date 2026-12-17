@@ -481,13 +481,9 @@ class GPUBeamStageRunner:
         self.worker, self.beam, self.bindings, self.backend = worker, beam, bindings, backend
         self.binding = bindings[0]
         self.batch_view = beam.layout
-        # Device indexing is part of Decode binding and must not upload a CPU
-        # index tensor while a CUDA graph is being captured.
-        self.state_rows = torch.tensor(
-            tuple(binding.state_row for binding in bindings),
-            dtype=torch.long,
-            device=beam.state.device,
-        )
+        # Bindings were validated as the contiguous prefix above. Views avoid
+        # a host-to-device index upload and gathers on every Decode step.
+        self.state_rows = slice(0, len(bindings))
         self.hooks: CudaStageHooks = hooks
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
@@ -684,7 +680,7 @@ class GPUBeamStageRunner:
         self.previous = stages[0]
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.device_control[slot, 0, :1].copy_(
-            self.beam.state.num_generated_tokens[: len(self.bindings)].amax().reshape(1)
+            self.beam.state.num_generated_tokens[self.state_rows].amax().reshape(1)
         )
         return execution
 
@@ -802,6 +798,23 @@ class GPUBeamStageRunner:
             self._head_slice_max_bytes,
         )
         return int(cols) if use_slicing else 0
+
+    def warmup_slice_projection(self) -> None:
+        """Load the two possible slice GEMM shapes without sampling or calibration."""
+        rows = len(self.bindings) * self.beam.state.beam_width
+        cols = self.head_slice_cols(rows)
+        if not cols or self._head_layout is None:
+            return
+        weight, ready = self._head_layout
+        torch.cuda.current_stream(weight.device).wait_event(ready)
+        hidden = weight.new_zeros((rows, weight.shape[0]))
+        tile = weight.new_empty((rows, cols))
+        # A partial last slice is a separate GEMM. Identical full slices
+        # share the same leading dimensions and only need one launch.
+        tail = weight.shape[1] % cols
+        starts = (0, weight.shape[1] - tail) if tail else (0,)
+        for _ in project_slices(hidden, weight, tile, order=starts):
+            pass
 
     def _decode_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self._try_transposed_head_logits(hidden)
@@ -1070,7 +1083,7 @@ class GPUBeamStageRunner:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
-            state_rows = slice(0, len(self.bindings))
+            state_rows = self.state_rows
             control = self.device_control[slot, 0]
             control[:1].copy_(
                 self.beam.state.num_generated_tokens[state_rows].amax().reshape(1) - control[:1]

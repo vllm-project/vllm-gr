@@ -621,7 +621,12 @@ def test_final_ranking_applies_length_penalty_without_changing_logprobs(penalty,
     state.history_parent_ids[row, :2, 0] = 0
     owner.last_work.record()
 
-    result = owner.final_output.consume(owner)
+    output = owner.final_output
+    output.device.fill_(-1)
+    output.warmup_kernels(owner)
+    assert output.final_d2h_count == 0
+    assert (output.device == -1).all()
+    result = output.consume(owner)
 
     assert result.failure is None
     sequences = result.output.items[0].sequences
@@ -869,6 +874,9 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        bindings=(object(),) * 8,
+        beam=SimpleNamespace(state=SimpleNamespace(beam_width=rows // 8)),
+        head_slice_cols=lambda n: cols if n == rows else 0,
         temperatures=torch.ones(rows, device="cuda"),
     )
 
@@ -880,9 +888,16 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         patch.object(stage_runner, "stream_slice", lambda *args, **kwargs: None),
         patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None),
     ):
-        run()  # Warm up GEMM, including the tail shape, before measuring allocations.
+        # Only distinct GEMM shapes should run. Selection and calibration
+        # require real inputs and must not participate in projection warmup.
+        with patch.object(torch, "mm", wraps=torch.mm) as mm:
+            GPUBeamStageRunner.warmup_slice_projection(owner)
+            assert [call.args[1].shape[1] for call in mm.call_args_list] == [
+                cols,
+                vocab_size % cols,
+            ]
+        del mm
         torch.accelerator.synchronize()
-        owner._head_buffers.release_slice()
         # Reclaim transient cycles before sampling the process-level baseline;
         # none may disappear between that baseline and the peak measurement.
         gc.collect()

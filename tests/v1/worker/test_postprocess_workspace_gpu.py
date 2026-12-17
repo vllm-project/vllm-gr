@@ -161,6 +161,7 @@ def _flash_runner(
     *,
     constrained: bool = False,
     beam_width: int = 64,
+    step_widths: tuple[int, ...] | None = None,
     max_num_seqs: int = 8,
     max_decode_steps: int = 3,
     **deployment: Any,
@@ -181,7 +182,9 @@ def _flash_runner(
             if constrained
             else ConstraintConfig(mode=ConstraintMode.NONE)
         ),
-        deployment=DeploymentOptions(**{"topk_select": "flash", **deployment}),
+        deployment=DeploymentOptions(
+            beam_width=step_widths, **{"topk_select": "flash", **deployment}
+        ),
     )
     return SimpleNamespace(
         device=torch.device("cuda"),
@@ -347,6 +350,83 @@ def test_cuda_admission_fixture_supports_unconstrained_head_selection(
     worker = builders.admission_worker(sliding_windows=())
     worker.model = SimpleNamespace()
     assert _get_unconstrained_head_layout(worker) is None
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("settings", "jit", "expected"),
+    [
+        ({}, True, [(1, 256, 0), (2, 256, 0), (272, 256, 29696)]),
+        # B4 and B8 share both Prefill and Decode specializations.
+        ({"max_num_seqs": 8}, True, [(1, 256, 0), (2, 256, 0), (272, 256, 29696)]),
+        (
+            {"max_num_seqs": 8, "head_slice_max_mb": 64},
+            True,
+            [(1, 256, 0), (2, 256, 0), (272, 256, 16384), (272, 256, 29696)],
+        ),
+        (
+            {"step_widths": (256, 128, 128), "candidate_width": (256, 256, 256)},
+            True,
+            [(1, 256, 0), (2, 256, 0), (272, 256, 29696)],
+        ),
+        (
+            {"step_widths": (256, 128, 128), "candidate_width": (256, 128, 128)},
+            True,
+            [(1, 256, 0), (2, 256, 0), (272, 128, 29696)],
+        ),
+        ({"head_slice_min_rows": 2048}, True, []),
+        ({"head_slice": 16384}, True, []),
+        ({"constrained": True}, True, []),
+        ({}, False, []),
+        ({}, None, []),
+    ],
+)
+def test_flash_sliced_prewarm_respects_admission_and_pool_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, Any],
+    jit: bool | None,
+    expected: list[tuple[int, int, int]],
+) -> None:
+    from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
+    from vllm_gr.v1.worker.cuda import head_projection
+
+    settings = {"max_num_seqs": 4, **settings}
+    worker = _flash_runner(
+        beam_width=256,
+        topk_select="flash_sliced",
+        beam_batch_sizes=(1, 4, 8),
+        **settings,
+    )
+    if jit is not None:
+        worker.vllm_config.kernel_config = SimpleNamespace(enable_jit_warmup=jit)
+    worker.model = SimpleNamespace(lm_head=SimpleNamespace())
+    # A meta weight has a real shape and dtype but no allocation or forward.
+    weight = torch.empty((176384, 16), device="meta", dtype=torch.bfloat16)
+    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
+    workspace = SimpleNamespace(
+        key=workspace_support.BeamPostprocessWorkspaceKey(256, 256, weight.dtype),
+        max_batch=8,
+        max_decode_steps=3,
+        radix_scratch=None,
+        device_memory_bytes=0,
+    )
+    allocate = Mock(return_value=workspace)
+    monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
+    warm = Mock()
+    sync = Mock()
+    monkeypatch.setattr(mcap, "prewarm_sliced_topk", warm)
+    monkeypatch.setattr(torch.accelerator, "synchronize", sync)
+
+    pool = workspace_support.initialize_beam_postprocess_workspaces(worker)
+    assert workspace_support.initialize_beam_postprocess_workspaces(worker) is pool
+    assert allocate.call_count == 1
+    assert allocate.call_args.kwargs["flash_logits_rows"] == 0
+    assert [
+        (c.kwargs["rows"], c.kwargs["top_k"], c.kwargs["slice_cols"]) for c in warm.call_args_list
+    ] == expected
+    fixed = expected and "step_widths" not in settings
+    assert pool.kernel_warmup_batch == (settings["max_num_seqs"] if fixed else 0)
+    assert sync.call_count == int(bool(expected))
+    assert not vars(worker.model.lm_head)
 
 
 def test_slice_cache_ignores_bad_or_unusable_hints(

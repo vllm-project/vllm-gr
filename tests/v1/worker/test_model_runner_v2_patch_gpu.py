@@ -172,6 +172,7 @@ def test_repeated_capture_preserves_published_decode_failure(
         hooks_type=CudaStageHooksV2,
         allow_eager_fallback=True,
         radix_capture_rows={},
+        profile_only=False,
     )
 
 

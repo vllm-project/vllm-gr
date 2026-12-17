@@ -229,6 +229,76 @@ def test_radix_capture_refusal_requires_healthy_device(
     graph.clear.assert_called_once_with()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("profile_only", [False, True])  # type: ignore[misc]
+def test_kernel_warmup_uses_largest_capture_and_configured_depth(
+    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, profile_only: bool
+) -> None:
+    from vllm.v1.worker.gpu import input_batch
+
+    from vllm_gr.v1.worker.cuda import beam_final_output, gr_inputs
+
+    worker, owner, _, stream, _ = capture_runtime
+    worker.device = torch.device("cpu")
+    worker.vllm_config.scheduler_config.max_num_seqs = 4
+    update_worker_config(worker, deployment=DeploymentOptions(beam_batch_sizes=(1, 4)))
+    worker._beam_postprocess_workspaces = SimpleNamespace(kernel_warmup_batch=4)
+    owner.beam.runners = tuple(Mock() for _ in range(4))
+    owner.beam.state = SimpleNamespace(
+        num_generated_tokens=torch.zeros(4, dtype=torch.int32),
+        is_finished=torch.zeros(4, dtype=torch.bool),
+        error_code=torch.zeros(4, dtype=torch.int32),
+    )
+    owner.bindings = tuple(object() for _ in range(4))
+    owner.warmup_slice_projection = Mock()
+    small = SimpleNamespace(**vars(owner))
+    small.warmup_slice_projection = Mock()
+    small.release = Mock(side_effect=lambda *args, **kwargs: setattr(small, "closed", True))
+    captures = (small, owner)
+    cast(Mock, stages.get_stage_runner).side_effect = captures
+    pending = iter(captures)
+
+    def synchronize() -> None:
+        active = next(pending)
+        assert active.closed and active.graph is None
+
+    stream.synchronize.side_effect = synchronize
+    output, counter, bind = Mock(), Mock(), Mock()
+    monkeypatch.setattr(gr_inputs, "bind_device_inputs", bind)
+    monkeypatch.setattr(beam_final_output, "GPUBeamFinalOutput", output)
+    monkeypatch.setattr(input_batch, "post_update_num_computed_tokens", counter)
+    assert capture_multibatch_forward(worker, profile_only=profile_only)
+    stages_seen = [call.args[0] for call in owner.prepare_cpu.call_args_list]
+    assert [(m.beam_params.max_tokens, m.is_last_stage) for m in stages_seen] == [
+        (2, True),
+        (3, False),
+    ]
+    assert owner.capture_forward.call_count == 2
+    small.release.assert_called_once()
+    owner.release.assert_called_once()
+    if profile_only:
+        for runner in owner.beam.runners:
+            runner.warmup_kernels.assert_not_called()
+        output.assert_not_called()
+        counter.assert_not_called()
+        bind.assert_not_called()
+        small.warmup_slice_projection.assert_not_called()
+        owner.warmup_slice_projection.assert_not_called()
+        assert not owner.beam.state.is_finished.any()
+        return
+    bind.assert_called_once_with(owner.prepared, owner)
+    small.warmup_slice_projection.assert_called_once_with()
+    owner.warmup_slice_projection.assert_called_once_with()
+    assert owner.beam.state.is_finished.all()
+    for runner in owner.beam.runners:
+        runner.warmup_kernels.assert_called_once_with()
+    output.return_value.warmup_kernels.assert_called_once_with(owner)
+    counter.assert_called_once()
+    idx, computed, starts = counter.call_args.args
+    assert idx.tolist() == computed.tolist() == [0]
+    assert starts.tolist() == [0, 0]
+
+
 @pytest.mark.parametrize("hooks_type", [CudaStageHooksV2])  # type: ignore[misc]
 def test_success_publishes_only_after_release_and_sync(
     capture_runtime: CaptureRuntime,

@@ -215,8 +215,19 @@ def capture_multibatch_forward(
             batches,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
-            log_radix_summary=not profile_only,
+            profile_only=profile_only,
         )
+        pool = getattr(worker, "_beam_postprocess_workspaces", None)
+        if not profile_only and getattr(pool, "kernel_warmup_batch", 0) in batches:
+            # Native V2 Prefill advances this counter outside the graphs.
+            # Use the public operation on zero-length, scratch-only inputs.
+            from vllm.v1.worker.gpu.input_batch import post_update_num_computed_tokens
+
+            post_update_num_computed_tokens(
+                torch.zeros(1, dtype=torch.int64, device=worker.device),
+                torch.zeros(1, dtype=torch.int32, device=worker.device),
+                torch.zeros(2, dtype=torch.int32, device=worker.device),
+            )
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)
         runtime.capture_error = next(iter(failures.values()), None)

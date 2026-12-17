@@ -101,14 +101,16 @@ _FINISH_STOP = tl.constexpr(FINISH_STOP)
 _FINISH_LENGTH = tl.constexpr(FINISH_LENGTH)
 
 
-@triton.jit
+# Prompt length belongs to the request. Reuse one kernel for the one-token
+# capture prefix and arbitrary serving lengths, including aligned lengths.
+@triton.jit(do_not_specialize=["PROMPT_LENGTH"])
 def _rank_final_beams_kernel(
     scores,
     lengths,
     reasons,
     ranking_scores,
     CAPACITY: tl.constexpr,
-    PROMPT_LENGTH: tl.constexpr,
+    PROMPT_LENGTH,
     MAX_TOKENS: tl.constexpr,
     LENGTH_PENALTY: tl.constexpr,
     BLOCK: tl.constexpr,

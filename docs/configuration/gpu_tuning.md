@@ -294,6 +294,39 @@ For unconstrained CUDA Decode with `head_slice: auto`, use `flash_sliced` to
 keep the slice memory budget. Forced slice widths, `head_slice: 0`, Prefill
 and unsliced calls retain `i64` selection.
 
+With vLLM JIT warmup enabled and at least one eligible configured Decode
+shape, the worker warms the Top-K kernels once when it creates its
+postprocess workspace. It uses temporary logits for Prefill and Decode,
+including the possible first slices and the shorter final slice.
+
+For fixed-width Beam with Decode graphs, the largest admitted startup
+capture also prepares the configured token budget and all slot alignments.
+It compiles and loads the kernels for Beam state updates, candidate
+selection, session reset, KV gather/scatter, final ranking and packing
+without launching them. The worker binds inactive Decode inputs on this
+capture and runs the admission and completion reductions. The histogram
+uses temporary Top-K results and the V2 Prefill token counter uses zeros.
+Prompt length is a runtime argument to final ranking.
+
+For each captured batch that uses slicing, the worker also runs the
+projection GEMM once per distinct slice width, including a partial final
+slice. It uses the transposed head, a temporary zero hidden tensor and one
+temporary logits tile of the same size as in Decode. The tile and hidden
+tensor are released after this step. No extra model forward, prompt,
+sampling request or calibration sample is needed.
+
+This trades startup time and earlier allocation of the largest batch's
+Beam state for fewer first-use compilations. Disabling
+`kernel_config.enable_jit_warmup` skips both steps. Eager execution and
+dynamic widths only get the Top-K step. Other shapes, shorter token
+budgets, nondefault return widths or length penalties can still trigger
+compilations. Temperatures above 1 can also trigger a first-slice
+i64 compilation.
+
+Offline `GRLLM` loads the Beam client module before freezing the frontend
+heap when Beam is configured. This does not depend on GPU warmup. Each
+call still creates its own client.
+
 With `flash_sliced`, an eligible worker restores the slice order at model
 load. The worker checks whether any admitted Decode batch can use automatic
 slicing, including eager batches outside `beam_batch_sizes`. If none can,
