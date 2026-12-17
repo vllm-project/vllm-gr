@@ -596,9 +596,18 @@ def test_release_requires_control_and_completion_consumer_drain():
         owner.completion_view(owner.binding)
 
 
-@pytest.mark.parametrize("penalty,expected_first", [(0.0, 11), (2.0, 33), (-1.0, 11)])
-def test_final_ranking_applies_length_penalty_without_changing_logprobs(penalty, expected_first):
-    from vllm_gr.ops.cuda.beam_state import FINISH_LENGTH, FINISH_STOP
+@pytest.mark.parametrize(
+    "penalty,prompt_length,expected_first",
+    [(0.0, 7, 11), (2.0, 7, 33), (2.0, 16, 11), (-1.0, 7, 11)],
+)
+def test_final_ranking_applies_length_penalty_without_changing_logprobs(
+    penalty, prompt_length, expected_first
+):
+    from vllm_gr.ops.cuda.beam_state import (
+        FINISH_LENGTH,
+        FINISH_STOP,
+        _rank_final_beams_kernel,
+    )
 
     owner = runtime()
     m = metadata()
@@ -623,10 +632,26 @@ def test_final_ranking_applies_length_penalty_without_changing_logprobs(penalty,
 
     output = owner.final_output
     output.device.fill_(-1)
-    output.warmup_kernels(owner)
-    assert output.final_d2h_count == 0
-    assert (output.device == -1).all()
-    result = output.consume(owner)
+    run = _rank_final_beams_kernel.run
+    compiled = []
+
+    def record(*args, **kwargs):
+        kernel = run(*args, **kwargs)
+        compiled.append(kernel)
+        return kernel
+
+    with patch.object(_rank_final_beams_kernel, "run", record):
+        output.prompt_lengths = (1,)
+        output.warmup_kernels(owner)
+        assert output.final_d2h_count == 0
+        assert (output.device == -1).all()
+        output.prompt_lengths = (prompt_length,)
+        result = output.consume(owner)
+
+    if penalty:
+        assert len(compiled) == 2 and compiled[0] is compiled[1]
+    else:
+        assert not compiled
 
     assert result.failure is None
     sequences = result.output.items[0].sequences

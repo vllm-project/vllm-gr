@@ -661,11 +661,13 @@ class BeamSearchRunner:
         elif not final_decode:
             select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
             radix_scratch = self.workspace.radix_scratch
-            if not prefill and radix_scratch is not None and not warmup:
+            if not prefill and radix_scratch is not None:
+                # Compile eager selection even if Decode capture fell back.
+                # Warmup must never replay a graph against the bound row.
                 graph = self.workspace.radix_graphs.get(self.workspace_index)
                 selected = (
                     graph.replay(*select_inputs, selection_width=width)
-                    if graph is not None
+                    if graph is not None and not warmup
                     else None
                 )
                 if selected is None:
@@ -677,11 +679,8 @@ class BeamSearchRunner:
                         width,
                         radix_scratch,
                         mask_invalid_indices=True,
+                        warmup=warmup,
                     )
-            elif not prefill and radix_scratch is not None:
-                # Startup graph capture already warms Radix. Only its output
-                # views are needed to compile grouping without a graph replay.
-                selected = (radix_scratch.scores, radix_scratch.indices, width)
             else:
                 selected = _hierarchical_topk_out(
                     *select_inputs,

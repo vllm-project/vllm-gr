@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from vllm_gr.ops.cuda.beam_kernel import run_beam_kernel
 from vllm_gr.ops.cuda.beam_selection import _require_cuda_tensor
 from vllm_gr.ops.cuda.topk_sort_key import pack_score_index, unpack_score
 
@@ -328,6 +329,7 @@ def beam_radix_topk_out(
     scratch: BeamRadixScratch,
     *,
     mask_invalid_indices: bool = False,
+    warmup: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Select from contiguous FP32 parent and local scores, in request-major order.
 
@@ -360,7 +362,8 @@ def beam_radix_topk_out(
     grid = (batch_size, tiles)
     rows = (batch_size,)
     for shift in (24, 16, 8, 0):
-        _radix_histogram[grid](
+        run_beam_kernel(
+            _radix_histogram,
             cumulative_logprobs,
             top_logprobs,
             candidate_valid_mask,
@@ -376,18 +379,24 @@ def beam_radix_topk_out(
             shift,
             candidate_valid_mask is not None,
             mask_invalid_indices,
+            grid=grid,
+            warmup=warmup,
             num_warps=8,
         )
         if reduce_histograms:
-            _reduce_histogram_bins[(batch_size, BIN_COUNT // BINS_PER_GROUP)](
+            run_beam_kernel(
+                _reduce_histogram_bins,
                 scratch.histograms,
                 tiles,
                 MAX_TILES_PER_CHUNK,
                 BIN_COUNT,
                 BINS_PER_GROUP,
+                grid=(batch_size, BIN_COUNT // BINS_PER_GROUP),
+                warmup=warmup,
                 num_warps=4,
             )
-        _radix_choose[rows](
+        run_beam_kernel(
+            _radix_choose,
             scratch.histograms,
             scratch.cutoff,
             scratch.rank,
@@ -396,9 +405,12 @@ def beam_radix_topk_out(
             BIN_COUNT,
             shift,
             selection_width,
+            grid=rows,
+            warmup=warmup,
             num_warps=4 if reduce_histograms else 8,
         )
-    _count_winners[grid](
+    run_beam_kernel(
+        _count_winners,
         scratch.keys,
         scratch.cutoff,
         scratch.better_offsets,
@@ -406,9 +418,12 @@ def beam_radix_topk_out(
         count,
         tiles,
         TILE_SIZE,
+        grid=grid,
+        warmup=warmup,
         num_warps=8,
     )
-    _scan_winners[rows](
+    run_beam_kernel(
+        _scan_winners,
         scratch.better_offsets,
         scratch.equal_offsets,
         scratch.better_count,
@@ -416,8 +431,11 @@ def beam_radix_topk_out(
         tiles,
         tile_count,
         selection_width,
+        grid=rows,
+        warmup=warmup,
     )
-    _gather_winners[grid](
+    run_beam_kernel(
+        _gather_winners,
         scratch.keys,
         scratch.cutoff,
         scratch.better_offsets,
@@ -428,15 +446,20 @@ def beam_radix_topk_out(
         tiles,
         TILE_SIZE,
         selection_width,
+        grid=grid,
+        warmup=warmup,
         num_warps=8,
     )
-    _sort_winners[rows](
+    run_beam_kernel(
+        _sort_winners,
         scratch.winners,
         scratch.selected_count,
         scratch.scores,
         scratch.indices,
         selection_width,
         triton.next_power_of_2(selection_width),
+        grid=rows,
+        warmup=warmup,
         num_warps=8,
     )
     return scratch.scores, scratch.indices, selection_width

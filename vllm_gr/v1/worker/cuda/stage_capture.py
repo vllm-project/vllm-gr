@@ -104,6 +104,7 @@ def _capture_batch(
     warmup_size = getattr(pool, "kernel_warmup_batch", 0)
     warmup_batch = warmup_size == batch_size
     steps = cfg.beam_max_decode_steps if warmup_batch else 2
+    result_width = cfg.deployment.result_width or width
     m = GRStageMetadata(
         session_id=name,
         dispatch_id=0,
@@ -115,7 +116,7 @@ def _capture_batch(
         output_device_state=GRDeviceStateRef(name, 0),
         # The capture includes Decode step 0 after the first Prefill token.
         beam_params=BeamBatchParams(width, steps, 0.0, (), True),
-        output_options=BeamOutputOptions(width, True, True, True),
+        output_options=BeamOutputOptions(result_width, True, True, True),
         num_prompt_tokens=batch_size,
         request_ids=request_ids,
         num_prompt_tokens_by_request=(1,) * batch_size,
@@ -194,13 +195,13 @@ def _capture_batch(
                 _batch_finished(state.is_finished[:batch_size], state.error_code[:batch_size])
                 output = GPUBeamFinalOutput(owner, owner.bindings, m.beam_params, m.output_options)
                 output.warmup_kernels(owner)
-                if width >= 64:
+                if result_width >= 64:
                     # The fixed-column layout uses a different Top-K capacity and pack kernel.
                     output.reset(
                         owner,
                         owner.bindings,
                         m.beam_params,
-                        BeamOutputOptions(width, True, True, False),
+                        BeamOutputOptions(result_width, True, True, False),
                     )
                     output.warmup_kernels(owner)
                 logger.info("Warmed CUDA Beam kernels for %d rows and %d steps", batch_size, steps)

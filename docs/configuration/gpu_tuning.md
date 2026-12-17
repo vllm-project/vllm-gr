@@ -305,8 +305,10 @@ It compiles and loads the kernels for Beam state updates, candidate
 selection, session reset, KV gather/scatter, final ranking and packing
 without launching them. The worker binds inactive Decode inputs on this
 capture and runs the admission and completion reductions. The histogram
-uses temporary Top-K results and the V2 Prefill token counter uses zeros.
-Prompt length is a runtime argument to final ranking.
+uses temporary Top-K results and the V2 Prefill token counter uses zeros
+when the upstream helper is available. Final ranking uses the configured
+`gr.result_width` (the Beam width by default) and takes prompt length at
+runtime.
 
 For each captured batch that uses slicing, the worker also runs the
 projection GEMM once per distinct slice width, including a partial final
@@ -315,13 +317,19 @@ temporary logits tile of the same size as in Decode. The tile and hidden
 tensor are released after this step. No extra model forward, prompt,
 sampling request or calibration sample is needed.
 
-This trades startup time and earlier allocation of the largest batch's
-Beam state for fewer first-use compilations. Disabling
-`kernel_config.enable_jit_warmup` skips both steps. Eager execution and
-dynamic widths only get the Top-K step. Other shapes, shorter token
-budgets, nondefault return widths or length penalties can still trigger
-compilations. Temperatures above 1 can also trigger a first-slice
-i64 compilation.
+The largest capture allocates Beam state for the full `gr.max_decode_steps`
+budget (`beam_max_decode_steps`) during graph memory profiling and final
+capture. This can reduce the memory available for KV cache. For a context with
+`B` request slots, Beam width `W` and candidate width `K`, each additional
+step adds `24 * B * W * K` bytes for completed records alone. With eight
+slots and `W = K = 256`, increasing the budget from two to three steps adds
+12 MiB. Keep the budget close to the longest request when KV memory is tight.
+
+Disabling `kernel_config.enable_jit_warmup` skips both warmup steps.
+Eager-only execution and dynamic widths only get the Top-K step. Other
+shapes, shorter token budgets, request-specific return widths or length
+penalties can still trigger compilations. Temperatures above 1 can also
+trigger a first-slice i64 compilation.
 
 Offline `GRLLM` loads the Beam client module before freezing the frontend
 heap when Beam is configured. This does not depend on GPU warmup. Each

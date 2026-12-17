@@ -22,6 +22,7 @@ from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupporte
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    _warmup_token_counter,
     capture_multibatch_forward,
     get_v2_runtime,
 )
@@ -230,9 +231,14 @@ def test_radix_capture_refusal_requires_healthy_device(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("profile_only", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "profile_only,result_width", [(True, None), (False, None), (False, 32), (False, 64)]
+)
 def test_kernel_warmup_uses_largest_capture_and_configured_depth(
-    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, profile_only: bool
+    capture_runtime: CaptureRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    profile_only: bool,
+    result_width: int | None,
 ) -> None:
     from vllm.v1.worker.gpu import input_batch
 
@@ -241,7 +247,11 @@ def test_kernel_warmup_uses_largest_capture_and_configured_depth(
     worker, owner, _, stream, _ = capture_runtime
     worker.device = torch.device("cpu")
     worker.vllm_config.scheduler_config.max_num_seqs = 4
-    update_worker_config(worker, deployment=DeploymentOptions(beam_batch_sizes=(1, 4)))
+    update_worker_config(
+        worker,
+        beam_max_width=256,
+        deployment=DeploymentOptions(beam_batch_sizes=(1, 4), result_width=result_width),
+    )
     worker._beam_postprocess_workspaces = SimpleNamespace(kernel_warmup_batch=4)
     owner.beam.runners = tuple(Mock() for _ in range(4))
     owner.beam.state = SimpleNamespace(
@@ -266,7 +276,7 @@ def test_kernel_warmup_uses_largest_capture_and_configured_depth(
     output, counter, bind = Mock(), Mock(), Mock()
     monkeypatch.setattr(gr_inputs, "bind_device_inputs", bind)
     monkeypatch.setattr(beam_final_output, "GPUBeamFinalOutput", output)
-    monkeypatch.setattr(input_batch, "post_update_num_computed_tokens", counter)
+    monkeypatch.setattr(input_batch, "post_update_num_computed_tokens", counter, raising=False)
     assert capture_multibatch_forward(worker, profile_only=profile_only)
     stages_seen = [call.args[0] for call in owner.prepare_cpu.call_args_list]
     assert [(m.beam_params.max_tokens, m.is_last_stage) for m in stages_seen] == [
@@ -292,11 +302,46 @@ def test_kernel_warmup_uses_largest_capture_and_configured_depth(
     assert owner.beam.state.is_finished.all()
     for runner in owner.beam.runners:
         runner.warmup_kernels.assert_called_once_with()
-    output.return_value.warmup_kernels.assert_called_once_with(owner)
+    expected_width = 256 if result_width is None else result_width
+    assert output.call_args.args[2].beam_width == 256
+    options = output.call_args.args[3]
+    assert options.num_return_sequences == expected_width
+    assert options.include_parent_beam_indices
+    if expected_width >= 64:
+        output.return_value.reset.assert_called_once()
+        fixed = output.return_value.reset.call_args.args[3]
+        assert fixed.num_return_sequences == expected_width
+        assert not fixed.include_parent_beam_indices
+        assert output.return_value.warmup_kernels.call_count == 2
+    else:
+        output.return_value.reset.assert_not_called()
+        output.return_value.warmup_kernels.assert_called_once_with(owner)
     counter.assert_called_once()
     idx, computed, starts = counter.call_args.args
     assert idx.tolist() == computed.tolist() == [0]
     assert starts.tolist() == [0, 0]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_token_counter_warmup_skips_only_incompatible_apis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu import input_batch
+
+    name = "post_update_num_computed_tokens"
+    monkeypatch.delattr(input_batch, name, raising=False)
+    _warmup_token_counter("cpu")
+
+    def incompatible(idx: torch.Tensor, computed: torch.Tensor) -> None:
+        pytest.fail("Incompatible counter should not run")
+
+    monkeypatch.setattr(input_batch, name, incompatible, raising=False)
+    _warmup_token_counter("cpu")
+
+    broken = Mock(side_effect=TypeError("counter execution failed"))
+    monkeypatch.setattr(input_batch, name, broken)
+    with pytest.raises(TypeError, match="counter execution failed"):
+        _warmup_token_counter("cpu")
 
 
 @pytest.mark.parametrize("hooks_type", [CudaStageHooksV2])  # type: ignore[misc]

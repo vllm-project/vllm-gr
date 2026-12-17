@@ -28,6 +28,7 @@ def make_request_runner(
     state_index: int = 0,
     physical_steps: int | None = None,
     candidate_width: int | None = None,
+    enable_radix_topk: bool = False,
 ) -> BeamSearchRunner:
     context = BeamAttentionContext(
         batch, width, 1, physical_steps or steps, 8, 2, torch.device("cuda"), dtype
@@ -51,5 +52,6 @@ def make_request_runner(
         max_decode_steps=physical_steps or steps,
         device="cuda",
         logits_dtype=dtype,
+        enable_radix_topk=enable_radix_topk,
     )
     return BeamSearchRunner(session, state, workspace, state_index=state_index)

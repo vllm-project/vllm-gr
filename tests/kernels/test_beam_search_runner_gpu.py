@@ -131,12 +131,18 @@ def _write_kv(runner: BeamSearchRunner) -> None:
 
 
 @pytest.mark.l2
-def test_warmup_reuses_compiled_kernels_for_both_stages_and_reset(monkeypatch):
+@pytest.mark.parametrize("radix", [False, True])
+def test_warmup_reuses_compiled_kernels_for_both_stages_and_reset(monkeypatch, radix):
     from triton.runtime import JITFunction
 
     # A nonzero row exercises unaligned counters. W*K > 256 requires a merge.
-    runner = _runtime(width=17, steps=3, batch=2, state_index=1)
+    runner = _runtime(width=17, steps=3, batch=2, state_index=1, enable_radix_topk=radix)
     state, workspace = runner.state, runner.workspace
+    # A refused Decode capture leaves eager Radix without a selection graph.
+    assert not workspace.radix_graphs
+    if radix:
+        assert workspace.radix_scratch is not None
+        workspace.radix_scratch.indices.fill_(-42)
     state.input_ids.fill_(42)
     workspace.selected_scores.fill_(23)
     tokens, scores, valid = (
@@ -161,9 +167,13 @@ def test_warmup_reuses_compiled_kernels_for_both_stages_and_reset(monkeypatch):
         assert all(getattr(kernel, "module", None) is not None for kernel in warmed)
         assert (state.input_ids == 42).all()
         assert (workspace.selected_scores == 23).all()
+        if radix:
+            assert (workspace.radix_scratch.indices == -42).all()
         runner.initialize_from_prefill(tokens[:1], scores[:1], valid[:1])
         runner.advance(tokens, scores, valid)
         assert state.num_generated_tokens[1].item() == 2
+        if radix:
+            assert (workspace.radix_scratch.indices >= 0).all()
         runner.advance(tokens, scores, valid, final_decode=True)
         assert state.num_generated_tokens[1].item() == 3
         runner.end_session()
