@@ -14,7 +14,11 @@ import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
-from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.config.models import (
+    TRIE_TABLE_FORMAT,
+    ConstraintBackendKind,
+    runtime_constraint_table,
+)
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
@@ -54,6 +58,8 @@ def resolve_options(config, *, model=None):
         assert table is not None
         if table.backend not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.PLATFORM):
             raise ValueError("Native Ascend constraints require backend: auto or platform")
+        if table.format == TRIE_TABLE_FORMAT and not config.model_config.enforce_eager:
+            raise ValueError("Trie layout currently requires enforce_eager=True")
         assert table.max_top_k is not None
         candidate_width = resolve_candidate_width(gr)
         if candidate_width > table.max_top_k:
@@ -61,7 +67,9 @@ def resolve_options(config, *, model=None):
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
     resolved = dict(options)
-    if canonical or gr.beam_sid_stage_vocab:
+    if table is not None and table.format == TRIE_TABLE_FORMAT:
+        resolved["stage_lm_head"] = False
+    elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head
         if model is not None and enabled:
             from .candidates import StageProjection
@@ -233,6 +241,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             dtype=dtype,
             max_rows=max_rows,
             max_top_k=max_top_k,
+            # The loader owns the host Trie until this upload returns.
+            defer_readiness=table.metadata.format == TRIE_TABLE_FORMAT,
         )
 
     def release_accelerator_memory(self):

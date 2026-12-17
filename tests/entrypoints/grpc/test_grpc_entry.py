@@ -191,11 +191,15 @@ def test_full_request_to_numpy_batch(binary: bool) -> None:
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("binary", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,table_format,trie_id",
-    [("cuda", "constraint_table_v1", 0), ("npu", "constraint_table_v2", 1)],
+    "backend,table_format,trie_id,depth",
+    [
+        ("cuda", "constraint_table_v1", 0, 3),
+        ("npu", "constraint_table_v2", 1, 3),
+        ("npu", "constraint_trie_v1", 1, 4),
+    ],
 )
 def test_constrained_length_is_checked_before_grpc_token_decoding(
-    binary: bool, backend: str, table_format: str, trie_id: int
+    binary: bool, backend: str, table_format: str, trie_id: int, depth: int
 ) -> None:
     from tests.entrypoints.beam_search.test_beam_search_input_processor import (
         _canonical_gr_config,
@@ -203,6 +207,8 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
 
     config = _canonical_gr_config(backend=backend)
     config["gr"]["constraint_table"]["format"] = table_format
+    config["gr"]["beam_width"] = [2] * depth
+    config["gr"]["candidate_width"] = [2] * depth
     config["gr"]["max_decode_steps"] = 7
     runtime = engine()
     runtime.vllm_config = SimpleNamespace(
@@ -214,7 +220,7 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
     servicer.decode_tokens = decode
     request = message(binary=binary)
     request.trie_id = trie_id
-    for length in (1, 2, 4, 7):
+    for length in sorted({1, 2, depth - 1, depth + 1, 7}):
         request.sampling_params.max_tokens = length
         with pytest.raises(
             ValueError,
@@ -222,9 +228,9 @@ def test_constrained_length_is_checked_before_grpc_token_decoding(
         ):
             servicer.build_batch([request])
         decode.assert_not_called()
-    request.sampling_params.max_tokens = 3
+    request.sampling_params.max_tokens = depth
     batch, _ = servicer.build_batch([request])
-    assert batch.beam_params.max_tokens == 3
+    assert batch.beam_params.max_tokens == depth
     assert batch.items[0].trie_id == trie_id
     decode.assert_called_once()
 

@@ -24,7 +24,8 @@ gr:
                                            # with or without a constraint table.
   max_decode_steps: 3                      # Maximum supported steps; positive and at least len(beam_width).
                                            # NPU unconstrained fixed-width generation: at most 6 steps; default remains 3.
-                                           # Dynamic width schedules: at most 3 steps. Table/SID paths: at most 3 steps.
+                                           # Dynamic widths and SID stage vocab: at most 3 steps. v1/v2 tables: exactly 3.
+                                           # Native Ascend constraint_trie_v1: 3 to 6 fixed-width steps.
                                            # CUDA unconstrained fixed-width generation has no separate 6-step ceiling.
   worker_decision: null                    # true: worker selects beams; false: disable; null: choose by platform.
   result_width: null                       # Returned sequences; 1..last beam_width; null: use the last beam_width.
@@ -42,7 +43,7 @@ gr:
   # constraint_table:                       # Deployment-specific artifact metadata.
   #   path: /absolute/path/to/video_constraint_table.safetensors  # The actual --output path.
   #   backend: auto                         # Native Ascend accepts auto or platform.
-  #   format: constraint_table_v1           # constraint_table_v1: single table; constraint_table_v2: multiple tries.
+  #   format: constraint_table_v1           # v1/v2: three tokens. Native Ascend Eager also accepts constraint_trie_v1 for fixed depths.
   #   max_top_k: 128                        # Per-parent candidate capacity; current CUDA/NPU table operators cap this at 256.
   #   digests:                              # sha256: followed by 64 lowercase hexadecimal characters.
   #     artifact: "sha256:<artifact-digest>" # Use artifact_digest printed by the builder, including sha256:.
