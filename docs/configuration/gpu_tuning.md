@@ -287,7 +287,9 @@ T = ceil(V / 1024)
 e = min(K, max(topk_keep, ceil(K / T)))
 G = ceil(T * e / 1024)
 Persistent key bytes = 8 * R * (T * e + G * min(K, 1024))
-Final merge work width = next_pow2(G * min(K, 1024))
+Final merge work width =
+  next_pow2(max(G * min(K, 1024), K))   when G > 1
+  next_pow2(max(T * e, K))              when G == 1
 ```
 
 The key estimate covers two persistent tensors; the implementation also
