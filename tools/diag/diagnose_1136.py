@@ -8,10 +8,10 @@ Each mode runs in a fresh child. Only startup is tested. No Recall result is emi
 
 import functools
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 sys.path.insert(0, str(Path.cwd()))
 
