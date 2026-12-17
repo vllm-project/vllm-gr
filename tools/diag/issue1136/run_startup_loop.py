@@ -18,9 +18,17 @@ Modes rotate one attempt at a time:
                names the layer whose attention or preceding piece faulted
     blocking   CUDA_LAUNCH_BLOCKING=1, so the traceback names the launching call
 
+``--sanitizer-attempts N`` runs N attempts right after the first one under the
+CUDA Compute Sanitizer (``compute-sanitizer``, plain mode, one tool per
+attempt: memcheck, then initcheck) and uploads ``sanitizer-<tool>.<pid>.log``.
+memcheck reports an out-of-bounds access whether or not it faults, so it can
+name the faulting kernel in a run that passes. Without the binary, or when it
+fails to start the benchmark, the attempts run without it.
+
 Example (the diagnostic Buildkite step)::
 
-    python3 tools/diag/issue1136/run_startup_loop.py --modes plain,layersync,blocking
+    python3 tools/diag/issue1136/run_startup_loop.py
+        --modes plain,trace,layersync,blocking --sanitizer-attempts 2
 """
 
 from __future__ import annotations
@@ -56,6 +64,7 @@ COLD_CACHE_NAMES = (
     (".triton",),
 )
 COLD_CACHE_TMP = "torchinductor_root"
+SANITIZER_TOOLS = ("memcheck", "initcheck")
 
 _ILLEGAL = re.compile(r"illegal memory access|CUDA_ERROR_ILLEGAL_ADDRESS|cudaErrorIllegalAddress")
 _OUT_OF_MEMORY = re.compile(r"OutOfMemoryError|CUDA out of memory|cudaErrorMemoryAllocation")
@@ -85,6 +94,28 @@ _INTERESTING = re.compile(
     r"|cuCtxSynchronize"
     r"|CUDA error"
     r"|OutOfMemoryError"
+    r"|COMPUTE-SANITIZER"
+    r"|ERROR SUMMARY"
+)
+# Compute Sanitizer output: every line starts with "=========", an error block
+# with a header, and the first detail line of a block names the kernel. initcheck
+# details also start with "Uninitialized", so the header names the memory space.
+_SANITIZER_PREFIX = "========= "
+_SANITIZER_HEADER = re.compile(
+    r"(Invalid |Uninitialized __\w+__ (read|write)|Misaligned |Program hit error"
+    r"|Hardware exception|Race reported|Barrier error|Divide by zero|Leaked )"
+)
+_SANITIZER_WHERE = re.compile(r"at 0x[0-9a-f]+ in (.+)")
+_SANITIZER_API = re.compile(r"on API call '([^']+)'")
+_SANITIZER_DETAIL = re.compile(r"(Address |and is |Uninitialized value was created|Error: )")
+_SANITIZER_SUMMARY = re.compile(r"ERROR SUMMARY: (\d+) errors?")
+_SANITIZER_HOST_FRAME = re.compile(r"^=+ +Host Frame")
+# The binary exists but cannot run this benchmark (unsupported option, driver
+# mismatch, permissions): the attempt log shows the failure before any engine.
+_SANITIZER_FATAL = re.compile(
+    r"Compute Sanitizer API fatal|Compute Sanitizer failed|compute-sanitizer: error"
+    r"|Unrecognized option|usage: compute-sanitizer",
+    re.IGNORECASE,
 )
 _KEY_GPU_LINES = re.compile(
     r"^(Driver Version|CUDA Version|VBIOS Version|Product Name|GPU UUID|Serial Number"
@@ -200,6 +231,116 @@ def clear_compile_caches() -> list[str]:
             shutil.rmtree(path, ignore_errors=True)
             removed.append(str(path))
     return removed
+
+
+def find_sanitizer(explicit: str | None) -> str | None:
+    """The Compute Sanitizer binary to run the benchmark with, or None."""
+    if explicit:
+        return explicit if os.access(explicit, os.X_OK) and Path(explicit).is_file() else None
+    found = shutil.which("compute-sanitizer")
+    if found:
+        return found
+    candidates = [
+        path
+        for pattern in ("cuda*/bin/compute-sanitizer", "cuda*/compat/compute-sanitizer")
+        for path in sorted(Path("/usr/local").glob(pattern))
+    ]
+    return str(candidates[0]) if candidates else None
+
+
+def sanitizer_command(
+    tool: str, sanitizer: str, command: list[str], attempt_dir: Path
+) -> list[str]:
+    """Wrap the benchmark command so the sanitizer checks the launcher's process."""
+    return [
+        sanitizer,
+        "--tool",
+        tool,
+        # The benchmark runs the engine in its own process (see gate_environment).
+        "--target-processes",
+        "application-only",
+        # Keep the application alive after an error so one run lists them all.
+        "--destroy-on-device-error",
+        "kernel",
+        "--error-exitcode",
+        "88",
+        "--print-limit",
+        "400",
+        "--show-backtrace",
+        "all",
+        "--log-file",
+        str(attempt_dir / f"sanitizer-{tool}.%p.log"),
+        *command,
+    ]
+
+
+def parse_sanitizer(text: str) -> dict[str, object]:
+    """Count the error blocks of one Compute Sanitizer log by kind and kernel."""
+    kinds: dict[str, int] = {}
+    kernels: dict[str, int] = {}
+    first: list[str] = []
+    reported: int | None = None
+    in_first = False
+    for raw in text.splitlines():
+        if not raw.startswith(_SANITIZER_PREFIX):
+            continue
+        line = raw[len(_SANITIZER_PREFIX) :].strip()
+        summary = _SANITIZER_SUMMARY.fullmatch(line)
+        if summary:
+            reported = int(summary.group(1))
+            continue
+        if _SANITIZER_HEADER.match(line):
+            kinds[line] = kinds.get(line, 0) + 1
+            in_first = not first
+            if in_first:
+                first.append(line)
+            api = _SANITIZER_API.search(line)
+            if api:
+                kernels[api.group(1)] = kernels.get(api.group(1), 0) + 1
+            continue
+        where = _SANITIZER_WHERE.search(line)
+        if where:
+            kernel = where.group(1).strip()
+            kernels[kernel] = kernels.get(kernel, 0) + 1
+            if in_first and len(first) < 2:
+                first.append(line)
+            continue
+        if in_first and _SANITIZER_DETAIL.search(line) and len(first) < 6:
+            first.append(line)
+
+    def top(counts: dict[str, int]) -> dict[str, int]:
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return dict(ranked[:8])
+
+    return {
+        "errors": reported if reported is not None else sum(kinds.values()),
+        "kinds": top(kinds),
+        "kernels": top(kernels),
+        "first": " | ".join(first),
+    }
+
+
+def sanitizer_report(tool: str, attempt_dir: Path, out_dir: Path) -> dict[str, object] | None:
+    """Summarize the sanitizer logs of one attempt; None when it wrote none."""
+    logs = sorted(attempt_dir.glob(f"sanitizer-{tool}.*.log"))
+    if not logs:
+        return None
+    merged = "\n".join(_read(log) for log in logs)
+    report = parse_sanitizer(merged)
+    report["tool"] = tool
+    report["logs"] = [str(log.relative_to(out_dir)) for log in logs]
+    return report
+
+
+def sanitizer_excerpt(log: Path, limit: int = 160) -> list[str]:
+    """The start of a sanitizer log without host frames, for the job log."""
+    lines = []
+    for raw in _read(log).splitlines():
+        if not raw.strip() or _SANITIZER_HOST_FRAME.match(raw):
+            continue
+        body = raw[len(_SANITIZER_PREFIX) :] if raw.startswith(_SANITIZER_PREFIX) else raw
+        lines.append(body.strip())
+    return lines[:limit]
 
 
 def prepare_inputs(work: Path) -> tuple[Path, Path]:
@@ -467,6 +608,16 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="remove the compile caches before each of the first N attempts",
     )
+    parser.add_argument(
+        "--sanitizer-attempts",
+        type=int,
+        default=0,
+        help="run this many attempts right after the first one under compute-sanitizer",
+    )
+    parser.add_argument(
+        "--sanitizer", help="compute-sanitizer binary; default: PATH or /usr/local/cuda*"
+    )
+    parser.add_argument("--sanitizer-timeout-minutes", type=float, default=30.0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     return parser.parse_args()
 
@@ -486,6 +637,11 @@ def main() -> int:
     started = time.monotonic()
     revision, memory, buckets = gate_settings()
     largest_bucket = max((int(bucket) for bucket in buckets), default=0)
+    sanitizer = find_sanitizer(args.sanitizer)
+    # The first attempt stays plain; the sanitized ones follow it.
+    sanitizer_total = min(max(args.sanitizer_attempts, 0), args.attempts - 1) if sanitizer else 0
+    if args.sanitizer_attempts and not sanitizer:
+        _log("SANITIZER_UNAVAILABLE compute-sanitizer was not found; the attempts run without it")
 
     snapshot_environment(out_dir)
     if not memory or not buckets:
@@ -496,6 +652,7 @@ def main() -> int:
     _log(
         f"LOOP_BEGIN modes={','.join(modes)} attempts<={args.attempts} "
         f"budget_min={args.budget_minutes} cold_first={args.cold_first} "
+        f"sanitizer={sanitizer or 'none'} sanitizer_attempts={sanitizer_total} "
         f"memory={memory!r} buckets={buckets}"
     )
 
@@ -516,11 +673,19 @@ def main() -> int:
         elapsed = time.monotonic() - started
         if number > 1 and elapsed > args.budget_minutes * 60:
             break
-        mode = modes[(number - 1) % len(modes)]
+        sanitized = 1 < number <= 1 + sanitizer_total
+        # Sanitized attempts do not take a place in the mode rotation.
+        before = min(max(number - 2, 0), sanitizer_total)
+        tool = ""
+        if sanitized:
+            tool = SANITIZER_TOOLS[(number - 2) % len(SANITIZER_TOOLS)]
+            mode = tool
+        else:
+            mode = modes[(number - 1 - before) % len(modes)]
         tag = f"{number:02d}-{mode}"
         attempt_dir = logs_dir / tag
         attempt_dir.mkdir(exist_ok=True)
-        cold = number <= args.cold_first
+        cold = not sanitized and 0 < number - before <= args.cold_first
         removed = clear_compile_caches() if cold else []
         command = benchmark_command(
             model_path,
@@ -532,7 +697,9 @@ def main() -> int:
             artifact,
             work_dir / "scratch" / tag,
         )
-        env = gate_environment(mode, attempt_dir)
+        env = gate_environment("plain" if sanitized else mode, attempt_dir)
+        if sanitized:
+            command = sanitizer_command(tool, sanitizer, command, attempt_dir)
         cpu_before = _cpu_stat()
         load_before = _loadavg()
         _log(
@@ -540,12 +707,21 @@ def main() -> int:
             f"elapsed_min={elapsed / 60:.1f} loadavg={load_before} gpu=[{_gpu_sample()}]"
         )
         attempt_started = time.monotonic()
-        code, timed_out = run_attempt(
-            command, env, attempt_dir / "run.log", tag, args.attempt_timeout_minutes * 60
-        )
+        minutes = args.sanitizer_timeout_minutes if sanitized else args.attempt_timeout_minutes
+        code, timed_out = run_attempt(command, env, attempt_dir / "run.log", tag, minutes * 60)
         text = _read(attempt_dir / "run.log")
         clean_lines = [_ANSI.sub("", line).rstrip() for line in text.splitlines()]
-        result = classify(text, code, timed_out)
+        # Under the sanitizer the launcher's exit status is the tool's; its own
+        # line says whether the startup completed.
+        app_code = 0 if sanitized and _STARTUP_OK.search(text) else code
+        result = classify(text, app_code, timed_out)
+        report = sanitizer_report(tool, attempt_dir, out_dir) if sanitized else None
+        if sanitized and result in ("OK", "SANITIZER", "OTHER"):
+            if result == "OK" and report is not None and report["errors"]:
+                result = "SANITIZER"
+            elif result == "OTHER" and _SANITIZER_FATAL.search(text):
+                sanitizer_total = 0
+                _log(f"SANITIZER_BROKEN {tag}: the later attempts run without it")
         record: dict[str, object] = {
             "tag": tag,
             "attempt": number,
@@ -560,13 +736,20 @@ def main() -> int:
             "cpu": _cpu_delta(cpu_before, _cpu_stat()),
             **timeline(clean_lines, largest_bucket),
         }
+        if report is not None:
+            record["sanitizer"] = report
         records.append(record)
         _log("ATTEMPT " + json.dumps(record, sort_keys=True))
-        if result != "OK":
+        if result not in ("OK", "SANITIZER"):
             _log(f"ATTEMPT_TAIL_BEGIN {tag} result={result}")
             for line in clean_lines[-160:]:
                 print(f"[{tag}] {line[:300]}", flush=True)
             _log(f"ATTEMPT_TAIL_END {tag}")
+        if report is not None:
+            _log(f"SANITIZER {tag} " + json.dumps(report, sort_keys=True))
+            for log in (out_dir / name for name in report["logs"]):
+                for line in sanitizer_excerpt(log):
+                    print(f"[{tag}] sanitizer: {line[:300]}", flush=True)
         (out_dir / "summary.json").write_text(json.dumps(records, indent=1), encoding="utf-8")
 
     counts: dict[str, dict[str, int]] = {}

@@ -19,9 +19,10 @@ steps:
     command: >-
       python3 tools/diag/issue1136/run_startup_loop.py
       --output-dir diag1136
-      --modes plain,layersync,blocking
+      --modes plain,trace,layersync,blocking
       --attempts 80
       --budget-minutes 190
-      --cold-first 9
+      --cold-first 3
+      --sanitizer-attempts 2
     artifact_paths:
       - "diag1136/**/*"

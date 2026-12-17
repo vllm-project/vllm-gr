@@ -42,6 +42,27 @@ Reading the record of a failing attempt:
 `cold: true` marks attempts that started without the compile caches a fresh CI
 pod does not have; see `--cold-first` below.
 
+## Compute Sanitizer attempts
+
+`--sanitizer-attempts N` runs `N` attempts right after the first one under
+`compute-sanitizer`, in `plain` mode and one tool per attempt: `memcheck`,
+then `initcheck`. They are slower than the others and have their own timeout
+(`--sanitizer-timeout-minutes`).
+
+| Tool | Reports | Answers |
+| --- | --- | --- |
+| `memcheck` | Every out-of-bounds or misaligned access, whether or not it happens to hit an unmapped page. | Which kernel reads or writes outside its allocation, in a run that passes. |
+| `initcheck` | Reads of memory nothing has written since the driver allocated it. | Whether an index or length comes from uninitialized memory. |
+
+The tool writes `attempts/<tag>/sanitizer-<tool>.<pid>.log`; the `ATTEMPT`
+record carries a `sanitizer` object with the error count, the error kinds and
+the kernels, and the job log repeats it on a `SANITIZER` line. An attempt whose
+startup completed but whose log holds errors is `SANITIZER`, not `OK`.
+
+`--sanitizer` names the binary. By default it is looked up on `PATH` and under
+`/usr/local/cuda*`; when it is missing, or when it fails to start the
+benchmark, the remaining attempts run without it.
+
 ## Run
 
 The diagnostic branch replaces the CUDA Ready pipeline with one L4 step, so a
