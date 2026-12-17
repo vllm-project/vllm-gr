@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Shared CUDA workspace initialization, storage identity and load accounting."""
 
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -156,7 +157,14 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
     assert allocate.call_count == 1
 
 
-def _flash_runner(*, constrained: bool = False, beam_width: int = 64, **deployment: Any) -> Any:
+def _flash_runner(
+    *,
+    constrained: bool = False,
+    beam_width: int = 64,
+    max_num_seqs: int = 8,
+    max_decode_steps: int = 3,
+    **deployment: Any,
+) -> Any:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
         ConstraintConfig,
@@ -167,7 +175,7 @@ def _flash_runner(*, constrained: bool = False, beam_width: int = 64, **deployme
     config = GRConfig(
         beam_worker_decision=True,
         beam_max_width=beam_width,
-        beam_max_decode_steps=3,
+        beam_max_decode_steps=max_decode_steps,
         constraint=(
             table_constraint(max_top_k=beam_width)
             if constrained
@@ -178,7 +186,9 @@ def _flash_runner(*, constrained: bool = False, beam_width: int = 64, **deployme
     return SimpleNamespace(
         device=torch.device("cuda"),
         model_config=SimpleNamespace(dtype=torch.bfloat16, get_vocab_size=lambda: 176256),
-        vllm_config=worker_config(config),
+        vllm_config=worker_config(
+            config, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+        ),
     )
 
 
@@ -187,6 +197,7 @@ def _flash_runner(*, constrained: bool = False, beam_width: int = 64, **deployme
     [
         ({}, 256),
         ({"topk_select": "i64"}, 0),
+        ({"topk_select": "flash_wide"}, 0),
         ({"head_slice": 16384}, 0),
         ({"head_slice": 0}, 256),
     ],
@@ -262,6 +273,36 @@ def test_workspace_reserves_flash_logits_for_multi_request_prefill(
     assert allocate.call_args.kwargs["flash_logits_vocab_size"] == 176256
 
 
+@pytest.mark.parametrize(
+    ("settings", "rows"),
+    [
+        ({}, 2048),
+        ({"head_slice": 16384}, 0),
+        ({"constrained": True}, 0),
+        ({"max_num_seqs": 2}, 0),
+        ({"max_num_seqs": 4}, 1024),
+        ({"max_decode_steps": 1}, 0),
+    ],
+)  # type: ignore[misc]
+def test_wide_workspace_eligibility(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], rows: int
+) -> None:
+    allocate = Mock(
+        return_value=SimpleNamespace(
+            key=workspace_support.BeamPostprocessWorkspaceKey(256, 256, torch.bfloat16),
+            max_batch=8,
+            max_decode_steps=3,
+            device_memory_bytes=0,
+        )
+    )
+    monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
+    runner = _flash_runner(beam_width=256, topk_select="flash_wide", **settings)
+    workspace_support.initialize_beam_postprocess_workspaces(runner)
+    assert allocate.call_args.kwargs["flash_logits_rows"] == rows
+    assert allocate.call_args.kwargs["flash_logits_vocab_size"] == (176256 if rows else 0)
+    assert allocate.call_args.kwargs["max_batch"] == 8
+
+
 def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -306,3 +347,137 @@ def test_cuda_admission_fixture_supports_unconstrained_head_selection(
     worker = builders.admission_worker(sliding_windows=())
     worker.model = SimpleNamespace()
     assert _get_unconstrained_head_layout(worker) is None
+
+
+def test_slice_cache_ignores_bad_or_unusable_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.worker.cuda import slice_order_cache as storage
+    from vllm_gr.v1.worker.cuda.head_projection import SliceOrder
+
+    key = (0, 1024, 256, 4097, 2048)
+    name = tmp_path / "0-1024-256-4097-2048.hint"
+    # The final one-column slice cannot seed the running Top-K.
+    for invalid in ("", "broken", "-2", "2", "3", "1" * 100):
+        name.write_text(invalid + "\n")
+        assert SliceOrder(key, storage.SliceOrderCache(tmp_path)).order() is None
+    name.write_text("0\n")
+    cache = storage.SliceOrderCache(tmp_path)
+    assert SliceOrder(key, cache).order() == (0, 4096, 2048)
+    monkeypatch.setattr(storage.os, "replace", Mock(side_effect=PermissionError))
+    cache.save(key, 1)
+    cache.drain()
+    assert name.read_text() == "0\n"
+    assert list(tmp_path.iterdir()) == [name]
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("width", "limit", "vocab", "eligible"),
+    [
+        (128, 8, 176384, True),  # Only eager batches reach the slicing threshold.
+        (256, 2, 176384, False),  # The captured size of four cannot be admitted.
+        (256, 4, 8192, False),  # A single tile covers the entire vocabulary.
+    ],
+)
+def test_slice_cache_uses_admitted_decode_shapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    limit: int,
+    vocab: int,
+    eligible: bool,
+) -> None:
+    from vllm_gr.v1.worker.cuda import head_projection, slice_order_cache
+
+    runner = _flash_runner(
+        beam_width=width,
+        topk_select="flash_sliced",
+        beam_batch_sizes=(1, 2, 4),
+        max_num_seqs=limit,
+    )
+    head = SimpleNamespace()
+    runner.get_model = lambda: SimpleNamespace(lm_head=head)
+    weight = torch.empty((vocab, 16), device="meta", dtype=torch.bfloat16)
+    digest = Mock(return_value="test-model")
+    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
+    monkeypatch.setattr(slice_order_cache, "_weight_digest", digest)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    slice_order_cache.prepare_slice_cache(runner)
+
+    assert digest.call_count == int(eligible)
+    assert (getattr(head, "_gr_slice_cache", None) is not None) is eligible
+
+
+def test_slice_cache_cleanup_without_orders(tmp_path: Path) -> None:
+    from vllm_gr.v1.worker.cuda.head_projection import close_head_slice_workspace
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+    from vllm_gr.v1.worker.lm_head_cache import invalidate_slice_orders
+
+    cache = SliceOrderCache(tmp_path)
+    head = SimpleNamespace(_gr_slice_cache=cache)
+    runner = SimpleNamespace(model=SimpleNamespace(lm_head=head))
+    key = (0, 1024, 256, 4096, 2048)
+    cache.save(key, 1)
+    close_head_slice_workspace(runner)
+    assert cache._writer is None
+    assert SliceOrderCache(tmp_path).lookup(key) == 1
+
+    cache.save(key, 0)
+    invalidate_slice_orders(head)
+    assert head._gr_slice_cache is None
+    assert cache._writer is None
+    assert SliceOrderCache(tmp_path).lookup(key) == 0
+
+
+def test_slice_cache_tracks_backbone_reload_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_gr.v1.worker.cuda import head_projection
+    from vllm_gr.v1.worker.cuda.slice_order_cache import prepare_slice_cache
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    model: Any = torch.nn.Module()
+    model.backbone = torch.nn.Linear(4, 4, bias=False)
+    model.lm_head = torch.nn.Linear(4, 32768, bias=False)
+    monkeypatch.setattr(
+        head_projection, "unconstrained_head_weight", lambda _: model.lm_head.weight
+    )
+    runner = cast(Any, CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2))
+    runner.get_model = lambda: model
+    runner._beam_postprocess_workspaces = object()
+    runner.vllm_config = _flash_runner(
+        beam_width=256, topk_select="flash_sliced", beam_batch_sizes=(4,)
+    ).vllm_config
+    head = model.lm_head
+    key = (0, 1024, 256, 4096, 2048)
+    prepare_slice_cache(runner)
+    initial = head._gr_slice_cache
+    initial.save(key, 1)
+    prepare_slice_cache(runner)
+    assert initial._writer is None
+    assert head_projection.head_slice_order(head, *key).order() == (2048, 0)
+    restored = head._gr_slice_cache
+    restored.save(key, 0)
+
+    def reload(self: Any, fail: bool) -> None:
+        assert not head._gr_slice_orders and head._gr_slice_cache is None
+        if fail:
+            raise RuntimeError("partial reload")
+        with torch.no_grad():
+            model.backbone.weight[-1, -1].add_(1)
+
+    monkeypatch.setattr(GPUModelRunner, "reload_weights", reload)
+    runner.reload_weights(False)
+    assert restored._writer is None
+    assert head._gr_slice_cache.directory != initial.directory
+    assert head_projection.head_slice_order(head, *key).order() is None
+    updated = head._gr_slice_cache
+    updated.save(key, 1)
+    with pytest.raises(RuntimeError, match="partial reload"):
+        runner.reload_weights(True)
+    assert updated._writer is None
+    assert not head._gr_slice_orders and head._gr_slice_cache is None
