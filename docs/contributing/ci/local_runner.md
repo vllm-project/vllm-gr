@@ -72,10 +72,13 @@ On AMD ROCm hosts, the helpers read sysfs instead of `amd-smi`:
 
 - Device IDs follow the KFD topology order, which is the HIP order used by
   `HIP_VISIBLE_DEVICES`. `amd-smi` lists devices by PCI address, which can
-  differ, so do not take IDs from it.
+  differ, so do not take IDs from it. Only GPUs whose `/dev/dri/renderD*` node
+  the process can open for reading and writing are numbered, as in HIP, so a
+  node that exists but is denied does not shift later IDs.
 - A GPU is idle when the VRAM held by all KFD processes on the host, in any
   container, is below the threshold and its busy percentage reaches zero
-  within three samples. Total VRAM usage includes driver reservations, and a
+  within three samples. If the KFD process directory cannot be listed, that
+  VRAM is unknown and no GPU is reported idle. Total VRAM usage includes driver reservations, and a
   GPU that drives a display reports short graphics bursts, so neither is used
   directly.
 - GPUs with less than `VLLM_GR_ROCM_MIN_VRAM_MIB` (default 4096) of VRAM,
