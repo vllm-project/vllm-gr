@@ -193,10 +193,9 @@ class QkNormRopeFusionPass(VllmInductorPass):
         self.eps = None
         model = config.model_config
         dtype = model.dtype
-        if dtype not in (torch.bfloat16, torch.float16) or model.hf_text_config.model_type not in (
-            "qwen3",
-            "qwen3_moe",
-        ):
+        # FP16 Beam scores are sensitive to rounding in the fused Q/K norm
+        # and RoPE. Keep the same native operations as eager in compiled graphs.
+        if dtype != torch.bfloat16 or model.hf_text_config.model_type not in ("qwen3", "qwen3_moe"):
             return
         self.geometries = tuple(
             sorted(

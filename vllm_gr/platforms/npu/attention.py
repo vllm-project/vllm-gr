@@ -231,9 +231,16 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
 
-        if metadata.graph_prefill is not None:
-            entry = metadata.graph_prefill
-            if entry.layout == "BSND":
+        entry = metadata.graph_prefill
+        # Match paged FP16 Prefill to TND replay. Switching to per-request
+        # BNSD changes attention rounding even for an exact, unpadded bucket.
+        eager_tnd = (
+            query.dtype == torch.float16
+            and block_table is not None
+            and metadata.causal_mask is not None
+        )
+        if entry is not None or eager_tnd:
+            if entry is not None and entry.layout == "BSND":
                 shape = (entry.batch, entry.capacity // entry.batch)
                 kwargs = {
                     "query": query.reshape(*shape, self.num_heads, query.shape[-1]).contiguous(),
@@ -261,7 +268,11 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 softmax_scale=self.scale,
                 sparse_mode=3,
             )
-            entry.fia(kwargs, graph_output)
+            if entry is None:
+                result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
+                output.copy_(result)
+            else:
+                entry.fia(kwargs, graph_output)
             return output
 
         mask = metadata.causal_mask

@@ -84,3 +84,69 @@ def test_paged_attention_matches_causal_oracle(
         torch.testing.assert_close(
             cache[1, page, : end - start].cpu(), v[start:end], atol=0, rtol=0
         )
+
+
+def test_fp16_paged_prefill_matches_tnd_with_mixed_prefixes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_ascend")
+    torch_npu = pytest.importorskip("torch_npu")
+    import torch
+    import torch.nn.functional as F
+
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    from vllm_gr.platforms.npu.attention import (
+        AscendAttentionImpl,
+        AscendAttentionMetadata,
+        create_causal_mask,
+    )
+
+    # One request has a 128-token cached prefix and one new token. The
+    # second is a cold prompt. Physical pages deliberately run out of order.
+    device = torch.device("npu:0")
+    rng = torch.Generator().manual_seed(42)
+    q = torch.randn((129, 16, 128), generator=rng).half()
+    k = torch.randn((257, 8, 128), generator=rng).half()
+    v = torch.randn((257, 8, 128), generator=rng).half()
+    cache = torch.zeros((2, 4, 128, 8, 128), dtype=q.dtype, device=device)
+    cache[0, 3].copy_(k[:128])
+    cache[1, 3].copy_(v[:128])
+    table = torch.tensor([[3, 1], [2, 0]], dtype=torch.int32, device=device)
+    slots = torch.tensor([128, *range(256, 384)], dtype=torch.int32, device=device)
+    mask = create_causal_mask(device)
+    meta = AscendAttentionMetadata((0, 1, 129), (129, 128), table, slots, mask)
+    impl = AscendAttentionImpl(16, 128, 128**-0.5, 8)
+    query = q.to(device)
+    actual = impl.forward(
+        None, query, k[128:].to(device), v[128:].to(device), cache, meta, torch.empty_like(query)
+    )
+    tnd, _ = torch_npu.npu_fused_infer_attention_score_v2(
+        query,
+        cache[0].view(4, 128, -1),
+        cache[1].view(4, 128, -1),
+        input_layout="TND",
+        actual_seq_qlen=[1, 129],
+        actual_seq_kvlen=[129, 128],
+        block_table=table,
+        block_size=128,
+        atten_mask=mask,
+        sparse_mode=3,
+        num_query_heads=16,
+        num_key_value_heads=8,
+        softmax_scale=128**-0.5,
+    )
+    torch.testing.assert_close(actual, tnd, atol=0, rtol=0)
+    for q_rows, kv_rows, causal in (
+        (slice(0, 1), slice(0, 129), False),
+        (slice(1, 129), slice(129, 257), True),
+    ):
+        expected = F.scaled_dot_product_attention(
+            q[q_rows].transpose(0, 1).float(),
+            k[kv_rows].transpose(0, 1).repeat_interleave(2, 0).float(),
+            v[kv_rows].transpose(0, 1).repeat_interleave(2, 0).float(),
+            is_causal=causal,
+        )
+        torch.testing.assert_close(
+            actual[q_rows].cpu().float(), expected.transpose(0, 1), atol=0.02, rtol=0.02
+        )
