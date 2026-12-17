@@ -22,7 +22,8 @@ steps:
       --modes plain,trace,layersync,blocking
       --attempts 80
       --budget-minutes 190
-      --cold-first 3
+      --cold-first 80
       --sanitizer-attempts 2
+      --sanitizer-timeout-minutes 40
     artifact_paths:
       - "diag1136/**/*"
