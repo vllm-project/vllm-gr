@@ -1773,6 +1773,78 @@ def repair_emit(
     )
 
 
+def sliced_topk_warmup_rows(rows: int, slice_cols: int) -> int:
+    """Preserve FlashInfer eligibility and Triton temperature-count specialization."""
+    # Prefill has at most 8 rows. Triton specializes on 1 and multiples of 16.
+    if not slice_cols:
+        return min(rows, 2)
+    if rows > FLASH_MAX_ROWS:
+        return FLASH_MAX_ROWS + (16 if rows % 16 == 0 else 1)
+    return rows
+
+
+def prewarm_sliced_topk(
+    *,
+    rows: int,
+    vocab_size: int,
+    top_k: int,
+    slice_cols: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    keep_limit: int = LOCAL_KEEP_MAX,
+) -> None:
+    """Warm flash_sliced Prefill (zero slice width) or Decode without a model or prompts."""
+    if not 0 <= slice_cols < vocab_size or slice_cols % LOCAL_TILE_SIZE:
+        raise ValueError("slice_cols must be zero or a tile-aligned width below the vocabulary")
+
+    rows = sliced_topk_warmup_rows(rows, slice_cols)
+    scratch = allocate_mcap_topk_scratch(
+        rows, vocab_size, top_k, device, keep_limit=keep_limit, select="flash_sliced"
+    )
+    temperatures = torch.ones(rows, device=device, dtype=torch.float32)
+    outputs = (
+        torch.empty((rows, top_k), device=device, dtype=torch.int32),
+        torch.empty((rows, top_k), device=device, dtype=torch.float32),
+        torch.empty((rows, top_k), device=device, dtype=torch.bool),
+        torch.empty(rows, device=device, dtype=torch.int32),
+    )
+    if not slice_cols:
+        logits = torch.zeros((rows, vocab_size), device=device, dtype=dtype)
+        unconstrained_topk_mcap_out(logits, temperatures, top_k, scratch, *outputs)
+        return
+
+    buffer = torch.zeros(rows * slice_cols, device=device, dtype=dtype)
+
+    def launch(start: int, *, first: bool) -> None:
+        width = min(slice_cols, vocab_size - start)
+        stream_slice(
+            buffer[: rows * width].view(rows, width),
+            temperatures,
+            top_k,
+            scratch,
+            rows,
+            tile_offset=start // LOCAL_TILE_SIZE,
+            first=first,
+            allow_inplace_flash=True,
+        )
+
+    # A new first slice can change the stride or alignment of the partial
+    # statistics. It also turns offset zero into a pruned, non-first slice.
+    alternate = range(slice_cols, vocab_size - max(top_k, LOCAL_TILE_SIZE) + 1, slice_cols)
+    for start in alternate:
+        launch(start, first=True)
+    if alternate:
+        launch(0, first=False)
+
+    # Finish with one complete scan so the emit kernel reads initialized statistics.
+    for start in range(0, vocab_size, slice_cols):
+        launch(start, first=start == 0)
+    repair_emit(rows, top_k, scratch, *outputs)
+    # Load the reduction kernels on scratch results only. No host copies or
+    # calibration records are created until actual inference.
+    slice_histogram(outputs[0], outputs[2], slice_cols, triton.cdiv(vocab_size, slice_cols))
+
+
 def slice_histogram(
     tokens: torch.Tensor, valid: torch.Tensor, cols: int, num_slices: int
 ) -> torch.Tensor:
@@ -1791,10 +1863,12 @@ __all__ = [
     "local_slice",
     "mcap_topk_tiling",
     "merge_chunk_width",
+    "prewarm_sliced_topk",
     "repair_emit",
     "repair_fold",
     "repair_plan",
     "slice_histogram",
+    "sliced_topk_warmup_rows",
     "stream_slice",
     "unconstrained_topk_mcap_out",
 ]

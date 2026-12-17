@@ -294,6 +294,47 @@ For unconstrained CUDA Decode with `head_slice: auto`, use `flash_sliced` to
 keep the slice memory budget. Forced slice widths, `head_slice: 0`, Prefill
 and unsliced calls retain `i64` selection.
 
+With vLLM JIT warmup enabled and at least one eligible configured Decode
+shape, the worker warms the Top-K kernels once when it creates its
+postprocess workspace. It uses temporary logits for Prefill and Decode,
+including the possible first slices and the shorter final slice.
+
+For fixed-width Beam with Decode graphs, the largest admitted startup
+capture also prepares the configured token budget and all slot alignments.
+It compiles and loads the kernels for Beam state updates, candidate
+selection, session reset, KV gather/scatter, final ranking and packing
+without launching them. The worker binds inactive Decode inputs on this
+capture and runs the admission and completion reductions. The histogram
+uses temporary Top-K results and the V2 Prefill token counter uses zeros
+when the upstream helper is available. Final ranking uses the configured
+`gr.result_width` (the Beam width by default) and takes prompt length at
+runtime.
+
+For each captured batch that uses slicing, the worker also runs the
+projection GEMM once per distinct slice width, including a partial final
+slice. It uses the transposed head, a temporary zero hidden tensor and one
+temporary logits tile of the same size as in Decode. The tile and hidden
+tensor are released after this step. No extra model forward, prompt,
+sampling request or calibration sample is needed.
+
+The largest capture allocates Beam state for the full `gr.max_decode_steps`
+budget (`beam_max_decode_steps`) during graph memory profiling and final
+capture. This can reduce the memory available for KV cache. For a context with
+`B` request slots, Beam width `W` and candidate width `K`, each additional
+step adds `24 * B * W * K` bytes for completed records alone. With eight
+slots and `W = K = 256`, increasing the budget from two to three steps adds
+12 MiB. Keep the budget close to the longest request when KV memory is tight.
+
+Disabling `kernel_config.enable_jit_warmup` skips both warmup steps.
+Eager-only execution and dynamic widths only get the Top-K step. Other
+shapes, shorter token budgets, request-specific return widths or length
+penalties can still trigger compilations. Temperatures above 1 can also
+trigger a first-slice i64 compilation.
+
+Offline `GRLLM` loads the Beam client module before freezing the frontend
+heap when Beam is configured. This does not depend on GPU warmup. Each
+call still creates its own client.
+
 With `flash_sliced`, an eligible worker restores the slice order at model
 load. The worker checks whether any admitted Decode batch can use automatic
 slicing, including eager batches outside `beam_batch_sizes`. If none can,

@@ -11,6 +11,7 @@ import torch
 import triton
 
 from vllm_gr.ops.cuda import beam_state as ops
+from vllm_gr.ops.cuda.beam_kernel import run_beam_kernel
 from vllm_gr.ops.cuda.beam_kv_reorder import (
     _select_kv_gather_kernel,
     _select_kv_gather_vec4_kernel,
@@ -217,17 +218,24 @@ class BeamSearchRunner:
         else:
             self._kv_vec4_kwargs = None
 
-    def _reorder_kv(self) -> None:
+    def _reorder_kv(self, *, warmup: bool = False) -> None:
+        # Compile with the bound row views and slot offset so Triton sees the
+        # same alignment as Decode. warmup=True never launches either kernel.
         if self._kv_vec4_kwargs is not None:
-            _select_kv_gather_vec4_kernel[self._kv_grid](
-                *self._kv_args, self._state["parent_ids"], **self._kv_vec4_kwargs
-            )
-            _select_kv_scatter_vec4_kernel[self._kv_grid](*self._kv_args, **self._kv_vec4_kwargs)
+            gather, scatter = _select_kv_gather_vec4_kernel, _select_kv_scatter_vec4_kernel
+            kwargs = self._kv_vec4_kwargs
         else:
-            _select_kv_gather_kernel[self._kv_grid](
-                *self._kv_args, self._state["parent_ids"], **self._kv_kwargs
-            )
-            _select_kv_scatter_kernel[self._kv_grid](*self._kv_args, **self._kv_kwargs)
+            gather, scatter = _select_kv_gather_kernel, _select_kv_scatter_kernel
+            kwargs = self._kv_kwargs
+        run_beam_kernel(
+            gather,
+            *self._kv_args,
+            self._state["parent_ids"],
+            grid=self._kv_grid,
+            warmup=warmup,
+            **kwargs,
+        )
+        run_beam_kernel(scatter, *self._kv_args, grid=self._kv_grid, warmup=warmup, **kwargs)
 
     def rebind_session(self, session: BeamSearchSession) -> None:
         """Bind an admitted session after release, retaining fixed tensor views.
@@ -261,6 +269,9 @@ class BeamSearchRunner:
         """
         if not self._closed:
             raise RuntimeError("Session reset requires a released Beam runner")
+        self._reset_session_state(warmup=False)
+
+    def _reset_session_state(self, *, warmup: bool) -> None:
         plan = self._session_reset
         if plan is None:
             excluded = {
@@ -287,9 +298,39 @@ class BeamSearchRunner:
             plan = (tensors, sizes, tuple(starts), tuple(fill for _, fill in rows))
             self._session_reset = plan
         tensors, sizes, starts, negative_infinity = plan
-        ops._reset_session_state_kernel[(starts[-1],)](
-            tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
+        run_beam_kernel(
+            ops._reset_session_state_kernel,
+            tensors,
+            sizes,
+            starts,
+            negative_infinity,
+            grid=(starts[-1],),
+            warmup=warmup,
+            BLOCK=256,
+            num_warps=4,
         )
+
+    def warmup_kernels(self) -> None:
+        """Compile both stages and session reuse without launching any kernels.
+
+        Use the production views for each row. Triton specializes on pointer
+        alignment, including scalar counters and masks sliced at different offsets.
+        """
+        w, row = self.workspace, self.workspace_index
+        candidates = (w.topk_token_ids, w.topk_scores, w.topk_valid_mask)
+        # Prefill packs one row per request. Decode uses the full [W, K] row.
+        self._advance(
+            *(t.flatten(0, 1)[row : row + 1] for t in candidates),
+            prefill=True,
+            warmup=True,
+        )
+        if self.state.max_new_tokens > 2:
+            self._advance(*(t[row] for t in candidates), prefill=False, warmup=True)
+        if self.state.max_new_tokens > 1:
+            self._advance(
+                *(t[row] for t in candidates), prefill=False, final_decode=True, warmup=True
+            )
+        self._reset_session_state(warmup=True)
 
     def initialize_from_prefill(
         self, token_ids: torch.Tensor, logprobs: torch.Tensor, valid_mask: torch.Tensor
@@ -513,6 +554,7 @@ class BeamSearchRunner:
         *,
         prefill: bool,
         final_decode: bool = False,
+        warmup: bool = False,
     ) -> None:
         if self._closed:
             raise RuntimeError("Beam runner's session has been released")
@@ -548,7 +590,8 @@ class BeamSearchRunner:
         s, w = self._state, self._scratch
         block = triton.next_power_of_2(width)
         candidate_block = triton.next_power_of_2(candidate_width)
-        ops._prepare_candidates_kernel[(rows,)](
+        run_beam_kernel(
+            ops._prepare_candidates_kernel,
             token_ids,
             logprobs,
             valid_mask,
@@ -567,11 +610,14 @@ class BeamSearchRunner:
             w["row_counts"],
             w["row_errors"],
             w["row_valid_counts"],
+            grid=(rows,),
+            warmup=warmup,
             CANDIDATE_WIDTH=candidate_width,
             BLOCK=candidate_block,
             PREFILL=prefill,
         )
-        ops._validate_step_kernel[(1,)](
+        run_beam_kernel(
+            ops._validate_step_kernel,
             s["is_initialized"],
             s["is_finished"],
             s["error_code"],
@@ -586,6 +632,8 @@ class BeamSearchRunner:
             w["execute"],
             w["reorder"],
             w["next_completed"],
+            grid=(1,),
+            warmup=warmup,
             ROWS=rows,
             BLOCK=block,
             CAPACITY=self.state.completed_capacity,
@@ -608,15 +656,18 @@ class BeamSearchRunner:
                 candidate_width=candidate_width,
                 compact_input=True,
                 reuse_ordered_candidates=True,
+                warmup=warmup,
             )
         elif not final_decode:
             select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
             radix_scratch = self.workspace.radix_scratch
             if not prefill and radix_scratch is not None:
+                # Compile eager selection even if Decode capture fell back.
+                # Warmup must never replay a graph against the bound row.
                 graph = self.workspace.radix_graphs.get(self.workspace_index)
                 selected = (
                     graph.replay(*select_inputs, selection_width=width)
-                    if graph is not None
+                    if graph is not None and not warmup
                     else None
                 )
                 if selected is None:
@@ -628,6 +679,7 @@ class BeamSearchRunner:
                         width,
                         radix_scratch,
                         mask_invalid_indices=True,
+                        warmup=warmup,
                     )
             else:
                 selected = _hierarchical_topk_out(
@@ -638,9 +690,11 @@ class BeamSearchRunner:
                     width,
                     self.workspace.selection_scratch,
                     mask_invalid_indices=True,
+                    warmup=warmup,
                 )
             selected_scores, selected_flat, stride = selected
-            _group_beam_outputs_kernel[(1,)](
+            run_beam_kernel(
+                _group_beam_outputs_kernel,
                 selected_scores,
                 selected_flat,
                 token_ids,
@@ -651,10 +705,13 @@ class BeamSearchRunner:
                 width,
                 candidate_width,
                 stride,
+                grid=(1,),
+                warmup=warmup,
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
             )
-        ops._append_completed_kernel[(rows,)](
+        run_beam_kernel(
+            ops._append_completed_kernel,
             token_ids,
             w["terminal_ranks"],
             w["finish_reasons"],
@@ -668,6 +725,8 @@ class BeamSearchRunner:
             s["completed_lengths"],
             s["completed_finish_reasons"],
             s["completed_tie_break_indices"],
+            grid=(rows,),
+            warmup=warmup,
             # This kernel walks the per-parent candidate columns, so its
             # stride is the candidate width K, not the beam width W.
             WIDTH=candidate_width,
@@ -676,7 +735,8 @@ class BeamSearchRunner:
         )
         extent = self.state.sequence.shape[2]
         if not final_decode:
-            ops._stage_sequence_kernel[(width,)](
+            run_beam_kernel(
+                ops._stage_sequence_kernel,
                 s["sequence"],
                 self._selected_tokens,
                 self._selected_parents,
@@ -684,13 +744,16 @@ class BeamSearchRunner:
                 self._next_sequence,
                 s["num_generated_tokens"],
                 w["execute"],
+                grid=(width,),
+                warmup=warmup,
                 WIDTH=width,
                 SEQUENCE_STRIDE=extent,
                 OUT_STRIDE=self.workspace.max_decode_steps,
                 BLOCK=triton.next_power_of_2(extent),
                 PREFILL=prefill,
             )
-        ops._commit_beams_kernel[(width,)](
+        run_beam_kernel(
+            ops._commit_beams_kernel,
             self._selected_tokens,
             self._selected_parents,
             self._selected_scores,
@@ -706,6 +769,8 @@ class BeamSearchRunner:
             s["history_parent_ids"],
             s["num_generated_tokens"],
             w["execute"],
+            grid=(width,),
+            warmup=warmup,
             WIDTH=width,
             SEQUENCE_STRIDE=extent,
             NEXT_STRIDE=self.workspace.max_decode_steps,
@@ -714,8 +779,9 @@ class BeamSearchRunner:
             FINAL_DECODE=final_decode,
         )
         if not prefill and not final_decode:
-            self._reorder_kv()
-        ops._commit_step_kernel[(1,)](
+            self._reorder_kv(warmup=warmup)
+        run_beam_kernel(
+            ops._commit_step_kernel,
             s["active_mask"],
             s["num_generated_tokens"],
             s["num_decode_steps"],
@@ -725,6 +791,8 @@ class BeamSearchRunner:
             s["is_finished"],
             w["next_completed"],
             w["execute"],
+            grid=(1,),
+            warmup=warmup,
             WIDTH=width,
             BLOCK=block,
             PREFILL=prefill,

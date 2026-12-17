@@ -130,6 +130,60 @@ def _write_kv(runner: BeamSearchRunner) -> None:
         )
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("radix", [False, True])
+def test_warmup_reuses_compiled_kernels_for_both_stages_and_reset(monkeypatch, radix):
+    from triton.runtime import JITFunction
+
+    # A nonzero row exercises unaligned counters. W*K > 256 requires a merge.
+    runner = _runtime(width=17, steps=3, batch=2, state_index=1, enable_radix_topk=radix)
+    state, workspace = runner.state, runner.workspace
+    # A refused Decode capture leaves eager Radix without a selection graph.
+    assert not workspace.radix_graphs
+    if radix:
+        assert workspace.radix_scratch is not None
+        workspace.radix_scratch.indices.fill_(-42)
+    state.input_ids.fill_(42)
+    workspace.selected_scores.fill_(23)
+    tokens, scores, valid = (
+        t[0] for t in (workspace.topk_token_ids, workspace.topk_scores, workspace.topk_valid_mask)
+    )
+    tokens.fill_(11)
+    scores.zero_()
+    valid.fill_(True)
+    warmed: list[object] = []
+    launched: list[object] = []
+    run = JITFunction.run
+
+    def record(kernel, *args, **kwargs):
+        compiled = run(kernel, *args, **kwargs)
+        (warmed if kwargs["warmup"] else launched).append(compiled)
+        return compiled
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JITFunction, "run", record)
+        runner.warmup_kernels()
+        assert warmed and not launched
+        assert all(getattr(kernel, "module", None) is not None for kernel in warmed)
+        assert (state.input_ids == 42).all()
+        assert (workspace.selected_scores == 23).all()
+        if radix:
+            assert (workspace.radix_scratch.indices == -42).all()
+        runner.initialize_from_prefill(tokens[:1], scores[:1], valid[:1])
+        runner.advance(tokens, scores, valid)
+        assert state.num_generated_tokens[1].item() == 2
+        if radix:
+            assert (workspace.radix_scratch.indices >= 0).all()
+        runner.advance(tokens, scores, valid, final_decode=True)
+        assert state.num_generated_tokens[1].item() == 3
+        runner.end_session()
+        runner.reset_for_session()
+        assert state.num_generated_tokens[1].item() == 0
+
+    # Each real dispatch must reuse exactly the warmed specialization.
+    assert launched == warmed
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_continuous_decode_without_intermediate_readback(dtype):
     runner = _runtime(dtype=dtype, stops=(99,), physical_steps=9)
@@ -1265,6 +1319,17 @@ def test_beam_search_runner_vec4_device_steps_and_rebind_slot():
     state.parent_ids.copy_(torch.tensor([[2, 0, 3, 1]], device="cuda", dtype=torch.int32))
     state.active_mask.copy_(torch.tensor([[True, False, True, True]], device="cuda"))
     runner._scratch["reorder"].fill_(True)
+    # With reorder enabled, compile-only must still leave both gather scratch
+    # and the rebound slot untouched. The normal launch below must reorder it.
+    context.aux_key_buf.fill_(-1)
+    context.aux_value_buf.fill_(1)
+    runner._reorder_kv(warmup=True)
+    assert torch.all(context.aux_key_buf == -1)
+    assert torch.all(context.aux_value_buf == 1)
+    for pool, (key, value) in zip(context.pools, slot1_before):
+        assert torch.equal(pool.unshared_key[1], key)
+        assert torch.equal(pool.unshared_value[1], value)
+
     runner._reorder_kv()
     for pool, (k0, v0), (k1, v1) in zip(context.pools, slot0_before, slot1_before):
         assert torch.equal(pool.unshared_key[0], k0)

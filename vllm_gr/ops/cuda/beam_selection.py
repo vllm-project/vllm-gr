@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from vllm_gr.config.models import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
+from vllm_gr.ops.cuda.beam_kernel import run_beam_kernel
 from vllm_gr.ops.cuda.topk_sort_key import unpack_score
 
 # Triton JIT functions intentionally use its untyped DSL values.
@@ -629,6 +630,7 @@ def _hierarchical_topk_out(
     scratch: BeamSelectionScratch,
     *,
     mask_invalid_indices: bool = False,
+    warmup: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     list_count, local_block = _beam_selection_tiling(beam_width, candidate_width, selection_width)
     required_slots = list_count * selection_width
@@ -640,7 +642,8 @@ def _hierarchical_topk_out(
     )
     validity = candidate_valid_mask if candidate_valid_mask is not None else top_logprobs
     select_block = triton.next_power_of_2(selection_width)
-    _local_beam_topk_kernel[(batch_size, list_count)](
+    run_beam_kernel(
+        _local_beam_topk_kernel,
         cumulative_logprobs,
         top_logprobs,
         validity,
@@ -650,6 +653,8 @@ def _hierarchical_topk_out(
         candidate_width,
         selection_width,
         scratch_stride,
+        grid=(batch_size, list_count),
+        warmup=warmup,
         HAS_VALID_MASK=candidate_valid_mask is not None,
         BLOCK=local_block,
         MASK_INVALID_INDICES=mask_invalid_indices,
@@ -674,7 +679,8 @@ def _hierarchical_topk_out(
     merge_block = triton.next_power_of_2(fan_in * selection_width)
     while list_count > 1:
         next_count = (list_count + fan_in - 1) // fan_in
-        _merge_beam_topk_kernel[(batch_size, next_count)](
+        run_beam_kernel(
+            _merge_beam_topk_kernel,
             input_scores,
             input_indices,
             output_scores,
@@ -682,6 +688,8 @@ def _hierarchical_topk_out(
             list_count,
             selection_width,
             scratch_stride,
+            grid=(batch_size, next_count),
+            warmup=warmup,
             BLOCK=merge_block,
             FAN_IN=fan_in,
             # Same tier rationale as the local list: one merge spans
@@ -711,9 +719,11 @@ def bootstrap_beam_outputs_out(
     compact_input: bool,
     reuse_ordered_candidates: bool = False,
     num_warps: int = 4,
+    warmup: bool = False,
 ) -> None:
     """Expand the first parent of each request into caller-owned Beam outputs."""
-    _bootstrap_beam_outputs_kernel[(batch_size,)](
+    run_beam_kernel(
+        _bootstrap_beam_outputs_kernel,
         cumulative_logprobs,
         top_tokens,
         top_logprobs,
@@ -724,6 +734,8 @@ def bootstrap_beam_outputs_out(
         out_grouped_flat_indices if out_grouped_flat_indices is not None else out_parent_indices,
         beam_width,
         candidate_width,
+        grid=(batch_size,),
+        warmup=warmup,
         HAS_VALID_MASK=candidate_valid_mask is not None,
         COMPACT_INPUT=compact_input,
         WRITE_FLAT_INDICES=out_grouped_flat_indices is not None,

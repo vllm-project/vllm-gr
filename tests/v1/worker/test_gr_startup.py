@@ -22,6 +22,7 @@ from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupporte
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    _warmup_token_counter,
     capture_multibatch_forward,
     get_v2_runtime,
 )
@@ -227,6 +228,120 @@ def test_radix_capture_refusal_requires_healthy_device(
     assert owner.beam.workspace.radix_graphs == {}
     assert owner.closed
     graph.clear.assert_called_once_with()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "profile_only,result_width", [(True, None), (False, None), (False, 32), (False, 64)]
+)
+def test_kernel_warmup_uses_largest_capture_and_configured_depth(
+    capture_runtime: CaptureRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    profile_only: bool,
+    result_width: int | None,
+) -> None:
+    from vllm.v1.worker.gpu import input_batch
+
+    from vllm_gr.v1.worker.cuda import beam_final_output, gr_inputs
+
+    worker, owner, _, stream, _ = capture_runtime
+    worker.device = torch.device("cpu")
+    worker.vllm_config.scheduler_config.max_num_seqs = 4
+    update_worker_config(
+        worker,
+        beam_max_width=256,
+        deployment=DeploymentOptions(beam_batch_sizes=(1, 4), result_width=result_width),
+    )
+    worker._beam_postprocess_workspaces = SimpleNamespace(kernel_warmup_batch=4)
+    owner.beam.runners = tuple(Mock() for _ in range(4))
+    owner.beam.state = SimpleNamespace(
+        num_generated_tokens=torch.zeros(4, dtype=torch.int32),
+        is_finished=torch.zeros(4, dtype=torch.bool),
+        error_code=torch.zeros(4, dtype=torch.int32),
+    )
+    owner.bindings = tuple(object() for _ in range(4))
+    owner.warmup_slice_projection = Mock()
+    small = SimpleNamespace(**vars(owner))
+    small.warmup_slice_projection = Mock()
+    small.release = Mock(side_effect=lambda *args, **kwargs: setattr(small, "closed", True))
+    captures = (small, owner)
+    cast(Mock, stages.get_stage_runner).side_effect = captures
+    pending = iter(captures)
+
+    def synchronize() -> None:
+        active = next(pending)
+        assert active.closed and active.graph is None
+
+    stream.synchronize.side_effect = synchronize
+    output, counter, bind = Mock(), Mock(), Mock()
+    monkeypatch.setattr(gr_inputs, "bind_device_inputs", bind)
+    monkeypatch.setattr(beam_final_output, "GPUBeamFinalOutput", output)
+    monkeypatch.setattr(input_batch, "post_update_num_computed_tokens", counter, raising=False)
+    assert capture_multibatch_forward(worker, profile_only=profile_only)
+    stages_seen = [call.args[0] for call in owner.prepare_cpu.call_args_list]
+    assert [(m.beam_params.max_tokens, m.is_last_stage) for m in stages_seen] == [
+        (2, True),
+        (3, False),
+    ]
+    assert owner.capture_forward.call_count == 2
+    small.release.assert_called_once()
+    owner.release.assert_called_once()
+    if profile_only:
+        for runner in owner.beam.runners:
+            runner.warmup_kernels.assert_not_called()
+        output.assert_not_called()
+        counter.assert_not_called()
+        bind.assert_not_called()
+        small.warmup_slice_projection.assert_not_called()
+        owner.warmup_slice_projection.assert_not_called()
+        assert not owner.beam.state.is_finished.any()
+        return
+    bind.assert_called_once_with(owner.prepared, owner)
+    small.warmup_slice_projection.assert_called_once_with()
+    owner.warmup_slice_projection.assert_called_once_with()
+    assert owner.beam.state.is_finished.all()
+    for runner in owner.beam.runners:
+        runner.warmup_kernels.assert_called_once_with()
+    expected_width = 256 if result_width is None else result_width
+    assert output.call_args.args[2].beam_width == 256
+    options = output.call_args.args[3]
+    assert options.num_return_sequences == expected_width
+    assert options.include_parent_beam_indices
+    if expected_width >= 64:
+        output.return_value.reset.assert_called_once()
+        fixed = output.return_value.reset.call_args.args[3]
+        assert fixed.num_return_sequences == expected_width
+        assert not fixed.include_parent_beam_indices
+        assert output.return_value.warmup_kernels.call_count == 2
+    else:
+        output.return_value.reset.assert_not_called()
+        output.return_value.warmup_kernels.assert_called_once_with(owner)
+    counter.assert_called_once()
+    idx, computed, starts = counter.call_args.args
+    assert idx.tolist() == computed.tolist() == [0]
+    assert starts.tolist() == [0, 0]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_token_counter_warmup_skips_only_incompatible_apis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu import input_batch
+
+    name = "post_update_num_computed_tokens"
+    monkeypatch.delattr(input_batch, name, raising=False)
+    _warmup_token_counter("cpu")
+
+    def incompatible(idx: torch.Tensor, computed: torch.Tensor) -> None:
+        pytest.fail("Incompatible counter should not run")
+
+    monkeypatch.setattr(input_batch, name, incompatible, raising=False)
+    _warmup_token_counter("cpu")
+
+    broken = Mock(side_effect=TypeError("counter execution failed"))
+    monkeypatch.setattr(input_batch, name, broken)
+    with pytest.raises(TypeError, match="counter execution failed"):
+        _warmup_token_counter("cpu")
 
 
 @pytest.mark.parametrize("hooks_type", [CudaStageHooksV2])  # type: ignore[misc]

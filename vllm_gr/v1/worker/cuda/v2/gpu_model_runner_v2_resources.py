@@ -4,13 +4,17 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from inspect import signature
 from typing import Any, cast
 
 import torch
 
+from vllm_gr.logger import init_logger
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
+
+logger = init_logger(__name__)
 
 
 class V2InputBuffers(GRInputBuffers):
@@ -177,6 +181,24 @@ def startup_decode_batches(worker: Any) -> tuple[int, ...]:
     return tuple(batch for batch in cfg.deployment.beam_batch_sizes if batch <= max_reqs)
 
 
+def _warmup_token_counter(device: torch.device | str) -> None:
+    """Warm the optional native V2 Prefill update on zero-length scratch inputs."""
+    try:
+        from vllm.v1.worker.gpu.input_batch import post_update_num_computed_tokens
+
+        signature(post_update_num_computed_tokens).bind(None, None, None)
+    except (ImportError, TypeError, ValueError) as error:
+        logger.debug("Skipping V2 token counter warmup: %s", error)
+        return
+
+    # Only API discovery is optional. Propagate failures inside the operation.
+    post_update_num_computed_tokens(
+        torch.zeros(1, dtype=torch.int64, device=device),
+        torch.zeros(1, dtype=torch.int32, device=device),
+        torch.zeros(2, dtype=torch.int32, device=device),
+    )
+
+
 def capture_multibatch_forward(
     worker: Any, *, allow_eager_fallback: bool = True, profile_only: bool = False
 ) -> bool:
@@ -215,8 +237,11 @@ def capture_multibatch_forward(
             batches,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
-            log_radix_summary=not profile_only,
+            profile_only=profile_only,
         )
+        pool = getattr(worker, "_beam_postprocess_workspaces", None)
+        if not profile_only and getattr(pool, "kernel_warmup_batch", 0) in batches:
+            _warmup_token_counter(worker.device)
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)
         runtime.capture_error = next(iter(failures.values()), None)

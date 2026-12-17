@@ -15,6 +15,7 @@ import torch
 import triton
 
 from vllm_gr.ops.cuda import beam_state as beam_state_ops
+from vllm_gr.ops.cuda.beam_kernel import run_beam_kernel
 from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
@@ -284,6 +285,71 @@ class GPUBeamFinalOutput:
         self.done.record(stream)
         self._done_recorded = True
 
+    def warmup_kernels(self, owner: GPUBeamStageRunner) -> None:
+        """Compile the compact fixed-width path without enqueueing output or D2H."""
+        self._pack_fixed(owner, warmup=True)
+
+    def _pack_fixed(self, owner: GPUBeamStageRunner, *, warmup: bool) -> None:
+        state = owner.beam.state
+        result_width = self.options.num_return_sequences
+        for request_index, binding in enumerate(self.bindings):
+            row = binding.state_row
+            ranking_scores = state.completed_scores[row : row + 1]
+            capacity = state.completed_capacity
+            if self.layout.fixed_columns:
+                # Nothing finished before the last step. Its maximum fanout
+                # bounds the pool, and the full-length penalty ratio is one.
+                capacity = min(capacity, state.beam_width * state.candidate_width)
+            elif self.length_penalty != 0:
+                run_beam_kernel(
+                    beam_state_ops._rank_final_beams_kernel,
+                    ranking_scores,
+                    state.completed_lengths[row],
+                    state.completed_finish_reasons[row],
+                    self._ranking_scores,
+                    grid=(triton.cdiv(state.completed_capacity, 256),),
+                    warmup=warmup,
+                    CAPACITY=state.completed_capacity,
+                    PROMPT_LENGTH=self.prompt_lengths[request_index],
+                    MAX_TOKENS=state.max_new_tokens,
+                    LENGTH_PENALTY=self.length_penalty,
+                    BLOCK=256,
+                )
+                ranking_scores = self._ranking_scores
+            _, selected_indices, _ = _hierarchical_topk_out(
+                self._zero_score,
+                ranking_scores,
+                None,
+                1,
+                1,
+                capacity,
+                result_width,
+                self._selection,
+                warmup=warmup,
+            )
+            member_offset = _CONTROL_WORDS + request_index * self.layout.member_stride
+            run_beam_kernel(
+                beam_state_ops._pack_final_beams_kernel,
+                selected_indices,
+                state.num_completed[row : row + 1],
+                state.completed_token_ids[row],
+                state.completed_scores[row],
+                state.completed_parent_ids[row],
+                state.completed_lengths[row],
+                state.completed_finish_reasons[row],
+                state.history_token_ids[row],
+                state.history_parent_ids[row],
+                self.device[member_offset:],
+                grid=(result_width,),
+                warmup=warmup,
+                WIDTH=state.beam_width,
+                STEPS=state.max_new_tokens,
+                RESULT_WIDTH=result_width,
+                ROW_STRIDE=self.layout.row_stride,
+                ROW_BLOCK=triton.next_power_of_2(2 * state.max_new_tokens),
+                FIXED_COLUMNS=self.layout.fixed_columns,
+            )
+
     def _enqueue(
         self,
         owner: GPUBeamStageRunner,
@@ -301,58 +367,7 @@ class GPUBeamFinalOutput:
         if getattr(owner, "dynamic", None) is not None:
             owner.dynamic.pack_final(self)
         else:
-            for request_index, binding in enumerate(self.bindings):
-                row = binding.state_row
-                ranking_scores = state.completed_scores[row : row + 1]
-                capacity = state.completed_capacity
-                if self.layout.fixed_columns:
-                    # Nothing finished before the last step. Its maximum fanout
-                    # bounds the pool, and the full-length penalty ratio is one.
-                    capacity = min(capacity, state.beam_width * state.candidate_width)
-                elif self.length_penalty != 0:
-                    beam_state_ops._rank_final_beams_kernel[
-                        (triton.cdiv(state.completed_capacity, 256),)
-                    ](
-                        ranking_scores,
-                        state.completed_lengths[row],
-                        state.completed_finish_reasons[row],
-                        self._ranking_scores,
-                        CAPACITY=state.completed_capacity,
-                        PROMPT_LENGTH=self.prompt_lengths[request_index],
-                        MAX_TOKENS=state.max_new_tokens,
-                        LENGTH_PENALTY=self.length_penalty,
-                        BLOCK=256,
-                    )
-                    ranking_scores = self._ranking_scores
-                _, selected_indices, _ = _hierarchical_topk_out(
-                    self._zero_score,
-                    ranking_scores,
-                    None,
-                    1,
-                    1,
-                    capacity,
-                    result_width,
-                    self._selection,
-                )
-                member_offset = _CONTROL_WORDS + request_index * self.layout.member_stride
-                beam_state_ops._pack_final_beams_kernel[(result_width,)](
-                    selected_indices,
-                    state.num_completed[row : row + 1],
-                    state.completed_token_ids[row],
-                    state.completed_scores[row],
-                    state.completed_parent_ids[row],
-                    state.completed_lengths[row],
-                    state.completed_finish_reasons[row],
-                    state.history_token_ids[row],
-                    state.history_parent_ids[row],
-                    self.device[member_offset:],
-                    WIDTH=state.beam_width,
-                    STEPS=state.max_new_tokens,
-                    RESULT_WIDTH=result_width,
-                    ROW_STRIDE=self.layout.row_stride,
-                    ROW_BLOCK=triton.next_power_of_2(2 * state.max_new_tokens),
-                    FIXED_COLUMNS=self.layout.fixed_columns,
-                )
+            self._pack_fixed(owner, warmup=False)
         self.pack_ready.record(produced)
         copy_words = (
             _CONTROL_WORDS

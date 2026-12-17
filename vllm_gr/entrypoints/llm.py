@@ -131,6 +131,10 @@ class GRLLM(LLM):
             )
 
             try:
+                # Load the processors before freezing the Beam frontend heap.
+                # Clients and sessions are still created per request.
+                import vllm_gr.entrypoints.beam_search.client  # noqa: F401
+
                 acquire_frontend_startup_heap()
             except Exception:
                 self.shutdown()
