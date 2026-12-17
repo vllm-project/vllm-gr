@@ -69,6 +69,10 @@ and normalization cover all legal candidates, including those beyond K.
 The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
 prefix tuples to check the CSR implementation independently.
 
+The native Ascend graph captures the model forward. The selector follows
+the current root and Beam history outside capture. A D-token catalog binds
+a suffix bank with D-1 steps, even if the runtime capacity is larger.
+
 ## Request routing
 
 At startup the engine obtains the loaded Trie count from the workers. The input
