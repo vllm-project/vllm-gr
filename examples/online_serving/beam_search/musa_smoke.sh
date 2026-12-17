@@ -57,6 +57,7 @@ cleanup() {
 }
 trap cleanup EXIT
 url="http://127.0.0.1:$port"
+served_model="onerec-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 beam_args=(--gr.beam_width '[2,2,2,2]' --gr.candidate_width '[2,2,2,2]'
     --gr.max_decode_steps 4 --gr.constraint_mode none)
@@ -94,25 +95,39 @@ PYTHON
         --gr.max_decode_steps 3 --gr.constraint_mode table --gr.constraint_table "$table")
 fi
 python -c 'import torchada; from vllm_gr.entrypoints.cli.main import dispatch_main; dispatch_main()' serve "$ONEREC_MODEL" --gr \
-  --host 127.0.0.1 --port "$port" --served-model-name onerec --trust-remote-code \
+  --host 127.0.0.1 --port "$port" --served-model-name "$served_model" --trust-remote-code \
   --enforce-eager --async-scheduling --enable-prefix-caching --no-enable-chunked-prefill \
   --attention-config '{"backend":"CUSTOM"}' --max-model-len 128 --max-num-batched-tokens 128 \
   --max-num-seqs 2 --max-logprobs 4 --gpu-memory-utilization 0.3 \
   "${beam_args[@]}" --gr.beam_batch_sizes "$batch_sizes" --gr.worker_decision true \
   --gr.beam_graph_enabled false --gr.prefill_graph_enabled false > "$workdir/server.log" 2>&1 &
 server=$!
+probe=(curl --noproxy '*' -fsS --max-time 3)
 for ((i=0;i<120;i++)); do
     kill -0 "$server"
-    if curl -fsS "$url/health" >/dev/null 2>&1; then break; fi
+    if "${probe[@]}" "$url/health" >/dev/null 2>&1; then break; fi
     sleep 2
 done
-curl -fsS "$url/health"
+if ((i == 120)); then
+    echo "Timed out waiting for $url/health" >&2
+    exit 1
+fi
+# A healthy listener may belong to an earlier run.
+"${probe[@]}" "$url/v1/models" | python -c '
+import json
+import sys
+
+models = json.load(sys.stdin)["data"]
+if not any(model.get("id") == sys.argv[1] for model in models):
+    raise SystemExit(f"Server does not expose the expected model {sys.argv[1]}")
+' "$served_model"
+kill -0 "$server"
 first_prompt='[67644,458,1509,13]'
 max_tokens=4
 request() {
-    curl --fail-with-body -sS --max-time 90 "$url/v1/completions" \
+    curl --noproxy '*' --fail-with-body -sS --max-time 90 "$url/v1/completions" \
       -H 'Content-Type: application/json' \
-      --data '{"model":"onerec","prompt":'"$1"',"use_beam_search":true,"n":2,"temperature":0.0,"ignore_eos":true,"max_tokens":'"$max_tokens"',"vllm_xargs":{"begin_token":"<|sid_begin|>","end_token":"<|sid_end|>"}}'
+      --data '{"model":"'"$served_model"'","prompt":'"$1"',"use_beam_search":true,"n":2,"temperature":0.0,"ignore_eos":true,"max_tokens":'"$max_tokens"',"vllm_xargs":{"begin_token":"<|sid_begin|>","end_token":"<|sid_end|>"}}'
 }
 if [[ "$mode" == catalog ]]; then
     max_tokens=5
