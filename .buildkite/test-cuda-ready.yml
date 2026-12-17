@@ -2,6 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
+  - label: "OneRec Prefill startup diagnostics for #1136"
+    key: gr1136-startup
+    depends_on: upload-ready-pipeline
+    timeout_in_minutes: 60
+    mirror_hardwares: l4_1
+    env:
+      GR1136_MODES: "plain,progress,ops,blocking,boundary,progress,plain,progress,blocking,ops"
+    command: python3 tools/diag/diagnose_1136.py
+    artifact_paths:
+      - "gr1136_results/*.log"
+      - "gr1136_results/*.csv"
+      - "gr1136_results/*.txt"
+
   - label: "Beam V1 Performance Test"
     key: beam-v1-performance
     depends_on: upload-ready-pipeline
