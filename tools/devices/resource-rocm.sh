@@ -29,7 +29,7 @@
 
 # Prints "<gpu_id> <pci_address>" for each accessible GPU node in HIP order.
 function _rocm_gpu_nodes() {
-    local node props simd location domain gpu_id render
+    local node props simd location domain gpu_id render node_path
     local -a nodes=()
     for node in "$VLLM_GR_KFD_TOPOLOGY"/*; do
         [[ -f $node/properties ]] && nodes+=("$(basename "$node")")
@@ -42,9 +42,15 @@ function _rocm_gpu_nodes() {
         # KFD denies reading the properties of GPUs this container cannot access.
         simd=$(awk '$1 == "simd_count" {print $2}' "$props" 2>/dev/null) || continue
         [[ $simd =~ ^[0-9]+$ ]] && [ "$simd" -gt 0 ] || continue
-        # HIP enumerates only GPUs whose render node this process can open.
+        # HIP enumerates only GPUs whose render node this process can open for reading and
+        # writing. A node can exist yet be denied (a container device policy, or file
+        # permissions), so open it instead of only testing for existence. Test existence first:
+        # a read-write open of a missing path would create it.
         render=$(awk '$1 == "drm_render_minor" {print $2}' "$props")
-        [[ $render =~ ^[0-9]+$ ]] && [ -e "$VLLM_GR_DEV_DRI/renderD$render" ] || continue
+        [[ $render =~ ^[0-9]+$ ]] || continue
+        node_path="$VLLM_GR_DEV_DRI/renderD$render"
+        [ -e "$node_path" ] || continue
+        { : <> "$node_path"; } 2>/dev/null || continue
         location=$(awk '$1 == "location_id" {print $2}' "$props")
         domain=$(awk '$1 == "domain" {print $2}' "$props")
         gpu_id=$(cat "$node/gpu_id" 2>/dev/null) || continue
@@ -98,7 +104,9 @@ function is_available_rocm() {
     done
     [ "$idle" = true ] || return 1
 
-    # Sum the VRAM that every KFD process holds on this GPU.
+    # Sum the VRAM that every KFD process holds on this GPU. Without a listable process
+    # directory, VRAM held by other jobs is unknown rather than zero.
+    [ -d "$VLLM_GR_KFD_PROC" ] && ls -- "$VLLM_GR_KFD_PROC" > /dev/null 2>&1 || return 1
     local used=0 value file
     for file in "$VLLM_GR_KFD_PROC"/*/"vram_$gpu_id"; do
         [ -e "$file" ] || continue

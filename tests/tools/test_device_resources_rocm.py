@@ -109,6 +109,34 @@ def test_only_gpus_with_a_render_node_are_numbered(sysfs: Path) -> None:
     assert result.stdout.splitlines() == ["1", "0000:05:00.0", "0"]
 
 
+def test_a_render_node_that_cannot_be_opened_is_not_numbered(sysfs: Path) -> None:
+    # The node exists, but opening it fails (a directory cannot be opened for writing, so this
+    # holds for any user). Counting it would shift every later HIP ordinal.
+    (sysfs / "dri" / "renderD128").unlink()
+    (sysfs / "dri" / "renderD128").mkdir()
+    assert (sysfs / "dri" / "renderD128").exists()
+    result = run_rocm(sysfs, "rocm_gpu_count; rocm_gpu_pci_address 0; get_gpu 18 1")
+    assert result.stdout.splitlines() == ["2", "0000:05:00.0", "0"]
+
+
+@pytest.mark.parametrize(
+    ("kfd_proc", "available"),
+    [("empty", True), ("missing", False), ("not_a_directory", False)],
+)  # type: ignore[misc]
+def test_usage_is_unknown_without_a_listable_kfd_process_directory(
+    sysfs: Path, kfd_proc: str, available: bool
+) -> None:
+    proc = sysfs / "proc"
+    shutil.rmtree(proc)
+    if kfd_proc == "empty":
+        proc.mkdir()
+    elif kfd_proc == "not_a_directory":
+        proc.write_text("")
+    # The GPU is idle by its own counters; only the process directory differs.
+    result = run_rocm(sysfs, "is_available 1 18 && echo yes || echo no")
+    assert result.stdout.strip() == ("yes" if available else "no")
+
+
 def test_lock_sized_usage_makes_an_idle_gpu_busy(sysfs: Path) -> None:
     _use_vram(sysfs, 99, 222, lock_gpu.ROCM_MIN_LOCK_MB)
     result = run_rocm(sysfs, "get_gpu 18 1 || echo none")
