@@ -7,10 +7,13 @@ Each mode runs in a fresh child. Only startup is tested. No Recall result is emi
 """
 
 import functools
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path.cwd()))
@@ -174,14 +177,16 @@ def main():
     from tests.e2e import beam_recall_gate as gate
 
     modes = os.environ.get("GR1136_MODES", "plain,boundary,ops,blocking").split(",")
-    if not 1 <= len(modes) <= 20 or set(modes) - {
+    if not 1 <= len(modes) <= 80 or set(modes) - {
         "plain",
         "boundary",
         "ops",
         "blocking",
         "progress",
+        "memcheck",
+        "initcheck",
     }:
-        raise ValueError("Expected 1-20 comma-separated diagnostic modes")
+        raise ValueError("Expected 1-80 comma-separated diagnostic modes")
     out = Path(os.environ.get("GR1136_OUTPUT", "gr1136_results")).resolve()
     out.mkdir(exist_ok=False, parents=True)
     os.environ["V1_RECALL_OUTPUT_DIR"] = str(out)
@@ -189,6 +194,14 @@ def main():
     os.environ["V1_RECALL_PREFILL_TOKEN_BUCKETS"] = "12288 16384 22808"
     launch = gate._run_logged
     failures = []
+    results = []
+    sanitizer = shutil.which("compute-sanitizer")
+    if sanitizer is None:
+        for path in Path("/usr/local").glob("cuda*/compute-sanitizer/compute-sanitizer"):
+            if path.is_file() and os.access(path, os.X_OK):
+                sanitizer = str(path)
+                break
+    log(f"sanitizer={sanitizer}")
 
     def start(command, env, log_path):
         if command[1:3] != ["-m", "benchmarks.beam_search.measure_onerec_recall"]:
@@ -205,15 +218,52 @@ def main():
             settings.pop("CUDA_LAUNCH_BLOCKING", None)
             if mode == "blocking":
                 settings["CUDA_LAUNCH_BLOCKING"] = "1"
+            if mode in ("memcheck", "initcheck"):
+                if sanitizer is None:
+                    log(f"skipped {tag}: compute-sanitizer unavailable")
+                    results.append({"attempt": tag, "status": "unavailable"})
+                    continue
+                args = [
+                    "timeout",
+                    "--signal=TERM",
+                    "--kill-after=30s",
+                    "900s",
+                    sanitizer,
+                    "--tool",
+                    mode,
+                    "--target-processes",
+                    "all",
+                    "--error-exitcode",
+                    "86",
+                    "--print-limit",
+                    "30",
+                    *args,
+                ]
             log(f"starting {tag}")
+            started = time.monotonic()
+            status = 0
             try:
                 launch(args, settings, out / f"{tag}.log")
             except subprocess.CalledProcessError as exc:
+                status = exc.returncode
                 failures.append((tag, exc.returncode))
                 log(f"failed {tag} status={exc.returncode}")
                 text = (out / f"{tag}.log").read_text(errors="replace")
-                if "illegal memory access" not in text and "CUDA_ERROR_ILLEGAL_ADDRESS" not in text:
+                if (
+                    mode not in ("memcheck", "initcheck")
+                    and "illegal memory access" not in text
+                    and "CUDA_ERROR_ILLEGAL_ADDRESS" not in text
+                ):
                     raise
+            finally:
+                results.append(
+                    {
+                        "attempt": tag,
+                        "exit_status": status,
+                        "seconds": round(time.monotonic() - started, 3),
+                    }
+                )
+                (out / "attempts.json").write_text(json.dumps(results, indent=2) + "\n")
         raise StartupDone
 
     gate._run_logged = start
