@@ -41,6 +41,7 @@ def uploader(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         (b"vllm_gr/engine/startup.py", {"cuda", "npu"}),
         (b"vllm_gr/entrypoints/beam_search/input_processor.py", {"cuda", "npu"}),
         (b"vllm_gr/entrypoints/beam_search/client.py", {"cuda", "npu"}),
+        (b"vllm_gr/entrypoints/llm.py", {"cuda", "npu"}),
         (b"vllm_gr/sampling_params.py", {"cuda", "npu"}),
         (b"vllm_gr/v1/engine/core.py", {"cuda", "npu"}),
         (b"vllm_gr/v1/worker/model_runner_common.py", {"cuda", "npu"}),

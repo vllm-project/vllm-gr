@@ -60,7 +60,7 @@ existing Ready tests still run.
 | Changed code | Additional Ready coverage |
 | --- | --- |
 | Scheduler, engine, configuration, runtime initialization or shared Beam, worker, attention, operator or constraint code | Both jobs below |
-| Beam requests and sessions under `vllm_gr/entrypoints/beam_search/` or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
+| The public Beam API in `vllm_gr/entrypoints/llm.py`, requests and sessions under `vllm_gr/entrypoints/beam_search/`, or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
 | CUDA worker, backend, operator, platform or Beam prefix calibration and policy | [OneRec scheduler](../../../.buildkite/test-cuda-merge.yml) on L4 |
 | Ascend or NPU worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2B3 |
 

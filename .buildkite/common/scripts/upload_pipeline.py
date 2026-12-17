@@ -143,6 +143,7 @@ def _ready_e2e_platforms(paths: list[bytes]) -> set[str]:
         }:
             platforms.add("npu")
         elif path.startswith(SHARED_PATHS) or path in {
+            b"vllm_gr/entrypoints/llm.py",
             b"vllm_gr/patch.py",
             b"vllm_gr/plugin.py",
             b"vllm_gr/platforms/__init__.py",
