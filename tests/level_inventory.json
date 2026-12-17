@@ -235,7 +235,7 @@
     "tests/constraints/test_table.py::test_rejects_unsorted_or_duplicate_bucket_values": "l1",
     "tests/constraints/test_table.py::test_rejects_wrong_shape_and_dtype": "l1",
     "tests/constraints/test_table.py::test_valid_table_is_immutable": "l1",
-    "tests/constraints/test_table.py::test_validation_does_not_use_full_array_diff_repeat_or_unique": "l1",
+    "tests/constraints/test_table.py::test_validation_uses_bounded_pair_key_chunks": "l1",
     "tests/constraints/test_tokenizer_builder.py::test_exact_boundary_builds": "l1",
     "tests/constraints/test_tokenizer_builder.py::test_fully_connected_uses_whole_universe": "l1",
     "tests/constraints/test_tokenizer_builder.py::test_no_token_groups_returns_none": "l1",
