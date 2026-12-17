@@ -361,3 +361,17 @@ retired_patches:
   - tests/ascend/test_eager_execution.py::test_runner_preserves_order_and_explicit_logits_boundary
   - tests/ascend/test_gr_stage.py::test_prompt_table_refresh_only_when_physical_mapping_changes
   - tests/ascend/test_async_output.py::test_retirement_drains_async_owner_once
+- id: GR-PATCH-001
+  historical_target: vllm.v1.attention.selector._cached_get_attn_backend
+  reason: Native platform inheritance publishes the Beam backend through GRPlatform.get_attn_backend_cls,
+    so the Worker no longer patches the native selector cache.
+  replacement_coverage:
+  - tests/platforms/test_platform_plugins.py::test_forked_worker_resolves_its_own_platform
+  - tests/platforms/test_platform_attention_seam.py::test_worker_install_selects_beam_attention_in_the_native_field
+- id: GR-PATCH-013
+  historical_target: vllm.v1.attention.backends.registry.AttentionBackendEnum.CUSTOM
+  reason: Beam attention resolves through the native platform attention seam instead of
+    registering under the shared CUSTOM slot of the native backend registry.
+  replacement_coverage:
+  - tests/platforms/test_platform_attention_seam.py::test_native_custom_and_gr_custom_never_share_cached_selections
+  - tests/v1/attention/test_beam_attention_platform_execution.py
