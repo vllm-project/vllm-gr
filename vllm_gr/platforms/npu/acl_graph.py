@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_gr.config.models import TRIE_TABLE_FORMAT, runtime_constraint_table
 from vllm_gr.v1.worker.tensor_binding import graph_tensor_binding
 
 from .attention import (
@@ -227,7 +228,15 @@ class AscendGraphManager:
         self.max_batch, _ = beam_capacity(gr, scheduler)
         self.batch_sizes = tuple(b for b in gr.deployment.beam_batch_sizes if b <= self.max_batch)
         self.max_kvlen = min(max_context, gr.deployment.prefill_kv_bound or max_context)
-        self.steps = max(0, gr.beam_max_decode_steps - 1)
+        # A fixed-depth Trie only admits D-token requests, even when the
+        # startup capacity is larger. Replay must bind their exact suffix bank.
+        table = runtime_constraint_table(gr)
+        depth = (
+            gr.constraint_depth
+            if table is not None and table.format == TRIE_TABLE_FORMAT
+            else gr.beam_max_decode_steps
+        )
+        self.steps = max(0, depth - 1)
         self.piecewise_shape = self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
         widths = set(gr.beam_graph_widths or ())
