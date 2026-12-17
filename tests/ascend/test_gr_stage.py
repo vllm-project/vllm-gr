@@ -1123,3 +1123,15 @@ def test_check_env_accepts_native_npu(
     monkeypatch.setattr(vllm.platforms, "current_platform", legacy())
     with pytest.raises(RuntimeError, match="native Ascend"):
         CheckEnvSubcommand.cmd(Namespace(npu=True))
+
+
+def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing-binding probe must not see an installed or cached binding."""
+    import sys
+
+    from vllm_gr.platforms.npu.ops import xllm
+
+    monkeypatch.setitem(sys.modules, "custom_ops_lib", None)
+    monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)
+    assert xllm.custom_ops() is None
+    assert xllm.has_op("rec_constrained_topk") is False
