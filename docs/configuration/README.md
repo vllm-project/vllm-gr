@@ -196,8 +196,10 @@ Pass `per_parent_beam_widths=[4, 4, 4]` to consider four per parent.
 Dynamic schedules support one to three effective steps. Fixed-width
 unconstrained generation on Ascend supports up to six steps, subject to
 the model's KV reorder capacity.
-CUDA has no corresponding six-step limit. A constraint table requires exactly
-three effective steps on either device. Ascend SID-stage vocabulary execution
+CUDA has no corresponding six-step limit. The v1 and v2 constraint tables
+require exactly three effective steps. Native Ascend Eager also supports
+[fixed-depth Tries](constraint_tables.md#fixed-depth-tries-on-native-ascend)
+with three to six levels and fixed widths. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
 for related features.
 
