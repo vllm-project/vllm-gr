@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disallow-untyped-decorators=False
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_gr.platforms.musa import attention as musa_attention
 from vllm_gr.platforms.musa.attention import EAGER_BEAM_ATTENTION, eager_paged_prefill
+from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
 from vllm_gr.v1.attention.backends.musa.beam_attn import MUSABeamAttentionBackend
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
@@ -181,16 +183,40 @@ def test_musa_write_paged_kv_rejects_quantized_cache() -> None:
         )
 
 
-def test_musa_capture_casts_kv_before_native_write(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("projection_dtype", "cache_dtype", "cache_dtype_name"),
+    [
+        (torch.bfloat16, torch.bfloat16, "auto"),
+        (torch.float16, torch.float16, "auto"),
+        (torch.bfloat16, torch.float16, "float16"),
+        (torch.float16, torch.bfloat16, "bfloat16"),
+    ],
+)
+def test_musa_prefill_capture_uses_cache_dtype(
+    projection_dtype: torch.dtype,
+    cache_dtype: torch.dtype,
+    cache_dtype_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: True), raising=False
     )
-    key = torch.tensor([[[0.25, -0.5]]], dtype=torch.bfloat16)
+    query = torch.linspace(-1, 1, 64, dtype=projection_dtype).view(1, 1, 64)
+    key = query + 1
     value = -key
-    key_cache = torch.zeros(1, 1, 1, 2, dtype=torch.float16)
-    value_cache = torch.zeros_like(key_cache)
-    slots = torch.tensor([0])
-    writes: list[tuple[torch.Tensor, torch.Tensor]] = []
+    output = torch.full_like(query, torch.nan)
+    cache = torch.zeros(1, 1, 16, 128, dtype=cache_dtype)
+    calls: list[str] = []
+    metadata = BeamAttentionMetadata(
+        num_actual_tokens=1,
+        max_query_len=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        max_seq_len=1,
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        block_table=torch.tensor([[0]], dtype=torch.int32),
+        slot_mapping=torch.tensor([0]),
+        is_prefill_graph_exec=True,
+    )
 
     def native_write(
         k: torch.Tensor,
@@ -200,16 +226,35 @@ def test_musa_capture_casts_kv_before_native_write(monkeypatch: pytest.MonkeyPat
         slot_mapping: torch.Tensor,
         *_: object,
     ) -> None:
-        writes.append((k, v))
-        assert k_cache is key_cache and v_cache is value_cache and slot_mapping is slots
+        calls.append("write")
+        assert slot_mapping is metadata.slot_mapping
+        torch.testing.assert_close(k, key.to(cache_dtype))
+        torch.testing.assert_close(v, value.to(cache_dtype))
+        k_cache[0, :1].copy_(k)
+        v_cache[0, :1].copy_(v)
+
+    def native_attention(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor, **kwargs: object
+    ) -> None:
+        calls.append("attention")
+        assert q.dtype == k.dtype == v.dtype == out.dtype == cache_dtype
+        assert kwargs["block_table"] is metadata.block_table
+        torch.testing.assert_close(q, query.to(cache_dtype))
+        torch.testing.assert_close(k[0, :1], key.to(cache_dtype))
+        if projection_dtype == cache_dtype:
+            assert q is query and out is output
+        # With a single visible token, attention returns its cached value.
+        out.copy_(v[0, :1])
 
     monkeypatch.setattr("vllm._custom_ops.reshape_and_cache_flash", native_write)
-    EAGER_BEAM_ATTENTION.reshape_and_cache(
-        key, value, key_cache, value_cache, slots, "float16", None, None
-    )
-    [(written_key, written_value)] = writes
-    torch.testing.assert_close(written_key, key.to(key_cache.dtype))
-    torch.testing.assert_close(written_value, value.to(value_cache.dtype))
+    flash = ModuleType("flash_attn_interface")
+    monkeypatch.setattr(flash, "flash_attn_varlen_func", native_attention, raising=False)
+    monkeypatch.setitem(sys.modules, flash.__name__, flash)
+    impl = MUSABeamAttentionBackend.get_impl_cls()(1, 64, 0.125, 1, None, None, cache_dtype_name)
+    result = impl.forward(torch.nn.Module(), query, key, value, cache, metadata, output)
+    assert calls == ["write", "attention"]
+    assert result is output
+    torch.testing.assert_close(output, value.to(cache_dtype).to(projection_dtype))
 
 
 @pytest.mark.parametrize("has_cpu_metadata", [True, False])

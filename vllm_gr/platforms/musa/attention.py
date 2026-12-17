@@ -355,11 +355,16 @@ class EagerBeamAttention:
         if torch.musa.is_current_stream_capturing():
             from flash_attn_interface import flash_attn_varlen_func
 
+            # MATE requires Q, K, V and the output to share a dtype.
+            cache_dtype = key_cache.dtype
+            native_output = output
+            if output.dtype != cache_dtype:
+                native_output = torch.empty_like(output, dtype=cache_dtype)
             flash_attn_varlen_func(
-                q=query,
+                q=query.to(cache_dtype),
                 k=key_cache,
                 v=value_cache,
-                out=output,
+                out=native_output,
                 cu_seqlens_q=attn_metadata.query_start_loc,
                 max_seqlen_q=attn_metadata.max_query_len,
                 seqused_k=attn_metadata.seq_lens,
@@ -368,6 +373,8 @@ class EagerBeamAttention:
                 softmax_scale=scale,
                 causal=attn_metadata.causal,
             )
+            if native_output is not output:
+                output.copy_(native_output)
             return
         num_reqs = getattr(attn_metadata, "num_reqs", 0) or None
         offsets = getattr(attn_metadata, "query_start_loc_cpu", None)
