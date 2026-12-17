@@ -10,14 +10,15 @@ steps:
 
   - label: "Build Native NPU CI image"
     key: npu-image-build
+    # DIAGNOSTIC BRANCH ONLY (vllm-gr#1136): the `ready` label here runs one L4
+    # diagnostic step, so the NPU image and the NPU pipelines that depend on it
+    # stay skipped. Do not merge; main keeps the label conditions below.
     if: >-
-      (build.branch == "main" && build.pull_request.id == null) ||
+      build.env("DIAG1136_NPU") == "1" ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
-       (build.pull_request.labels includes "ready" ||
-        build.pull_request.labels includes "merge-test" ||
-        build.pull_request.labels includes "nightly-test"))
+       build.pull_request.labels includes "diag1136-npu-never-set")
     agents:
       # Build the ARM64 xLLM operators and Python binding on a native host.
       queue: arm64_cpu_queue_premerge

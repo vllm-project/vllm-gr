@@ -1,149 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+#
+# DIAGNOSTIC BRANCH ONLY (vllm-gr#1136). This file replaces the CUDA Ready
+# pipeline on the diagnostic branch so that one `ready`-labelled build repeats
+# the Decode benchmark's engine startup on one L4 instead of running the full
+# Ready suite. Do not merge: `main` keeps the production steps.
 
 steps:
-  - label: "Beam Search Performance Test"
-    key: beam-v1-performance
+  - label: "Diag 1136 startup loop"
+    key: diag-1136-startup
     depends_on: upload-ready-pipeline
-    timeout_in_minutes: 180
+    timeout_in_minutes: 230
     mirror_hardwares: l4_1
     env:
-      V1_PERF_OUTPUT_DIR: v1_performance_results
-    command: >-
-      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance_gpu.py
-    artifact_paths:
-      - "v1_performance_results/result_*.json"
-      - "v1_performance_results/beam_v1_performance.json"
-
-  - label: "Decode benchmark"
-    key: decode-benchmark
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 360
-    mirror_hardwares: l4_1
-    env:
-      V1_RECALL_OUTPUT_DIR: v1_recall_results
-      # vLLM 0.34 sizes CUDA-graph memory inside this budget, so 0.6 behaved
-      # like 0.43 and left only ~4.9 GiB (46k tokens) of KV cache. 0.7 lifts
-      # that to ~7.2 GiB while keeping headroom on the 22 GiB L4 (the startup
-      # log's equivalent-size suggestion for 0.6 is 0.7697; 0.7 is a
-      # conservative step that still leaves ~6.6 GiB outside the budget).
+      # Same values as the Decode benchmark step.
       V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
       V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
     command: >-
-      pytest --run-slow --strict-test-levels -sv
-      tests/e2e/test_beam_search_recall_gpu.py
+      python3 tools/diag/issue1136/run_startup_loop.py
+      --output-dir diag1136
+      --modes plain,layersync,blocking
+      --attempts 80
+      --budget-minutes 190
+      --cold-first 9
     artifact_paths:
-      - "v1_recall_results/**/*.json"
-      - "v1_recall_results/**/*.log"
-      # commit.txt / gpu.csv identify the exact revision and device of a failed
-      # run; without them a capture failure cannot be attributed after the fact.
-      - "v1_recall_results/**/*.txt"
-      - "v1_recall_results/**/*.csv"
-
-  - label: "Unit tests"
-    key: unit-tests
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      -n 4 --durations=10 -sv
-      -m '(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)' tests
-
-  - label: "Kernels Test"
-    key: l2-gpu-kernels
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 35
-    mirror_hardwares: l4_1
-    env:
-      PYTHONPATH: "."
-      VLLM_GR_INPROC_TEST_SELECTION: exclude
-    command: >-
-      pytest -p tools.ci.inproc_test_selection
-      --run-slow --durations=10 -sv -m 'l2 and gpu_test'
-      tests/kernels
-
-  - label: "Kernels Test (in-process)"
-    key: l2-gpu-inproc
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    env:
-      PYTHONPATH: "."
-      VLLM_GR_INPROC_TEST_SELECTION: include
-      VLLM_GR_RUN_MODEL_SMOKE: "1"
-      VLLM_ENABLE_V1_MULTIPROCESSING: "0"
-    command: >-
-      pytest -p tools.ci.inproc_test_selection
-      --run-slow --durations=10 -sv -m 'l2 and gpu_test'
-      tests/kernels
-
-  - label: "Constraints Test"
-    key: l2-gpu-constraints
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/constraints
-
-  - label: "Engine Test"
-    key: l2-gpu-engine
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/engine
-
-  - label: "Ops Test"
-    key: l2-gpu-ops
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/ops
-
-  - label: "V1 Attention Test"
-    key: l2-gpu-v1-attention
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/v1/attention
-
-  - label: "V1 Beam Test"
-    key: l2-gpu-v1-beam
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/v1/beam
-
-  - label: "Sidecar Test"
-    key: l2-gpu-sidecar
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 25
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --durations=10 -sv -m 'l2 and gpu_test'
-      tests/sidecar
-
-  - label: "System Test"
-    key: l2-gpu-system
-    depends_on: upload-ready-pipeline
-    timeout_in_minutes: 30
-    mirror_hardwares: l4_1
-    command: >-
-      pytest
-      --run-slow --durations=10 -sv -m 'gpu_test and (l2 or cuda_ready)'
-      tests/e2e
+      - "diag1136/**/*"
