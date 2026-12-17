@@ -5,10 +5,14 @@ eager execution, asynchronous scheduling, and CUSTOM attention. S5000
 validation on this runtime is pending.
 
 Expose one S5000 to a prepared vLLM-MUSA 0.34.0 environment. From the GR checkout,
-install GR using the runtime dependencies provided by that environment.
+install the prerequisites in `requirements/musa.txt`, including `numpy<2` and
+the shared `pyarrow==23.0.0` pin. The GR install uses `--no-deps` and skips
+these packages. Check the environment for dependency conflicts before launch.
 
 ```bash
+python -m pip install -r requirements/musa.txt
 VLLM_GR_TARGET_DEVICE=musa python -m pip install --no-deps .
+python -m pip check
 ```
 
 Set `ONEREC_MODEL` to the local directory of
