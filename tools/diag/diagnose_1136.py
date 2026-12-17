@@ -40,7 +40,7 @@ def install(mode):
     if mode == "progress":
         host = torch.zeros(512, dtype=torch.int32, pin_memory=True)
         one = torch.ones(1, device="cuda", dtype=torch.int32)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
     def progress(name):
         if mode != "progress":
@@ -56,7 +56,7 @@ def install(mode):
             return
         tag = f"pass={attempt} layer={layer} after={name}"
         try:
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
         except Exception:
             log(f"FAIL {tag}")
             raise
@@ -81,8 +81,10 @@ def install(mode):
                 layer = 0
                 sync("previous_work")
                 if mode != "progress":
-                    free, total = torch.cuda.mem_get_info()
-                    log(f"memory free={free} total={total} reserved={torch.cuda.memory_reserved()}")
+                    free, total = torch.accelerator.get_memory_info()
+                    log(
+                        f"memory free={free} total={total} reserved={torch.accelerator.memory_reserved()}"
+                    )
             forward = create_forward_fn(desc, warmup=warmup)
             sync("warmup_inputs" if warmup else "capture_inputs")
             if not warmup:
