@@ -95,6 +95,25 @@ See the [CUDA stage hooks contract](../design/module/model_runner_v2.md#cuda-sta
 the [CUDA stage typing tests](../../tests/tools/test_stage_typing_gpu.py)
 and the [checker routing tests](../../tests/tools/test_mypy_hook.py).
 
+## Buildkite bootstrap compatibility
+
+The [Static checks workflow](../../.github/workflows/pre-commit.yaml) runs
+the Buildkite bootstrap script on Python 3.9 before running pre-commit on
+Python 3.11. This catches import and rendering errors such as the type
+annotation failure in [build 475](https://buildkite.com/vllm/vllm-gr/builds/475).
+Non-draft PRs run this check regardless of the `ready` label.
+
+To reproduce the check locally, run these commands from the repository root
+in a separate Python 3.9 environment.
+
+```bash
+python -m pip install --only-binary=:all: PyYAML==6.0.3
+python .buildkite/common/scripts/upload_pipeline.py .buildkite/ci-steps.yml
+```
+
+The script prints the rendered YAML without `--upload`. It needs no
+Buildkite credentials or accelerators.
+
 ## Buildkite schema validation
 
 `pre-commit run check-buildkite-schema --all-files` validates every pipeline
