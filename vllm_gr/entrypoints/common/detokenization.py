@@ -26,8 +26,9 @@ backend, while using the default on the fast path can drop ChatML markers from
 the prompt prefix and silently corrupt downstream text slicing (evaluators
 slice ``text[len(prompt):]``).  Wrapper-specific added-token behavior can still
 differ under matching flags.  ``_rust_decode_verified`` therefore probes every
-*special* added token (plus a sample of regular ones) once per tokenizer and
-enables the Rust path only when both decoders agree.  ``skip_special_tokens``
+*special* added token (alone and next to a regular id), plus a small sample of
+regular ones, once per tokenizer and enables the Rust path only when both
+decoders agree.  ``skip_special_tokens``
 defaults to ``False``, matching the no-kwarg call sites (and transformers v5's
 default), so ChatML markers in the prompt prefix are preserved and the prefix
 round-trips exactly.
@@ -57,10 +58,11 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
     """True iff the raw Rust backend decodes added tokens like the HF wrapper.
 
     Probed once per tokenizer instance (cached weakly).  Every *special*
-    added token is compared (these are exactly the ids whose handling can
-    diverge), plus a small sample of regular added tokens, under both
-    ``skip_special_tokens`` values.  Wrapper cleanup can change multi-token
-    sequences, so it must be disabled before using the raw backend.
+    added token is compared alone and next to a regular token (the wrapper can
+    diverge only in a multi-token context), plus a small sample of regular
+    added tokens, under both ``skip_special_tokens`` values.  Wrapper cleanup
+    can change multi-token sequences, so it must be disabled before using the
+    raw backend.
     """
     # Check before the cached probe: this setting can change at runtime.
     if getattr(tokenizer, "clean_up_tokenization_spaces", False):
@@ -84,18 +86,35 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
             else:
                 regular_ids.append(token_id)
         probe_ids = special_ids + regular_ids[:32]
+        probe_sequences = [[token_id] for token_id in probe_ids]
+        if special_ids:
+            neighbor = regular_ids[0] if regular_ids else None
+            if neighbor is None:
+                try:
+                    vocab = tokenizer.get_vocab()
+                except (AttributeError, TypeError):
+                    vocab = None
+                if isinstance(vocab, dict):
+                    special_set = set(special_ids) | set(
+                        getattr(tokenizer, "all_special_ids", ()) or ()
+                    )
+                    neighbor = next(
+                        (token_id for token_id in vocab.values() if token_id not in special_set),
+                        None,
+                    )
+            if neighbor is not None:
+                for token_id in special_ids:
+                    probe_sequences.append([neighbor, token_id])
+                    probe_sequences.append([token_id, neighbor])
         ok = True
-        for token_id in probe_ids:
-            ids = [token_id]
-            if backend.decode(ids, skip_special_tokens=False) != tokenizer.decode(
-                ids, skip_special_tokens=False
-            ):
-                ok = False
-                break
-            if backend.decode(ids, skip_special_tokens=True) != tokenizer.decode(
-                ids, skip_special_tokens=True
-            ):
-                ok = False
+        for ids in probe_sequences:
+            for skip_special_tokens in (False, True):
+                if backend.decode(ids, skip_special_tokens=skip_special_tokens) != tokenizer.decode(
+                    ids, skip_special_tokens=skip_special_tokens
+                ):
+                    ok = False
+                    break
+            if not ok:
                 break
 
     try:

@@ -142,4 +142,33 @@ def test_matching_flags_do_not_bypass_wrapper_specific_behavior(
     assert _rust_decode_verified(tokenizer, _rust_backend(tokenizer)) is False
 
 
+@pytest.mark.l1
+def test_multi_token_wrapper_behavior_disables_raw_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokenizer = _make_tokenizer(False)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<sid>"]})
+    special = tokenizer.convert_tokens_to_ids("<sid>")
+    backend = _rust_backend(tokenizer)
+    assert backend is not None
+    original_decode = tokenizer._decode
+
+    def custom_decode(*args: object, **kwargs: object) -> str:
+        return original_decode(*args, **kwargs).replace(" <sid>", "<sid>")
+
+    monkeypatch.setattr(tokenizer, "_decode", custom_decode)
+    mixed = [0, special]  # "hello" next to "<sid>"
+    assert backend.decode(mixed, skip_special_tokens=False) == "hello <sid>"
+    assert tokenizer.decode(mixed, skip_special_tokens=False) == "hello<sid>"
+    assert _rust_decode_verified(tokenizer, backend) is False
+
+    for skip_special_tokens in (False, True):
+        assert fast_decode(tokenizer, mixed, skip_special_tokens) == tokenizer.decode(
+            mixed, skip_special_tokens=skip_special_tokens
+        )
+        assert fast_batch_decode(tokenizer, [mixed], skip_special_tokens) == tokenizer.batch_decode(
+            [mixed], skip_special_tokens=skip_special_tokens
+        )
+
+
 pytestmark = pytest.mark.cpu_test
