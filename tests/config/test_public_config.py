@@ -69,6 +69,33 @@ def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Pat
     assert config.beam_sid_stage_vocab and config.beam_worker_decision is True
 
 
+@pytest.mark.parametrize("steps", [1, 2, 4])  # type: ignore[misc]
+def test_native_sid_stage_config_requires_exactly_three_decode_steps(steps: int) -> None:
+    """SID stage vocab maps Prefill->SA, Decode1->SB, Decode2->SC.
+
+    Fewer steps leave SB/SC without a decode slot; more steps have no stage
+    mapping at all. Both must be rejected at config time rather than failing
+    in the NPU stage-vocab path.
+    """
+    with pytest.raises(ValueError, match=r"max_decode_steps == 3"):
+        GRConfig(
+            beam_sid_stage_vocab=True,
+            beam_worker_decision=True,
+            beam_max_decode_steps=steps,
+            constraint=ConstraintConfig(),
+        )
+
+
+def test_native_sid_stage_config_accepts_exactly_three_decode_steps() -> None:
+    config = GRConfig(
+        beam_sid_stage_vocab=True,
+        beam_worker_decision=True,
+        beam_max_decode_steps=3,
+        constraint=ConstraintConfig(),
+    )
+    assert config.beam_max_decode_steps == 3
+
+
 def test_default_document_declares_every_public_option() -> None:
     settings = read_settings(COMMON_ENGINE_CONFIG)["gr"]
     # The packaged schedules determine both capacities.
