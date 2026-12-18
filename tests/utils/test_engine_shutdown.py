@@ -57,8 +57,8 @@ def test_ascend_engine_cleanup_window(
 ) -> None:
     from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
-    from vllm_gr.platforms.npu import runtime, spawn_patch
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.backend.runtime import runtime, spawn_patch
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
     monkeypatch.setattr(runtime, "install_npu_allocator_compat", lambda: False)
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", lambda: False)

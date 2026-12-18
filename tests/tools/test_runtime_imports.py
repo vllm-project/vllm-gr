@@ -59,16 +59,16 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
     for kernel in (
         "ops/cuda/op.py",
         "ops/npu/op.py",
-        "platforms/npu/ops/beam_kernel.py",
-        "platforms/npu/ops/candidate_topk.py",
-        "platforms/npu/ops/qkv_kernel.py",
+        "platforms/npu/backend/ops/triton/beam_kernel.py",
+        "platforms/npu/backend/ops/triton/candidate_topk.py",
+        "platforms/npu/backend/ops/triton/qkv_kernel.py",
         "v1/worker/cuda/beam_final_output.py",
     ):
         filename = f"vllm_gr/{kernel}"
         assert check(tmp_path, text, filename) == 0
         assert check(tmp_path, "from base64 import b64encode", filename) == 1
     assert check(tmp_path, text, "vllm_gr/ops/cuda_other/op.py") == 1
-    assert check(tmp_path, text, "vllm_gr/platforms/npu/ops/other.py") == 1
+    assert check(tmp_path, text, "vllm_gr/platforms/npu/backend/ops/triton/other.py") == 1
     assert check(tmp_path, "from triton import jit", "vllm_gr/v1/worker/cuda/other.py") == 1
 
 

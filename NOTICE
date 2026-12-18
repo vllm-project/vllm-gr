@@ -274,7 +274,7 @@ custom_ops_lib ABI at commit 6bda7623e4b07374e936d91a5b2dde9242c656f8:
 https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8
 
 The A2 QKV split, Q/K RMSNorm and NeoX RoPE SIMD kernel in
-vllm_gr/platforms/npu/ops/qkv_kernel.py is adapted from
+vllm_gr/platforms/npu/backend/ops/triton/qkv_kernel.py is adapted from
 vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
 (Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
 https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py

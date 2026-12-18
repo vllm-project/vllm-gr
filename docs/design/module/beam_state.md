@@ -126,6 +126,6 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [Session facade](../../../vllm_gr/v1/beam/session.py) | Per-request view of the worker context. |
 | [Execution batch](../../../vllm_gr/v1/beam/execution_batch.py) | Fixed and dynamic width schedules and cross-stage validation. |
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
-| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Selects the xLLM or standard Beam decision path. |
-| [Ascend Beam state](../../../vllm_gr/platforms/npu/beam_state.py) | `advance_beams` tracks token paths and their parents. |
-| [Ascend xLLM operators](../../../vllm_gr/platforms/npu/ops/xllm_beam.py) | Selects ranked terminal results, groups intermediate beams and reorders suffix KV. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/backend/beam/runner.py) | Selects the xLLM or standard Beam decision path. |
+| [Ascend Beam state](../../../vllm_gr/platforms/npu/backend/beam/state.py) | `advance_beams` tracks token paths and their parents. |
+| [Ascend xLLM operators](../../../vllm_gr/platforms/npu/backend/ops/xllm/beam.py) | Selects ranked terminal results, groups intermediate beams and reorders suffix KV. |

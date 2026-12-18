@@ -230,7 +230,7 @@ def source_digest(repo: Path) -> str:
         "pyproject.toml",
         "vllm_gr/_env_check.py",
         "vllm_gr/platforms/compat.py",
-        "vllm_gr/platforms/npu/runtime.py",
+        "vllm_gr/platforms/npu/backend/runtime/runtime.py",
         "docker/ascend/runtime-constraints.txt",
         "vllm_gr/version.py",
         "tools/ci/resolve_runtime.py",
@@ -442,7 +442,7 @@ def verify(repo: Path, spec: dict[str, Any], venv: Path) -> dict[str, Any]:
             try:
                 if spec["device"] == "npu":
                     from vllm_gr.platforms import get_current_gr_platform
-                    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+                    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
                     integration = get_current_gr_platform()
                     if not isinstance(integration, AscendGRPlatform):

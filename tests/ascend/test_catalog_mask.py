@@ -12,7 +12,7 @@ from tests.helpers.npu import require_npu
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.json_compiler import compile_relations_json
 from vllm_gr.constraints.table import ConstraintTable
-from vllm_gr.platforms.npu.candidates import npu_trie_arrays
+from vllm_gr.platforms.npu.backend.beam.constraints import npu_trie_arrays
 
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
@@ -49,7 +49,9 @@ def make_npu_tries() -> ConstraintTable:
 
 def test_npu_catalog_mask_recovers_global_prefix_counts_across_roots() -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_mask import canonical_valid_mask
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_mask import (
+        canonical_valid_mask,
+    )
 
     table = make_npu_tries()
     # Include the first and last entries of a power-of-two slice, an empty
@@ -101,7 +103,9 @@ def test_npu_catalog_mask_recovers_global_prefix_counts_across_roots() -> None:
 
 def test_npu_catalog_mask_rejects_invalid_inputs() -> None:
     require_npu()
-    from vllm_gr.platforms.npu.ops.catalog_mask import canonical_valid_mask
+    from vllm_gr.platforms.npu.backend.ops.triton.catalog_mask import (
+        canonical_valid_mask,
+    )
 
     table = make_npu_tries()
     tables = tuple(torch.from_numpy(a.copy()).to("npu") for a in npu_trie_arrays(table, 0))

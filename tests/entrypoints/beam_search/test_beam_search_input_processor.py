@@ -1363,7 +1363,7 @@ def test_native_params_reach_offline_preparation() -> None:
 def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     # These host tests construct NPU configs without running platform discovery.
     import vllm_gr.platforms
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()

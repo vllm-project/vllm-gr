@@ -7,7 +7,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
+from vllm_gr.platforms.npu.backend.beam.candidates import (
+    select_unconstrained_candidates,
+)
 
 
 def _reference(
@@ -107,7 +109,9 @@ def test_exact_candidates_onerec_vocab(rows: int, dtype: torch.dtype) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("NPU required")
-    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+    from vllm_gr.platforms.npu.backend.ops.triton.candidate_topk import (
+        CandidateWorkspace,
+    )
 
     logits = (
         torch.randn((rows, 176384), generator=torch.Generator().manual_seed(23)).to(dtype).to("npu")
@@ -132,7 +136,9 @@ def test_candidate_workspace_reuses_bounded_storage_across_beam_shapes() -> None
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("NPU required")
-    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+    from vllm_gr.platforms.npu.backend.ops.triton.candidate_topk import (
+        CandidateWorkspace,
+    )
 
     device = torch.device("npu")
     workspace = CandidateWorkspace(512, 176384, 128, device)
@@ -198,8 +204,8 @@ def test_candidate_workspace_follows_engine_decode_capacity(
         pytest.skip("NPU required")
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.beam_runner import beam_capacity
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.backend.beam.runner import beam_capacity
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
 
     gr = GRConfig(
         beam_max_width=4,

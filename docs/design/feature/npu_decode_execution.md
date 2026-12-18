@@ -110,7 +110,7 @@ copies the result returned by `x_attention` into that tensor.
 
 ### Decode graph capture
 
-The [native graph manager](../../../vllm_gr/platforms/npu/acl_graph.py)
+The [native graph manager](../../../vllm_gr/platforms/npu/backend/graph/manager.py)
 captures a FULL graph for each eligible combination of request count and
 input width. It uses the request counts in
 [`gr.beam_batch_sizes`](../../configuration/README.md#batch-sizes-and-token-budgets)
@@ -164,7 +164,7 @@ separately with `bash tools/ci/run_native_npu_tests.sh merge`.
 
 | Component | Responsibility |
 | --- | --- |
-| [xllm Decode](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
-| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
-| [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
-| [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |
+| [xllm Decode](../../../vllm_gr/platforms/npu/backend/ops/xllm/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/backend/beam/runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
+| [Suffix KV bank](../../../vllm_gr/platforms/npu/backend/beam/state.py) | Holds Beam state and gathers parent suffix KV. |
+| [Ascend graph manager](../../../vllm_gr/platforms/npu/backend/graph/manager.py) | Owns graph resources and dispatches [Prefill](../../../vllm_gr/platforms/npu/backend/graph/prefill.py) and [Beam Decode](../../../vllm_gr/platforms/npu/backend/graph/decode.py) replay. |

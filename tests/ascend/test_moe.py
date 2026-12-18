@@ -21,7 +21,7 @@ def moe_module() -> Iterator[Any]:
     """Exercise the real vLLM OOT registration without leaving a test registration."""
     from vllm.model_executor import custom_op
 
-    name = "vllm_gr.platforms.npu.ops.moe"
+    name = "vllm_gr.platforms.npu.backend.ops.moe"
     if name in sys.modules:
         yield sys.modules[name]
         return
@@ -33,7 +33,7 @@ def moe_module() -> Iterator[Any]:
             yield module
         finally:
             sys.modules.pop(name, None)
-            package = sys.modules["vllm_gr.platforms.npu.ops"]
+            package = sys.modules["vllm_gr.platforms.npu.backend.ops"]
             if getattr(package, "moe", None) is module:
                 delattr(package, "moe")
 

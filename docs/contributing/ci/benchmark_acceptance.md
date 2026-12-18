@@ -212,8 +212,8 @@ ordered token IDs and normalized constraint digest against the shared workload.
 Each batch size (1, 2 and 4) starts a fresh engine process because Ascend
 captures an exact Decode batch size. The driver sets `beam_batch_sizes` to
 that single batch size. The test requires the native
-`vllm_gr.platforms.npu.platform.AscendPlatform` and
-`vllm_gr.platforms.npu.model_runner.AscendModelRunner` on every worker, runs
+`vllm_gr.platforms.npu.backend.platform.AscendPlatform` and
+`vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner` on every worker, runs
 native Prefill and captures xLLM Decode at the requested batch size and beam
 width 128. Prefix caching and chunked prefill are disabled. After ten
 warmups, each case times twenty calls to the same offline Beam measurement

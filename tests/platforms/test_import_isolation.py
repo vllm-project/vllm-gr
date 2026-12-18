@@ -83,9 +83,9 @@ for module_name in (
     "vllm_gr.platforms.musa.platform",
     "vllm_gr.v1.worker.mlu.worker",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
-    "vllm_gr.platforms.npu.runtime",
-    "vllm_gr.platforms.npu.kv_cache",
-    "vllm_gr.platforms.npu.model_runner",
+    "vllm_gr.platforms.npu.backend.runtime.runtime",
+    "vllm_gr.platforms.npu.backend.attention.kv_cache",
+    "vllm_gr.platforms.npu.backend.worker.model_runner",
 ):
     assert module_name not in sys.modules, module_name
 
@@ -98,7 +98,7 @@ import vllm.platforms
 vllm.platforms.current_platform = native_platform("CUDA", "cuda")
 from vllm_gr.platforms import get_current_gr_platform
 assert get_current_gr_platform().backend_id == "cuda"
-assert "vllm_gr.platforms.npu.gr_platform" not in sys.modules
+assert "vllm_gr.platforms.npu.gr.platform" not in sys.modules
 assert not any(name.startswith("vllm_gr.platforms.mlu") for name in sys.modules)
 assert not any(name.startswith("vllm_gr.v1.worker.mlu") for name in sys.modules)
 assert "vllm_musa" not in sys.modules
@@ -212,10 +212,10 @@ from unittest.mock import patch
 # contract is that vllm-gr's own Ascend integration stays unloaded while the
 # CUDA integration initializes.
 blocked = (
-    "vllm_gr.platforms.npu.runtime",
-    "vllm_gr.platforms.npu.spawn_patch",
-    "vllm_gr.platforms.npu.kv_cache",
-    "vllm_gr.platforms.npu.model_runner",
+    "vllm_gr.platforms.npu.backend.runtime.runtime",
+    "vllm_gr.platforms.npu.backend.runtime.spawn_patch",
+    "vllm_gr.platforms.npu.backend.attention.kv_cache",
+    "vllm_gr.platforms.npu.backend.worker.model_runner",
     "vllm_gr.platforms.mlu.platform",
     "vllm_gr.platforms.mlu.config_patch",
     "vllm_gr.v1.worker.mlu.worker",
@@ -347,7 +347,10 @@ import os
 import sys
 from unittest.mock import Mock
 
-blocked_packages = ("vllm_gr.platforms.npu.worker", "vllm_gr.platforms.npu.model_runner")
+blocked_packages = (
+    "vllm_gr.platforms.npu.backend.worker.worker",
+    "vllm_gr.platforms.npu.backend.worker.model_runner",
+)
 
 def forbidden(name):
     return name == "vllm_gr.v1.worker.model_runner_common" or any(

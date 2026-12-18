@@ -28,8 +28,10 @@ def test_npu_advance_beams_matches_cpu(
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.beam_state import advance_beams
-    from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.platforms.npu.backend.beam.state import advance_beams
+    from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+        BeamAdvanceWorkspace,
+    )
 
     device = torch.device("npu:0")
     dtype = getattr(torch, dtype_name)
@@ -79,8 +81,10 @@ def test_beam_workspace_reuses_two_state_banks_across_batches_and_widths(
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
-    from vllm_gr.platforms.npu.beam_state import advance_beams
-    from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.platforms.npu.backend.beam.state import advance_beams
+    from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+        BeamAdvanceWorkspace,
+    )
 
     device = torch.device("npu:0")
     workspace = BeamAdvanceWorkspace(4, 128, 128, 3, device)

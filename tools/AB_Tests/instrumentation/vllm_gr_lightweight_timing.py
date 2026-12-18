@@ -319,8 +319,10 @@ def install() -> None:
         _install_legacy_decision_probe()
     else:
         if npu_platform_plugin():
-            from vllm_gr.platforms.npu import beam_runner
-            from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+            from vllm_gr.platforms.npu.backend.beam import runner as beam_runner
+            from vllm_gr.platforms.npu.backend.worker.model_runner import (
+                AscendModelRunner,
+            )
 
             runner_classes.append(AscendModelRunner)
             for name in ("select_xllm_beams", "advance_beams"):

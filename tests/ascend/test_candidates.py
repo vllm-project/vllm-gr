@@ -20,13 +20,17 @@ from vllm_gr.constraints.backend import (
     SelectionRequest,
 )
 from vllm_gr.constraints.json_compiler import compile_relations_json
-from vllm_gr.platforms.npu.candidates import (
-    AscendConstraintBackend,
-    StageProjection,
-    build_sid_stage_vocab,
-    npu_trie_arrays,
+from vllm_gr.platforms.npu.backend.beam.candidates import (
     select_sid_stage_candidates,
     select_unconstrained_candidates,
+)
+from vllm_gr.platforms.npu.backend.beam.constraints import (
+    AscendConstraintBackend,
+    npu_trie_arrays,
+)
+from vllm_gr.platforms.npu.backend.beam.projection import (
+    StageProjection,
+    build_sid_stage_vocab,
 )
 
 
@@ -210,7 +214,7 @@ def test_root_rebasing_keeps_artifact_immutable() -> None:
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_constraint_profile_widens_full_decode_batch(compact: bool) -> None:
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+    from vllm_gr.platforms.npu.backend.beam.warmup import _profile_constraint_selection
 
     calls = []
 
@@ -251,7 +255,7 @@ def test_wider_trie_reload_keeps_active_projection_on_allocation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
+    from vllm_gr.platforms.npu.backend.beam.runner import prepare_constraint_backend
     from vllm_gr.v1.worker import hot_update
 
     device = torch.device("cpu")

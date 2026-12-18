@@ -48,9 +48,9 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     from vllm.v1.outputs import AsyncModelRunnerOutput
     from vllm.v1.request import Request
 
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.ops.xattention import is_available
-    from vllm_gr.platforms.npu.worker import AscendWorker
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.ops.xllm.xattention import is_available
+    from vllm_gr.platforms.npu.backend.worker.worker import AscendWorker
     from vllm_gr.v1.beam.batch_contracts import (
         BEAM_BATCH_PROTOCOL_VERSION,
         BeamBatchItem,
@@ -110,7 +110,9 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     try:
         worker.init_device()
         worker.load_model()
-        from vllm_gr.platforms.npu.ops.moe import AscendUnquantizedFusedMoEMethod
+        from vllm_gr.platforms.npu.backend.ops.moe import (
+            AscendUnquantizedFusedMoEMethod,
+        )
 
         experts = [
             layer for layer in worker.get_model().modules() if isinstance(layer, RoutedExperts)
@@ -119,7 +121,9 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         assert isinstance(experts[0].quant_method, AscendUnquantizedFusedMoEMethod)
         assert experts[0].w13_weight.shape == (4, 2048, 1024)
         assert experts[0].w2_weight.shape == (4, 512, 2048)
-        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+        from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+            BeamAdvanceWorkspace,
+        )
 
         runner = worker.model_runner
         runner.beam_workspace = BeamAdvanceWorkspace(2, 32, 32, 3, runner.device)

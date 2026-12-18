@@ -15,7 +15,7 @@ from vllm_gr.config.models import (
     runtime_constraint_table,
 )
 from vllm_gr.platforms.errors import GRDeviceRequestError
-from vllm_gr.platforms.npu.admission import validate_unconstrained_steps
+from vllm_gr.platforms.npu.backend.config import validate_unconstrained_steps
 
 if TYPE_CHECKING:
     from vllm_gr.config import GRConfig

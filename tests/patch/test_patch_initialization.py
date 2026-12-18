@@ -84,7 +84,7 @@ def test_runtime_patch_order_preserves_ascend_initialization(
     import vllm_gr.platforms as table
     from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.platforms.ascend import config_compat
-    from vllm_gr.platforms.npu import spawn_patch
+    from vllm_gr.platforms.npu.backend.runtime import spawn_patch
 
     monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
     call_order: list[str] = []
@@ -425,8 +425,8 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
     from vllm.utils import system_utils
     from vllm.v1.executor import multiproc_executor
 
-    from vllm_gr.platforms.npu import runtime, spawn_patch
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.backend.runtime import runtime, spawn_patch
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
     upstream_calls: list[str] = []
 
@@ -469,7 +469,7 @@ def test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings(
 def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_gr.platforms.npu import spawn_patch
+    from vllm_gr.platforms.npu.backend.runtime import spawn_patch
 
     monkeypatch.setattr(spawn_patch, "_npu_is_initialized", lambda: True)
     monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)

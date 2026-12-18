@@ -45,8 +45,8 @@ pytestmark = [
 BASELINE = "beam_search_performance_npu.json"
 CANDIDATE_RUNS = 4
 DRIVER = "tests.e2e.run_beam_performance_npu"
-NATIVE_PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
-NATIVE_RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+NATIVE_PLATFORM = "vllm_gr.platforms.npu.backend.platform.AscendPlatform"
+NATIVE_RUNNER = "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
 
 
 def _run(module: str, args: list[str], log: Path) -> None:

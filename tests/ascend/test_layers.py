@@ -35,12 +35,12 @@ def _check_dense_layer_registration() -> None:
     from vllm import ir
     from vllm.model_executor.custom_op import op_registry_oot
 
-    from vllm_gr.platforms.npu.ops import register_model_ops
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.ops import register_model_ops
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
     register_model_ops("qwen3")
     AscendPlatform.import_ir_kernels()
-    from vllm_gr.platforms.npu.ops import layers
+    from vllm_gr.platforms.npu.backend.ops import layers
 
     priority = AscendPlatform.get_default_ir_op_priority(None)
     assert priority.rms_norm == priority.fused_add_rms_norm == [layers.IR_PROVIDER, "native"]
@@ -90,7 +90,7 @@ def test_dense_layers_against_cpu_reference(dtype: torch.dtype) -> None:
     import torch_npu  # noqa: F401
     from vllm import ir
 
-    from vllm_gr.platforms.npu.ops import layers
+    from vllm_gr.platforms.npu.backend.ops import layers
 
     if not torch.npu.is_available():
         pytest.skip("Ascend device is required")

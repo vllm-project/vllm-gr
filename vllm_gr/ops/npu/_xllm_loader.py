@@ -3,6 +3,10 @@
 
 """Compatibility entry for the legacy Ascend integration until its removal."""
 
-from vllm_gr.platforms.npu.ops.xllm import custom_ops, has_op, load_xllm_ops
+from vllm_gr.platforms.npu.backend.ops.xllm.loader import (
+    custom_ops,
+    has_op,
+    load_xllm_ops,
+)
 
 __all__ = ["custom_ops", "has_op", "load_xllm_ops"]

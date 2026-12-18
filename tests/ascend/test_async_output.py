@@ -16,7 +16,7 @@ import torch
 
 def _execution(device: str) -> tuple[Any, list[bool]]:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
 
     sync = []
     runner = SimpleNamespace(
@@ -33,8 +33,8 @@ def _enqueue(
     offset: int = 0,
     include_parents: bool = True,
 ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from vllm_gr.platforms.npu.beam_runner import _logical_output
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState
+    from vllm_gr.platforms.npu.gr.output import logical_output
     from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
     from vllm_gr.v1.beam.dispatch import GRDeviceStateRef
 
@@ -67,7 +67,7 @@ def _enqueue(
         output_options=BeamOutputOptions(width, False, True, include_parents),
     )
     view = SimpleNamespace(request_ids=(name,))
-    output = execution._terminal(metadata, view, _logical_output((name,)))
+    output = execution._terminal(metadata, view, logical_output((name,)))
     return output, tokens[0, :-1], scores[0, :-1], parents[0, :-1]
 
 
@@ -178,7 +178,7 @@ def test_failed_async_event_does_not_report_release(monkeypatch: pytest.MonkeyPa
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu import async_output
+    from vllm_gr.platforms.npu.backend.worker import async_output
 
     execution, sync = _execution("cpu")
     waited = []

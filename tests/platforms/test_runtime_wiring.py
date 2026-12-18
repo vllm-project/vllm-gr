@@ -11,9 +11,10 @@ from tests.helpers.native_platform import native_platform
 from vllm_gr import patch, plugin
 from vllm_gr.engine import startup
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.npu import gr_platform, runtime, spawn_patch
-from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
-from vllm_gr.platforms.npu.ops import xllm
+from vllm_gr.platforms.npu.backend.ops.xllm import loader
+from vllm_gr.platforms.npu.backend.runtime import runtime, spawn_patch
+from vllm_gr.platforms.npu.gr import platform as gr_platform
+from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -55,7 +56,7 @@ def test_plugin_routes_validation_and_patches_through_selected_integration(
     npu_check = hook("npu_environment", {})
     monkeypatch.setattr(compat, "check_vllm_runtime", cuda_check)
     monkeypatch.setattr(gr_platform, "check_runtime", npu_check)
-    monkeypatch.setattr(xllm, "require_ops", hook("operators", None))
+    monkeypatch.setattr(loader, "require_ops", hook("operators", None))
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", hook("spawn", True))
     allocator = hook("allocator", True)
     monkeypatch.setattr(runtime, "install_npu_allocator_compat", allocator)

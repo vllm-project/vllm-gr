@@ -29,10 +29,12 @@ def native() -> SimpleNamespace:
     )
     from vllm.v1.request import Request
 
-    from vllm_gr.platforms.npu.attention import AscendAttentionImpl, BeamDecodeMetadata
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform, resolve_options
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.backend.attention.backend import AscendAttentionImpl
+    from vllm_gr.platforms.npu.backend.attention.metadata import BeamDecodeMetadata
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.gr.config import resolve_options
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
     from vllm_gr.v1.beam.batch_contracts import (
         BEAM_BATCH_PROTOCOL_VERSION,
         BeamBatchItem,
@@ -100,7 +102,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     with pytest.raises(UnsupportedBackendError, match="No GR integration"):
         platforms.get_current_gr_platform()
     monkeypatch.setattr(vllm_platforms, "current_platform", original)
-    assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr_platform.AscendGRPlatform")
+    assert platforms.npu_platform_plugin() == ("vllm_gr.platforms.npu.gr.platform.AscendGRPlatform")
     config = SimpleNamespace(
         additional_config={},
         attention_config=SimpleNamespace(backend=None, backend_per_kind={}),
@@ -119,7 +121,7 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     )
     with set_current_vllm_config(config):
         assert selected.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, selector) == (
-            "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+            "vllm_gr.platforms.npu.backend.attention.backend.AscendAttentionBackend"
         )
         with pytest.raises(ValueError, match="non-causal attention not supported"):
             selected.get_attn_backend_cls(
@@ -156,12 +158,17 @@ def test_platform_limits_and_eager_stage_receipts(
     platform.check_and_update_gr_config(config)
     limits = platform.get_beam_limits(config)
     assert limits.runner_generation == "v2" and limits.max_decode_rows == 32
-    assert platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.worker.AscendWorker"
+    assert (
+        platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.backend.worker.worker.AscendWorker"
+    )
     assert platform.default_use_v2_model_runner is True
     assert platform.beam_attention_backend_cls == (
-        "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
+        "vllm_gr.platforms.npu.backend.attention.backend.AscendAttentionBackend"
     )
-    assert platform.get_attention_execution().__name__ == "vllm_gr.platforms.npu.ops.xattention"
+    assert (
+        platform.get_attention_execution().__name__
+        == "vllm_gr.platforms.npu.backend.ops.xllm.xattention"
+    )
     assert platform.requires_beam_only
 
     calls = []
@@ -409,7 +416,9 @@ class _LeaseTestBackend:
     def select_for_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
     ) -> ConstraintOutput:
-        from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
+        from vllm_gr.platforms.npu.backend.beam.candidates import (
+            select_unconstrained_candidates,
+        )
 
         assert not self.closed
         self.selected.append((metadata.current_step, trie_ids))
@@ -659,7 +668,7 @@ def test_failed_first_stage_retires_held_constraint_version(
 def test_terminal_packed_payload_keeps_exact_optional_fields(
     native: SimpleNamespace, include_scores: bool, include_parents: bool
 ) -> None:
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState
 
     execution = native.AscendBeamExecution(
         SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}
@@ -675,7 +684,7 @@ def test_terminal_packed_payload_keeps_exact_optional_fields(
         beam_params=SimpleNamespace(ignore_stop_tokens=True, stop_token_ids=()),
         session_id="packed",
     )
-    from vllm_gr.platforms.npu.async_output import format_terminal
+    from vllm_gr.platforms.npu.gr.output import format_terminal
 
     packed, steps = execution._pack_terminal(metadata)
     terminal = format_terminal(packed, metadata, ("packed",), steps)
@@ -693,8 +702,8 @@ def test_terminal_packed_payload_keeps_exact_optional_fields(
 def test_terminal_stop_tokens_preserve_truncation_and_length_ranking(
     native: SimpleNamespace,
 ) -> None:
-    from vllm_gr.platforms.npu.async_output import format_terminal
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState
+    from vllm_gr.platforms.npu.gr.output import format_terminal
 
     execution = native.AscendBeamExecution(
         SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}
@@ -773,8 +782,8 @@ def test_public_sid_stage_vocab_enables_native_selection(
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
     from vllm_gr.config.parser import gr_config_from_mapping
-    from vllm_gr.platforms.npu import beam_runner
-    from vllm_gr.platforms.npu.candidates import StageVocabulary
+    from vllm_gr.platforms.npu.backend.beam import runner as beam_runner
+    from vllm_gr.platforms.npu.backend.beam.projection import StageVocabulary
 
     gr = gr_config_from_mapping(
         {
@@ -871,7 +880,7 @@ def test_native_constraint_backend_admission(native: SimpleNamespace, backend: s
 def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNamespace) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.beam_runner import beam_capacity
+    from vllm_gr.platforms.npu.backend.beam.runner import beam_capacity
 
     scheduler = SimpleNamespace(max_num_seqs=8, max_num_active_seqs=8, max_num_batched_tokens=1024)
     assert beam_capacity(GRConfig(beam_max_width=32), scheduler) == (4, 128)
@@ -972,7 +981,7 @@ def test_native_unconstrained_horizon(native: SimpleNamespace) -> None:
 def test_warmup_uses_configured_candidate_schedule_and_generation_capacity() -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops.warmup import _warmup_shapes
+    from vllm_gr.platforms.npu.backend.beam.warmup import _warmup_shapes
 
     scheduler = SimpleNamespace(max_num_batched_tokens=512, max_num_seqs=1)
     workspace = SimpleNamespace(max_batch_size=1)
@@ -991,7 +1000,7 @@ def test_warmup_uses_configured_candidate_schedule_and_generation_capacity() -> 
 def test_warmup_preserves_growing_beam_schedule_under_row_budget() -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops.warmup import _warmup_shape, _warmup_shapes
+    from vllm_gr.platforms.npu.backend.beam.warmup import _warmup_shape, _warmup_shapes
 
     widths, candidates = (32, 128, 64), (32, 64, 64)
     gr = GRConfig(deployment=DeploymentOptions(beam_width=widths, candidate_width=candidates))
@@ -1012,7 +1021,7 @@ def test_warmup_preserves_growing_beam_schedule_under_row_budget() -> None:
 
 
 def test_xllm_loader_preloads_only_if_binding_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu.ops import xllm
+    from vllm_gr.platforms.npu.backend.ops.xllm import loader as xllm
 
     binding = ModuleType("custom_ops_lib")
     binding.x_attention = lambda: None  # type: ignore[attr-defined]
@@ -1044,7 +1053,7 @@ def test_postprocessing_warmup_uses_admitted_shapes(
 ) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import DeploymentOptions
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.backend.beam import warmup
 
     gr = GRConfig(
         beam_max_width=width,
@@ -1089,7 +1098,7 @@ def test_check_env_accepts_native_npu(
     from vllm_gr import platforms
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
     from vllm_gr.platforms.compat import SUPPORTED_TRITON_ASCEND_VERSION
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
     monkeypatch.setattr(vllm.platforms, "current_platform", AscendPlatform())
     integration = native.AscendGRPlatform()

@@ -235,7 +235,7 @@ def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
 @pytest.mark.l1
 @pytest.mark.parametrize("catalog", [False, True])
 def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, catalog: bool) -> None:
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
     from vllm_gr.v1.beam.admission import engine_request_validator
 
     config = _config(catalog=catalog, capacity=8)

@@ -51,12 +51,12 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
     elif scenario == "native-ascend":
         files["vllm_gr/platforms/__init__.py"] = "def npu_platform_plugin(): return 'native'\n"
         files["vllm_gr/platforms/npu/__init__.py"] = ""
-        files["vllm_gr/platforms/npu/beam_runner.py"] = (
+        files["vllm_gr/platforms/npu/backend/beam/runner.py"] = (
             "def advance_beams(): return 'gather'\ndef select_xllm_beams(): return 'xllm'\n"
         )
-        files["vllm_gr/platforms/npu/model_runner.py"] = """
+        files["vllm_gr/platforms/npu/backend/worker/model_runner.py"] = """
 from types import SimpleNamespace
-from . import beam_runner
+from ..beam import runner as beam_runner
 
 class AscendModelRunner:
     def execute_model(self, scheduler_output):
@@ -70,7 +70,7 @@ class AscendModelRunner:
         invoke = """
 import sitecustomize, sys
 from types import SimpleNamespace
-from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
 assert 'vllm_gr.v1.beam.beam_decision' not in sys.modules
 runner = AscendModelRunner()
 for kind, fused in [('prefill', False), ('decode', False), ('decode', True)]:
