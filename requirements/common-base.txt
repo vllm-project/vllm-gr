@@ -1,0 +1,12 @@
+# vllm-gr shared requirements (all platforms).
+# Device files declare runtime and ABI constraints, including NumPy, OpenCV
+# and pandas. Vendor-managed dependencies can come from the base image.
+msgspec
+regex
+requests>=2.32.0
+scikit-learn>=1.8.0
+tqdm>=4.66.0
+safetensors>=0.6.2
+PyYAML>=6.0
+# The sidecar runs without vLLM/Torch and uses the Pydantic v2 API.
+pydantic>=2

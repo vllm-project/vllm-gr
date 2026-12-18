@@ -82,6 +82,9 @@ for module_name in (
     "vllm_gr.platforms.mlu.platform",
     "vllm_gr.platforms.musa.platform",
     "vllm_gr.v1.worker.mlu.worker",
+    "vllm_gr.platforms.xpu.platform",
+    "vllm_gr.v1.worker.xpu.worker",
+    "vllm_gr.v1.worker.xpu.runner",
     "vllm_gr.v1.attention.backends.beam_attn_gpu",
     "vllm_gr.platforms.npu.runtime",
     "vllm_gr.platforms.npu.kv_cache",
@@ -90,7 +93,7 @@ for module_name in (
     assert module_name not in sys.modules, module_name
 
 from vllm_gr.platforms import BUILTIN_PROBES
-assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa", "mlu"}
+assert set(BUILTIN_PROBES) == {"cuda", "rocm", "ascend", "musa", "mlu", "xpu"}
 assert "torch_npu" not in sys.modules
 
 from tests.helpers.native_platform import native_platform

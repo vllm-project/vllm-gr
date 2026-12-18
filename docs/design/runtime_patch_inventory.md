@@ -30,6 +30,8 @@ verify native bindings so repeated initialization can reuse existing wrappers.
 The ROCm platform owns no hooks of its own. It selects the CUDA Worker, so the
 CUDA-owned hooks also run on ROCm, and the machine inventory records its runtime
 pin under `rocm` in `current_runtime`.
+XPU likewise owns no runtime patches: its Worker and ModelRunner are native
+subclasses, and the machine inventory records its runtime pin under `xpu`.
 
 ## Maintaining a patch
 

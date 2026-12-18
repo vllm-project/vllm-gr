@@ -8,7 +8,7 @@ for supported versions.
 
 | Dependency | Where to declare it |
 | --- | --- |
-| Required on every target with the same constraint | [Shared requirements](../../requirements/common.txt), included by every device file |
+| Required on every target with the same constraint | [Base shared requirements](../../requirements/common-base.txt), included directly or through `common.txt` |
 | Specific to a target or with a constraint that varies by platform | The corresponding device file in [requirements/](../../requirements/) |
 | Needed to build the package | `[build-system].requires` in [pyproject.toml](../../pyproject.toml) |
 | Needed for development or an optional feature | The corresponding extra in `[project.optional-dependencies]` in [pyproject.toml](../../pyproject.toml) |

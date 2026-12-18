@@ -1,0 +1,12 @@
+-r common-base.txt
+
+# Prepare the Intel XPU Torch/vLLM base runtime before installing GR.
+# XPU runtime validation is owned by platforms/xpu/platform.py.
+numpy>=2.0
+opencv-python-headless>=4.13.0
+pandas>=3.0.0
+# vLLM 0.34 XPU requires Hugging Face Hub 2+ and datasets. The first
+# datasets version that accepts Hub 2 requires PyArrow 24 or newer.
+huggingface-hub>=2.0.0
+datasets>=5.1.0
+pyarrow>=24.0.0

@@ -16,6 +16,8 @@ current_runtime:
   mlu:
     vllm: 0.34.0
     vllm_mlu: 0.18.1
+  xpu:
+    vllm: 0.34.0
 patches:
 - id: GR-PATCH-000
   scope: core

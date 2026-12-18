@@ -71,7 +71,7 @@ def _load_setup_module() -> _SetupModule:
     [
         (
             "cpu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "pyarrow==23.0.0"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -112,6 +112,12 @@ def _load_setup_module() -> _SetupModule:
             {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
+        ),
+        (
+            "xpu",
+            {"msgspec", "opencv-python-headless>=4.13.0", "datasets>=5.1.0", "pyarrow>=24.0.0"},
+            {"msgspec", "numpy", "opencv-python-headless", "datasets", "pyarrow"},
+            {"vllm", "torch"},
         ),
     ],
 )
@@ -158,6 +164,9 @@ def test_device_requirements_include_common() -> None:
     for device in ("cpu", "cuda", "npu", "musa", "mlu"):
         requirements = load_requirements(COMMON_FILE.with_name(f"{device}.txt"))
         assert common.issubset(requirements), device
+    base = set(load_requirements(COMMON_FILE.with_name("common-base.txt")))
+    assert base.issubset(common)
+    assert base.issubset(load_requirements(COMMON_FILE.with_name("xpu.txt")))
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -375,6 +384,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("mlu", "cuda"),
         ("cpu", "cpu"),
         ("musa", "musa"),
+        ("xpu", "xpu"),
         ("cpu", "cuda"),
         ("cuda", "npu"),
     ],
@@ -465,6 +475,9 @@ def test_sdist_wheel_metadata(
     )
     direct = unconditional_specifiers(requirements)
     assert direct == unconditional_specifiers(expected_requirements)
+    assert direct["pyarrow"] == ({">=24.0.0"} if wheel_device == "xpu" else {"==23.0.0"})
+    if wheel_device == "xpu":
+        assert "vllm" not in direct and "torch" not in direct
     if wheel_device == "mlu":
         assert direct["pandas"] == {"==2.3.3"}
         assert "vllm" not in direct
