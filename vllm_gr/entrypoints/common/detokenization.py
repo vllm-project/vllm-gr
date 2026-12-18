@@ -18,14 +18,17 @@ Correctness guard (behavior probe): merely having a ``_tokenizer`` backend is
 not proof that bypassing the HuggingFace wrapper is byte-safe.  Since
 transformers v5 even legacy tokenizers (e.g. ``Qwen2Tokenizer``) subclass the
 tokenizers backend and report ``is_fast=True``, an ``isinstance`` check cannot
-distinguish them.  Such a legacy tokenizer's wrapper still augments
-added-token decoding: special ids such as ``<|im_start|>`` decode to their
-marker text through the wrapper but to an **empty string** through the raw
-Rust backend.  Skipping the wrapper there drops ChatML markers from the
-prompt prefix and silently corrupts downstream text slicing (evaluators slice
-``text[len(prompt):]``).  ``_rust_decode_verified`` therefore probes every
-*special* added token (plus a sample of regular ones) once per tokenizer and
-enables the Rust path only when both decoders agree.  ``skip_special_tokens``
+distinguish them.  Such a legacy tokenizer's wrapper can also retain added-token
+markers that the raw Rust backend skips by default.  Both the probe and the
+selected backend call must pass the same explicit ``skip_special_tokens`` flag:
+comparing a default call with an explicit ``False`` rejects a compatible
+backend, while using the default on the fast path can drop ChatML markers from
+the prompt prefix and silently corrupt downstream text slicing (evaluators
+slice ``text[len(prompt):]``).  Wrapper-specific added-token behavior can still
+differ under matching flags.  ``_rust_decode_verified`` therefore probes every
+*special* added token (alone and next to a regular id), plus a small sample of
+regular ones, once per tokenizer and enables the Rust path only when both
+decoders agree.  ``skip_special_tokens``
 defaults to ``False``, matching the no-kwarg call sites (and transformers v5's
 default), so ChatML markers in the prompt prefix are preserved and the prefix
 round-trips exactly.
@@ -55,10 +58,11 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
     """True iff the raw Rust backend decodes added tokens like the HF wrapper.
 
     Probed once per tokenizer instance (cached weakly).  Every *special*
-    added token is compared (these are exactly the ids whose handling can
-    diverge), plus a small sample of regular added tokens, under both
-    ``skip_special_tokens`` values.  Wrapper cleanup can change multi-token
-    sequences, so it must be disabled before using the raw backend.
+    added token is compared alone and next to a regular token (the wrapper can
+    diverge only in a multi-token context), plus a small sample of regular
+    added tokens, under both ``skip_special_tokens`` values.  Wrapper cleanup
+    can change multi-token sequences, so it must be disabled before using the
+    raw backend.
     """
     # Check before the cached probe: this setting can change at runtime.
     if getattr(tokenizer, "clean_up_tokenization_spaces", False):
@@ -82,16 +86,35 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
             else:
                 regular_ids.append(token_id)
         probe_ids = special_ids + regular_ids[:32]
+        probe_sequences = [[token_id] for token_id in probe_ids]
+        if special_ids:
+            neighbor = regular_ids[0] if regular_ids else None
+            if neighbor is None:
+                try:
+                    vocab = tokenizer.get_vocab()
+                except (AttributeError, TypeError):
+                    vocab = None
+                if isinstance(vocab, dict):
+                    special_set = set(special_ids) | set(
+                        getattr(tokenizer, "all_special_ids", ()) or ()
+                    )
+                    neighbor = next(
+                        (token_id for token_id in vocab.values() if token_id not in special_set),
+                        None,
+                    )
+            if neighbor is not None:
+                for token_id in special_ids:
+                    probe_sequences.append([neighbor, token_id])
+                    probe_sequences.append([token_id, neighbor])
         ok = True
-        for token_id in probe_ids:
-            ids = [token_id]
-            if backend.decode(ids) != tokenizer.decode(ids, skip_special_tokens=False):
-                ok = False
-                break
-            if backend.decode(ids, skip_special_tokens=True) != tokenizer.decode(
-                ids, skip_special_tokens=True
-            ):
-                ok = False
+        for ids in probe_sequences:
+            for skip_special_tokens in (False, True):
+                if backend.decode(ids, skip_special_tokens=skip_special_tokens) != tokenizer.decode(
+                    ids, skip_special_tokens=skip_special_tokens
+                ):
+                    ok = False
+                    break
+            if not ok:
                 break
 
     try:
@@ -133,7 +156,7 @@ def fast_decode(tokenizer, token_ids: Sequence[int], skip_special_tokens: bool =
     ):
         if skip_special_tokens:
             return backend.decode(ids, skip_special_tokens=True)
-        return backend.decode(ids)
+        return backend.decode(ids, skip_special_tokens=False)
     # Fast-tokenizer shortcut: ``PreTrainedTokenizerFast._decode`` is the
     # terminal implementation that ``decode`` dispatches to after its
     # ``to_py_obj`` conversion.  The inputs here are already plain Python
@@ -175,7 +198,7 @@ def fast_batch_decode(
     ):
         if skip_special_tokens:
             return backend.decode_batch(seqs, skip_special_tokens=True)
-        return backend.decode_batch(seqs)
+        return backend.decode_batch(seqs, skip_special_tokens=False)
     # Fast-tokenizer shortcut: ``batch_decode`` forwards to ``decode``'s
     # batched branch, which runs the recursive ``to_py_obj`` conversion over
     # the already-plain-``int`` sequences and then loops ``_decode`` per
