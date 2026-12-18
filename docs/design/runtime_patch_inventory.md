@@ -201,6 +201,16 @@ entry owns signal handling, failure notification and cleanup. Direct constructio
 of native `EngineCore` does not activate GR. A cleanup error overrides a
 successful loop exit. A runtime failure or nonzero exit keeps its original status.
 
+With `gr.user_kv.enabled`, the GR Core checks static requirements before native
+startup. After Worker readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
+binds the directory if at least one allowed size (one or two prompts)
+has both TND Prefill and xllm Beam Decode FULL captures at the configured
+width. The native Ascend policy checks each request against its own live
+shapes. Partial admission rolls back inserted requests and their mappings.
+A shape or binding miss for a managed request produces a terminal
+failure receipt with zero sampled tokens. Already issued stages drain before
+Worker retirement releases the session.
+
 The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
 It restores cooperative outer wrappers afterwards. GR can replace a vendor
 entry only when the platform returns that exact callable. The default hook
@@ -247,12 +257,17 @@ guard and allocation overrides are restored when scheduling exits.
 
 The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation
-after reclaiming idle history. If an idle hit pins unused pages and blocks
-the first Prefill allocation, the scheduler may reclaim the hit and try one
-cold Prefill on the next schedule. An unserviceable request finishes through
-the User KV admission failure path. The lifecycle publishes staged history
-only after the Worker has retired and the session has succeeded. A busy reset is rejected,
-and a failed native reset restores the directory pins.
+after reclaiming idle history. For a single request, the scheduler may
+reclaim a hit that pins unused pages and try one cold Prefill on the next
+schedule. When a fresh two-request reuse batch exceeds capacity because its
+hits pin unused pages, the scheduler checks alternative Prefill layouts and
+capacity before reclaiming specific idle histories. The scheduler protects
+the retained histories and reserves every row before dispatch. It rolls back
+incomplete reservations and reports one batch failure. The platform graph
+policy controls the allowed batch sizes. A member error or abort stops the
+batch and preserves any pending retirement. Staged histories are published
+together after Worker release and validation of the complete terminal result.
+A busy reset is rejected, and a failed native reset restores the directory pins.
 
 The MLU Beam scheduler combines the Cambricon scheduling policy with shared GR
 admission, dispatch metadata and retirement. The focused scheduler test covers

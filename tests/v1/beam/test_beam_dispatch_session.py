@@ -80,17 +80,45 @@ def test_session_record_matches_the_unrecorded_validation_path() -> None:
     assert validate_dispatch_step(output, session) == (m,)
 
 
-@pytest.mark.parametrize("cached_tokens", [None, 0, 4])  # type: ignore[misc]
-def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int | None) -> None:
+@pytest.mark.parametrize("cached_tokens", [None, (0,), (4,)])  # type: ignore[misc]
+def test_decode_stage_validates_against_the_stage_zero_record(
+    cached_tokens: tuple[int, ...] | None,
+) -> None:
     managed = cached_tokens is not None
     first = replace(metadata(), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
-    session = validate_dispatch_session(dispatch(first, count=7 - (cached_tokens or 0)))
+    session = validate_dispatch_session(dispatch(first, count=7 - (cached_tokens or (0,))[0]))
     decode = replace(metadata(1), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
     output = dispatch(decode)
     assert validate_dispatch(output, previous=first, session=session) == (decode,)
     assert validate_dispatch(output, previous=first) == (decode,)
     with pytest.raises(ValueError, match="logical Beam batch identity changed across stages"):
         validate_dispatch_step(dispatch(replace(decode, user_kv_managed=not managed)), session)
+
+
+def test_user_kv_counts_follow_request_identity_across_stages() -> None:
+    def stage(index: int) -> GRStageMetadata:
+        return replace(
+            metadata(index, request_ids=("session-0", "b"), prompt_counts=(7, 9)),
+            user_kv_managed=True,
+            user_kv_cached_tokens=(4, 0),
+        )
+
+    first, decode = stage(0), stage(1)
+    frame = dispatch(first)
+    frame.num_scheduled_tokens = {"b": 9, "session-0": 3}
+    frame.total_num_scheduled_tokens = 12
+    session = validate_dispatch_session(frame)
+    assert validate_dispatch_step(frame, session) == (first,)
+    frame.num_scheduled_tokens = {"b": 5, "session-0": 7}
+    with pytest.raises(ValueError, match="cached tokens disagree"):
+        validate_dispatch_step(frame, session)
+    for bad in ((4,), (4, False), (-1, 0), (7, 0)):
+        with pytest.raises(ValueError, match="cached token count"):
+            validate_dispatch_session(dispatch(replace(first, user_kv_cached_tokens=bad)))
+    with pytest.raises(ValueError, match="identity changed"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_cached_tokens=(0, 4))), session)
+    with pytest.raises(ValueError, match="cached token count"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_cached_tokens=(4, False))), session)
 
 
 def test_step_rejects_a_record_from_another_logical_batch() -> None:

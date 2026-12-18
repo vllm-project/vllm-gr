@@ -56,6 +56,7 @@ python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
 
 # Exercise the public entrypoints with a tiny local model and the pinned OneRec checkpoint.
 e2e=(tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
+     tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_batched
      tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_public_api_end_to_end
      tests/e2e/test_onerec_sessions_npu.py
      tests/e2e/test_engine_entrypoint_startup_npu.py)

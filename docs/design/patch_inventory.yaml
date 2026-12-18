@@ -152,7 +152,8 @@ patches:
     cleanup and binding the live Trie count to the Beam scheduler.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
-    B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
+    history when an allowed batch size has live TND Prefill and xllm Beam Decode FULL captures at the configured width.
+    Each managed batch must match its own live captures. Partial native admission rolls back every inserted member.
     Hot-update utilities remain independent of the optional management listener.
     GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
@@ -162,6 +163,8 @@ patches:
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.
   validator_or_test:
+  - tests/v1/engine/test_user_kv_init.py::test_user_kv_pairs_tnd_and_full_by_batch
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_partial_add_rolls_back_only_this_batch
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
@@ -174,8 +177,11 @@ patches:
   - tests/v1/engine/test_async_scheduling_scheduler.py
   - tests/v1/engine/test_user_kv_init.py
   - tests/ascend/test_eager_execution.py
+  - tests/ascend/test_gr_stage.py::test_ascend_user_kv_rejection_drains_already_issued_stages
+  - tests/ascend/test_eager_execution.py::test_managed_prefill_binds_native_rows_before_kv_updates
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/ascend/test_candidates.py
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_batched
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
@@ -193,8 +199,11 @@ patches:
   installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
   activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
-    If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
-    It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    A single request can replan once for cold Prefill if unused pages of a warm hit prevent allocation.
+    A fresh two-request reuse batch can reclaim idle histories after checking the replacement Prefill layout and capacity.
+    Managed batches reserve all rows before dispatch and roll back incomplete reservations together.
+    External errors and aborts stop the whole batch and preserve any outstanding retirement.
+    It publishes history after Worker retirement and terminal validation and preserves pins on failed native resets.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
   - tests/config/test_scheduler_selection.py
@@ -208,6 +217,11 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_pair_reclaims_only_for_valid_prefill
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_h06_rollback_and_handoff
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_member_error_stops_siblings_and_drains
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_validates_whole_terminal_before_publish
+  - tests/v1/engine/test_gr_admission_queue.py::test_user_kv_abort_while_retiring_preserves_release_proof
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
   process_roles:
   - engine_core
