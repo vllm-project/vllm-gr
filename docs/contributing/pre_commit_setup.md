@@ -57,7 +57,10 @@ git diff --check
 ```
 
 [Pre-commit CI](../../.github/workflows/pre-commit.yaml) checks all tracked files,
-including filenames for deletion-only PRs. Verify changed links, anchors, and example commands as
+including filenames for deletion-only PRs. The workflow also installs
+`requirements/docs.txt` and runs `python -m mkdocs build --strict`, which
+validates navigation, internal links and the legacy redirect map for the
+complete site. Verify changed links, anchors, and example commands as
 described in the [documentation guide](docs_guide.md#checks).
 
 ## Runtime imports

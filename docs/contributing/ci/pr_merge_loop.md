@@ -16,7 +16,10 @@ The [pre-commit workflow](../../../.github/workflows/pre-commit.yaml)
 runs static checks on non-draft PRs without requiring a `ready` label.
 It also checks documentation: Markdown, YAML, spelling, allowed characters,
 filenames, line endings and whitespace. It checks all tracked files, including
-documentation in mixed code changes. These checks do not require an accelerator. The
+documentation in mixed code changes. After the text checks, it builds the
+complete site with `mkdocs build --strict`, so missing pages, broken internal
+links and stale legacy redirect anchors fail the PR. These checks do not
+require an accelerator. The
 [wheel contents](../../../.github/workflows/wheel-contents.yml) and
 [wheel build](../../../.github/workflows/build_wheel.yml) workflows have
 their own triggers. Maintainers apply any required labels and arrange
