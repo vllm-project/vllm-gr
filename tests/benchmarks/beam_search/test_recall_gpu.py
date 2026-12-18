@@ -40,7 +40,7 @@ def test_recall_validates_baseline_before_preparing_inputs(
     prepare = Mock()
     monkeypatch.setattr(benchmark, "_prepare_inputs", prepare)
     with pytest.raises(ValueError):
-        cuda.test_beam_search_recall_gpu(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path, Mock(spec=pytest.FixtureRequest))
     prepare.assert_not_called()
 
 
@@ -55,7 +55,7 @@ def test_recall_rejects_invalid_repeat_counts_before_measurement(
     monkeypatch.setenv("V1_RECALL_REPEATS", count)
     monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     with pytest.raises(pytest.fail.Exception, match="Recall gate requires|positive integer"):
-        cuda.test_beam_search_recall_gpu(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path, Mock(spec=pytest.FixtureRequest))
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -120,12 +120,12 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setattr(benchmark, "_run_logged", measure)
     if outcome == "regression":
         with pytest.raises(AssertionError, match="Recall gate failed.*video"):
-            cuda.test_beam_search_recall_gpu(tmp_path)
+            cuda.test_beam_search_recall_gpu(tmp_path, Mock(spec=pytest.FixtureRequest))
     elif outcome == "legacy-stats":
         with pytest.raises(AssertionError, match="requires native ModelRunner V2"):
-            cuda.test_beam_search_recall_gpu(tmp_path)
+            cuda.test_beam_search_recall_gpu(tmp_path, Mock(spec=pytest.FixtureRequest))
     else:
-        cuda.test_beam_search_recall_gpu(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path, Mock(spec=pytest.FixtureRequest))
     repeats = 1 if outcome in ("passed", "legacy-stats") else 3
     assert len(calls) == repeats * 2
     for index, (command, env) in enumerate(calls):

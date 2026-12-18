@@ -215,9 +215,9 @@ def test_ascend_recall_gate(
     monkeypatch.setattr(gate, "_run_logged", measure)
     if outcome == "regress":
         with pytest.raises(AssertionError, match="Recall gate failed.*video"):
-            ascend.test_beam_search_recall_npu(tmp_path)
+            ascend.test_beam_search_recall_npu(tmp_path, Mock(spec=pytest.FixtureRequest))
     else:
-        ascend.test_beam_search_recall_npu(tmp_path)
+        ascend.test_beam_search_recall_npu(tmp_path, Mock(spec=pytest.FixtureRequest))
     repeats = 1 if outcome == "pass" else 3
     assert calls == [["video", "ad", "label_cond", "interactive"], ["product"]] * repeats
     report = json.loads((output / "b4_repeat_summary.json").read_text())
@@ -360,4 +360,4 @@ def test_ascend_calibration_cannot_bypass_a_baseline(
     monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(tmp_path / "accepted.json"))
     monkeypatch.setenv("V1_RECALL_NPU_CALIBRATE", "1")
     with pytest.raises(pytest.fail.Exception, match="Refusing to bypass"):
-        ascend.test_beam_search_recall_npu(tmp_path)
+        ascend.test_beam_search_recall_npu(tmp_path, Mock(spec=pytest.FixtureRequest))
