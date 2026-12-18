@@ -453,6 +453,7 @@ def main() -> int:
     logger.info("\nStarting Inference...")
     gen_start = 0.0
     gen_end = 0.0
+    expected_result_count: int | None = None
     if args.endpoint:
         gen_start = time.perf_counter()
         api_url = f"http://{args.host}:{args.port}{args.endpoint}"
@@ -484,7 +485,9 @@ def main() -> int:
         )
         from vllm_gr.config import GRConfig
         from vllm_gr.config.beam_widths import final_retained_width
-        from vllm_gr.entrypoints.beam_search.request_params import apply_beam_request_defaults
+        from vllm_gr.entrypoints.beam_search.request_params import (
+            apply_beam_request_defaults,
+        )
 
         try:
             with GRLLM(**engine_kwargs) as llm:
@@ -571,6 +574,8 @@ def main() -> int:
     model_params["model"] = args.model
     model_params["task"] = args.task_type
     model_params["beam_width"] = gen_config.get("num_beams", 1)
+    if expected_result_count is not None:
+        model_params["result_width"] = expected_result_count
     model_params["temperature"] = gen_config.get("temperature", 0.0)
     model_params["time_per_sample"] = (gen_end - gen_start) / len(prompts) if prompts else 0.0
     metrics = {**model_params, **metrics}
@@ -578,7 +583,10 @@ def main() -> int:
     if args.result_dir is not None:
         os.makedirs(args.result_dir, exist_ok=True)
         bw = model_params["beam_width"]
-        filename = f"{args.model.split('/')[-1]}_{args.task_type}_bw{bw}_{len(prompts)}.json"
+        width_tag = f"bw{bw}"
+        if expected_result_count is not None and expected_result_count != bw:
+            width_tag += f"_rw{expected_result_count}"
+        filename = f"{args.model.split('/')[-1]}_{args.task_type}_{width_tag}_{len(prompts)}.json"
         output_path = os.path.join(args.result_dir, filename)
         # Save metrics (a Python dict) as JSON
         with open(output_path, "w") as f:
