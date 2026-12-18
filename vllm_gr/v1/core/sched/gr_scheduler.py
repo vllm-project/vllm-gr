@@ -29,10 +29,15 @@ _GR_FINALIZING_IDS_ATTR = "_gr_v1_finalizing_request_ids"
 _GR_NATIVE_UPDATE_IDS_ATTR = "_gr_v1_native_update_request_ids"
 
 
-def _expand_gr_abort_request_ids(scheduler, request_ids, finished_status):
-    """Expand cancellation of any GR member to its complete fixed batch."""
-    if request_ids is None or getattr(finished_status, "name", "") != "FINISHED_ABORTED":
+def _expand_gr_finish_request_ids(scheduler, request_ids, finished_status):
+    """Stop a whole logical batch on external abort or error."""
+    if request_ids is None or getattr(finished_status, "name", "") not in (
+        "FINISHED_ABORTED",
+        "FINISHED_ERROR",
+    ):
         return request_ids
+    finalizing = getattr(scheduler, _GR_FINALIZING_IDS_ATTR, ())
+    native_update = getattr(scheduler, _GR_NATIVE_UPDATE_IDS_ATTR, ())
     requested = (request_ids,) if isinstance(request_ids, str) else tuple(request_ids)
     sessions = getattr(scheduler, "_gr_v1_sessions", {})
     request_sessions = getattr(scheduler, "_gr_v1_request_sessions", {})
@@ -41,6 +46,9 @@ def _expand_gr_abort_request_ids(scheduler, request_ids, finished_status):
     for request_id in requested:
         session_id = request_sessions.get(request_id, request_id)
         session = sessions.get(session_id)
+        # Internal per-member finalization already walks the whole batch.
+        if request_id in finalizing or request_id in native_update:
+            session = None
         members = session.request_ids if session is not None else (request_id,)
         for member_id in members:
             if member_id in seen:
@@ -189,6 +197,33 @@ def _discard_pending_native_finish(
     pending_finished_ids = getattr(scheduler, "finished_req_ids", None)
     if pending_finished_ids is not None:
         pending_finished_ids.discard(request_id)
+
+
+def rollback_gr_admission(scheduler, members) -> None:
+    """Undo this busy-loop submission without touching earlier requests sharing an ID."""
+    from vllm.v1.request import RequestStatus
+
+    inserted = []
+    for member in members:
+        if scheduler.requests.get(member.request_id) is member:
+            inserted.append(member.request_id)
+        else:
+            # vLLM enqueues before updating its request table. An exception
+            # between those steps leaves only the new object in a queue.
+            for queue in (
+                scheduler.waiting,
+                scheduler.kv_holding_waiting,
+                scheduler.async_kv_waiting,
+            ):
+                if any(queued is member for queued in queue):
+                    queue.remove_request(member)
+            scheduler.deferred_waiting.discard(member)
+    if inserted:
+        finished = scheduler.finish_requests(inserted, RequestStatus.FINISHED_ERROR)
+        for member in finished:
+            _discard_pending_native_finish(
+                scheduler, member.client_index, member.request_id, worker_released=True
+            )
 
 
 def _finalize_ready_gr_session(scheduler, result, session) -> None:
@@ -367,7 +402,7 @@ class GRSchedulerMixin(_SchedulerBase):
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
     ) -> list[Request]:
-        request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
+        request_ids = _expand_gr_finish_request_ids(self, request_ids, finished_status)
         result = super().finish_requests(request_ids, finished_status)
         _sync_gr_sessions_after_native_finish(self, result, finished_status)
         return result
@@ -400,10 +435,20 @@ class GRSchedulerMixin(_SchedulerBase):
             self._gr_cache_blocks_patch = cached_patch
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
-            with gr_sessions.gr_admission(self):
-                if getattr(self, "_gr_owner", None) is not None:
-                    self._gr_pending_enqueues = []
-                output = super().schedule(throttle_prefills=throttle_prefills)
+            reservation = None
+            try:
+                with gr_sessions.gr_admission(self) as reservation:
+                    if getattr(self, "_gr_owner", None) is not None:
+                        self._gr_pending_enqueues = []
+                    output = super().schedule(throttle_prefills=throttle_prefills)
+                    if reservation is not None:
+                        reservation.check_output(output)
+            except Exception:
+                # A native exception can strand a reserved row that was never
+                # consumed. The queue and allocator wrappers have unwound.
+                if reservation is not None and reservation.attempted:
+                    rollback_gr_admission(self, reservation.attempted)
+                raise
             gr_stages = {}
             sessions = getattr(self, "_gr_v1_sessions", {})
             request_sessions = getattr(self, "_gr_v1_request_sessions", {})

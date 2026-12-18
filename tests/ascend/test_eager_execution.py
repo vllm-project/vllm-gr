@@ -504,3 +504,60 @@ def test_invalid_step_fails_before_cache_update(
         runner.execute_step(first, decode_token_ids={}, output_request_ids=logical_order)
     assert torch.all(cached[:, 2] == 1)
     assert not runner.requests
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])  # type: ignore[misc]
+def test_managed_prefill_binds_native_rows_before_kv_updates(
+    native_attention: SimpleNamespace, batch_size: int
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    runner.kv_cache = make_cache(native_attention)
+    runner._weights_valid = True
+    runner._mask = lambda: None
+    runner._forward = Mock(return_value=torch.empty(batch_size, 1))
+    hit = 128 if batch_size == 2 else 0
+    # The last page in each reservation is a Decode lookahead page.
+    requests = [
+        new_request("z", list(range(130)), hit, [1, 2, 5]),
+        new_request("a", [7, 8, 9], 0, [3, 4]),
+    ][:batch_size]
+    ids = ("z", "a")[:batch_size]
+    counts = {"a": 3, "z": 2} if batch_size == 2 else {"z": 130}
+    first = frame(new=requests[::-1], counts=counts, zero=[2])
+    stage = SimpleNamespace(
+        request_ids=ids,
+        num_prompt_tokens_by_request=(130, 3)[:batch_size],
+        user_kv_cached_tokens=(hit, 0)[:batch_size],
+        kv_blocks=((1, 2, 5), (3, 4))[:batch_size],
+    )
+    cached = runner.kv_cache.caches["layer"]
+    cached[:, 2].fill_(1)
+    for changes in (
+        {"kv_blocks": ((1, 5, 2), (3, 4))[:batch_size]},
+        {"user_kv_cached_tokens": (1, 0)[:batch_size]},
+        {"request_ids": ("other", "a")[:batch_size]},
+    ):
+        bad = SimpleNamespace(**{**vars(stage), **changes})
+        with pytest.raises(UserKVGraphReplayRejected):
+            runner.execute_step(
+                first, decode_token_ids={}, output_request_ids=ids, user_kv_prefill=bad
+            )
+        assert torch.all(cached[:, 2] == 1) and not runner.requests
+        runner._forward.assert_not_called()
+    result = runner.execute_step(
+        first, decode_token_ids={}, output_request_ids=ids, user_kv_prefill=stage
+    )
+    assert result.req_ids == ids
+    tokens, positions, indices, metadata = runner._forward.call_args.args
+    assert runner._forward.call_args.kwargs["user_kv_prefill_tokens"] == (
+        (3, 130) if hit else (130,)
+    )
+    assert positions == ((0, 1, 2, 128, 129) if hit else tuple(range(130)))
+    assert tokens == ((7, 8, 9, 128, 129) if hit else tuple(range(130)))
+    assert indices == ((4, 2) if hit else (129,))
+    assert metadata.block_table.tolist() == ([[3, 0], [1, 2]] if hit else [[1, 2]])
+    assert torch.all(cached[:, 2] == 0)

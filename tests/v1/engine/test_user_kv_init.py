@@ -11,12 +11,12 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.gr_config import config_host
 from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
+from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 from vllm_gr.v1.engine import worker_readiness
 from vllm_gr.v1.engine.core import loaded_constraint_trie_count
 from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
@@ -28,7 +28,7 @@ _GRAPH_RPC = "get_gr_beam_graph_runtime_stats"
 _CAPTURES = {
     "gr_prefill_captures": [[16, 1], [64, 2]],
     "gr_prefill_kv_bounds": {"16:1": 32, "64:2": 128},
-    "captured_shapes": [(1, 8), (2, 16)],
+    "decode_shapes": [(1, 8), (2, 16)],
 }
 _INVALID_CONFIGS = [
     pytest.param("unsupported", r"^gr\.user_kv is not supported on this platform$", id="platform"),
@@ -38,7 +38,7 @@ _INVALID_CONFIGS = [
 
 
 def _runtime(*, enabled: bool = True) -> SimpleNamespace:
-    runtime = config_host()
+    runtime: SimpleNamespace = config_host()
     runtime.device_config = SimpleNamespace(device_type="npu")
     runtime.model_config.enforce_eager = False
     runtime.model_config.disable_cascade_attn = False
@@ -194,11 +194,11 @@ def test_user_kv_native_kv_validation_precedes_graph_probe(
         pytest.param([None], "invalid Ascend Worker graph report", id="malformed-report"),
         pytest.param(
             [{**_CAPTURES, "gr_prefill_kv_bounds": {}}],
-            "TND Prefill and xllm Beam FULL captures",
+            "invalid Ascend Worker graph report",
             id="missing-prefill",
         ),
         pytest.param(
-            [{**_CAPTURES, "captured_shapes": [(2, 16)]}],
+            [{**_CAPTURES, "decode_shapes": [(2, 16)]}],
             "TND Prefill and xllm Beam FULL captures",
             id="missing-decode",
         ),
@@ -219,6 +219,39 @@ def test_user_kv_engine_shutdown_after_graph_probe_failure(
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
     engine.model_executor.shutdown.assert_called_once_with()
     assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+
+
+@pytest.mark.parametrize("batches", [(2,), (1, 2, 4), (1, 4)])
+def test_user_kv_pairs_tnd_and_full_by_batch(
+    monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace, batches: tuple[int, ...]
+) -> None:
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
+    base = GRConfig.from_vllm_config(engine.vllm_config)
+    config = replace(base, deployment=replace(base.deployment, beam_batch_sizes=batches))
+    report = {**_CAPTURES, "decode_shapes": [(2, 8), (1, 16)]}
+    for bad in (
+        {**report, "gr_prefill_captures": [(16, 1)]},
+        {**report, "decode_shapes": [(2, 16)]},
+    ):
+        engine.model_executor.collective_rpc.return_value = [bad]
+        with pytest.raises(ValueError, match="TND Prefill and xllm Beam FULL"):
+            init_user_kv_cache(engine, config)
+        assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+    engine.model_executor.collective_rpc.return_value = [report]
+    if 2 not in batches:
+        with pytest.raises(ValueError, match="gr.beam_batch_sizes"):
+            init_user_kv_cache(engine, config)
+        assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+        return
+    init_user_kv_cache(engine, config)
+    policy = engine.scheduler._gr_user_kv_cache.graph_policy
+    policy.validate_prefill(64, 128, batch_size=2)
+    policy.validate_decode_width(8, batch_size=2)
+    with pytest.raises(ValueError, match="xllm Beam FULL"):
+        policy.validate_decode_width(8, batch_size=1)
+    for q, p in ((16, 32), (64, 129)):
+        with pytest.raises(ValueError, match="exact TND"):
+            policy.validate_prefill(q, p, batch_size=2)
 
 
 def test_disabled_user_kv_keeps_standard_engine_startup(

@@ -1241,7 +1241,7 @@ def test_ascend_user_kv_rejection_drains_already_issued_stages() -> None:
             owner_generation=1,
             request_ids=(session,),
             num_prompt_tokens_by_request=(3,),
-            user_kv_cached_tokens=0,
+            user_kv_cached_tokens=(0,),
             user_kv_managed=True,
         )
         count = 1 if stage else 3

@@ -60,7 +60,7 @@ class GRSessionState:
     owner_generation: int = 0
     retirement: GRRetireMetadata | None = None
     worker_resources_allocated: bool = False
-    user_kv: UserKVSessionState | None = None
+    user_kv_by_request: dict[str, UserKVSessionState] = field(default_factory=dict)
     # EngineCore-private lifecycle state. These fields are excluded from the
     # constructor and never cross the Scheduler/Worker boundary.
     _next_dispatch_id: int = field(default=0, init=False, repr=False)

@@ -11,6 +11,8 @@ caller-configured buckets, preserving the known padding precision reproducer.
 Only small forward metadata is observed; no operator hooks or tensor dumps.
 The B=1 User KV case checks history-page reuse, recovery after replay rejection,
 actual TND and Beam FULL replay, and same-shape scores against native controls.
+The batched case alternates B=1 and B=2 on one engine, then reproduces each
+row's history and query shape with isolated native APC controls.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace, check_user_kv_trace
 from tests.helpers.entrypoint_drivers import build_completion_app
 from tests.helpers.npu import require_npu
 from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
@@ -114,6 +116,7 @@ def _run_case(
     *,
     cache_salts: list[str] | None = None,
     user_kv_ref: UserKVRef | None = None,
+    user_kv_refs: list[UserKVRef] | None = None,
     reset_cache: bool = True,
 ) -> list[Any]:
     if cache_salts is None:
@@ -133,7 +136,10 @@ def _run_case(
         f"prompt_lengths={[len(prompt) for prompt in prompts]}; cache_salts={cache_salts}",
         flush=True,
     )
-    options = {"user_kv_refs": [user_kv_ref]} if user_kv_ref is not None else {}
+    if user_kv_ref is not None:
+        assert user_kv_refs is None
+        user_kv_refs = [user_kv_ref]
+    options = {"user_kv_refs": user_kv_refs} if user_kv_refs is not None else {}
     outputs = llm.beam_search(request_prompts, _beam_params(steps), output_mode="full", **options)
     _assert_public_outputs(tokenizer, prompts, outputs, legal, steps)
     assert not llm.llm_engine.has_unfinished_requests()
@@ -214,13 +220,16 @@ class OneRecNPUGraphTestWorkerExtension:
             with pytest.raises(RuntimeError, match="drained GR session"):
                 getattr(self, "reload_weights")(weights_iterator=iter(()))
 
-    def onerec_npu_trace_start(self, *, trace_user_kv: bool = False) -> None:
+    def onerec_npu_trace_start(
+        self, *, trace_user_kv: bool = False, reject_first_decode: bool = False
+    ) -> None:
         if getattr(self, "_onerec_trace", None) is not None:
             raise RuntimeError("an NPU forward trace is already active")
         self._onerec_trace = NPUV2BeamTrace(
             getattr(self, "model_runner"),
             capture_prefill_inputs=True,
             capture_user_kv=trace_user_kv,
+            reject_first_decode=reject_first_decode,
         )
 
     def onerec_npu_trace_stop(self) -> list[dict[str, Any]]:
@@ -745,7 +754,7 @@ def _run_user_kv_graph(work_dir: Path) -> None:
     digest = history_token_digest(seed[:128])
     config.update(
         beam_graph_enabled=True,
-        decode_graph_batch_size=1,
+        beam_batch_sizes=[1],
         npu_bsnd_capture_specs="",
         prefill_token_buckets=[128, 256],
         user_kv={"enabled": True, "namespace": "onerec-test", "max_users": 1, "max_blocks": 8},
@@ -870,6 +879,308 @@ def _run_user_kv_graph(work_dir: Path) -> None:
         print("User KV B=1 same-shape scores and lifecycle: PASS (abs=1e-4, rel=1e-5)", flush=True)
 
 
+def _batched_user_kv_setup(
+    work_dir: Path,
+) -> tuple[
+    Any,
+    set[tuple[int, int, int]],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, list[int]],
+    dict[str, list[int]],
+]:
+    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir, graph=True)
+    config.update(
+        beam_graph_enabled=True,
+        beam_batch_sizes=[1, 2],
+        decode_graph_widths=[_BEAM_WIDTH],
+        npu_bsnd_capture_specs="",
+        prefill_token_buckets=[128, 256, 384, 512, 640],
+        user_kv={"enabled": True, "namespace": "onerec-batched", "max_users": 5, "max_blocks": 8},
+    )
+    engine_kwargs.update(max_num_batched_tokens=640, worker_extension_cls=_GRAPH_TEST_WORKER)
+    # Distinct histories from the repository fixture. Change the first token
+    # after the history so native APC can adopt exactly one page on reuse.
+    source = _prompt_tokens(tokenizer, 512)
+    markers = list(dict.fromkeys(source))
+    assert len(source) == 512 and len(markers) >= 15
+    seeds, queries = {}, {}
+    for i, uid in enumerate("ABCDE"):
+        length = 255 if uid in "AD" else 383
+        seed = source[17 * i : 17 * i + length]
+        seed[0], seed[128] = markers[i], markers[5 + i]
+        seeds[uid] = seed
+        queries[uid] = seed.copy()
+        queries[uid][128] = markers[10 + i]
+    return tokenizer, legal, config, engine_kwargs, seeds, queries
+
+
+def _run_user_kv_batched(work_dir: Path) -> None:
+    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    tokenizer, legal, config, engine_kwargs, seeds, queries = _batched_user_kv_setup(work_dir)
+    begin = int(tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN))
+    recovery: dict[str, list[dict[str, Any]]] = {}
+
+    # Each string lists user IDs in the public API's logical row order.
+    cases: tuple[tuple[str, str, Literal["populate", "reuse"], tuple[int, ...]], ...] = (
+        ("E01", "A", "populate", (0,)),
+        ("E02", "B", "populate", (0,)),
+        ("E03", "AB", "reuse", (128, 128)),
+        ("E04", "AC", "reuse", (128, 0)),
+        ("E05", "CA", "reuse", (0, 128)),
+        ("E06", "C", "populate", (0,)),
+        ("E07", "AC", "reuse", (128, 128)),
+        ("E08", "DE", "populate", (0, 0)),
+        ("E09", "DE", "reuse", (128, 128)),
+        ("E10", "DE", "reuse", (0, 0)),
+    )
+    evidence = work_dir / "user_kv_batched.jsonl"
+
+    def record(kind: str, **data: Any) -> None:
+        with evidence.open("a", encoding="utf-8") as stream:
+            print(json.dumps(dict(kind=kind, **data), allow_nan=False, default=int), file=stream)
+
+    def scores(output: Any) -> list[tuple[list[int], float]]:
+        return [(list(s.tokens[-4:-1]), float(s.cum_logprob)) for s in output.sequences]
+
+    with GRLLM(
+        attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
+    ) as llm:
+
+        def stats() -> dict[str, Any]:
+            return llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+
+        def run(
+            label: str,
+            users: str,
+            operation: Literal["populate", "reuse"],
+            hits: tuple[int, ...],
+            *,
+            control: str | None = None,
+            reject_first_decode: bool = False,
+        ) -> tuple[list[Any], list[list[int]], list[int]]:
+            prompts = [(seeds if operation == "populate" else queries)[u] for u in users]
+            refs = (
+                None
+                if control
+                else [
+                    UserKVRef(u, "v1", 128, history_token_digest(prompt[:128]), operation)
+                    for u, prompt in zip(users, prompts, strict=True)
+                ]
+            )
+            namespace = control or ("recovery" if label.startswith("R") else "managed")
+            salts = [f"{namespace}-{u}" for u in users]
+            llm.collective_rpc(
+                "onerec_npu_trace_start",
+                kwargs={"trace_user_kv": True, "reject_first_decode": reject_first_decode},
+            )
+            try:
+                outputs = _run_case(
+                    llm,
+                    tokenizer,
+                    prompts,
+                    legal,
+                    steps=3,
+                    cache_salts=salts,
+                    user_kv_refs=refs,
+                    reset_cache=False,
+                )
+            finally:
+                events = llm.collective_rpc("onerec_npu_trace_stop")[0]
+                if namespace == "recovery":
+                    recovery[label] = events
+                record(
+                    "recovery" if namespace == "recovery" else "trace",
+                    label=label,
+                    users=users,
+                    operation=operation,
+                    salts=salts,
+                    prompts=prompts,
+                    events=events,
+                )
+            pages = check_user_kv_trace(
+                events,
+                [[*p, begin] for p in prompts],
+                hits,
+                managed=control is None,
+                width=_BEAM_WIDTH,
+                label=label,
+            )
+            prefill = events[0]
+            size = prefill["attention"]["block_size"]
+            assert 128 % size == 0
+            order = [prefill["request_ids"].index(r) for r in prefill["input_request_ids"]]
+            print(
+                f"{label} users={users} U={hits} Q={prefill['actual_tokens']} "
+                f"pages={pages} TND=1 FULL={len(users)}x{_BEAM_WIDTH} twice",
+                flush=True,
+            )
+            return outputs, [row[: 128 // size] for row in pages], order
+
+        before = stats()
+        signature = llm.collective_rpc("onerec_npu_graph_context_signature")[0]
+        record("startup", engine=engine_kwargs, config=config, stats=before)
+        assert {(1, _BEAM_WIDTH), (2, _BEAM_WIDTH)} <= {
+            tuple(shape) for shape in before["captured_shapes"]
+        }, before
+        for key, length in (
+            ("128:1", 256),
+            ("256:1", 256),
+            ("384:1", 384),
+            ("384:2", 384),
+            ("512:2", 384),
+            ("640:2", 384),
+        ):
+            assert before["gr_prefill_kv_bounds"].get(key, 0) >= length, (key, before)
+
+        histories: dict[str, list[int]] = {}
+        results = {}
+        for label, users, operation, hits in cases:
+            if label == "E10":
+                assert llm.reset_prefix_cache(), "reset failed with resident histories"
+                histories.clear()
+                record("reset", before=label)
+            outputs, pages, order = run(label, users, operation, hits)
+            for uid, hit, prefix in zip(users, hits, pages, strict=True):
+                if operation == "populate":
+                    assert all(set(prefix).isdisjoint(old) for old in histories.values()), label
+                    histories[uid] = prefix
+                elif hit:
+                    assert prefix == histories[uid], (label, uid, prefix, histories[uid])
+                else:
+                    assert uid not in histories, (label, uid)
+            results[label] = outputs, order
+
+        # Changing row order changes the packed query offsets. Compare ordered
+        # SIDs by user here; scores below always use the identical native layout.
+        for i, uid in enumerate("AC"):
+            left = results["E04"][0][i]
+            right = results["E05"][0][1 - i]
+            assert [list(s.tokens[-4:-1]) for s in left.sequences] == [
+                list(s.tokens[-4:-1]) for s in right.sequences
+            ], f"E04/E05 ordered SIDs changed for {uid}"
+
+        # No warmup or reference inference occurs within this counter window.
+        after = stats()
+        record("main_end", stats=after)
+        assert llm.collective_rpc("onerec_npu_graph_context_signature")[0] == signature
+        assert after["replays"]["TND"] - before["replays"]["TND"] == 10
+        assert after["full_dispatches"] - before["full_dispatches"] == 20
+        assert after["fallbacks"] == before["fallbacks"] and after["misses"] == before["misses"]
+        for key, count in (("1:8", 6), ("2:8", 14)):
+            assert (
+                after["gr_decode_dispatches"][key] - before["gr_decode_dispatches"].get(key, 0)
+                == count
+            )
+
+        # Fresh salts per reference prevent a previous control from warming a
+        # cold row. Recreate the original write geometry too, especially D+E.
+        errors = []
+        native_de = {}
+        for label, users, operation, hits in cases:
+            seeded: dict[str, list[int]] = {}
+            warm = "".join(u for u, hit in zip(users, hits, strict=True) if hit)
+            groups = [warm] if warm == "DE" else list(warm)
+            for group in groups:
+                _, pages, order = run(
+                    f"{label}-seed-{group}", group, "populate", (0,) * len(group), control=label
+                )
+                source_label = {"A": "E01", "B": "E02", "C": "E06", "DE": "E08"}[group]
+                assert order == results[source_label][1], (label, "seed layout")
+                seeded.update(zip(group, pages, strict=True))
+            reference, pages, order = run(f"{label}-native", users, operation, hits, control=label)
+            if users == "DE":
+                native_de[label] = reference, order
+            actual, main_order = results[label]
+            assert order == main_order, (label, "native Prefill row order differs")
+            for row, uid in enumerate(users):
+                if hits[row]:
+                    assert pages[row] == seeded[uid], (label, uid, "APC page mismatch")
+                left, right = reference[row], actual[row]
+                context = f"{label} row={row} uid={uid}"
+                _print_comparison(left, right, label=context, prompt_length=len(seeds[uid]))
+                record(
+                    "scores",
+                    label=label,
+                    uid=uid,
+                    row=row,
+                    native=scores(left),
+                    managed=scores(right),
+                )
+            try:
+                _assert_batch_equal(reference, actual, f"{label} users={users}")
+            except AssertionError as error:
+                errors.append(str(error))
+        assert not errors, "\n".join(errors)
+        print("User KV E01-E10: PASS (17 rows, 136 beams, abs=1e-4, rel=1e-5)", flush=True)
+
+        # A fresh salt prevents prior native controls or directory entries from
+        # masking a partial publish. No reset or restart until R04 has completed.
+        start = stats()
+        with pytest.raises(BeamSearchEngineError) as rejected:
+            run("R01", "DE", "populate", (0, 0), reject_first_decode=True)
+        assert rejected.value.failure.code == "user_kv_replay_rejected"
+        assert not llm.llm_engine.has_unfinished_requests()
+        failed = recovery["R01"]
+        assert [e["stage"] for e in failed] in ([0, 1], [0, 1, 2])
+        prefill = failed[0]
+        assert prefill["cached_tokens"] == [0, 0] and prefill["prefill_layout"] == "TND"
+        assert prefill["gr_prefill_replay_delta"] == {"640": 1}
+        assert [prefill["scheduled_by_request"][r] for r in prefill["request_ids"]] == [256, 384]
+        assert prefill["actual_tokens"] == prefill["padded_tokens"] == 640
+        assert failed[1]["injected_misses"] == 1
+        assert failed[1]["terminal"] == "user_kv_replay_rejected"
+        assert all(e["terminal"] is None for e in failed[2:])
+        for event in failed[1:]:
+            assert event["session_id"] == prefill["session_id"]
+            assert event["owner_generation"] == prefill["owner_generation"]
+            assert event["request_ids"] == prefill["request_ids"]
+            assert event["produced"] == 0 and event["sampled"] == [[], []]
+            assert not event["partial_output"] and "runtime_mode" not in event
+        assert failed[-1]["retirement"] == [prefill["session_id"], prefill["owner_generation"]]
+        assert failed[-1]["drained"]
+        stopped = stats()
+        assert stopped["full_dispatches"] == start["full_dispatches"]
+        assert stopped["fallbacks"] == start["fallbacks"]
+        # Native FULL-only deployments omit the PIECEWISE replay counter.
+        for snapshot in (start, stopped):
+            assert snapshot.get("piecewise_decode_shape") is None
+            assert snapshot["replays"].get("piecewise_decode", 0) == 0
+
+        generation = prefill["owner_generation"]
+        recovery_cases: tuple[
+            tuple[str, Literal["reuse", "populate"], tuple[int, int], str], ...
+        ] = (
+            ("R02", "reuse", (0, 0), "E10"),
+            ("R03", "populate", (0, 0), "E08"),
+            ("R04", "reuse", (128, 128), "E09"),
+        )
+        published: list[list[int]] = []
+        for label, action, hits, baseline in recovery_cases:
+            actual, pages, order = run(label, "DE", action, hits)
+            assert recovery[label][0]["owner_generation"] > generation
+            generation = recovery[label][0]["owner_generation"]
+            reference, native_order = native_de[baseline]
+            assert order == native_order, label
+            record(
+                "recovery_scores",
+                label=label,
+                baseline=baseline,
+                managed=[scores(x) for x in actual],
+            )
+            _assert_batch_equal(reference, actual, label)
+            if label == "R03":
+                published = pages
+            elif label == "R04":
+                assert pages == published, "warm requests did not adopt both new histories"
+        assert llm.collective_rpc("onerec_npu_graph_context_signature")[0] == signature
+        assert llm.reset_prefix_cache(), "outstanding page references after recovery"
+        record("recovered", code=rejected.value.failure.code, reset_after="R04")
+        print("User KV R01-R04: PASS (first Decode rejected, both rows recovered)", flush=True)
+
+
 def _run_subprocess(
     tmp_path: Path, *, mode: str | None = None, cache_root: Path | None = None
 ) -> None:
@@ -940,8 +1251,18 @@ def test_onerec_npu_user_kv_graph_b1(tmp_path: Path) -> None:
     _run_subprocess(tmp_path, mode="--user-kv")
 
 
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(660)
+def test_onerec_npu_user_kv_graph_batched(tmp_path: Path) -> None:
+    _run_subprocess(tmp_path, mode="--user-kv-batched")
+
+
 if __name__ == "__main__":
-    if "--user-kv" in sys.argv[2:]:
+    if "--user-kv-batched" in sys.argv[2:]:
+        _run_user_kv_batched(Path(sys.argv[1]))
+    elif "--user-kv" in sys.argv[2:]:
         _run_user_kv_graph(Path(sys.argv[1]))
     elif "--parity-offline" in sys.argv[2:] or "--parity-online" in sys.argv[2:]:
         _run_npu_ready_parity(Path(sys.argv[1]), online="--parity-online" in sys.argv[2:])

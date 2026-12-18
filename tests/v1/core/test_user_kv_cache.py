@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from unittest.mock import Mock
 
 import msgspec
@@ -125,7 +125,7 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
     query = cache.admit(request, reuse.to_wire(), 4)
     cache.plan_prefill(query, 3)
     assert query.source is not None
-    assert not cache.evict_idle(query.source)
+    assert not cache.evict_idle((query,))
 
     other_ref = UserKVRef("b", "v1", 3, digest, "populate")
     other_state = _stage_history(cache, manager, request, other_ref, [other])
@@ -134,6 +134,92 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
     assert (history.ref_cnt, other.ref_cnt) == (0, 1)
     cache.plan_prefill(query, 3)
     assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
+
+
+@pytest.mark.parametrize("budget", ["users", "blocks", "busy", "missing", "success"])
+def test_user_kv_batch_publish_is_atomic(
+    directory: tuple[UserKVCache, SimpleNamespace], budget: str
+) -> None:
+    cache, manager = directory
+    cache.max_users = cache.max_blocks = 2
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    old, first, second = pool.get_new_blocks(3)
+
+    def stage(uid: str, version: str, block: KVCacheBlock) -> UserKVSessionState:
+        ref = UserKVRef(uid, version, 2, digest, "populate")
+        state = _stage_history(cache, manager, request, ref, [block])
+        pool.free_blocks((block,))
+        return state
+
+    prior = stage("a", "v1", old)
+    assert cache.publish(prior)
+    a = stage("a", "v2", first)
+    b = stage("b", "v1", second)
+    if budget == "users":
+        cache.max_users = 1
+    elif budget == "blocks":
+        cache.max_blocks = 1
+    elif budget == "busy":
+        pool.touch((old,))
+    elif budget == "missing":
+        cache.release(b)
+
+    assert cache.publish_batch((a, b)) is (budget == "success")
+    cache.release(a)
+    cache.release(b)
+    if budget == "busy":
+        pool.free_blocks((old,))
+    if budget == "success":
+        assert (old.ref_cnt, first.ref_cnt, second.ref_cnt) == (0, 1, 1)
+        assert cache._resident_blocks == 2
+    else:
+        assert (old.ref_cnt, first.ref_cnt, second.ref_cnt) == (1, 0, 0)
+        assert list(cache._entries) == [prior.key]
+        assert cache._resident_blocks == 1
+    assert cache.reset(pool.reset_prefix_cache)
+
+
+def test_user_kv_batch_protects_sources_and_evicts_only_needed_replacements(
+    directory: tuple[UserKVCache, SimpleNamespace],
+) -> None:
+    cache, manager = directory
+    cache.max_users = cache.max_blocks = 3
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    blocks = pool.get_new_blocks(3)
+    for uid, block in zip(("c", "a", "b"), blocks, strict=True):
+        ref = UserKVRef(uid, "v1", 2, digest, "populate")
+        state = _stage_history(cache, manager, request, ref, [block])
+        pool.free_blocks((block,))
+        assert cache.publish(state)
+
+    def states(
+        version: str, operation: Literal["populate", "reuse"]
+    ) -> dict[str, UserKVSessionState]:
+        return {
+            uid: cache.admit(request, UserKVRef(uid, version, 2, digest, operation).to_wire(), 4)
+            for uid in ("a", "b")
+        }
+
+    hits = states("v1", "reuse")
+    plan = cache.plan_batch_prefill(hits, ("b", "a"), (3, 3))
+    assert plan.cached_tokens == (2, 2)
+    pool.touch(blocks[:1])
+    assert not cache.evict_idle(hits.values())
+    pool.free_blocks(blocks[:1])
+    updates = states("v2", "populate")
+    assert cache.evict_idle(updates.values())
+    assert [block.ref_cnt for block in blocks] == [1, 0, 1]
+    # The queued plan must recheck A after its old version was evicted.
+    plan = cache.plan_batch_prefill(hits, ("b", "a"), (3, 3))
+    assert plan.cached_tokens == (2, 0) and plan.query_tokens == (1, 3)
+    assert cache.evict_idle(hits.values())
+    assert not cache.evict_idle(hits.values())
+    assert [block.ref_cnt for block in blocks] == [0, 0, 1]
+    assert cache.reset(pool.reset_prefix_cache)
 
 
 def test_user_kv_reset_restores_pins_on_native_failure(

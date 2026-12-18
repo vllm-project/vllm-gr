@@ -8,8 +8,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_gr.v1.beam.dispatch import GRStageMetadata
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,53 @@ class EagerInputBatch:
     block_tables: tuple[tuple[int, ...], ...]
     slot_mapping: tuple[int, ...]
     logits_indices: tuple[int, ...]
+
+    def validate_user_kv(self, stage: GRStageMetadata, block_size: int) -> None:
+        """Check CPU inputs in native order before touching any device KV."""
+        hits, rows = stage.user_kv_cached_tokens, stage.kv_blocks
+        logical = {rid: i for i, rid in enumerate(stage.request_ids)}
+        if (
+            hits is None
+            or rows is None
+            or len(rows) != len(logical)
+            or len(hits) != len(logical)
+            or len(stage.num_prompt_tokens_by_request) != len(logical)
+            or set(self.req_ids) != logical.keys()
+            or len(self.req_ids) != len(logical)
+            or len(self.seq_lens) != len(logical)
+            or len(self.block_tables) != len(logical)
+            or len(self.logits_indices) != len(logical)
+            or len(self.query_start_loc) != len(logical) + 1
+            or self.query_start_loc[0] != 0
+            or self.query_start_loc[-1] != len(self.token_ids)
+            or len(self.positions) != len(self.token_ids)
+            or len(self.slot_mapping) != len(self.token_ids)
+        ):
+            raise UserKVGraphReplayRejected("user_kv Prefill membership or inputs changed")
+        for i, rid in enumerate(self.req_ids):
+            row = logical[rid]
+            hit, prompt = hits[row], stage.num_prompt_tokens_by_request[row]
+            start, end = self.query_start_loc[i : i + 2]
+            pages = (prompt + block_size - 1) // block_size
+            if (
+                hit % block_size
+                or end - start != prompt - hit
+                or self.seq_lens[i] != prompt
+                or self.block_tables[i] != rows[row][:pages]
+                or len(self.block_tables[i]) != pages
+                or self.positions[start:end] != tuple(range(hit, prompt))
+                or self.logits_indices[i] != end - 1
+            ):
+                raise UserKVGraphReplayRejected(
+                    "user_kv TND Prefill geometry changed before replay"
+                )
+            # Only whole pages can be adopted. Exclude the reserved Decode tail.
+            for page in self.block_tables[i][hit // block_size :]:
+                stop = min(end, start + block_size)
+                first = page * block_size
+                if self.slot_mapping[start:stop] != tuple(range(first, first + stop - start)):
+                    raise UserKVGraphReplayRejected("user_kv Prefill write slots changed")
+                start = stop
 
 
 def _single_group(block_ids: tuple[list[int], ...]) -> tuple[int, ...]:

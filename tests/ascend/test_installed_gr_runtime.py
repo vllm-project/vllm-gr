@@ -97,7 +97,9 @@ class UserKVTraceExtension:
         def traced(*args: Any, **kwargs: Any) -> Any:
             admitted = kwargs.get("user_kv_prefill")
             if admitted is not None:
-                worker._user_kv_trace.append(admitted)
+                (hit,) = admitted.user_kv_cached_tokens
+                (length,) = admitted.num_prompt_tokens_by_request
+                worker._user_kv_trace.append((hit, length))
             return worker._user_kv_original(*args, **kwargs)
 
         runner.execute_step = traced
@@ -242,7 +244,7 @@ def test_installed_onerec_user_kv_graph(monkeypatch: pytest.MonkeyPatch) -> None
             "max_decode_steps": 3,
             "worker_decision": True,
             "beam_graph_enabled": True,
-            "decode_graph_batch_size": 1,
+            "beam_batch_sizes": [1],
             "npu_decode_execution": "xllm",
             "npu_bsnd_capture_specs": "",
             "prefill_token_buckets": [128, 256],

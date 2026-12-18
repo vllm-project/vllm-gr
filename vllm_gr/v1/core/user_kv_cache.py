@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -25,9 +25,13 @@ _UserKey = tuple[str, str | None, str]
 class UserKVGraphPolicy(Protocol):
     """Validate the execution shapes available to a managed request."""
 
-    def validate_decode_width(self, width: int) -> None: ...
+    def validate_deployment(self, width: int, batch_sizes: tuple[int, ...]) -> None: ...
 
-    def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None: ...
+    def validate_decode_width(self, width: int, *, batch_size: int = 1) -> None: ...
+
+    def validate_prefill(
+        self, query_tokens: int, kv_tokens: int, *, batch_size: int = 1
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +49,22 @@ class UserKVSessionState:
     source: _History | None = None
     pending: _History | None = None
     retry_cold_prefill: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class UserKVBatchPrefillPlan:
+    """One scheduling attempt, in caller order. Native requests own the block tables."""
+
+    request_ids: tuple[str, ...]
+    prompt_tokens: tuple[int, ...]
+    cached_tokens: tuple[int, ...]
+
+    @property
+    def query_tokens(self) -> tuple[int, ...]:
+        return tuple(
+            length - cached
+            for length, cached in zip(self.prompt_tokens, self.cached_tokens, strict=True)
+        )
 
 
 class UserKVCache:
@@ -68,7 +88,9 @@ class UserKVCache:
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
-    def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
+    def admit(
+        self, request: EngineCoreRequest, data: object, width: int, *, batch_size: int = 1
+    ) -> UserKVSessionState:
         ref = UserKVRef.from_wire(data)
         tokens = request.prompt_token_ids
         if tokens is None or ref.history_length > len(tokens):
@@ -78,10 +100,18 @@ class UserKVCache:
         history_blocks = ref.history_length // self.block_size
         if ref.operation == "populate" and not 0 < history_blocks <= self.max_blocks:
             raise ValueError("user_kv populate requires complete history pages within its budget")
-        self.graph_policy.validate_decode_width(width)
+        self.graph_policy.validate_decode_width(width, batch_size=batch_size)
         state = UserKVSessionState(ref, (self.namespace, request.cache_salt, ref.uid))
         self._matching_history(state)
         return state
+
+    def validate_populate_budget(self, states: Mapping[str, UserKVSessionState]) -> None:
+        """Reject impossible atomic writes before reservation, even with an empty LRU."""
+        if next(iter(states.values())).ref.operation != "populate":
+            return
+        blocks = sum(state.ref.history_length // self.block_size for state in states.values())
+        if len(states) > self.max_users or blocks > self.max_blocks:
+            raise ValueError("user_kv populate batch exceeds max_users or max_blocks")
 
     def _matching_history(self, state: UserKVSessionState) -> _History | None:
         history = self._entries.get(state.key)
@@ -94,18 +124,36 @@ class UserKVCache:
             raise ValueError("user_kv history changed without a new history_version")
         return history
 
-    def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
+    def _lookup_history(self, state: UserKVSessionState, prompt_length: int) -> None:
         history = self._matching_history(state)
         source = (
             history if state.ref.operation == "reuse" and not state.retry_cold_prefill else None
         )
         pages = min(len(source.blocks), (prompt_length - 1) // self.block_size) if source else 0
-        computed = pages * self.block_size
-        query = prompt_length - computed
-        self.graph_policy.validate_prefill(query, prompt_length)
         state.epoch = self.epoch
         state.source = source if pages else None
-        state.computed_tokens = computed
+        state.computed_tokens = pages * self.block_size
+
+    def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
+        self._lookup_history(state, prompt_length)
+        self.graph_policy.validate_prefill(prompt_length - state.computed_tokens, prompt_length)
+
+    def plan_batch_prefill(
+        self,
+        states: Mapping[str, UserKVSessionState],
+        request_ids: tuple[str, ...],
+        prompt_tokens: tuple[int, ...],
+    ) -> UserKVBatchPrefillPlan:
+        """Re-resolve after queueing, then check the one graph used by all members."""
+        for request_id, length in zip(request_ids, prompt_tokens, strict=True):
+            self._lookup_history(states[request_id], length)
+        plan = UserKVBatchPrefillPlan(
+            request_ids, prompt_tokens, tuple(states[r].computed_tokens for r in request_ids)
+        )
+        self.graph_policy.validate_prefill(
+            sum(plan.query_tokens), max(prompt_tokens), batch_size=len(request_ids)
+        )
+        return plan
 
     def computed_blocks(self, state: UserKVSessionState) -> tuple[KVCacheBlocks, int, int]:
         if state.source is None:
@@ -143,9 +191,23 @@ class UserKVCache:
         self._resident_blocks -= len(history.blocks)
         self.manager.block_pool.free_blocks(reversed(history.blocks))
 
-    def evict_idle(self, source: _History | None = None) -> bool:
+    def evict_idle(self, active: Collection[UserKVSessionState] | None = None) -> bool:
+        """Protect all selected histories even before the native admission pins exist."""
+        protected = {state.key for state in active or () if state.source is not None}
+        for state in active or ():
+            if state.ref.operation != "populate":
+                continue
+            old = self._entries.get(state.key)
+            if (
+                old is not None
+                and old.ref.history_version != state.ref.history_version
+                and state.key not in protected
+                and self._idle(old)
+            ):
+                self._remove(state.key)
+                return True
         for key, history in self._entries.items():
-            if history is not source and self._idle(history):
+            if key not in protected and self._idle(history):
                 self._remove(key)
                 return True
         return False
@@ -167,25 +229,35 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
-        pending = state.pending
-        if pending is None or state.epoch != self.epoch:
-            return False
-        previous = self._entries.get(state.key)
-        if previous is not None and previous.ref == pending.ref:
-            self._release_pending(state)
-            self._entries.move_to_end(state.key)
-            return True
-        if previous is not None and not self._idle(previous):
-            return False
-        users = len(self._entries) + int(previous is None)
-        blocks = self._resident_blocks + len(pending.blocks)
-        if previous is not None:
-            blocks -= len(previous.blocks)
+        return self.publish_batch((state,))
+
+    def publish_batch(self, states: Collection[UserKVSessionState]) -> bool:
+        """Preflight every replacement and LRU victim before transferring any pins."""
+        incoming: dict[_UserKey, _History] = {}
+        users = len(self._entries)
+        blocks = self._resident_blocks
+        for state in states:
+            pending = state.pending
+            if pending is None or state.epoch != self.epoch or state.key in incoming:
+                return False
+            incoming[state.key] = pending
+            previous = self._entries.get(state.key)
+            if previous is None:
+                users += 1
+            elif previous.ref == pending.ref:
+                continue
+            elif previous.ref.history_version == pending.ref.history_version or not self._idle(
+                previous
+            ):
+                return False
+            else:
+                blocks -= len(previous.blocks)
+            blocks += len(pending.blocks)
         victims = []
         for key, history in self._entries.items():
             if users <= self.max_users and blocks <= self.max_blocks:
                 break
-            if history is not previous and self._idle(history):
+            if key not in incoming and self._idle(history):
                 victims.append(key)
                 users -= 1
                 blocks -= len(history.blocks)
@@ -193,11 +265,18 @@ class UserKVCache:
             return False
         for key in victims:
             self._remove(key)
-        if previous is not None:
-            self._remove(state.key)
-        self._entries[state.key] = pending
-        self._resident_blocks += len(pending.blocks)
-        state.pending = None
+        for state in states:
+            pending = incoming[state.key]
+            previous = self._entries.get(state.key)
+            if previous is not None:
+                if previous.ref == pending.ref:
+                    self._release_pending(state)
+                    self._entries.move_to_end(state.key)
+                    continue
+                self._remove(state.key)
+            self._entries[state.key] = pending
+            self._resident_blocks += len(pending.blocks)
+            state.pending = None
         return True
 
     def _release_pending(self, state: UserKVSessionState) -> None:

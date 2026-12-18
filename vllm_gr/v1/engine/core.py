@@ -204,17 +204,23 @@ def _admit_gr_session(self, batch_request) -> None:
         # The batch has one external result channel, owned by the first item.
         handler(engine_requests[0])
         return
-    for member_index, preprocessed in enumerate(preprocessed_batch):
-        native_request = preprocessed[0]
-        # GR owns stop-token/EOS handling. Native tokens are placeholders for
-        # the device-owned batch state and cannot terminate members alone.
-        native_request.sampling_params.ignore_eos = True
-        native_request.sampling_params.stop_token_ids = []
-        native_request.gr_batch_request = batch_request
-        native_request.gr_batch_member_index = member_index
-        # SUBMIT_GR_SESSION reaches this handler as one busy-loop message, so
-        # native scheduling cannot observe a partially inserted batch.
-        self.add_request(*preprocessed)
+    try:
+        for member_index, preprocessed in enumerate(preprocessed_batch):
+            native_request = preprocessed[0]
+            # GR owns stop-token/EOS handling. Native tokens are placeholders for
+            # the device-owned batch state and cannot terminate members alone.
+            native_request.sampling_params.ignore_eos = True
+            native_request.sampling_params.stop_token_ids = []
+            native_request.gr_batch_request = batch_request
+            native_request.gr_batch_member_index = member_index
+            # SUBMIT_GR_SESSION reaches this handler as one busy-loop message, so
+            # native scheduling cannot observe a partially inserted batch.
+            self.add_request(*preprocessed)
+    except Exception:
+        from vllm_gr.v1.core.sched.gr_scheduler import rollback_gr_admission
+
+        rollback_gr_admission(self.scheduler, [req for req, _ in preprocessed_batch])
+        raise
 
 
 # ---------------------------------------------------------------------------

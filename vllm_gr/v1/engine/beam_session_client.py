@@ -14,11 +14,9 @@ import msgspec
 
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
-    BeamBatchOutput,
     BeamBatchRequest,
     BeamBatchResult,
-    BeamOutputSequence,
-    BeamRequestOutput,
+    normalize_inproc_result,
     validate_terminal_beam_batch_result,
 )
 
@@ -34,36 +32,6 @@ class AsyncGRSessionHandle:
     output_collector: Any
 
 
-def _normalize_inproc_result(result: BeamBatchResult) -> BeamBatchResult:
-    # Strip only Struct wrappers before typed conversion. Token/parent tuples
-    # stay intact, and convert still validates their elements and constraints.
-    # Unexpected container shapes retain the ordinary typed wire boundary.
-    try:
-        if type(result) is not BeamBatchResult:
-            raise TypeError
-        output = result.output
-        if type(output) is not BeamBatchOutput or result.failure is not None:
-            raise TypeError
-        if type(output.items) is not tuple:
-            raise TypeError
-        items = []
-        astuple = msgspec.structs.astuple
-        for item in output.items:
-            if type(item) is not BeamRequestOutput or type(item.sequences) is not tuple:
-                raise TypeError
-            sequences = []
-            for sequence in item.sequences:
-                if type(sequence) is not BeamOutputSequence:
-                    raise TypeError
-                sequences.append(astuple(sequence))
-            items.append((item.item_index, item.request_id, sequences))
-        return msgspec.convert(
-            (result.protocol_version, result.batch_id, (items,), None), type=BeamBatchResult
-        )
-    except TypeError:
-        return msgspec.msgpack.decode(msgspec.msgpack.encode(result), type=BeamBatchResult)
-
-
 def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
     params = getattr(output, "kv_transfer_params", None) or {}
     result = params.get("gr_batch_result")
@@ -72,7 +40,7 @@ def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
     # msgspec.convert trusts constructed Structs. Strip those wrappers before
     # typed conversion so inproc values receive the same nested validation.
     if isinstance(result, BeamBatchResult):
-        result = _normalize_inproc_result(result)
+        result = normalize_inproc_result(result)
     elif isinstance(result, (list, tuple)):
         result = msgspec.convert(result, type=BeamBatchResult)
     if isinstance(result, BeamBatchResult):
