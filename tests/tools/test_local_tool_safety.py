@@ -13,10 +13,10 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.helpers.paths import REPO_ROOT
 from tools.ci import gpu_process_guard as guard
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
-ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "synthetic-test-value-that-must-not-appear-in-traces"
 
 
@@ -89,7 +89,7 @@ exit "$MOCK_ACT_STATUS"
     )
     env["MOCK_ACT_STATUS"] = str(act_status)
     result = subprocess.run(
-        ["bash", "-x", str(ROOT / "tools/run_act.sh")],
+        ["bash", "-x", str(REPO_ROOT / "tools/run_act.sh")],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -162,7 +162,7 @@ sys.exit(55)
     )
     act_pid_path = tmp_path / "act-pid"
     with subprocess.Popen(
-        ["bash", str(ROOT / "tools/run_act.sh")],
+        ["bash", str(REPO_ROOT / "tools/run_act.sh")],
         cwd=tmp_path,
         env=env,
         stdin=subprocess.PIPE,
