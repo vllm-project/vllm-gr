@@ -44,7 +44,6 @@ def test_checked_in_npu_latency_baseline() -> None:
     assert document["schema_version"] == 2
     profiles = document.get("hardware_baselines")
     assert isinstance(profiles, dict)
-    assert "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner" not in path.read_text()
     shared = REPO_ROOT / "benchmarks/beam_search/measure_latency.py"
     npu = REPO_ROOT / "tests/e2e/run_beam_performance_npu.py"
     digest = hashlib.sha256(hashlib.sha256(shared.read_bytes()).digest() + npu.read_bytes())
@@ -424,11 +423,11 @@ def test_only_reviewed_device_calibrations(
         ({"platform": "vllm_gr.platforms.npu.platform.OtherPlatform"}, "native Ascend"),
         (
             {
-                "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
-                "runner_classes": ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"],
+                "runner": "other.model_runner.AscendModelRunner",
+                "runner_classes": ["other.model_runner.AscendModelRunner"],
                 "worker_identities": [
                     {
-                        "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
+                        "runner": "other.model_runner.AscendModelRunner",
                         "device": "npu:0",
                         "native_v2": True,
                     }

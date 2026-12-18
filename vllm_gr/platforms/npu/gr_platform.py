@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
+from ctypes import c_float
 from dataclasses import replace
 
 import torch
@@ -26,16 +28,13 @@ OPTIONS_KEY = "ascend_gr"
 def resolve_options(config, *, model=None):
     """Resolve Ascend-only options from native additional_config."""
     gr = GRConfig.from_vllm_config(config)
-    if gr.npu_decode_execution == "cascade":
-        raise ValueError("Native Ascend V2 supports only XAttention (xllm)")
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if not isinstance(options, Mapping) or options.keys() - {
-        "stage_lm_head",
         "enable_static_kernel",
         "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("stage_lm_head", "enable_static_kernel", "enable_super_kernel"):
+    for key in ("enable_static_kernel", "enable_super_kernel"):
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
@@ -59,11 +58,9 @@ def resolve_options(config, *, model=None):
             raise ValueError(
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
-    if options.get("stage_lm_head") and not (canonical or gr.beam_sid_stage_vocab):
-        raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
     resolved = dict(options)
     if canonical or gr.beam_sid_stage_vocab:
-        enabled = gr.deployment.npu_stage_lm_head and options.get("stage_lm_head", True)
+        enabled = gr.deployment.npu_stage_lm_head
         if model is not None and enabled:
             from .candidates import StageProjection
 
@@ -121,6 +118,15 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         constrained = table is not None and table.enabled
         if not constrained:
             validate_unconstrained_steps(gr, params.max_tokens)
+            # The worker stores FP32 temperatures. Underflow would silently
+            # turn a positive temperature into the zero-temperature sentinel.
+            if params.temperature > 0:
+                temperature = c_float(params.temperature).value
+                if not math.isfinite(temperature) or temperature == 0:
+                    raise GRDeviceRequestError(
+                        "NPU unconstrained beam_search requires positive temperature "
+                        "to be representable as a finite nonzero float32 value"
+                    )
         capacity = candidate_capacity(gr)
         retained = params.dynamic_beam_widths or (params.beam_width,) * (
             len(widths) if widths else 1
@@ -198,11 +204,6 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         os.environ[key] = value
         self.worker_shutdown_timeout = int(value)
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
-
-    def get_attention_execution(self):
-        from .ops import xattention
-
-        return xattention
 
     def beam_kv_geometry(self, config):
         hf = config.model_config.hf_config

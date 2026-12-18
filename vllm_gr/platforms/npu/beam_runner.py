@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -81,32 +79,8 @@ def _retire_bound(runner, frame):
 
 
 def _logical_output(ids=(), *, rejected=False):
-    output = ModelRunnerOutput(
+    return ModelRunnerOutput(
         req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
-    )
-    # The GR core's 0.30 accounting interface still names this lookup;
-    # native vLLM 0.34 constructs it from req_ids at the scheduler boundary.
-    output.req_id_to_index = {rid: index for index, rid in enumerate(ids)}
-    return output
-
-
-def _validation_frame(frame):
-    """View the 0.34 native schedule through GR's current shared validator.
-
-    There is no resumed-request path in this owned runner. Keep the small
-    schema bridge local until the upstream GR 0.34 migration lands.
-    """
-    cached = frame.scheduled_cached_reqs
-    return SimpleNamespace(
-        gr_stage_metadata=getattr(frame, GR_STAGE_OUTPUT_ATTR),
-        num_scheduled_tokens=frame.num_scheduled_tokens,
-        total_num_scheduled_tokens=frame.total_num_scheduled_tokens,
-        scheduled_new_reqs=frame.scheduled_new_reqs,
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=cached.req_ids,
-            num_computed_tokens=cached.num_computed_tokens,
-            resumed_req_ids=(),
-        ),
     )
 
 
@@ -126,14 +100,7 @@ class AscendBeamExecution:
             self.sid_vocab = build_sid_stage_vocab(
                 tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
             )
-        if constraint_backend is not None:
-            from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
-            if not isinstance(constraint_backend, VersionedConstraintTable):
-                prepare_constraint_backend(
-                    runner, constraint_backend, stage_lm_head=self.stage_lm_head
-                )
-        elif self.stage_lm_head:
+        if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
@@ -171,16 +138,12 @@ class AscendBeamExecution:
 
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
         self.assert_drained()
         if not self.stage_lm_head:
             return
-        if isinstance(self.constraint_backend, VersionedConstraintTable):
+        if self.constraint_backend is not None:
             for backend in self.constraint_backend.tables.values():
                 prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
-        elif self.constraint_backend is not None:
-            prepare_constraint_backend(self.runner, self.constraint_backend, stage_lm_head=True)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:
@@ -204,17 +167,14 @@ class AscendBeamExecution:
         )
 
     def execute(self, frame):
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
         if self._terminal_pending is not None:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        validation = _validation_frame(frame)
-        session = self.session or validate_dispatch_session(validation)
-        (metadata,) = validate_dispatch_step(validation, session, previous=self.previous)
+        session = self.session or validate_dispatch_session(frame)
+        (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
@@ -229,10 +189,8 @@ class AscendBeamExecution:
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
-                if isinstance(self.constraint_backend, VersionedConstraintTable):
+                if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
-                else:
-                    self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens

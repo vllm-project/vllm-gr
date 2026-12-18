@@ -11,14 +11,12 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import table_constraint
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import DeploymentOptions
 
 cuda = CudaGRPlatform()
-npu = AscendGRPlatform()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -259,45 +257,6 @@ def test_cuda_qwen3_beam_precision_defaults(
             assert persistent not in options
         assert not hasattr(hf_config, "head_dtype")
     assert options["combo_kernels"] is True
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.cpu_test  # type: ignore[misc]
-@pytest.mark.parametrize(
-    ("explicit", "hybrid", "expected"),
-    [
-        (False, False, 128),
-        (True, False, 64),
-        (False, True, 64),
-    ],
-)  # type: ignore[misc]
-def test_ascend_default_kv_block_size(explicit: bool, hybrid: bool, expected: int) -> None:
-    config = SimpleNamespace(
-        additional_config={},
-        cache_config=SimpleNamespace(block_size=64, user_specified_block_size=explicit),
-        model_config=SimpleNamespace(is_hybrid=hybrid),
-    )
-    with mock.patch("vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sanitizer"):
-        npu.check_and_update_gr_config(config)
-    assert config.cache_config.block_size == expected
-
-
-def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.ascend import config_compat
-    from vllm_gr.platforms.npu import spawn_patch
-
-    events = []
-
-    def spawn() -> bool:
-        events.append("spawn")
-        return True
-
-    monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
-    monkeypatch.setattr(
-        config_compat, "apply_engine_core_config_sanitizer", lambda cls: events.append("sanitize")
-    )
-    assert npu.prepare_gr_engine() == 1
-    assert events == ["spawn", "sanitize"]
 
 
 def test_cuda_environment_check_validates_platform_and_versions(

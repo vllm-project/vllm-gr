@@ -94,11 +94,6 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             and table is None
         ):
             return
-        if gr.npu_decode_execution is not None:
-            raise ValueError(
-                "MLU GR does not support gr.npu_decode_execution; "
-                f"leave it unset (got {gr.npu_decode_execution.value!r})"
-            )
         if (
             table is None
             or not table.enabled

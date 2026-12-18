@@ -177,7 +177,6 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         "beam_width": [_BEAM_WIDTH] * _STEPS,
         "max_decode_steps": _STEPS,
         "candidate_width": [_BEAM_WIDTH] * _STEPS,
-        "npu_decode_execution": "xllm",
     }
     if constrained:
         tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(

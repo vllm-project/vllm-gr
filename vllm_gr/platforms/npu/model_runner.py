@@ -364,10 +364,6 @@ class AscendModelRunner:
 
         return _retire_bound(self, frame)
 
-    def cancel_finished_gr(self, finished):
-        assert self.beam_execution is not None
-        self.beam_execution.cancel_finished(finished)
-
     def sample_gr_stage(self, grammar_output=None):
         if grammar_output is not None:
             raise NotImplementedError("Ascend GR does not support structured outputs")

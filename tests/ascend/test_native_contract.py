@@ -337,10 +337,6 @@ def test_platform_config(native: SimpleNamespace) -> None:
     platform.apply_config_platform_defaults(native.config)
     platform.check_and_update_config(native.config)
     assert native.config.parallel_config.worker_cls == "vllm_gr.platforms.npu.worker.AscendWorker"
-    for old in ("vllm_gr.v1.worker.npu.worker.AscendGRWorker", "vllm_ascend.worker.NPUWorker"):
-        native.config.parallel_config.worker_cls = old
-        with pytest.raises(ValueError, match="Legacy Ascend worker_cls"):
-            platform.check_and_update_config(native.config)
     native.config.parallel_config.worker_cls = "external.Worker"
     platform.check_and_update_config(native.config)
     assert native.config.parallel_config.worker_cls == "external.Worker"

@@ -63,7 +63,7 @@ def _config(**overrides: object) -> SimpleNamespace:
     )
 
 
-def test_accepts_mlu_profile_with_unset_npu_mode(platform_and_scheduler: tuple[Any, Mock]) -> None:
+def test_accepts_mlu_beam_profile(platform_and_scheduler: tuple[Any, Mock]) -> None:
     platform, resolve_scheduler = platform_and_scheduler
     config = _config()
     platform.check_and_update_gr_config(config)
@@ -98,16 +98,6 @@ def test_rejects_unqualified_scheduler_for_mlu_beam(
     resolve_scheduler.assert_called_once_with(sentinel.native_scheduler_cls)
 
 
-@pytest.mark.parametrize("mode", ["cascade", "xllm"])  # type: ignore[misc]
-def test_rejects_explicit_npu_mode_before_scheduler_setup(
-    platform_and_scheduler: tuple[Any, Mock], mode: str
-) -> None:
-    platform, resolve_scheduler = platform_and_scheduler
-    with pytest.raises(ValueError, match=rf"gr\.npu_decode_execution.*{mode}"):
-        platform.check_and_update_gr_config(_config(npu_decode_execution=mode))
-    resolve_scheduler.assert_not_called()
-
-
 @pytest.mark.parametrize("in_process", [False, True])  # type: ignore[misc]
 def test_frontend_cache_release_requires_in_process_engine(
     platform_and_scheduler: tuple[Any, Mock], in_process: bool
@@ -122,9 +112,7 @@ def test_frontend_cache_release_requires_in_process_engine(
 
 def test_non_beam_keeps_native_validation(platform_and_scheduler: tuple[Any, Mock]) -> None:
     platform, resolve_scheduler = platform_and_scheduler
-    config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
-    )
+    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"head_slice": "auto"}}})
     platform.check_and_update_gr_config(config)
     resolve_scheduler.assert_not_called()
 

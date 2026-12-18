@@ -591,11 +591,11 @@ def test_cache_observer_forwards_v034_bound_and_uses_request_limit() -> None:
     assert manager.get_computed_blocks is original
 
 
-@pytest.mark.parametrize("legacy", ["0", "false", "off", "no", ""])
-def test_removed_runner_rejected_before_runtime(
-    legacy: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("disabled", ["0", "false", "off", "no", ""])
+def test_v2_required_before_runtime(
+    disabled: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", legacy)
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", disabled)
     argv = benchmark._scenario_argv(
         output=tmp_path / "out", model="model", triples=tmp_path / "triples", spec="1:128:128"
     )
@@ -606,10 +606,10 @@ def test_removed_runner_rejected_before_runtime(
         driver.main()
     assert error.value.code == 2
     run.assert_not_called()
-    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == legacy
+    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == disabled
 
 
-def test_matrix_rejects_obsolete_runner_before_download(
+def test_matrix_requires_v2_before_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
@@ -627,7 +627,7 @@ def test_matrix_rejects_obsolete_runner_before_download(
 
 
 def test_verified_runner_uses_native_ascend_v2() -> None:
-    vendor = type("NPUModelRunner", (), {"__module__": "vllm_ascend.worker.v2.model_runner"})
+    other = type("AscendModelRunner", (), {"__module__": "other.model_runner"})
     gr = type("AscendModelRunner", (), {"__module__": "vllm_gr.platforms.npu.model_runner"})
     info = driver.runner_identity(
         SimpleNamespace(worker=SimpleNamespace(model_runner=gr(), device="npu:0"))
@@ -641,8 +641,8 @@ def test_verified_runner_uses_native_ascend_v2() -> None:
             "native_v2": True,
         }
     ]
-    legacy = driver.runner_identity(SimpleNamespace(model_runner=vendor(), device="npu:0"))
-    llm.collective_rpc.return_value = [legacy]
+    foreign = driver.runner_identity(SimpleNamespace(model_runner=other(), device="npu:0"))
+    llm.collective_rpc.return_value = [foreign]
     with pytest.raises(RuntimeError, match="Ascend ModelRunner V2"):
         driver.verify_npu_runner(llm)
 
@@ -753,7 +753,11 @@ def test_graph_stats_preserve_measured_window(
         sys.modules, "vllm_gr.entrypoints.gr", SimpleNamespace(GRLLM=lambda **kw: nullcontext(llm))
     )
     monkeypatch.setattr(driver, "_npu_event_sanity", Mock())
-    monkeypatch.setattr(driver, "verify_npu_runner", Mock(return_value=["AscendGRModelRunner"]))
+    monkeypatch.setattr(
+        driver,
+        "verify_npu_runner",
+        Mock(return_value=["vllm_gr.platforms.npu.model_runner.AscendModelRunner"]),
+    )
     monkeypatch.setattr(driver, "make_prompt", Mock(return_value=[1] * 128))
     monkeypatch.setattr(driver, "build_v1_constraint_config", Mock(return_value=({}, {})))
     cold = {

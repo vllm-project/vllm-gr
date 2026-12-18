@@ -16,10 +16,12 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 
+from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintOutput,
 )
+from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchItem,
@@ -27,7 +29,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamOutputOptions,
 )
-from vllm_gr.v1.worker.npu.v2.candidates import select_unconstrained_candidates
 
 
 def _scalar_reference(
@@ -271,13 +272,11 @@ def test_generation_horizon_checks_actual_request_and_capacity(
     config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device=device),
-        model_config=SimpleNamespace(
-            get_num_kv_heads=lambda parallel: 8, get_head_size=lambda: 128
-        ),
     )
     GRConfig(
         constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=capacity
     ).write_to_vllm_config(config)
+    publish_test_limits(config, config.device_config.device)
     request = _generation_request(steps)
 
     def validate() -> None:
@@ -292,52 +291,18 @@ def test_generation_horizon_checks_actual_request_and_capacity(
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("entry", ["startup", "request"])
-@pytest.mark.parametrize("capacity", [6, 7])
-def test_v2_extended_generation_is_independent_of_legacy_reorder_capacity(
-    entry: str, capacity: int
-) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    parallel = SimpleNamespace()
-    model = SimpleNamespace(
-        dtype=torch.bfloat16, get_num_kv_heads=lambda _: 64, get_head_size=lambda: 128
-    )
-    config = SimpleNamespace(
-        additional_config={},
-        device_config=SimpleNamespace(device="npu"),
-        model_config=model,
-        parallel_config=parallel,
-    )
-    GRConfig(
-        constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=capacity
-    ).write_to_vllm_config(config)
-
-    def validate() -> None:
-        request = _generation_request(6) if entry == "request" else None
-        validate_gr_device_config(config, request)
-
-    if capacity == 6:
-        validate()
-    else:
-        with pytest.raises(ValueError, match=r"supports 1\.\.6 generated tokens"):
-            validate()
-
-
-@pytest.mark.l1
 def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
     from dataclasses import asdict
 
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
     from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
 
     config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device="npu"),
-        use_v2_model_runner=False,
-        model_config=SimpleNamespace(get_num_kv_heads=lambda parallel: 2, get_head_size=lambda: 64),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(num_key_value_heads=2, head_dim=64)),
     )
     GRConfig(
         constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=5
@@ -345,30 +310,9 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
     integration = AscendGRPlatform()
     config.additional_config["vllm_gr_limits"] = asdict(integration.get_beam_limits(config))
     config.device_config.device = "cpu"
-    config.use_v2_model_runner = True
     config.model_config = SimpleNamespace(get_num_kv_heads=Mock(side_effect=AssertionError))
     validate_gr_device_config(config)
     config.model_config.get_num_kv_heads.assert_not_called()
-
-
-@pytest.mark.l1
-@pytest.mark.parametrize(
-    "heads,head_size", [(0, 128), (-1, 128), (True, 128), (8, 0), (8, None), (8, 128.0)]
-)
-def test_extended_generation_rejects_invalid_model_geometry(heads: Any, head_size: Any) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    config = SimpleNamespace(
-        additional_config={},
-        device_config=SimpleNamespace(device="npu"),
-        model_config=SimpleNamespace(
-            get_num_kv_heads=lambda parallel: heads, get_head_size=lambda: head_size
-        ),
-    )
-    GRConfig(constraint=ConstraintConfig(), beam_max_decode_steps=6).write_to_vllm_config(config)
-    with pytest.raises(ValueError, match="positive integer KV-head geometry"):
-        validate_gr_device_config(config)
 
 
 @pytest.mark.l1
@@ -386,6 +330,7 @@ def test_extended_generation_admission_does_not_require_model_geometry(
     GRConfig(constraint=ConstraintConfig(), beam_max_decode_steps=capacity).write_to_vllm_config(
         config
     )
+    publish_test_limits(config, device)
     validate_gr_device_config(config)
 
 
@@ -414,6 +359,7 @@ def test_bounded_generic_support_preserves_sid_stage_capacity(steps: int) -> Non
         beam_max_decode_steps=3,
         beam_sid_stage_vocab=True,
     ).write_to_vllm_config(config)
+    publish_test_limits(config, config.device_config.device)
     request = _generation_request(steps)
     validate_gr_device_config(config, request)
     with pytest.raises(ValueError, match="runtime limit 3"):
@@ -439,7 +385,7 @@ def test_bounded_generic_support_preserves_catalog_depth(steps: int) -> None:
             mode=ConstraintMode.TABLE,
             table=ConstraintTableSpec(
                 enabled=True,
-                backend=ConstraintBackendKind.NPU,
+                backend=ConstraintBackendKind.PLATFORM,
                 path="/tmp/test-constraint-table.safetensors",
                 format="constraint_table_v1",
                 artifact_digest="sha256:" + "a" * 64,
@@ -449,6 +395,7 @@ def test_bounded_generic_support_preserves_catalog_depth(steps: int) -> None:
         ),
     )
     write_canonical_gr_config(config, gr_config)
+    publish_test_limits(config, "npu")
     table = GRConfig.from_vllm_config(config).constraint_config.table
     assert table is not None and table.enabled and table.format == "constraint_table_v1"
     validate_gr_request(_generation_request(3), config=config)
@@ -521,19 +468,14 @@ def test_native_request_candidate_width_is_checked_at_device_admission(
     )
     # The wire payload is structurally valid even when it carries an NPU-only
     # unsupported K. Native submission must reject it before a Worker starts.
+    publish_test_limits(config, device)
     validate_gr_request(request, config=config)
-    unsupported = candidate_width is not None and (candidate_width != 2 or widths is not None)
+    unsupported = candidate_width == 4
     if device == "npu" and unsupported:
-        with pytest.raises(ValueError, match="candidate_width.*beam width"):
+        with pytest.raises(ValueError, match="candidate_width"):
             validate_gr_device_config(config, request)
     else:
         validate_gr_device_config(config, request)
-
-
-def test_npu_device_validation_accepts_partial_non_beam_config() -> None:
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    validate_gr_device_config(SimpleNamespace(device_config=SimpleNamespace(device="npu")))
 
 
 pytestmark = pytest.mark.cpu_test
@@ -593,7 +535,7 @@ def test_dynamic_npu_cases_use_public_engine_configuration(
         assert config.beam_max_width == 32
         assert config.deployment.candidate_width == (32, 32, 32)
         assert config.constraint is not None and config.constraint.table is not None
-        assert config.constraint.table.backend.value == "npu"
+        assert config.constraint.table.backend.value == "platform"
         observed.append(config)
 
     for graph, explicit_widths in ((False, True), (True, True), (True, False)):

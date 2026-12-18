@@ -21,7 +21,7 @@ HUB_APIS = {
     "get_safetensors_metadata",
 }
 
-# Individual kernels outside ops/cuda/ and ops/npu/ that use device Triton.
+# Individual kernels outside ops/cuda/ that use device Triton.
 TRITON_KERNELS = {
     "platforms/npu/ops/beam_kernel.py",
     "platforms/npu/ops/candidate_topk.py",
@@ -39,11 +39,7 @@ def violation(module: str, name: str, path: str) -> str | None:
     root = module.partition(".")[0]
     if root == "base64":
         return "Use pybase64 for runtime encoding and decoding."
-    if (
-        root == "triton"
-        and path not in TRITON_KERNELS
-        and not path.startswith(("ops/cuda/", "ops/npu/"))
-    ):
+    if root == "triton" and path not in TRITON_KERNELS and not path.startswith("ops/cuda/"):
         return "Keep direct Triton imports in device kernels or use vllm.triton_utils."
     if root == "tilelang":
         return "Use vllm.tilelang_utils for platform-specific TileLang loading."

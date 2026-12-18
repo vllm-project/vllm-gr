@@ -6,6 +6,8 @@ from functools import wraps
 
 from packaging.version import Version
 
+from vllm_gr.platforms.compat import SUPPORTED_VLLM_VERSION
+
 
 def check_runtime() -> dict[str, str]:
     import torch
@@ -14,7 +16,7 @@ def check_runtime() -> dict[str, str]:
     from torch_npu.utils import get_cann_version
 
     versions = (
-        ("vLLM", vllm.__version__, "0.34.0"),
+        ("vLLM", vllm.__version__, SUPPORTED_VLLM_VERSION),
         ("Torch", torch.__version__, "2.10.0"),
         ("torch-npu", torch_npu.__version__, "2.10.0.post7"),
     )

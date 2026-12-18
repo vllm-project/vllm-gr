@@ -95,7 +95,6 @@ def recall_gr_config(
     }
     if device == "npu":
         config.update(
-            npu_decode_execution="xllm",
             decode_graph_batch_size=max(batch_sizes),
             decode_graph_widths=[beam_width],
             prefill_graph_enabled=False,

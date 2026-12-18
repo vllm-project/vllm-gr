@@ -178,7 +178,10 @@ def _run_onerec_gr_beam(
     from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
     from vllm_gr.constraints.json_compiler import compile_relations_json
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.beam_runner import (
+        AscendBeamExecution,
+        prepare_constraint_backend,
+    )
     from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
     from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
     from vllm_gr.platforms.npu.ops.xattention import is_available
@@ -197,6 +200,7 @@ def _run_onerec_gr_beam(
         GRStageKind,
         GRStageMetadata,
     )
+    from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
     assert is_available(), "The target runtime must provide real xLLM XAttention"
     graphs_before = compilation_counter.num_graphs_seen
@@ -277,27 +281,33 @@ def _run_onerec_gr_beam(
         )
         tokenizer = get_tokenizer(model_path)
         vocab_size = config.model_config.hf_config.vocab_size
-        roots = [
-            [
-                (f"<s_a_{i + offset}>", f"<s_b_{j + offset}>", f"<s_c_{k + offset}>")
-                for i in range(4)
-                for j in range(2)
-                for k in range(2)
-            ]
-            for offset in (0, 16)
-        ]
-        allowed = [
-            {tuple(tokenizer.convert_tokens_to_ids(list(triple))) for triple in root}
-            for root in roots
-        ]
-        assert all(len(root) == 16 for root in allowed)
-        table = ConstraintTableArtifactCompiler(
+
+        compiler = ConstraintTableArtifactCompiler(
             tokenizer, vocab_size, tokenizer_digest=compute_tokenizer_digest(tokenizer)
-        ).compile_tries(
-            [compile_relations_json([list(triple) for triple in root]) for root in roots]
         )
+
+        def make_catalog(offsets: tuple[int, int]) -> tuple[Any, list[set[tuple[int, ...]]]]:
+            roots = [
+                [
+                    (f"<s_a_{i + offset}>", f"<s_b_{j + offset}>", f"<s_c_{k + offset}>")
+                    for i in range(4)
+                    for j in range(2)
+                    for k in range(2)
+                ]
+                for offset in offsets
+            ]
+            allowed = [
+                {tuple(tokenizer.convert_tokens_to_ids(list(triple))) for triple in root}
+                for root in roots
+            ]
+            assert all(len(root) == 16 for root in allowed)
+            return compiler.compile_tries(
+                [compile_relations_json([list(triple) for triple in root]) for root in roots]
+            ), allowed
+
+        table, allowed = make_catalog((0, 16))
         if online_reload_path is None:
-            backend = AscendConstraintBackend(
+            initial_backend = AscendConstraintBackend(
                 table, device=worker.device, max_top_k=32, max_rows=64
             )
         else:
@@ -308,34 +318,11 @@ def _run_onerec_gr_beam(
             )
             from vllm_gr.constraints.artifact import save_constraint_table_artifact
             from vllm_gr.constraints.loader import load_constraint_backend
-            from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
-            from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
             # Keep the number of roots and artifact ABI, but replace every
             # legal SID and the compact projection's token domain.
-            replacement_roots = [
-                [
-                    (f"<s_a_{i + offset}>", f"<s_b_{j + offset}>", f"<s_c_{k + offset}>")
-                    for i in range(4)
-                    for j in range(2)
-                    for k in range(2)
-                ]
-                for offset in (32, 48)
-            ]
-            replacement_allowed = [
-                {tuple(tokenizer.convert_tokens_to_ids(list(triple))) for triple in root}
-                for root in replacement_roots
-            ]
-            assert all(len(root) == 16 for root in replacement_allowed)
+            replacement_table, replacement_allowed = make_catalog((32, 48))
             assert all(old.isdisjoint(new) for old, new in zip(allowed, replacement_allowed))
-            replacement_table = ConstraintTableArtifactCompiler(
-                tokenizer, vocab_size, tokenizer_digest=compute_tokenizer_digest(tokenizer)
-            ).compile_tries(
-                [
-                    compile_relations_json([list(triple) for triple in root])
-                    for root in replacement_roots
-                ]
-            )
             initial_path = online_reload_path / "old.safetensors"
             replacement_path = online_reload_path / "new.safetensors"
             initial_digest = save_constraint_table_artifact(table, initial_path)
@@ -369,17 +356,17 @@ def _run_onerec_gr_beam(
                 max_rows=64,
             )
             assert initial_backend is not None
-            # The runner owns the backend so its shutdown releases any active
-            # lease before closing the versioned table on test failure.
-            runner.constraint_backend = initial_backend
-            backend = versioned_constraint_table(
-                runner,
-                initial_backend,
-                prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                    runner, backend, stage_lm_head=stage_lm_head
-                ),
-            )
-            runner.constraint_backend = backend
+        # Keep the initial backend owned by the runner if preparation fails.
+        runner.constraint_backend = initial_backend
+        backend = versioned_constraint_table(
+            runner,
+            initial_backend,
+            prepare_backend=lambda runner, backend: prepare_constraint_backend(
+                runner, backend, stage_lm_head=stage_lm_head
+            ),
+        )
+        runner.constraint_backend = backend
+        if online_reload_path is not None:
             old_version = backend.version
             old_backend = backend.get()
             old_projection = old_backend.stage_projection
@@ -601,6 +588,4 @@ def _run_onerec_gr_beam(
             "compiler_backend_calls": backend_calls,
         }
     finally:
-        if backend is not None and online_reload_path is None:
-            backend.close()
         worker.shutdown()

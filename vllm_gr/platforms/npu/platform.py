@@ -151,12 +151,6 @@ class AscendPlatform(Platform):
         require_single_rank(parallel)
         if parallel.worker_cls == "auto":
             parallel.worker_cls = "vllm_gr.platforms.npu.worker.AscendWorker"
-        elif isinstance(parallel.worker_cls, str) and parallel.worker_cls.startswith(
-            ("vllm_ascend.", "vllm_gr.v1.worker.npu.", "vllm_gr_ascend.")
-        ):
-            raise ValueError(
-                "Legacy Ascend worker_cls is incompatible with native Ascend. Use auto."
-            )
         cache = vllm_config.cache_config
         if cache.user_specified_block_size and cache.block_size != 128:
             raise ValueError("Ascend V2 requires 128-token KV cache blocks")

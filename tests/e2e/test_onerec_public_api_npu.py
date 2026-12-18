@@ -326,7 +326,6 @@ def _onerec_setup(
 
         if not xattention.is_available():
             raise RuntimeError("XAttention operators are required for the Ascend Beam graph test")
-        config["npu_decode_execution"] = "xllm"
         config.update(_graph_test_settings(os.environ))
 
     engine_kwargs: dict[str, Any] = {
@@ -422,7 +421,6 @@ def _run_npu_ready_parity(work_dir: Path, *, online: bool) -> None:
     config.update(
         beam_graph_enabled=True,
         decode_graph_batch_size=1,
-        npu_decode_execution="xllm",
         npu_bsnd_capture_specs="",
         prefill_token_buckets=[128],
     )

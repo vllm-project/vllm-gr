@@ -43,7 +43,7 @@ from vllm_gr.v1.engine.core import (
 )
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-REASON = "NPU unconstrained beam_search requires candidate_width to match each stage's beam width"
+REASON = "For fixed-width Prefill, candidate_width must equal beam_width"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -67,7 +67,9 @@ def _config(
     )
     table = ConstraintTableSpec(
         max_top_k=capacity,
-        backend=ConstraintBackendKind(device),
+        backend=ConstraintBackendKind.PLATFORM
+        if device == "npu"
+        else ConstraintBackendKind(device),
         enabled=catalog,
         path=str(Path(__file__).resolve().with_name("catalog.npz")) if catalog else None,
         artifact_digest="sha256:" + "a" * 64 if catalog else None,
@@ -186,19 +188,12 @@ def _assert_no_allocation(core: Any) -> None:
 
 @pytest.mark.parametrize("path", ["submit", "socket"])
 @pytest.mark.parametrize("sid", [False, True])
-@pytest.mark.parametrize(
-    "candidate_width,widths,configured_width",
-    [(2, None, None), (4, (2, 4, 4), None), (None, (2, 4, 4), 4)],
-)
 def test_npu_width_refusal_preserves_reason_without_preprocessing(
     path: str,
     sid: bool,
-    candidate_width: int | None,
-    widths: tuple[int, ...] | None,
-    configured_width: int | None,
 ) -> None:
-    core = _core(_config(sid=sid, configured_width=configured_width))
-    _dispatch(core, _request(candidate_width, widths), path)
+    core = _core(_config(sid=sid))
+    _dispatch(core, _request(2, None), path)
 
     output = _output(core)
     assert admission_rejection(output) == REASON
@@ -219,8 +214,8 @@ def test_npu_width_refusal_preserves_reason_without_preprocessing(
 def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
     core = _core(_config())
     del core.output_queue
-    request = _request()
-    with pytest.raises(GRAdmissionError, match="candidate_width.*beam width") as caught:
+    request = _request(2, None)
+    with pytest.raises(GRAdmissionError, match="candidate_width.*beam_width") as caught:
         if path == "submit":
             _handle_submit_gr_session(core, request)
             request_type, payload = core.input_queue.get_nowait()
@@ -257,36 +252,6 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
 
 @pytest.mark.l1
 @pytest.mark.parametrize("path", ["submit", "socket", "inproc"])
-@pytest.mark.parametrize("sid", [False, True])
-def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, sid: bool) -> None:
-    core = _core(_config(sid=sid))
-    request = _request(None, None, per_parent=(4, 2, 1))
-    reason = "NPU per_parent_beam_widths requires an enabled canonical NPU constraint table"
-    if path == "inproc":
-        del core.output_queue
-        with pytest.raises(
-            GRAdmissionError, match="per_parent_beam_widths.*canonical NPU"
-        ) as caught:
-            _admit_gr_session(core, request)
-        assert str(caught.value) == reason
-    else:
-        _dispatch(core, request, path)
-        output = _output(core)
-        assert admission_rejection(output) == reason
-        assert (
-            output.kv_transfer_params[GR_BATCH_RESULT_PARAM].failure.code == ADMISSION_REJECTED_CODE
-        )
-    core._handle_request_preproc_error.assert_not_called()
-    _assert_no_allocation(core)
-    if path != "inproc":
-        _dispatch(core, _request(4, None), path)
-        core.preprocess_add_request.assert_called_once()
-        core.add_request.assert_called_once()
-        assert core.output_queue.empty()
-
-
-@pytest.mark.l1
-@pytest.mark.parametrize("path", ["submit", "socket", "inproc"])
 @pytest.mark.parametrize("capacity,overflow", [(4, 8), (8, 9)])
 @pytest.mark.parametrize("overflow_stages", ["middle", "last", "multiple"])
 def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recovers(
@@ -301,10 +266,10 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
         "multiple": (4, overflow, overflow),
     }
     request = _request(None, None, per_parent=schedules[overflow_stages])
-    reason = f"NPU per_parent_beam_widths exceeds constraint_table.max_top_k={capacity}"
+    reason = f"candidate_width={overflow} exceeds constraint_table.max_top_k={capacity}"
     if path == "inproc":
         del core.output_queue
-        with pytest.raises(GRAdmissionError, match="per_parent_beam_widths.*max_top_k") as caught:
+        with pytest.raises(GRAdmissionError, match="candidate_width.*max_top_k") as caught:
             _admit_gr_session(core, request)
         assert str(caught.value) == reason
     else:
@@ -317,8 +282,8 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
     _assert_no_allocation(core)
     assert core.input_queue.empty() and not core.batch_queue
 
-    # Reuse the same Core and external request ID after refusal. Equality
-    # with the configured capacity is supported, including K != W at cap 8.
+    # The table limit applies to the requested K. Actual workspace rows
+    # only need the retained width when K is larger.
     supported = _request(None, None, per_parent=(4, capacity, 1))
     if path == "inproc":
         _admit_gr_session(core, supported)
@@ -342,11 +307,11 @@ def test_npu_per_parent_capacity_refusal_does_not_change_cuda_admission() -> Non
 
 
 @pytest.mark.parametrize("path", ["submit", "socket"])
-@pytest.mark.parametrize("fault", ["startup-width", "runtime", "preprocessing"])
+@pytest.mark.parametrize("fault", ["runtime", "preprocessing"])
 def test_deployment_and_preprocessing_faults_keep_the_real_error_path(
     path: str, fault: str
 ) -> None:
-    core = _core(_config(configured_width=2 if fault == "startup-width" else None))
+    core = _core(_config())
     request = _request(4, (2, 2, 2))
     if fault == "runtime":
         core.vllm_config.scheduler_config.async_scheduling = False
@@ -422,7 +387,7 @@ pytestmark = pytest.mark.cpu_test
 def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     # These host tests construct NPU configs without running platform discovery.
     import vllm_gr.platforms
-    from tests.helpers.ascend_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()

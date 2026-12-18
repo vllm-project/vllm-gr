@@ -75,7 +75,6 @@
     "tests/ci/test_level_policy.py::test_cascade_gpu_specification_partitions_full_parameter_matrix": "l1",
     "tests/ci/test_level_policy.py::test_cpu_npu_and_gpu_parameters_have_exclusive_levels": "l1",
     "tests/ci/test_level_policy.py::test_hook_assigns_markers_before_pytest_m_filter": "l1",
-    "tests/ci/test_level_policy.py::test_npu_case_specification_partitions_full_parameter_matrix": "l1",
     "tests/ci/test_level_policy.py::test_strict_hook_accepts_explicit_level_and_rejects_conflict": "l1",
     "tests/ci/test_level_policy.py::test_strict_hook_rejects_unclassified_and_normal_pytest_allows_it": "l1",
     "tests/ci/test_level_policy.py::test_unknown_nodes_and_explicit_errors": "l1",
@@ -116,8 +115,6 @@
     "tests/constraints/test_backend.py::test_output_builder_preserves_explicit_validity_at_sentinel_score": "l1",
     "tests/constraints/test_backend.py::test_output_builder_rejects_instead_of_repairing_operator_abi": "l1",
     "tests/constraints/test_backend.py::test_public_backend_dataclasses_are_frozen_and_slotted": "l1",
-    "tests/constraints/test_backend_parity.py::test_cpu_and_npu_backends_match_for_non_tie_inputs": "l1",
-    "tests/constraints/test_backend_parity.py::test_exact_tie_contract_does_not_assert_slot_order": "l1",
     "tests/constraints/test_constraint_selection.py::test_cpu_backend_empty_prefix_and_pair_alias_are_padding_only": "l1",
     "tests/constraints/test_constraint_selection.py::test_cpu_backend_nan_candidate_never_wins_topk": "l1",
     "tests/constraints/test_constraint_selection.py::test_cpu_backend_normalizes_over_shared_logits_window_before_topk": "l1",
@@ -132,11 +129,6 @@
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_rejects_fp32_logits_before_upload": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_rejects_unsupported_table_degree_before_upload": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_readiness_failure_closes_unpublished_backend": "l2",
-    "tests/constraints/test_constraint_selection_npu.py::test_npu_backend_derives_validity_without_reading_logprob_values": "l1",
-    "tests/constraints/test_constraint_selection_npu.py::test_npu_backend_is_not_publicly_callable_until_ready": "l1",
-    "tests/constraints/test_constraint_selection_npu.py::test_npu_backend_passes_the_six_tensors_and_exact_attributes": "l1",
-    "tests/constraints/test_constraint_selection_npu.py::test_npu_backend_rejects_raw_operator_contract_errors": "l1",
-    "tests/constraints/test_constraint_selection_npu.py::test_npu_close_is_idempotent_preserves_info_and_releases_owned_state": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_arrays_are_read_only": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_arrays_cannot_be_reopened_for_write": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_compiles_basic_catalog": "l1",
@@ -176,18 +168,12 @@
     "tests/constraints/test_constraint_table_compiler.py::test_validate_resource_tables_rejects_derived_degree_mismatch": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_validate_resource_tables_rejects_dtype_corruption": "l1",
     "tests/constraints/test_loader.py::test_cpu_loader_constructs_info_from_canonical_artifact": "l1",
-    "tests/constraints/test_loader.py::test_direct_npu_upload_does_not_allocate_stage_vocab_by_default": "l1",
     "tests/constraints/test_loader.py::test_disabled_loader_returns_before_validation_or_io": "l1",
-    "tests/constraints/test_loader.py::test_npu_known_last_vocab_prefix_limitation_fails_closed": "l1",
-    "tests/constraints/test_loader.py::test_npu_stage_vocab_allocation_requires_explicit_eligible_worker": "l1",
     "tests/constraints/test_loader.py::test_npu_top_k_limit_fails_before_artifact_io": "l1",
     "tests/constraints/test_loader.py::test_readiness_accepts_normalized_reference_at_top_k_256": "l1",
     "tests/constraints/test_loader.py::test_readiness_failure_closes_backend_and_preserves_exception": "l1",
     "tests/constraints/test_loader.py::test_readiness_rejects_unnormalized_logprobs": "l1",
-    "tests/constraints/test_loader.py::test_strict_npu_resolver_never_returns_torch_fallback": "l1",
     "tests/constraints/test_loader.py::test_unique_storage_memory_is_deduplicated": "l1",
-    "tests/constraints/test_loader.py::test_upload_failure_rethrows_original_exception_and_releases_tensors": "l1",
-    "tests/constraints/test_loader.py::test_upload_sync_failure_releases_all_created_tensors": "l1",
     "tests/constraints/test_multi_catalog.py::test_checked_backends_share_root_defaults_and_range_errors": "l1",
     "tests/constraints/test_multi_catalog.py::test_compiler_preserves_root_identity_for_every_prefix": "l1",
     "tests/constraints/test_multi_catalog.py::test_rejects_cross_root_key_and_boundary_corruption": "l1",
@@ -229,12 +215,6 @@
     "tests/constraints/test_scoring.py::test_nan_window_propagates_error_signal": "l1",
     "tests/constraints/test_scoring.py::test_selected_scores_support_vocab_offset_temperature_and_padding": "l1",
     "tests/constraints/test_scoring.py::test_selected_scores_use_a_shared_domain_across_parent_rows": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_alignment_always_leaves_a_reserved_prefix_slot": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_compaction_preserves_ordered_relations_and_immutable_global_table": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_no_savings_returns_none_without_uploading_optional_tensors": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_prefix_mapping_uses_reserved_padding_for_absent_or_out_of_range_ids": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_select_preserves_global_ids_and_logprobs_for_all_stages": "l1",
-    "tests/constraints/test_stage_vocab_npu.py::test_select_restores_minus_one_padding_without_remapping_it_to_a_valid_token": "l1",
     "tests/constraints/test_table.py::test_rejects_invalid_csr_offsets": "l1",
     "tests/constraints/test_table.py::test_rejects_metadata_mismatch": "l1",
     "tests/constraints/test_table.py::test_rejects_pair_key_mismatch": "l1",
@@ -292,7 +272,6 @@
     "tests/contract/test_engine_core_protocol_contracts.py::test_process_input_sockets_adapter_preserves_upstream_handshake": "l1",
     "tests/contract/test_engine_core_protocol_contracts.py::test_retired_wire_bytes_rejected": "l1",
     "tests/contract/test_upstream_api_contract.py::test_sampling_patch_covers_both_openai_prompt_shapes": "l1",
-    "tests/contract/test_upstream_api_contract.py::test_vllm_ascend_model_runner_patch_contract": "l2",
     "tests/contract/test_upstream_api_contract.py::test_vllm_core_patch_contract": "l1",
     "tests/contract/test_upstream_api_contract.py::test_vllm_gpu_model_runner_patch_contract": "l1",
     "tests/contract/test_upstream_api_contract.py::test_vllm_serving_and_client_patch_contract": "l1",
@@ -557,7 +536,6 @@
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_submits_normalized_serialized_chat_without_cot_stopping": "l1",
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_submits_reopened_template_span_without_cot_stopping": "l1",
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_uses_unconstrained_generate_and_exports_utf8_results": "l1",
-    "tests/integration/test_attention_backend_npu.py::test_native_backend_loads_after_normal_ascend_op_registration": "l2",
     "tests/kernels/attention/test_beam_prefix_segmented_gpu.py::test_ragged_prefix_empty_tail_and_graph_replay": "l2",
     "tests/kernels/attention/test_beam_prefix_segmented_gpu.py::test_segmented_prefix_and_fused_suffix_graph": "l2",
     "tests/kernels/attention/test_beam_short_suffix_gpu.py::test_against_fp32_dense": "l2",
@@ -659,89 +637,6 @@
     "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_native_kv_layout_cascade": "l2",
     "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_native_kv_layout_incremental_pool": "l2",
     "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_native_kv_layout_prefill": "l2",
-    "tests/kernels/attention/test_cascade_beam_attn_npu.py::test_beam_cascade_npu": {
-      "default": "l4",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "eq": 1,
-                "ref": "params.case.batch_size"
-              },
-              {
-                "eq": 16,
-                "ref": "params.case.beam_width"
-              },
-              {
-                "in": [
-                  [
-                    1,
-                    32,
-                    8
-                  ],
-                  [
-                    1,
-                    128,
-                    1
-                  ],
-                  [
-                    1,
-                    32,
-                    7
-                  ]
-                ],
-                "ref": "params.case.scenario"
-              },
-              {
-                "any": [
-                  {
-                    "all": [
-                      {
-                        "eq": 4,
-                        "ref": "params.case.num_query_heads"
-                      },
-                      {
-                        "eq": 4,
-                        "ref": "params.case.num_kv_heads"
-                      }
-                    ]
-                  },
-                  {
-                    "all": [
-                      {
-                        "eq": 8,
-                        "ref": "params.case.num_query_heads"
-                      },
-                      {
-                        "eq": 2,
-                        "ref": "params.case.num_kv_heads"
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "eq": 128,
-                "ref": "params.case.head_size"
-              },
-              {
-                "eq": 128,
-                "ref": "params.case.block_size"
-              },
-              {
-                "in": [
-                  "float16",
-                  "bfloat16"
-                ],
-                "ref": "params.case.dtype"
-              }
-            ]
-          }
-        }
-      ]
-    },
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_each_decode_rebuilds_without_cache_or_device_reads": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_legal_eos_is_an_ordinary_candidate_with_delayed_receipts": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_missing_cpu_mirrors_fail_without_device_fallback": "l2",
@@ -749,8 +644,6 @@
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_retirement_waits_for_output_consumer_and_returns_release_proof": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_staging_slot_waits_for_its_own_h2d_before_host_write": "l2",
     "tests/kernels/test_async_scheduling_inputs_gpu.py::test_startup_capture_is_reused_across_prompt_lengths_and_budgets": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_incremental_matches_cascade": "l2",
-    "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_xllm_submax_width_matches_cascade": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_group_cuda_exact_tie_uses_flat_index_then_stable_parent_grouping": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_group_cuda_explicit_candidate_validity": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_group_cuda_fail_fast_fixed_width_and_dtype": "l2",
@@ -771,8 +664,6 @@
     "tests/kernels/test_beam_search_group_gpu.py::test_group_public_cuda_survivor_count_error_is_still_a_value_error": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_public_group_dispatches_to_cuda": "l2",
     "tests/kernels/test_beam_search_group_gpu.py::test_scratch_slots_rejects_non_int_widths": "l2",
-    "tests/kernels/test_beam_search_group_npu.py::test_beam_search_group_npu_matches_torch_reference": "l2",
-    "tests/kernels/test_beam_search_group_npu.py::test_beam_search_group_npu_output_contract": "l2",
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_final_select_cuda_exact_tie_preserves_score_order": "l2",
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_final_select_cuda_explicit_candidate_validity": "l2",
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_final_select_cuda_fail_fast_result_width_and_dtype": "l2",
@@ -780,8 +671,6 @@
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_final_select_cuda_multi_request_global_parent": "l2",
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_final_select_cuda_out_variant_graph_replay_uses_fixed_addresses": "l2",
     "tests/kernels/test_beam_search_rec_final_select_gpu.py::test_public_final_select_dispatches_to_cuda": "l2",
-    "tests/kernels/test_beam_search_rec_final_select_npu.py::test_final_select_npu_matches_torch_reference": "l2",
-    "tests/kernels/test_beam_search_rec_final_select_npu.py::test_final_select_npu_output_contract": "l2",
     "tests/kernels/test_beam_search_runner_gpu.py::test_candidate_width_above_beam_width_completes_every_candidate": "l2",
     "tests/kernels/test_beam_search_runner_gpu.py::test_capacity_errors_do_not_partially_commit": "l2",
     "tests/kernels/test_beam_search_runner_gpu.py::test_capacity_guard_checks_kv_limit_independently": "l2",
@@ -865,8 +754,6 @@
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_vocabulary_slices_match_full_scan": "l2",
     "tests/kernels/test_cache_unshared_kv.py::test_cache_unshared_kv_torch_matches_xllm_reference": "l1",
     "tests/kernels/test_cache_unshared_kv.py::test_cache_unshared_kv_torch_validates_current_shape": "l1",
-    "tests/kernels/test_cache_unshared_kv_npu.py::test_cache_unshared_kv_npu_inplace_write": "l2",
-    "tests/kernels/test_cache_unshared_kv_npu.py::test_cache_unshared_kv_npu_preserves_previous_steps": "l2",
     "tests/kernels/test_decode_graph_startup_gpu.py::test_decode_capture_and_clean_fallback": "l2",
     "tests/kernels/test_decode_graph_startup_gpu.py::test_invalidated_decode_capture_aborts_in_isolated_process": "l2",
     "tests/kernels/test_dynamic_beam_gpu.py::test_admission_rejects_later_candidate_width_beyond_backend_capacity": "l2",
@@ -935,7 +822,6 @@
     "tests/kernels/test_prefill_graph_manager_v2_gpu.py::test_native_capture_replay_fixed_output_and_piecewise_recovery": "l2",
     "tests/kernels/test_prefill_graph_manager_v2_gpu.py::test_real_cuda_invalidation_is_fatal_in_isolated_process": "l2",
     "tests/kernels/test_rec_constrained_topk.py::test_rec_constrained_topk_bucketed_path_accepts_scalar_temperature": "l1",
-    "tests/kernels/test_rec_constrained_topk.py::test_rec_constrained_topk_npu_fallback_scales_by_temperature": "l1",
     "tests/kernels/test_rec_constrained_topk.py::test_rec_constrained_topk_step_one_uses_prefix_csr": "l1",
     "tests/kernels/test_rec_constrained_topk.py::test_rec_constrained_topk_step_two_uses_pair_table": "l1",
     "tests/kernels/test_rec_constrained_topk.py::test_rec_constrained_topk_step_zero_drops_nan_candidates": "l1",
@@ -994,107 +880,16 @@
     },
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_unchecked_out_matches_validated_prewarmed_launch": "l2",
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_wide_window_multi_chunk_matches_reference": "l2",
-    "tests/kernels/test_rec_constrained_topk_npu.py::test_rec_constrained_topk_npu_matches_torch_reference": "l2",
-    "tests/kernels/test_rec_constrained_topk_npu.py::test_rec_constrained_topk_npu_preserves_output_contract": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_matches_reference": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_multi_layer_and_slot": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_returns_false_off_cuda": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_shrink_beam_count": "l2",
-    "tests/kernels/test_select_unshared_kv_npu.py::test_select_unshared_kv_npu_matches_torch_reference": "l2",
-    "tests/kernels/test_select_unshared_kv_npu.py::test_select_unshared_kv_npu_untouched_blocks_stay_intact": "l2",
-    "tests/kernels/test_sid_stage_topk_npu.py::test_npu_full_and_compact_sid_stages_match_independent_normalization": "l2",
-    "tests/kernels/test_sid_stage_topk_npu.py::test_npu_sid_selection_consumes_updated_logits_without_reusing_padding": "l2",
-    "tests/kernels/test_sid_stage_topk_npu.py::test_npu_tiny_temperature_preserves_sid_ties_and_excludes_projection_padding": "l2",
-    "tests/kernels/test_unconstrained_topk_npu.py::test_npu_extreme_temperatures_preserve_finite_probability_mass": "l2",
-    "tests/kernels/test_unconstrained_topk_npu.py::test_npu_selection_consumes_new_logits_at_the_same_storage_address": "l2",
-    "tests/kernels/test_unconstrained_topk_npu.py::test_npu_topk_matches_independent_host_enumeration": "l2",
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_all_batches_capture_at_startup_and_reuse_storage": "l2",
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_model_reload_retries_a_refused_decode_shape": "l2",
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_runtime_recapture_refusal_preserves_live_request": "l2",
-    "tests/kernels/test_x_attention_npu.py::test_vendor_v2_decode_writes_suffix_and_output": "l2",
-    "tests/kernels/test_x_attention_npu.py::test_x_attention_npu_explicit_scale_matches_default": "l2",
-    "tests/kernels/test_x_attention_npu.py::test_x_attention_npu_matches_reference": "l2",
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_a_blank_line_inside_the_header_does_not_truncate_it": "l1",
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_a_file_without_a_comment_block_gets_no_notice": "l1",
     "tests/legal/test_generate_grpc_proto.py::ProtoNoticeTests::test_slash_comments_become_hash_comments": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_cuda_forward_keeps_original_kv_gather": "l1",
-    "tests/ops/npu/test_npu_beam_row_views.py::test_npu_direct_shared_kv_attention_and_graph_replay_are_exact": {
-      "default": "l4",
-      "rules": [
-        {
-          "level": "l2",
-          "when": {
-            "all": [
-              {
-                "all": [
-                  {
-                    "eq": 1,
-                    "ref": "params.batch_size"
-                  }
-                ]
-              },
-              {
-                "any": [
-                  {
-                    "all": [
-                      {
-                        "eq": 128,
-                        "ref": "params.beam_width"
-                      },
-                      {
-                        "eq": 16,
-                        "ref": "params.heads"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.kv_heads"
-                      }
-                    ]
-                  },
-                  {
-                    "all": [
-                      {
-                        "eq": 32,
-                        "ref": "params.beam_width"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.heads"
-                      },
-                      {
-                        "eq": 8,
-                        "ref": "params.kv_heads"
-                      }
-                    ]
-                  }
-                ]
-              },
-              {
-                "in": [
-                  "float16",
-                  "bfloat16"
-                ],
-                "ref": "params.dtype"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_all_three_sid_families_are_required": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_compact_and_full_head_stage_mask_are_equivalent_and_padding_is_excluded": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_invalid_sid_maps_fail_before_device_allocation": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_invalid_sid_stage_indices_fail": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_invalid_tokenizer_interfaces_are_rejected": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_model_vocabulary_size_must_be_a_positive_integer": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_nonfinite_stage_logits_and_missing_candidates_are_explicit": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_sid_matching_is_exact_and_uses_tokenizer_ids": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_sid_selection_never_reads_device_values_on_host": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_stage_normalization_is_explicitly_different_from_full_vocabulary": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_stage_topk_uses_global_id_ties_and_all_stage_tokens_in_denominator": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_tiny_temperature_preserves_stage_maxima_ties_and_padding": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_tokenizer_maps_accept_unequal_sizes_and_noncontiguous_ids": "l1",
-    "tests/ops/npu/test_npu_sid_stage_vocab.py::test_unexpected_sid_logits_shapes_fail": "l1",
     "tests/ops/test_sliced_logits_gpu.py::test_get_rank_vocab_bounds": "l1",
     "tests/ops/test_sliced_logits_gpu.py::test_gr_projection_scope_restores_full_vocab_after_exception": "l1",
     "tests/ops/test_sliced_logits_gpu.py::test_native_logits_forward": {
@@ -1242,7 +1037,6 @@
       ]
     },
     "tests/ops/test_sliced_logits_gpu.py::test_v2_topk_clamp_reuses_an_already_wrapped_import": "l1",
-    "tests/ops/test_stage_logits_npu.py::test_install_rejects_unsupported_configs_without_changing_processor": "l1",
     "tests/packaging/test_install_metadata.py::test_common_requirements_exclude_vllm_and_dev_tools": "l1",
     "tests/packaging/test_install_metadata.py::test_failed_version_write_restores_override": "l1",
     "tests/packaging/test_install_metadata.py::test_get_install_requires_by_device": "l1",
@@ -1267,21 +1061,10 @@
     "tests/patch/test_patch_initialization.py::test_patch_plans_preserve_process_responsibilities": "l1",
     "tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status": "l1",
     "tests/patch/test_patch_initialization.py::test_required_failures_are_visible": "l1",
-    "tests/patch/test_patch_initialization.py::test_runtime_patch_order_preserves_ascend_initialization": "l1",
     "tests/platforms/test_builtin_integrations.py::test_cuda_environment_check_validates_platform_and_versions": "l1",
     "tests/platforms/test_builtin_integrations.py::test_cuda_runtime_patch_is_noop": "l1",
-    "tests/platforms/test_builtin_integrations.py::test_npu_runtime_patches_preserve_order_and_sum_counts": "l1",
     "tests/platforms/test_import_isolation.py::test_platform_package_and_builtins_do_not_load_hardware_modules": "l1",
-    "tests/platforms/test_runtime_versions.py::test_ascend_environment_checks_active_triton_backend": "l1",
-    "tests/platforms/test_runtime_versions.py::test_ascend_environment_rejects_overwritten_triton_namespace": "l1",
-    "tests/platforms/test_runtime_versions.py::test_ascend_environment_rejects_wrong_triton_ascend_version": "l1",
-    "tests/platforms/test_runtime_versions.py::test_environment_checks_ascend_runtime_on_npu": "l1",
     "tests/platforms/test_runtime_versions.py::test_environment_checks_only_vllm_on_non_npu": "l1",
-    "tests/platforms/test_runtime_versions.py::test_npu_cli_rejects_unusable_fla": "l1",
-    "tests/platforms/test_runtime_versions.py::test_rejects_wrong_ascend_version": "l1",
-    "tests/platforms/test_runtime_versions.py::test_requires_ascend_distribution_on_npu": "l1",
-    "tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class": "l1",
-    "tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only": "l1",
     "tests/tools/test_build_constraint_table.py::test_build_tool_is_reproducible": "l1",
     "tests/tools/test_build_constraint_table.py::test_build_tool_uses_one_revision_and_writes_loadable_artifact": "l1",
     "tests/tools/test_build_constraint_table.py::test_build_tries_manifest_uses_relative_paths": "l1",
@@ -1307,7 +1090,6 @@
     "tests/tools/test_build_constraint_triples.py::test_rejects_wrong_semantic_depth": "l1",
     "tests/tools/test_build_constraint_triples.py::test_strips_consistent_begin_end_sentinels": "l1",
     "tests/tools/test_build_constraint_triples.py::test_triples_and_relations_are_order_independent": "l1",
-    "tests/utils/test_adapter_npu.py::test_release_memory_preserves_npu_initialization_state": "l1",
     "tests/utils/test_engine_shutdown.py::test_ascend_engine_cleanup_window": "l1",
     "tests/utils/test_engine_shutdown.py::test_engine_owned_shutdown_keeps_its_protocol": "l1",
     "tests/utils/test_engine_shutdown.py::test_shutdown_error_is_not_retried_without_the_budget": "l1",
@@ -1325,10 +1107,6 @@
     "tests/v1/attention/test_attention_backend_custom.py::TestCustomAttentionBackendMarker::test_non_custom_backend_does_not_set_marker": "l1",
     "tests/v1/attention/test_attention_backend_custom.py::TestCustomAttentionBackendMarker::test_per_kind_native_backend_conflicts_with_requested_custom": "l1",
     "tests/v1/attention/test_attention_backend_custom.py::TestCustomBackendMarkerSerialization::test_marker_survives_pickle": "l1",
-    "tests/v1/attention/test_attention_backend_custom.py::TestNpuDefaultBlockSize::test_gpu_keeps_vllm_default": "l1",
-    "tests/v1/attention/test_attention_backend_custom.py::TestNpuDefaultBlockSize::test_npu_preserves_explicit_block_size": "l1",
-    "tests/v1/attention/test_attention_backend_custom.py::TestNpuDefaultBlockSize::test_npu_preserves_hybrid_model_block_size": "l1",
-    "tests/v1/attention/test_attention_backend_custom.py::TestNpuDefaultBlockSize::test_npu_uses_128_when_block_size_was_not_explicit": "l1",
     "tests/v1/attention/test_beam_attention_metadata.py::test_async_metadata_upload_keeps_each_pending_host_payload_independent": "l1",
     "tests/v1/attention/test_beam_attention_metadata.py::test_beam_mappings_fixed_cumsum_cached_per_geom": "l1",
     "tests/v1/attention/test_beam_attention_metadata.py::test_block_table_copied_set_eviction_survives_fixed_buffers": "l1",
@@ -1354,7 +1132,6 @@
     "tests/v1/attention/test_beam_attention_metadata.py::test_pack_int32_to_dev_matches_individual_copies": "l1",
     "tests/v1/attention/test_beam_attention_metadata.py::test_cuda_prefix_block_table_copies_requested_rows": "l1",
     "tests/v1/attention/test_beam_attention_metadata.py::test_update_block_table_returns_copy_and_refreshes_subtables": "l1",
-    "tests/v1/attention/test_beam_attention_platform_execution.py::test_ascend_decode_choices_are_engine_local": "l1",
     "tests/v1/attention/test_beam_attention_platform_execution.py::test_facade_import_does_not_load_platform_execution_modules": "l1",
     "tests/v1/attention/test_beam_attention_platform_execution.py::test_forward_incremental_uses_beam_pool_and_skips_paged_cache": "l1",
     "tests/v1/attention/test_beam_attention_platform_execution.py::test_forward_preserves_cache_and_attention_arguments": "l1",
@@ -1437,7 +1214,6 @@
     "tests/v1/beam/test_beam_attention_pool.py::test_pool_shape_reflects_max_batch": "l1",
     "tests/v1/beam/test_beam_attention_pool.py::test_reset_slot_preserves_tensor_identity_and_storage": "l1",
     "tests/v1/beam/test_beam_attention_pool.py::test_reset_slot_zeros_only_target_slot": "l1",
-    "tests/v1/beam/test_beam_attention_pool_npu.py::test_npu_pool_reset_preserves_addresses": "l2",
     "tests/v1/beam/test_beam_cpu_reference.py::test_beam_package_and_cpu_reference_import_without_torch": "l1",
     "tests/v1/beam/test_beam_cpu_reference.py::test_constraint_normalization_keeps_duplicates_and_explicit_mask": "l1",
     "tests/v1/beam/test_beam_cpu_reference.py::test_exact_tie_prefers_lower_parent_major_logical_index": "l1",
@@ -1458,8 +1234,6 @@
     "tests/v1/beam/test_beam_cpu_reference_parity.py::test_next_beams_matches_onerec_selection_and_parent_grouping": "l1",
     "tests/v1/beam/test_beam_decision.py::test_begin_session_resets_decision_buffers": "l1",
     "tests/v1/beam/test_beam_decision.py::test_decision_buffers_reset_clears_all_state": "l1",
-    "tests/v1/beam/test_beam_decision.py::test_kv_reorder_applies_request_local_parents_to_each_slot": "l1",
-    "tests/v1/beam/test_beam_decision.py::test_npu_n2_group_receives_two_slot_history": "l1",
     "tests/v1/beam/test_beam_decision.py::test_result_width_decouples_from_max_decode_steps": "l1",
     "tests/v1/beam/test_beam_execution_batch.py::test_candidate_top_k_is_K_not_the_survivor_count": "l1",
     "tests/v1/beam/test_beam_execution_batch.py::test_candidate_top_k_must_cover_the_widest_dynamic_stage": "l1",
@@ -1477,13 +1251,7 @@
     "tests/v1/beam/test_beam_postprocess_workspace.py::test_workspace_reserves_batch_dimension_and_fixed_protocol_buffers": "l1",
     "tests/v1/beam/test_beam_postprocess_workspace.py::test_workspace_result_count_bounds": "l1",
     "tests/v1/beam/test_beam_postprocess_workspace.py::test_workspace_views_are_contiguous_and_addresses_stay_stable": "l1",
-    "tests/v1/beam/test_beam_reorder.py::test_group_token_num_matches_bincount_cumsum": "l1",
-    "tests/v1/beam/test_beam_reorder.py::test_group_token_num_round_trips_sorted_parents": "l1",
-    "tests/v1/beam/test_beam_reorder.py::test_group_token_num_unsorted_parent_yields_sorted_grouping": "l1",
     "tests/v1/beam/test_beam_reorder.py::test_reorder_cascade_mode_matches_beam_kernels": "l1",
-    "tests/v1/beam/test_beam_reorder.py::test_reorder_xllm_fused_agrees_with_onerec_golden_on_npu": "l2",
-    "tests/v1/beam/test_beam_reorder.py::test_reorder_xllm_mode_falls_back_for_unsorted_or_shrunk": "l2",
-    "tests/v1/beam/test_beam_reorder.py::test_reorder_xllm_mode_fused_matches_references_on_npu": "l2",
     "tests/v1/beam/test_beam_request_unit.py::TestBeamKernelsDynamicBeamCount::test_cache_and_select_shrinking_beam_count": "l1",
     "tests/v1/beam/test_beam_request_unit.py::TestBeamKernelsDynamicBeamCount::test_fixed_width_full_reorder_still_works": "l1",
     "tests/v1/beam/test_beam_request_unit.py::test_beam_search_params_enforces_global_width_limit": "l1",
@@ -1589,9 +1357,6 @@
     },
     "tests/v1/beam/test_dynamic_beam.py::test_gpu_single_step_packing_filters_before_return_limit": "l1",
     "tests/v1/beam/test_dynamic_beam.py::test_initialize_treats_non_finite_scores_as_invalid": "l1",
-    "tests/v1/beam/test_dynamic_beam.py::test_packed_bank_pruning_releases_only_uncaptured_widths": "l1",
-    "tests/v1/beam/test_dynamic_beam.py::test_packed_initialization_rejects_active_sessions": "l1",
-    "tests/v1/beam/test_dynamic_beam.py::test_packed_reorder_matches_parent_gather": "l1",
     "tests/v1/beam/test_dynamic_beam.py::test_request_local_kv_fanout": {
       "rules": [
         {
@@ -1734,22 +1499,6 @@
     "tests/v1/beam/test_dynamic_beam.py::test_select_ignores_non_finite_parent_scores_per_batch": "l1",
     "tests/v1/beam/test_dynamic_beam.py::test_select_never_promotes_non_finite_candidates": "l1",
     "tests/v1/beam/test_dynamic_beam.py::test_widening_keeps_multiple_winners_from_one_parent": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_all_invalid_candidates_produce_negative_infinity_and_zero_tokens": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_candidate_top_k_clamps_to_output_width": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_finite_fp32_accumulation_overflow_cannot_displace_finite_winner": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_idle_pruning_releases_unused_banks_and_retains_captured_addresses": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_invalid_stage_or_result_width_is_rejected": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_late_packing_is_rejected_after_graph_capture": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_nonfinite_candidate_cannot_displace_finite_winner": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_nonfinite_parent_is_rejected_even_after_initialization": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_nonfinite_selection_remains_request_local": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_per_parent_beam_widths_controls_per_parent_candidate_width": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_per_parent_beam_widths_is_validated_against_retained_widths": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_prefill_nonfinite_scores_and_masked_candidates_are_invalid": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_schedule_geometry_uses_previous_width_for_each_request": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_stage_banks_cannot_be_pruned_during_active_session": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_stage_schedule_counts_only_generated_tokens": "l1",
-    "tests/v1/beam/test_dynamic_beam_npu.py::test_stage_selection_matches_independent_beam_reference_and_preserves_request_kv": "l1",
     "tests/v1/beam/test_incremental_beam_attention.py::test_incremental_metadata_builder_uses_active_session_contract": "l1",
     "tests/v1/beam/test_incremental_beam_attention.py::test_pool_to_suffix_copy_is_beam_major": "l1",
     "tests/v1/beam/test_incremental_beam_attention.py::test_suffix_buf_from_session_returns_correct_slice": "l1",
@@ -1889,20 +1638,10 @@
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_full_vocab_scores_match_scalar_enumeration": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_native_request_candidate_width_is_checked_at_device_admission": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_nonfinite_logits_never_become_candidates_or_poison_finite_rows": "l1",
-    "tests/v1/engine/test_unconstrained_beam_npu.py::test_npu_device_validation_accepts_partial_non_beam_config": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_ordinary_scores_remain_close_to_direct_fp32_normalization": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_scores_are_normalized_before_candidate_truncation": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_selection_preserves_caller_owned_fp32_nonfinite_logits": "l1",
     "tests/v1/engine/test_unconstrained_beam_npu.py::test_temperature_dtype_matches_native_npu_arithmetic": "l1",
-    "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_device_admission_preserves_supported_and_existing_paths": "l1",
-    "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_engine_config_preserves_supported_and_existing_paths": "l1",
-    "tests/v1/engine/test_unconstrained_runner_config_npu.py::test_native_npu_admission_rejects_candidate_width_before_preprocessing": "l1",
-    "tests/v1/test_compat_npu.py::test_ascend_config_filter_leaves_ordinary_config_untouched": "l1",
-    "tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config": "l1",
-    "tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure": "l1",
-    "tests/v1/test_compat_npu.py::test_ascend_entry_installs_filter_before_delegating": "l1",
-    "tests/v1/test_compat_npu.py::test_import_does_not_load_npu_worker": "l1",
-    "tests/v1/worker/test_ascend_v2_output.py::test_stop_aware_result_ranks_before_truncation_without_exposing_scores": "l1",
     "tests/v1/worker/test_beam_decode_graph.py::test_capture_model_install_policy_is_explicit": "l1",
     "tests/v1/worker/test_beam_decode_graph.py::test_context_replacement_fails_before_graph_launch": "l1",
     "tests/v1/worker/test_beam_decode_graph.py::test_equal_token_counts_do_not_alias_different_beam_geometries": "l1",
@@ -2134,7 +1873,6 @@
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_small_buckets_opt_in": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_match_bucket_standard": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_multi_req_graph_buffers": "l1",
-    "tests/v1/worker/test_prefill_graph_runner.py::test_npu_gates_allow_prefill_graph": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_opt_in_graded_b4_prefill_graph_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_bucket_config": "l1",
     "tests/v1/worker/test_prefill_graph_runner.py::test_platform_dispatcher": "l1",
@@ -2161,7 +1899,6 @@
     "tests/v1/worker/test_prefill_graph_runner_v2_gpu.py::test_replacing_bound_manager_is_error": "l1",
     "tests/v1/worker/test_prefill_graph_runner_v2_gpu.py::test_unknown_error_wrapping_capture_error_is_not_recoverable": "l1",
     "tests/v1/worker/test_prefill_graph_runner_v2_gpu.py::test_unknown_or_fatal_full_errors_abort_without_publication": "l1",
-    "tests/v1/worker/test_sid_stage_loading_npu.py::test_shared_cuda_loader_does_not_create_npu_sid_state": "l1",
     "tests/v1/worker/test_v2_multibatch.py::test_capture_attention_bounds_are_local_to_v2_pure_prefill": "l1",
     "tests/v1/worker/test_v2_multibatch.py::test_prefill_restores_member_order_without_reordering_native_state": "l1",
     "tests/v1/worker/test_v2_multibatch.py::test_retirement_preserves_runner_policy_and_scheduler_output": "l1",

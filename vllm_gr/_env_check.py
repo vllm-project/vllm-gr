@@ -32,9 +32,7 @@ def check_opencv_env() -> None:
             f"Multiple opencv packages detected: {pkg_list}\n"
             "They all provide cv2 and conflict with each other.\n"
             f"Fix: pip uninstall {' '.join(others)} -y, then keep exactly one "
-            "opencv distribution. On CUDA/CPU reinstall "
-            "opencv-python-headless>=4.13.0; on Ascend restore the "
-            "opencv-python-headless supplied by the vendor image."
+            "opencv distribution. Reinstall opencv-python-headless>=4.13.0."
         )
 
     # numpy 2.x ABI vs cv2 compiled against numpy 1.x

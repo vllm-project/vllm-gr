@@ -35,6 +35,8 @@ from tests.helpers.result import write_json
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
+RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+
 
 def test_ascend_recall_config(tmp_path: Path) -> None:
     config = recall_gr_config(
@@ -111,9 +113,13 @@ def recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, An
         metrics = json.loads(path.read_text())
         metrics["runtime_provenance"] = {
             "accelerator": "Ascend test",
-            "runner_classes": ["AscendGRModelRunner"],
+            "runner_classes": [RUNNER],
             "worker_identities": [
-                {"runner": "AscendGRModelRunner", "device": "npu:0", "native_v2": True}
+                {
+                    "runner": RUNNER,
+                    "device": "npu:0",
+                    "native_v2": True,
+                }
             ],
         }
         metrics["batch_counts"] = {"4": 250}
@@ -260,9 +266,21 @@ def test_ascend_rejects_metrics_from_a_different_commit(recording: tuple[Path, A
     "identity",
     [
         None,
-        [{"runner": "LegacyV1", "device": "npu:0", "native_v2": True}],
-        [{"runner": "AscendGRModelRunner", "device": "cuda:0", "native_v2": True}],
-        [{"runner": "AscendGRModelRunner", "device": "npu:0", "native_v2": False}],
+        [{"runner": "other.Runner", "device": "npu:0", "native_v2": True}],
+        [
+            {
+                "runner": RUNNER,
+                "device": "cuda:0",
+                "native_v2": True,
+            }
+        ],
+        [
+            {
+                "runner": RUNNER,
+                "device": "npu:0",
+                "native_v2": False,
+            }
+        ],
     ],
 )
 def test_ascend_rejects_worker_identities_that_contradict_the_replay(

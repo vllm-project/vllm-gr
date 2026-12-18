@@ -234,7 +234,6 @@ def npu_dynamic_engine_args(
         "beam_graph_enabled": False,
         "decode_graph_batch_size": 2,
         "decode_graph_widths": [8, 16, 32],
-        "npu_decode_execution": "xllm",
         "constraint_mode": "table",
         "constraint_table": {
             "backend": "platform",

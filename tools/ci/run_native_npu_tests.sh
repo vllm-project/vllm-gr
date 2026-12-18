@@ -27,7 +27,8 @@ rm -f "$runtime_spec"
 if [[ "$phase" == ready ]]; then
     # Host contracts and representative real device kernels; no weights.
     python3 -m pytest --strict-test-levels -sv -m 'l2 and npu_test' \
-        tests/engine/test_native_engine_args_example.py
+        tests/engine/test_native_engine_args_example.py \
+        tests/v1/worker/test_ascend_v2_terminal_npu.py
     exec python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
         --strict-test-levels --durations=10 -sv -m 'l1 or (l2 and not model_test)' tests/ascend
 fi
@@ -55,6 +56,7 @@ python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
 
 # Exercise the public entrypoints with a tiny local model and the pinned OneRec checkpoint.
 e2e=(tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
+     tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_public_api_end_to_end
      tests/e2e/test_onerec_sessions_npu.py
      tests/e2e/test_engine_entrypoint_startup_npu.py)
 if [[ "$phase" == nightly ]]; then

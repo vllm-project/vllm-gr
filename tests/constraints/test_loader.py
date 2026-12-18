@@ -4,14 +4,9 @@
 
 from __future__ import annotations
 
-import gc
-import importlib
-import weakref
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -19,18 +14,16 @@ import torch
 
 from tests.constraints.test_table import make_table
 from vllm_gr.config import ConstraintBackendKind, ConstraintTableSpec
-from vllm_gr.constraints import loader, npu_tables, readiness
+from vllm_gr.constraints import loader, readiness
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
-from vllm_gr.constraints.backend import INVALID_LOGIT, ConstraintBackendInfo
-from vllm_gr.constraints.npu_backend import NPUConstraintBackend
-from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+from vllm_gr.constraints.backend import INVALID_LOGIT
+from vllm_gr.constraints.table import ConstraintTable
 from vllm_gr.constraints.validity import (
     constraint_candidate_counts,
     valid_mask_from_counts,
 )
 from vllm_gr.ops.rec_constrained_topk import rec_constrained_topk_torch
-
-npu_op_module = importlib.import_module("vllm_gr.ops.npu.rec_constrained_topk")
+from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
 
 
 def _config(path: Path, digest: str, **overrides: object) -> ConstraintTableSpec:
@@ -82,7 +75,7 @@ def test_cpu_loader_constructs_info_from_canonical_artifact(tmp_path: Path) -> N
     assert backend.info.max_rows == 7
 
 
-@pytest.mark.parametrize("backend", [ConstraintBackendKind.CUDA, ConstraintBackendKind.NPU])
+@pytest.mark.parametrize("backend", [ConstraintBackendKind.CUDA])
 def test_npu_top_k_limit_fails_before_artifact_io(
     monkeypatch: pytest.MonkeyPatch, backend: ConstraintBackendKind
 ) -> None:
@@ -109,121 +102,6 @@ def test_npu_top_k_limit_fails_before_artifact_io(
         )
 
 
-def test_strict_npu_resolver_never_returns_torch_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(npu_op_module, "_custom_ops", lambda: None)
-    with pytest.raises(RuntimeError, match="custom_ops_lib"):
-        npu_op_module.resolve_rec_constrained_topk_npu()
-
-
-@pytest.mark.l1
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("step", [1, 2])
-def test_npu_wrapper_validates_degree_capacity(monkeypatch: pytest.MonkeyPatch, step: int) -> None:
-    table = make_table()
-    op = Mock(return_value=(torch.zeros((1, 1), dtype=torch.int32), torch.zeros((1, 1))))
-    monkeypatch.setattr(
-        npu_op_module, "_custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op)
-    )
-    inputs = (
-        torch.zeros((1, table.metadata.vocab_size)),
-        torch.zeros((1, 3), dtype=torch.int32),
-        *(torch.tensor(getattr(table, name)) for name in CONSTRAINT_TABLE_TENSOR_NAMES),
-        torch.ones(1),
-    )
-    npu_op_module.rec_constrained_topk_npu(*inputs, current_step=step, top_k=1)
-    expected_bounds = (2, 0) if step == 1 else (0, 2)
-    assert op.call_args.args[-2:] == expected_bounds
-
-    op.reset_mock()
-    bound_name = f"max_prefix{step}_degree"
-    with pytest.raises(ValueError, match=bound_name):
-        npu_op_module.rec_constrained_topk_npu(
-            *inputs, current_step=step, top_k=1, **{bound_name: 1}
-        )
-    op.assert_not_called()
-
-
-def test_npu_known_last_vocab_prefix_limitation_fails_closed() -> None:
-    table = make_table(
-        first_token_ids=np.asarray([1, 3, 5], dtype=np.int32),
-        prefix1_offsets=np.asarray([0, 0, 2, 2, 3, 3, 4], dtype=np.int32),
-        prefix1_values=np.asarray([2, 4, 5, 0], dtype=np.int32),
-        prefix1_pair_keys=np.asarray([8, 10, 23, 30], dtype=np.int64),
-        prefix2_value_offsets=np.asarray([0, 2, 3, 5, 6], dtype=np.int32),
-        prefix2_values=np.asarray([0, 1, 3, 1, 4, 2], dtype=np.int32),
-    )
-    with pytest.raises(RuntimeError, match="vocab_size - 1"):
-        loader._reject_unsupported_last_vocab_prefix(table)  # noqa: SLF001
-
-
-@pytest.mark.parametrize("failure_index", range(1, 7))
-def test_upload_failure_rethrows_original_exception_and_releases_tensors(
-    failure_index: int,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = make_table()
-    error = RuntimeError("third upload failed")
-    references: list[weakref.ReferenceType[torch.Tensor]] = []
-    calls = 0
-
-    def upload(array: np.ndarray, device: torch.device) -> torch.Tensor:
-        nonlocal calls
-        del array, device
-        calls += 1
-        if calls == failure_index:
-            raise error
-        tensor = torch.zeros(1)
-        references.append(weakref.ref(tensor))
-        return tensor
-
-    monkeypatch.setattr(loader, "_upload_table_tensor", upload)
-    with pytest.raises(RuntimeError) as raised:
-        loader._upload_npu_backend(  # noqa: SLF001
-            table,
-            device=torch.device("cpu"),
-            op=lambda *args: (torch.empty(0), torch.empty(0)),
-            max_top_k=2,
-            max_rows=2,
-        )
-    assert raised.value is error
-    gc.collect()
-    assert all(reference() is None for reference in references)
-
-
-def test_upload_sync_failure_releases_all_created_tensors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = make_table()
-    error = RuntimeError("upload stream sync failed")
-    references: list[weakref.ReferenceType[torch.Tensor]] = []
-
-    def upload(array: np.ndarray, device: torch.device) -> torch.Tensor:
-        del array, device
-        tensor = torch.zeros(1)
-        references.append(weakref.ref(tensor))
-        return tensor
-
-    def fail_sync(device: torch.device) -> None:
-        del device
-        raise error
-
-    monkeypatch.setattr(loader, "_upload_table_tensor", upload)
-    monkeypatch.setattr(readiness, "synchronize", fail_sync)
-    with pytest.raises(RuntimeError) as raised:
-        loader._upload_npu_backend(  # noqa: SLF001
-            table,
-            device=torch.device("cpu"),
-            op=lambda *args: (torch.empty(0), torch.empty(0)),
-            max_top_k=2,
-            max_rows=2,
-        )
-    assert raised.value is error
-    gc.collect()
-    assert all(reference() is None for reference in references)
-
-
 def test_unique_storage_memory_is_deduplicated() -> None:
     base = torch.zeros(16, dtype=torch.int32)
     other = torch.zeros(3, dtype=torch.int64)
@@ -233,77 +111,19 @@ def test_unique_storage_memory_is_deduplicated() -> None:
     )
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize("eligible", [False, True])
-def test_npu_stage_vocab_allocation_requires_explicit_eligible_worker(
-    enabled: bool, eligible: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    table = make_table()
-    allocations: list[ConstraintTable] = []
-
-    def build_stage_vocab(table: ConstraintTable, *args: object) -> None:
-        allocations.append(table)
-
-    monkeypatch.setattr(npu_tables, "build_npu_stage_vocab", build_stage_vocab)
-    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    backend, _ = loader._upload_npu_backend(  # noqa: SLF001
-        table,
-        device=torch.device("cpu"),
-        op=lambda *args: (torch.empty(0), torch.empty(0)),
-        max_top_k=2,
-        max_rows=2,
-        enable_npu_stage_vocab=eligible,
-        stage_lm_head=enabled,
-    )
-    try:
-        assert allocations == ([table] if eligible and enabled else [])
-        assert backend.stage_vocab is None
-    finally:
-        backend.close()
-
-
-def test_direct_npu_upload_does_not_allocate_stage_vocab_by_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        npu_tables,
-        "build_npu_stage_vocab",
-        lambda *args, **kwargs: pytest.fail("Direct backend upload has no eligible runner"),
-    )
-    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    backend, _ = loader._upload_npu_backend(  # noqa: SLF001
-        make_table(),
-        device=torch.device("cpu"),
-        op=lambda *args: (torch.empty(0), torch.empty(0)),
-        max_top_k=2,
-        max_rows=2,
-    )
-    try:
-        assert backend.stage_vocab is None
-    finally:
-        backend.close()
-
-
 def _readiness_backend(
     op: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     *,
     table: ConstraintTable,
     top_k: int,
-) -> NPUConstraintBackend:
-    tensors = {
-        name: torch.from_numpy(np.array(getattr(table, name), copy=True))
-        for name in CONSTRAINT_TABLE_TENSOR_NAMES
-    }
-    return NPUConstraintBackend(
-        **tensors,
-        info=ConstraintBackendInfo(
-            table_metadata=table.metadata,
-            backend=ConstraintBackendKind.NPU,
-            max_top_k=top_k,
-            max_rows=2,
-            host_memory_bytes=0,
-            device_memory_bytes=table.total_bytes,
-        ),
+    dtype: torch.dtype = torch.float32,
+) -> AscendConstraintBackend:
+    return AscendConstraintBackend(
+        table,
+        device=torch.device("cpu"),
+        max_top_k=top_k,
+        max_rows=2,
+        dtype=dtype,
         op=op,
     )
 
@@ -358,19 +178,9 @@ def test_readiness_accepts_normalized_reference_at_top_k_256(
 ) -> None:
     table = make_table(first_token_ids=np.asarray([1, 3, 4], dtype=np.int32))
 
-    backend = _readiness_backend(_fused_candidate_set_op, table=table, top_k=256)
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    try:
-        readiness.run_device_readiness(
-            backend,
-            cases=readiness.readiness_cases(table, 256),
-            device=torch.device("cpu"),
-            dtype=dtype,
-            max_rows=2,
-            normalize_over_candidates=True,
-        )
-    finally:
-        backend.close()
+    backend = _readiness_backend(_fused_candidate_set_op, table=table, top_k=256, dtype=dtype)
+    backend.close()
 
 
 @pytest.mark.parametrize("failure_mode", ["raw", "ignore_temperature", "top_k_normalized"])
@@ -433,20 +243,9 @@ def test_readiness_rejects_unnormalized_logprobs(
             )
         return tokens.to(torch.int32), logprobs.contiguous()
 
-    backend = _readiness_backend(broken_op, table=table, top_k=2)
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    try:
-        with pytest.raises(RuntimeError, match="normalized reference"):
-            readiness.run_device_readiness(
-                backend,
-                cases=readiness.readiness_cases(table, 2),
-                device=torch.device("cpu"),
-                dtype=torch.float32,
-                max_rows=2,
-                normalize_over_candidates=True,
-            )
-    finally:
-        backend.close()
+    with pytest.raises(RuntimeError, match="normalized reference"):
+        _readiness_backend(broken_op, table=table, top_k=2)
 
 
 @pytest.mark.parametrize("failed_step", [0, 1, 2])
@@ -455,10 +254,6 @@ def test_readiness_failure_closes_backend_and_preserves_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     table = make_table()
-    tensors = {
-        name: torch.from_numpy(np.array(getattr(table, name), copy=True))
-        for name in CONSTRAINT_TABLE_TENSOR_NAMES
-    }
     error = RuntimeError(f"step {failed_step} launch failed")
 
     def op(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
@@ -466,35 +261,20 @@ def test_readiness_failure_closes_backend_and_preserves_exception(
             raise error
         return _fused_candidate_set_op(*args)
 
-    backend = NPUConstraintBackend(
-        **tensors,
-        info=ConstraintBackendInfo(
-            table_metadata=table.metadata,
-            backend=ConstraintBackendKind.NPU,
-            max_top_k=2,
-            max_rows=2,
-            host_memory_bytes=0,
-            device_memory_bytes=table.total_bytes,
-        ),
-        op=op,
-    )
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    cases = readiness.readiness_cases(table, 2)
+    closed = []
+    original_close = AscendConstraintBackend.close
+
+    def close(backend: AscendConstraintBackend) -> None:
+        original_close(backend)
+        closed.append(backend)
+
+    monkeypatch.setattr(AscendConstraintBackend, "close", close)
     with pytest.raises(RuntimeError) as raised:
-        try:
-            readiness.run_device_readiness(
-                backend,
-                cases=cases,
-                device=torch.device("cpu"),
-                dtype=torch.float32,
-                max_rows=2,
-                normalize_over_candidates=True,
-            )
-        except BaseException:
-            backend.close()
-            raise
+        _readiness_backend(op, table=table, top_k=2)
     assert raised.value is error
-    assert backend._first_token_ids is None  # noqa: SLF001
+    assert len(closed) == 1
+    assert not closed[0]._root_tables  # noqa: SLF001
 
 
 pytestmark = pytest.mark.cpu_test

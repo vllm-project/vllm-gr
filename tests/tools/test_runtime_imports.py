@@ -58,7 +58,6 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
     text = "import triton\nimport triton.language as tl"
     for kernel in (
         "ops/cuda/op.py",
-        "ops/npu/op.py",
         "platforms/npu/ops/beam_kernel.py",
         "platforms/npu/ops/candidate_topk.py",
         "platforms/npu/ops/qkv_kernel.py",

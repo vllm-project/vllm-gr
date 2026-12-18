@@ -41,7 +41,7 @@ class TestRuntimeResolution(unittest.TestCase):
             self.assertIsNotNone(runtime.check_origin("vllm", shadow, root, [prefix], npu=True))
             self.assertIsNotNone(
                 runtime.check_origin(
-                    "vllm_ascend", source / "vllm_ascend/__init__.py", root, [prefix], npu=True
+                    "torch_npu", source / "torch_npu/__init__.py", root, [prefix], npu=True
                 )
             )
 
@@ -73,9 +73,7 @@ class TestRuntimeResolution(unittest.TestCase):
             "setup.py": 'VLLM_GR_BASE_VERSION = "0.29.0"\n',
             "pyproject.toml": '[tool.setuptools_scm]\nfallback_version = "0.29.0"\n',
             "vllm_gr/_env_check.py": (
-                '_SUPPORTED_VLLM_VERSION = "0.29.0"\n'
-                '_SUPPORTED_VLLM_ASCEND_VERSION = "0.29.0rc1"\n'
-                '_SUPPORTED_TRITON_ASCEND_VERSION = "3.2.1"\n'
+                '_SUPPORTED_VLLM_VERSION = "0.29.0"\n_SUPPORTED_TRITON_ASCEND_VERSION = "3.2.1"\n'
             ),
             "requirements/cuda.txt": "-r common.txt\nvllm==0.29.0\n",
             "requirements/npu.txt": "vllm==0.29.0\ntorch==2.11.0\ntorch-npu==2.11.0\n",
@@ -265,9 +263,7 @@ class TestRuntimeResolution(unittest.TestCase):
     def test_local_build_suffix_is_allowed_but_rc_is_not_stable(self) -> None:
         self.assertEqual(runtime.check_versions({"vllm": "0.30.0"}, {"vllm": "0.30.0+cu130"}), [])
         self.assertTrue(runtime.check_versions({"vllm": "0.30.0"}, {"vllm": "0.30.0rc2"}))
-        self.assertTrue(
-            runtime.check_versions({"vllm-ascend": "0.30.0rc2"}, {"vllm-ascend": "0.30.0"})
-        )
+        self.assertTrue(runtime.check_versions({"vllm": "0.30.0rc2"}, {"vllm": "0.30.0"}))
 
     def test_cache_isolated_by_python_architecture_and_dependencies(self) -> None:
         original = runtime.resolve(self.repo, "cuda")["cache_key"]

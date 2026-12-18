@@ -7,14 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from vllm_gr.utils import accelerator, npu_adapter
+from vllm_gr.utils import accelerator
 
 
 @pytest.mark.parametrize("initialized", [False, True])  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
 def test_release_memory_preserves_npu_initialization_state(
     monkeypatch: pytest.MonkeyPatch, initialized: bool
 ) -> None:
-    assert npu_adapter is accelerator
     state = {"initialized": initialized}
 
     def synchronize() -> None:
@@ -34,7 +34,7 @@ def test_release_memory_preserves_npu_initialization_state(
         empty_cache=Mock(),
         ipc_collect=Mock(),
     )
-    monkeypatch.setattr(npu_adapter, "torch", SimpleNamespace(npu=npu, cuda=cuda))
+    monkeypatch.setattr(accelerator, "torch", SimpleNamespace(npu=npu, cuda=cuda))
 
     accelerator.release_accelerator_memory()
 

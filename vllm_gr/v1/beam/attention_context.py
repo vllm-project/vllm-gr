@@ -23,12 +23,9 @@ class BeamDecisionBuffers:
     """Device-resident beam-decision state.
 
     Holds ``sequence`` / ``beam_scores`` / ``group_token_num`` so that the
-    beam decision (``beam_search_group`` / ``beam_search_rec_final_select`` +
-    ``select_unshared_kv``) can run on the NPU worker with stable addresses,
-    matching the device Beam update order. The
-    buffers are sized to (max_batch, max_beams, max_decode_steps) and are
-    never reallocated after construction — this keeps every address stable
-    for ACL graph capture/replay and for the fused xllm decision operators.
+    beam decision can run with stable addresses. The buffers are sized to
+    (max_batch, max_beams, max_decode_steps) and are never reallocated after
+    construction, allowing graph capture and replay.
     """
 
     def __init__(
@@ -106,7 +103,6 @@ class BeamAttentionContext:
         device: torch.device,
         dtype: torch.dtype,
     ):
-        self.decode_mode = "cascade"
         self.enable_short_suffix_attention = False
         _validate_pool_dtype(dtype)
 

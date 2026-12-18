@@ -76,9 +76,7 @@ class TestCustomAttentionBackendMarker(unittest.TestCase):
         """--attention-backend CUSTOM persists the marker; the field stays native.
 
         The Beam intent travels in the GR configuration marker; the platform
-        seam resolves it from there. attention_config keeps whatever the
-        vendor runtime left (vllm-ascend clears the explicit backend during
-        VllmConfig creation), so nothing is restored at engine construction.
+        seam resolves it without changing the native attention configuration.
         """
         from vllm_gr.engine.arg_utils_gr import create_engine_config
 
@@ -251,8 +249,8 @@ class TestCustomBackendMarkerSerialization(unittest.TestCase):
         assert parse_gr_config(restored).attention_backend is GRAttentionBackend.CUSTOM
 
 
-class TestNpuDefaultBlockSize(unittest.TestCase):
-    """Guard the vLLM 16 / vLLM-Ascend 128 default mismatch."""
+class TestDefaultBlockSize(unittest.TestCase):
+    """Keep the CUDA default block size."""
 
     @staticmethod
     def _config(*, user_specified=False, is_hybrid=False):
@@ -264,30 +262,7 @@ class TestNpuDefaultBlockSize(unittest.TestCase):
             model_config=SimpleNamespace(is_hybrid=is_hybrid),
         )
 
-    def test_npu_uses_128_when_block_size_was_not_explicit(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config()
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 128
-
-    def test_npu_preserves_explicit_block_size(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config(user_specified=True)
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 16
-
-    def test_npu_preserves_hybrid_model_block_size(self):
-        from tests.helpers.ascend_platform import AscendGRPlatform
-
-        config = self._config(is_hybrid=True)
-        AscendGRPlatform().check_and_update_gr_config(config)
-
-        assert config.cache_config.block_size == 16
-
+    @pytest.mark.l1
     def test_gpu_keeps_vllm_default(self):
         from tests.helpers.cuda_platform import CudaGRPlatform
 

@@ -11,9 +11,7 @@ GPU-aligned e2e NPU dashboard from the archived results.
 The measured trend is the canonical offline E2E miss/hit pair: a cold prefix
 cache miss followed by an identical repeated call, each bracketed by one outer
 monotonic clock and a final ``torch.npu.synchronize()`` completion fence. A
-repeated call qualifies as a hit only with observed full-prefix reuse. This
-is the difference from the legacy NPU ``Batch latency`` metric, which stopped
-at output-object return without a device fence.
+repeated call qualifies as a hit only with observed full-prefix reuse.
 
 A post-canonical diagnostic pass then re-measures a subset of the batches with
 ``torch.npu.Event`` stage timing modeled on the GPU CUDA-event code in
@@ -203,8 +201,7 @@ def make_prompt(tokenizer: Any, path: Path, input_len: int) -> list[int]:
     """Shape the single prompt text to ``input_len - 1`` tokens.
 
     ``input_len`` includes the begin token appended by ``beam_search_v1``, so the
-    submitted prompt is ``input_len - 1`` tokens (matching the legacy NPU
-    ``make_prompt`` contract).
+    submitted prompt is ``input_len - 1`` tokens.
     """
     submitted_len = input_len - 1
     if submitted_len <= 0:
@@ -341,19 +338,6 @@ def build_engine_kwargs(
         "gpu_memory_utilization": 0.5,
         "enforce_eager": execution == "eager",
     }
-    # vllm-ascend 0.30 enables the ``norm_quant`` graph fusion by default. Its
-    # pattern references ``aclnnAddRmsNormBias``, a custom op whose tiling is
-    # only found when ASCEND_CUSTOM_OPP_PATH is set (EZ1008 "tiling function
-    # does not exist" otherwise). OneRec is loaded as float, so the quantization
-    # fusion has no benefit either way; this env gate lets the runner keep it
-    # off until a control run proves ASCEND_CUSTOM_OPP_PATH alone suffices.
-    if os.environ.get("NPU_FUSE_NORM_QUANT", "").strip().lower() in (
-        "0",
-        "false",
-        "off",
-        "no",
-    ):
-        kwargs["additional_config"] = {"ascend_compilation_config": {"fuse_norm_quant": False}}
     return kwargs
 
 
@@ -1054,7 +1038,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         prompt_token_ids = make_prompt(tokenizer, args.prompt.resolve(), args.input_length)
         # Keep prefix caching enabled, but give each request a unique salt so
         # duplicate batch rows never share the same prompt block before their
-        # atomic Prefill completes (mirrors the legacy NPU benchmark).
+        # atomic Prefill completes.
         request_prompts = [
             {
                 "prompt_token_ids": list(prompt_token_ids),

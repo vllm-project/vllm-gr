@@ -203,8 +203,8 @@ def test_grpc_uses_admitted_decode_budget(size, steps, widths, budget, accepted)
     from dataclasses import asdict
 
     from tests.entrypoints.grpc.test_grpc_entry import engine, message
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     backend = engine()
     config = _config(budget=budget, constrained=steps == 3).vllm_config

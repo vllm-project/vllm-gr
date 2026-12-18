@@ -466,12 +466,7 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A requested native CUSTOM backend reaches the worker through GR settings.
-
-    The native field is not the carrier: vLLM-Ascend resets it to None while
-    creating the configuration, and the GR Worker writes it back from these
-    settings before building its runner.
-    """
+    """A requested native CUSTOM backend reaches the worker through GR settings."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_gr.config import GRAttentionBackend

@@ -152,21 +152,6 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         self.num_kv_heads = num_kv_heads or num_heads
         self.head_size = head_size
         self.scale = scale
-        self._gr_execution = None
-
-    def validate_execution(self, execution):
-        from .ops import xattention
-
-        if execution is not xattention or not execution.is_available():
-            raise RuntimeError("Ascend Beam requires XAttention")
-
-    def bind_gr_attention_execution(self, execution):
-        self.validate_execution(execution)
-        self._gr_execution = execution
-
-    def release_gr_attention_execution(self, execution):
-        if self._gr_execution is execution:
-            self._gr_execution = None
 
     def forward(
         self,
@@ -185,9 +170,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         if isinstance(attn_metadata, BeamDecodeMetadata):
             from .ops import xattention
 
-            execution = self._gr_execution or xattention
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
-            result = execution.xattention_decode(
+            result = xattention.xattention_decode(
                 query,
                 key,
                 value,

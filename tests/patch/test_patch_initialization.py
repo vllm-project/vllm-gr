@@ -77,51 +77,6 @@ def test_flat_logprobs_patch_preserves_offsets_and_optional_columns(
     assert flat.decoded_tokens == ["b", "c", None]
 
 
-def test_runtime_patch_order_preserves_ascend_initialization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm_gr.patch as runtime_patch
-    import vllm_gr.platforms as table
-    from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_compat
-    from vllm_gr.platforms.npu import spawn_patch
-
-    monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
-    call_order: list[str] = []
-
-    def apply_npu_spawn() -> int:
-        call_order.append("npu_spawn")
-        return 1
-
-    def sanitize(cls: object) -> int:
-        call_order.append("sanitize")
-        return 1
-
-    def apply_beam(integration: AscendGRPlatform) -> int:
-        assert isinstance(integration, AscendGRPlatform)
-        call_order.append("beam")
-        return 1
-
-    monkeypatch.setattr(
-        spawn_patch,
-        "apply_npu_spawn_patch",
-        apply_npu_spawn,
-    )
-    monkeypatch.setattr(
-        config_compat,
-        "apply_engine_core_config_sanitizer",
-        sanitize,
-    )
-    monkeypatch.setattr(
-        runtime_patch,
-        "_apply_gr_beam_patches",
-        apply_beam,
-    )
-
-    assert runtime_patch._apply_patches(force=True) == 2
-    assert call_order == ["npu_spawn", "sanitize", "beam"]
-
-
 def test_optional_patch_count_tracks_actual_installation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

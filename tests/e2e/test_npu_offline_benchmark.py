@@ -9,11 +9,8 @@ artifact per scenario under
 ``generated_data/benchmark_e2e/<slug>/vllm-gr-npu-e2e.json``. Buildkite uploads
 those artifacts; the dashboard repo downloads them and builds the e2e page.
 
-Each scenario runs in its own driver subprocess
-(``python -m tests.e2e.run_offline_benchmark_npu``): vllm-ascend keeps the ACL
-graph parameters as a process-global singleton (``acl_graph.set_graph_params``
-raises "Graph parameters have already been set!" on a second engine in the same
-process), so the matrix cannot reuse one process for multiple engine startups.
+Each scenario starts a fresh engine in its own driver subprocess
+(``python -m tests.e2e.run_offline_benchmark_npu``) to isolate graph and cache state.
 
 The model, catalog, and prompt are provisioned the same way as the Video-100
 gate (``test_onerec_video_benchmark.py``): the catalog/triples are generated at

@@ -174,40 +174,6 @@ def test_is_prefill_graph_enabled() -> None:
     assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
 
 
-def test_npu_gates_allow_prefill_graph(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(prefill_graph_common, "is_npu_platform", lambda: True)
-    from vllm_gr.v1.worker.prefill_graph_runner import (
-        is_prefill_graph_enabled,
-        is_prefill_phase_batch,
-    )
-
-    assert is_prefill_graph_enabled(MockModelRunner())
-    assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
-
-    # Prefill-phase batches classify as prefill-phase on NPU.
-    import numpy as np
-
-    input_batch = SimpleNamespace(
-        num_computed_tokens_cpu=np.array([0]),
-        num_prompt_tokens=np.array([128]),
-        req_id_to_index={"r1": 0},
-    )
-    runner = SimpleNamespace(input_batch=input_batch)
-    output_std = SimpleNamespace(
-        scheduled_new_reqs=[SimpleNamespace(req_id="r1")],
-        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
-        beam_data={},
-        scheduled_spec_decode_tokens={},
-        scheduled_encoder_inputs={},
-        num_scheduled_tokens={"r1": 1},
-    )
-    assert is_prefill_phase_batch(runner, output_std) is True
-
-
 def test_multi_req_graph_buffers() -> None:
     runner = MockModelRunner()
     graph_runner = StubPrefillRunner(runner, buckets=[1024])
