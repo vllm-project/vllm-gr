@@ -13,6 +13,13 @@ class AscendUserKVPrefill:
     repeat: bool
 
 
+@dataclass(frozen=True, slots=True)
+class AscendUserKVPrefillBatch:
+    request_ids: tuple[str, ...]
+    rows: tuple[AscendUserKVPrefill, ...]
+    kv_blocks: tuple[tuple[int, ...], ...]
+
+
 def supports_repeat_source(
     groups: Mapping[tuple[int, int], int], prompt_length: int, query: int, source_length: int
 ) -> bool:

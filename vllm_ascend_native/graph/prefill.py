@@ -301,15 +301,25 @@ class PrefillGraphMixin:
         if user_kv_prefill is not None:
             cache = self.runner.kv_cache
             assert cache is not None
-            prompt = user_kv_prefill.prompt_tokens
-            pages = (prompt + cache.block_size - 1) // cache.block_size
+            prompts = tuple(row.prompt_tokens for row in user_kv_prefill)
             if (
-                tuple(starts) != (0, total)
-                or tuple(metadata.seq_lens) != (prompt,)
-                or user_kv_prefill.cached_tokens != prompt - total
+                batch not in (1, 2)
+                or len(prompts) != batch
+                or positions.shape != ids.shape
+                or starts[0] != 0
+                or starts[-1] != total
+                or tuple(metadata.seq_lens) != prompts
                 or metadata.block_table.ndim != 2
-                or metadata.block_table.shape[0] != 1
-                or metadata.block_table.shape[1] < pages
+                or metadata.block_table.shape[0] != batch
+                or metadata.block_table.shape[1]
+                < (max(prompts) + cache.block_size - 1) // cache.block_size
+                or any(
+                    not 0 <= row.cached_tokens < row.prompt_tokens
+                    or row.cached_tokens % cache.block_size
+                    or query != row.prompt_tokens - row.cached_tokens
+                    or (batch != 1 and row.repeat)
+                    for row, query in zip(user_kv_prefill, counts, strict=True)
+                )
                 or metadata.slot_mapping.numel() != total
             ):
                 self.misses += 1
@@ -324,9 +334,9 @@ class PrefillGraphMixin:
         for bucket in buckets:
             if bucket < total:
                 continue
-            repeat = user_kv_prefill is not None and user_kv_prefill.repeat
+            repeat = user_kv_prefill is not None and user_kv_prefill[0].repeat
             if repeat:
-                shape = (user_kv_prefill.prompt_tokens, total)
+                shape = (user_kv_prefill[0].prompt_tokens, total)
                 route = self.repeat_routes.get(shape)
                 if route is None:
                     self.misses += 1

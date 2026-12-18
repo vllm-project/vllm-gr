@@ -119,6 +119,32 @@ def test_prefill_plan_requires_a_valid_cached_extent(cached_tokens: Any) -> None
         UserKVPrefillPlan("populate", cached_tokens)
 
 
+def test_user_kv_counts_follow_request_identity_across_stages() -> None:
+    def stage(index: int) -> GRStageMetadata:
+        return replace(
+            metadata(index, request_ids=("session-0", "b"), prompt_counts=(7, 9)),
+            user_kv_managed=True,
+            user_kv_cached_tokens=(4, 0),
+        )
+
+    first, decode = stage(0), stage(1)
+    frame = dispatch(first)
+    frame.num_scheduled_tokens = {"b": 9, "session-0": 3}
+    frame.total_num_scheduled_tokens = 12
+    session = validate_dispatch_session(frame)
+    assert validate_dispatch_step(frame, session) == (first,)
+    frame.num_scheduled_tokens = {"b": 5, "session-0": 7}
+    with pytest.raises(ValueError, match="cached tokens disagree"):
+        validate_dispatch_step(frame, session)
+    for bad in ((4,), (4, False), (-1, 0), (7, 0)):
+        with pytest.raises(ValueError, match="cached token count"):
+            validate_dispatch_session(dispatch(replace(first, user_kv_cached_tokens=bad)))
+    with pytest.raises(ValueError, match="identity changed"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_cached_tokens=(0, 4))), session)
+    with pytest.raises(ValueError, match="cached token count"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_cached_tokens=(4, False))), session)
+
+
 def test_step_rejects_a_record_from_another_logical_batch() -> None:
     session = validate_dispatch_session(dispatch(metadata()))
     other = metadata(request_ids=("session-0:1",))

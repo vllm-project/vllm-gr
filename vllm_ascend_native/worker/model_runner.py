@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from ..attention.kv_cache import PagedKVCache
-from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
+from ..graph.user_kv import AscendUserKVPrefillBatch, supports_repeat_source
 from .input_batch import (
     HostVector,
     RequestState,
@@ -582,7 +582,7 @@ class AscendModelRunner:
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
-        user_kv_prefill: AscendUserKVPrefill | None = None,
+        user_kv_prefill: AscendUserKVPrefillBatch | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -595,7 +595,17 @@ class AscendModelRunner:
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
-        states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        try:
+            states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+            prefill_rows = (
+                batch.validate_user_kv(user_kv_prefill, cache.block_size)
+                if user_kv_prefill is not None
+                else None
+            )
+        except ValueError as error:
+            if user_kv_prefill is None:
+                raise
+            raise self._replay_error(str(error)) from error
         req_ids = batch.req_ids
         logits_indices = batch.logits_indices
         if output_request_ids is not None and output_request_ids != req_ids:
@@ -610,16 +620,6 @@ class AscendModelRunner:
             req_ids = output_request_ids
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
-        if user_kv_prefill is not None:
-            cached_tokens = user_kv_prefill.cached_tokens
-            prompt_tokens = user_kv_prefill.prompt_tokens
-            if (
-                not 0 <= cached_tokens < prompt_tokens
-                or cached_tokens % cache.block_size
-                or batch.query_start_loc != (0, prompt_tokens - cached_tokens)
-                or batch.seq_lens != (prompt_tokens,)
-            ):
-                raise self._replay_error("user_kv TND Prefill geometry changed before replay")
         cache.apply_scheduler_updates(scheduler_output)
         if not batch.req_ids:
             self.requests = states
@@ -641,7 +641,7 @@ class AscendModelRunner:
             metadata,
             device_logits_indices=indices,
             logits_projection=logits_projection,
-            user_kv_prefill=user_kv_prefill,
+            user_kv_prefill=prefill_rows,
         )
         self.requests = states
         return EagerStepOutput(req_ids, logits)

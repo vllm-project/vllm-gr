@@ -54,6 +54,7 @@ class DecodeGraphMixin:
         decode: dict[tuple[int, int], DecodeGraph]
         misses: int
         replays: dict[str, int]
+        decode_dispatches: dict[str, int]
 
         def _capture(self, entry, metadata): ...
 
@@ -89,7 +90,14 @@ class DecodeGraphMixin:
 
     def decode_bank(self, batch, width, steps):
         entry = self.decode.get((batch, width))
-        if entry is not None and entry.ready and entry.suffix_bank.steps == steps:
+        if (
+            entry is not None
+            and entry.ready
+            and entry.suffix_bank.steps == steps
+            and entry.suffix_bank.batch_size == batch
+            and entry.suffix_bank.beam_width == width
+            and entry.metadata.suffix_caches is entry.suffix_bank.caches
+        ):
             return entry.suffix_bank
         return None
 
@@ -102,6 +110,10 @@ class DecodeGraphMixin:
             or entry.graph is None
             or entry.output is None
             or metadata.suffix_caches is not entry.suffix_bank.caches
+            or ids.shape != (batch * width,)
+            or positions.shape != ids.shape
+            or metadata.block_table.ndim != 2
+            or metadata.block_table.shape[0] != batch
             or metadata.block_table.shape[1] > self.cols
             or not 0 <= metadata.decode_step < self.steps
         ):
@@ -119,4 +131,6 @@ class DecodeGraphMixin:
         # XAttention writes the current slot directly; no KV staging is needed.
         entry.graph.replay()
         self.replays["decode"] += 1
+        key = f"{batch}:{width}"
+        self.decode_dispatches[key] = self.decode_dispatches.get(key, 0) + 1
         return entry.output

@@ -1008,8 +1008,12 @@ def test_reload_checks_decode_peak_before_switch(
     mib = 1 << 20
     for batch in (1, 2, 4):
         storage = torch.empty(batch * 16 * mib, device="meta", dtype=torch.uint8)
-        bank = SimpleNamespace(batch_size=batch, beam_width=128, steps=2, storage=storage)
-        graph.decode[batch, 128] = SimpleNamespace(ready=True, suffix_bank=bank)
+        bank = SimpleNamespace(
+            batch_size=batch, beam_width=128, steps=2, storage=storage, caches={}
+        )
+        graph.decode[batch, 128] = SimpleNamespace(
+            ready=True, suffix_bank=bank, metadata=SimpleNamespace(suffix_caches=bank.caches)
+        )
     runner = SimpleNamespace(
         device=torch.device("cpu"),
         vllm_config=config,

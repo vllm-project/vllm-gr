@@ -149,6 +149,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self.capture_stream = None
         self.update_stream = None
         self.replays = {"decode": 0, "TND": 0, "BSND": 0}
+        self.decode_dispatches: dict[str, int] = {}
         if self.cached_specs:
             self.replays["BNSD"] = 0
         self.last_prefill_replay: tuple[str, int] | None = None
@@ -615,7 +616,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
                 "ACL Graph task update failed; restart the worker"
             ) from self._task_update_error
         if isinstance(metadata, BeamDecodeMetadata):
-            if require_full_decode and metadata.prefix_lens.numel() != 1:
+            if require_full_decode and metadata.prefix_lens.numel() not in (1, 2):
                 return None
             if not require_full_decode and self.piecewise is not None and self.piecewise.ready:
                 batch = metadata.prefix_lens.numel()
@@ -657,6 +658,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
             "decode_shapes": decode_shapes,
             "full_dispatches": self.replays["decode"],
+            "gr_decode_dispatches": dict(self.decode_dispatches),
             "fallbacks": self.decode_fallbacks,
             "decode_mode": "xllm",
             "prefill_shapes": prefill_shapes,

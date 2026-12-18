@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import torch
 
-from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace, check_user_kv_trace
 
 
 @pytest.fixture
@@ -232,7 +232,9 @@ def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | No
     # The native prefix hit and repeated populate schedule the same suffix.
     computed = 0 if cached == 0 else 128
     query = 136 - computed
-    graph = SimpleNamespace(replays={"TND": 0}, last_prefill_replay=("TND", query))
+    graph = SimpleNamespace(
+        replays={"TND": 0}, last_prefill_replay=("TND", query), decode_dispatches={}, misses=0
+    )
 
     def forward(*args: Any) -> None:
         graph.replays["TND"] += 1
@@ -265,9 +267,13 @@ def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | No
         beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
         output_options=SimpleNamespace(num_return_sequences=2),
         user_kv_plan=plan,
+        user_kv_managed=plan is not None,
+        user_kv_cached_tokens=(cached,) if cached is not None else None,
+        kv_blocks=(),
     )
     frame = SimpleNamespace(
-        scheduled_new_reqs=[SimpleNamespace(num_computed_tokens=computed)],
+        scheduled_new_reqs=[SimpleNamespace(req_id="r0", num_computed_tokens=computed)],
+        num_scheduled_tokens={"r0": query},
         **{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}},
     )
     probe = NPUV2BeamTrace(runtime, capture_user_kv=True)
@@ -345,6 +351,151 @@ def test_score_trace_snapshots_valid_beams_before_decode() -> None:
         [[102, 201, -0.5]],
         [[107, 203, -0.625], [107, 204, -0.75]],
     ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("computed", "hits"),
+    [
+        pytest.param((128,), None, id="native-b1"),
+        pytest.param((128,), (128,), id="managed-b1"),
+        pytest.param((128, 0), (128, 0), id="managed-b2"),
+    ],
+)
+def test_user_kv_prefill_trace_keeps_score_cache_evidence(
+    computed: tuple[int, ...], hits: tuple[int, ...] | None
+) -> None:
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    request_ids = tuple(f"r{i}" for i in range(len(computed)))
+    computed_by_request = dict(zip(request_ids, computed, strict=True))
+    scheduled_by_request = {rid: 256 - count for rid, count in computed_by_request.items()}
+    owner = SimpleNamespace(execute=lambda frame: None)
+    runtime = SimpleNamespace(
+        beam_execution=owner,
+        _forward=None,
+        prepare_inputs=None,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False)),
+    )
+    metadata = SimpleNamespace(
+        session_id="batch",
+        session_init=None,
+        owner_generation=1,
+        dispatch_id=1,
+        stage_index=0,
+        kind="prefill",
+        decode_step=None,
+        produces_output=True,
+        request_ids=request_ids,
+        num_prompt_tokens_by_request=(256,) * len(request_ids),
+        num_prompt_tokens=256 * len(request_ids),
+        beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
+        output_options=SimpleNamespace(num_return_sequences=2),
+        user_kv_managed=hits is not None,
+        user_kv_cached_tokens=hits,
+        kv_blocks=(),
+    )
+    frame = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id=rid, num_computed_tokens=count)
+            for rid, count in reversed(tuple(computed_by_request.items()))
+        ],
+        num_scheduled_tokens=scheduled_by_request,
+        **{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}},
+    )
+    probe = NPUV2BeamTrace(runtime, capture_user_kv=True, capture_scores=True)
+    try:
+        owner.execute(frame)
+    finally:
+        (event,) = probe.finish()
+
+    assert event["computed_by_request"] == computed_by_request
+    assert event["scheduled_by_request"] == scheduled_by_request
+    assert event["cached_tokens"] == (list(hits) if hits is not None else None)
+    if len(request_ids) == 1:
+        assert event["computed_tokens"] == computed[0]
+        assert event["user_kv_managed"] is (hits is not None)
+        assert event["user_kv_cached_tokens"] == (hits[0] if hits is not None else None)
+    else:
+        assert "user_kv_cached_tokens" not in event
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("fault", [None, "hits", "slots", "logits", "pages", "graph"])
+def test_user_kv_trace_uses_native_order_and_exact_graph_key(fault: str | None) -> None:
+    common = dict(
+        session_id="a",
+        owner_generation=1,
+        request_ids=["a", "b"],
+        managed=True,
+        cached_tokens=[2, 0],
+        runtime_mode="FULL",
+        misses=0,
+    )
+    pages = [[1, 2], [4, 5]]
+    prefill: dict[str, Any] = dict(
+        common,
+        stage=0,
+        kind="prefill",
+        session_items=["a", "b"],
+        input_request_ids=["b", "a"],
+        computed_by_request={"a": 2, "b": 0},
+        scheduled_by_request={"a": 2, "b": 3},
+        actual_tokens=5,
+        padded_tokens=5,
+        prefill_layout="TND",
+        gr_prefill_replay_delta={"5": 1},
+        beam_acl_replays=0,
+        full_by_shape={},
+        reserved_pages=[[1, 2, 3], [4, 5]],
+        input_ids=[20, 21, 22, 12, 13],
+        positions=[0, 1, 2, 2, 3],
+        logits_indices=[4, 2],
+        attention=dict(
+            block_size=2,
+            query_start_loc=[0, 3, 5],
+            seq_lens=[3, 4],
+            block_table=pages[::-1],
+            slot_mapping=[8, 9, 10, 4, 5],
+        ),
+    )
+    decode = dict(
+        common,
+        kind="decode",
+        rows=16,
+        beam_acl_replays=1,
+        full_by_shape={"2:8": 1},
+        prefix_lens=[4, 3],
+        prefix_blocks=pages,
+    )
+    last = dict(decode, stage=2)
+    if fault == "hits":
+        prefill["computed_by_request"] = {"a": 0, "b": 2}
+    elif fault == "slots":
+        prefill["attention"]["slot_mapping"][-1] = 3
+    elif fault == "logits":
+        prefill["logits_indices"] = [2, 4]
+    elif fault == "pages":
+        last["prefix_blocks"] = pages[::-1]
+    elif fault == "graph":
+        last["full_by_shape"] = {"1:16": 1}
+
+    def check() -> list[list[int]]:
+        return check_user_kv_trace(
+            [prefill, dict(decode, stage=1), last],
+            [[10, 11, 12, 13], [20, 21, 22]],
+            (2, 0),
+            managed=True,
+            width=8,
+            label="reversed",
+        )
+
+    if fault is None:
+        assert check() == pages
+    else:
+        with pytest.raises(AssertionError, match="reversed"):
+            check()
 
 
 pytestmark = pytest.mark.cpu_test
