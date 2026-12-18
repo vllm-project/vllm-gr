@@ -23,6 +23,7 @@ from vllm_gr.constraints.backend import (
     ConstraintBackendInfo,
     ConstraintMetadata,
 )
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.table import ConstraintTable, trie_pair_key, trie_row
 
 _READINESS_BACKGROUND_LOGIT = -0.25
@@ -67,7 +68,7 @@ def _current_synchronize(device: torch.device) -> None:
 @dataclass(frozen=True, slots=True)
 class ReadinessCase:
     current_step: int
-    prefix: tuple[int, int, int]
+    prefix: tuple[int, ...]
     candidate_count: int
     first_tokens: tuple[int, ...]
     last_tokens: tuple[int, ...]
@@ -88,9 +89,36 @@ def device_matches(actual: torch.device, expected: torch.device) -> bool:
 
 
 def readiness_cases(
-    table: ConstraintTable, top_k: int, trie_id: int = 0
+    table: ConstraintTable | TrieLayout, top_k: int, trie_id: int = 0
 ) -> tuple[ReadinessCase, ...]:
-    """Copy only bounded readiness data from one real a -> b -> c path."""
+    """Copy bounded verification data from one real path of this root."""
+
+    def ready_case(
+        step: int,
+        prefix: tuple[int, ...],
+        values: NDArray[Any],
+    ) -> ReadinessCase:
+        count = int(values.size)
+        selected = min(count, top_k)
+        return ReadinessCase(
+            current_step=step,
+            prefix=prefix,
+            candidate_count=count,
+            first_tokens=tuple(int(value) for value in values[:selected]),
+            last_tokens=tuple(int(value) for value in values[count - selected :]),
+            trie_id=trie_id,
+        )
+
+    if isinstance(table, TrieLayout):
+        node = table.root_key(trie_id)
+        path = [0] * table.meta.depth
+        cases = []
+        for step, (offsets, tokens) in enumerate(table.levels):
+            start, end = offsets[node : node + 2]
+            cases.append(ready_case(step, tuple(path), tokens[start:end]))
+            path[step] = int(tokens[start])
+            node = int(start)
+        return tuple(cases)
 
     first = table.first_token_ids[table.root_offsets[trie_id] : table.root_offsets[trie_id + 1]]
     a = int(first[0])
@@ -111,22 +139,6 @@ def readiness_cases(
     end2 = int(table.prefix2_value_offsets[pair_index + 1])
     if end2 <= begin2:
         raise ValueError("constraint Artifact has no step-2 candidate for its first pair")
-
-    def ready_case(
-        step: int,
-        prefix: tuple[int, int, int],
-        values: NDArray[Any],
-    ) -> ReadinessCase:
-        count = int(values.size)
-        selected = min(count, top_k)
-        return ReadinessCase(
-            current_step=step,
-            prefix=prefix,
-            candidate_count=count,
-            first_tokens=tuple(int(value) for value in values[:selected]),
-            last_tokens=tuple(int(value) for value in values[count - selected :]),
-            trie_id=trie_id,
-        )
 
     return (
         ready_case(0, (0, 0, 0), first),

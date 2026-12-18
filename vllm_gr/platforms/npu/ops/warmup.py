@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import ConstraintOutput, HostRoots, SelectionRequest
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
@@ -80,10 +80,10 @@ def _profile_constraint_selection(runner, backend) -> None:
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
     model = runner.vllm_config.model_config
     rows = backend.info.max_rows
-    prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+    depth = backend.info.table_metadata.depth
+    prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
-    metadata = ConstraintMetadata(prefixes, temperatures, 0, k)
     # Online Trie replacement can widen the projection or restore the full
     # LM head. Profile that upper bound as well as the active compact path.
     shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype)]
@@ -92,7 +92,12 @@ def _profile_constraint_selection(runner, backend) -> None:
         shapes.append((projection.vocab_size, projection.dtype))
     for vocab, dtype in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        backend.select_for_rows(logits, metadata, (0,) * rows)
+        # The widest candidate set can belong to a different root at each step.
+        for stage, root in enumerate(backend.profile_roots):
+            backend.select_request(
+                logits,
+                SelectionRequest(prefixes, temperatures, stage, k, HostRoots((root,) * rows)),
+            )
         del logits
 
 

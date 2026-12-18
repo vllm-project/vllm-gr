@@ -12,7 +12,11 @@ import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
-from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.config.models import (
+    TRIE_TABLE_FORMAT,
+    ConstraintBackendKind,
+    runtime_constraint_table,
+)
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
@@ -62,7 +66,11 @@ def resolve_options(config, *, model=None):
     if options.get("stage_lm_head") and not (canonical or gr.beam_sid_stage_vocab):
         raise ValueError("Stage LM Head needs a constraint or SID vocabulary")
     resolved = dict(options)
-    if canonical or gr.beam_sid_stage_vocab:
+    if table is not None and table.format == TRIE_TABLE_FORMAT:
+        if options.get("stage_lm_head"):
+            raise ValueError("Trie layout requires the full LM head")
+        resolved["stage_lm_head"] = False
+    elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head and options.get("stage_lm_head", True)
         if model is not None and enabled:
             from .candidates import StageProjection
@@ -226,6 +234,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             dtype=dtype,
             max_rows=max_rows,
             max_top_k=max_top_k,
+            # The loader owns the host Trie until this upload returns.
+            defer_readiness=table.metadata.format == TRIE_TABLE_FORMAT,
         )
 
     def release_accelerator_memory(self):

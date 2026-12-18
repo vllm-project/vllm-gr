@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
-from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.constraints.backend import HostRoots, SelectionRequest
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -56,9 +56,26 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
     return batch, min(batch * gr.beam_max_width, budget)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
-    """Prepare compact data and projection only for the selected plan."""
+def prepare_constraint_backend(
+    runner, backend, *, stage_lm_head: bool, expected_depth: int | None = None
+) -> None:
+    """Check the selected plan before publishing an initial or replacement table."""
+    if not backend.info.capabilities.host_routing:
+        raise ValueError("Native Ascend constraints require host routing")
+    metadata = backend.info.table_metadata
+    if expected_depth is not None and metadata.depth != expected_depth:
+        raise ValueError("Trie depth must match the configured Beam schedule")
     backend.prepare_stage_vocab(stage_lm_head)
+    if metadata.max_degrees and runner.beam_execution is not None:
+        # A narrower Trie can increase the row chunk and require more scratch.
+        from .ops.warmup import _profile_constraint_selection
+
+        active = runner.constraint_backend.current.info.table_metadata
+        if any(
+            new != old for new, old in zip(metadata.max_degrees, active.max_degrees, strict=True)
+        ):
+            _profile_constraint_selection(runner, backend)
+            runner.synchronize()
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
 
@@ -431,18 +448,24 @@ class AscendBeamExecution:
         temperatures = self._temperatures
         if self._active_backend is not None:
             prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
+                # Admission has already matched this budget to the loaded layout.
+                (view.num_execution_rows, metadata.beam_params.max_tokens),
+                dtype=torch.int32,
+                device=logits.device,
             )
             if self.beams is not None:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
+            candidates = self._active_backend.select_request(
                 logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
+                SelectionRequest(
+                    prefixes,
+                    temperatures,
+                    metadata.stage_index,
+                    view.candidate_top_k,
+                    HostRoots(view.expand_per_request(self.trie_ids)),
                 ),
-                view.expand_per_request(self.trie_ids),
             )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
