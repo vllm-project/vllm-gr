@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+FROM vllm/vllm-openai:v0.30.0 AS cuda
+ENV VLLM_GR_TARGET_DEVICE=cuda
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends patch \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,from=release_wheel,target=/mnt/wheels \
+    --mount=type=bind,source=docs/cli/patches/vllm-0.30.0-gr-cli.patch,target=/tmp/gr-cli.patch \
+    set -eu; set -- /mnt/wheels/*.whl; test "$#" -eq 1; \
+    python3 -m pip install --no-cache-dir "$1[grpc]"; \
+    patch --forward -p1 -d "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+        < /tmp/gr-cli.patch
+ENTRYPOINT ["vllm", "serve", "--gr"]
+
+FROM quay.io/ascend/vllm-ascend:v0.30.0rc2 AS npu
+
+ENV VLLM_GR_TARGET_DEVICE=npu
+
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git cmake g++ make ninja-build patch \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/vllm-gr
+# Keep GR source changes from invalidating the expensive operator build.
+# Pin before the optional ops-info dependency regression in xllm-ops #113.
+RUN git clone https://github.com/xLLM-AI/xllm-ops.git /tmp/xllm-ops \
+    && cd /tmp/xllm-ops \
+    && git checkout --detach d5694d2248e24902b5a6331aa909b283a38f5bd6 \
+    && git submodule init \
+    && git submodule update \
+    && source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
+    && bash build.sh \
+       -n 'beam_search_group;cache_unshared_kv;select_unshared_kv;x_attention;onerec_final_beam_select;rec_constrained_top_k' \
+       --no-build-transformer --no-build-flash \
+    && source "${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math/bin/set_env.bash" \
+    && cd /tmp/xllm-ops/test/python_test \
+    && bash build_and_run.sh \
+    && cd /opt/vllm-gr \
+    && ln -s "${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME}}/opp/vendors/custom_xllm_math" /opt/xllm-opp \
+    && test -d /opt/xllm-opp/op_api/lib \
+    && printf '%s\n' /opt/xllm-opp/op_api/lib > /etc/ld.so.conf.d/xllm-ops.conf \
+    && ldconfig \
+    && rm -rf /tmp/xllm-ops
+
+# Keep the installed operators visible to the production server.
+ENV ASCEND_CUSTOM_OPP_PATH="/opt/xllm-opp${ASCEND_CUSTOM_OPP_PATH:+:${ASCEND_CUSTOM_OPP_PATH}}"
+
+RUN --mount=type=bind,from=release_wheel,target=/mnt/wheels \
+    --mount=type=bind,source=docs/cli/patches/vllm-0.30.0-gr-cli.patch,target=/tmp/gr-cli.patch \
+    source "${ASCEND_TOOLKIT_HOME}/set_env.sh"; \
+    set -eu; set -- /mnt/wheels/*.whl; test "$#" -eq 1; \
+    python3 -m pip install --no-cache-dir "$1[grpc]"; \
+    patch --forward -p1 -d "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+        < /tmp/gr-cli.patch
+ENV VLLM_USE_V2_MODEL_RUNNER=0
+ENTRYPOINT ["/bin/bash", "-c", "source \"${ASCEND_TOOLKIT_HOME}/set_env.sh\" && exec vllm serve --gr \"$@\"", "--"]
