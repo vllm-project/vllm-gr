@@ -23,7 +23,7 @@ import io
 import json
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
@@ -33,12 +33,17 @@ from numpy.typing import NDArray
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_FORMAT,
     MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
+    TRIE_MAX_DEPTH,
+    TRIE_MIN_DEPTH,
+    TRIE_TABLE_FORMAT,
+    ConstraintTableSpec,
 )
 from vllm_gr.config.validation import (
     validate_artifact_digest,
     validate_constraint_table_format,
     validate_tokenizer_digest,
 )
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.table import (
     MAX_CONSTRAINT_TABLE_BYTES,
     ConstraintTable,
@@ -108,7 +113,7 @@ def _reject_duplicate_header_keys(pairs: list[tuple[str, object]]) -> dict[str, 
     return result
 
 
-def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
+def _parse_safetensors_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
     if len(data) < 8:
         raise ValueError("constraint table artifact is too short for a safetensors header")
     header_size = int.from_bytes(data[:8], "little", signed=False)
@@ -132,6 +137,11 @@ def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object
         not isinstance(key, str) or not isinstance(value, str) for key, value in metadata.items()
     ):
         raise ValueError("constraint table artifact must contain string safetensors metadata")
+    return cast(dict[str, str], metadata), header, 8 + header_size
+
+
+def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object], int]:
+    metadata, header, payload_offset = _parse_safetensors_header(data)
     expected_keys = _ARTIFACT_METADATA_KEYS
     if metadata.get("format") == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         expected_keys = expected_keys | {"trie_count"}
@@ -141,7 +151,7 @@ def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object
         raise ValueError(
             f"constraint table artifact metadata mismatch: missing={missing}, unknown={unknown}"
         )
-    return cast(dict[str, str], metadata), header, 8 + header_size
+    return metadata, header, payload_offset
 
 
 def _load_immutable_tensors(
@@ -252,6 +262,92 @@ def _metadata_int(metadata: dict[str, str], name: str, *, minimum: int) -> int:
     return value
 
 
+def build_trie_artifact(
+    catalogs: Sequence[Sequence[Sequence[int]]], *, vocab_size: int, tokenizer_digest: str
+) -> bytes:
+    """Return safetensors bytes for pretokenized SIDs, one catalog per root."""
+    if not catalogs or not all(catalogs):
+        raise ValueError("Trie layout requires nonempty catalogs")
+    if type(vocab_size) is not int or not 0 < vocab_size <= np.iinfo(np.int32).max:
+        raise ValueError("invalid Trie vocabulary size")
+    if validate_tokenizer_digest(tokenizer_digest) is None:
+        raise ValueError("Trie layout requires a tokenizer digest")
+    depth = len(catalogs[0][0])
+    if not TRIE_MIN_DEPTH <= depth <= TRIE_MAX_DEPTH:
+        raise ValueError("unsupported Trie depth")
+    rows = []
+    for root, catalog in enumerate(catalogs):
+        for path in catalog:
+            if len(path) != depth or any(
+                type(t) is not int or not 0 <= t < vocab_size for t in path
+            ):
+                raise ValueError(
+                    "Trie paths must contain in-vocabulary token IDs at one fixed depth"
+                )
+            rows.append((root, *path))
+    paths = np.unique(np.asarray(rows, dtype=np.int32), axis=0)
+    if paths.nbytes > MAX_CONSTRAINT_TABLE_BYTES:
+        raise ValueError("Trie table exceeds the payload limit")
+    header = _encode_header(
+        {
+            "__metadata__": {
+                "format": TRIE_TABLE_FORMAT,
+                "depth": str(depth),
+                "vocab_size": str(vocab_size),
+                "tokenizer_digest": tokenizer_digest,
+            },
+            "paths": {
+                "dtype": "I32",
+                "shape": list(paths.shape),
+                "data_offsets": [0, paths.nbytes],
+            },
+        }
+    )
+    payload = np.ascontiguousarray(paths, dtype="<i4")
+    return b"".join((len(header).to_bytes(8, "little"), header, memoryview(payload).cast("B")))
+
+
+def load_trie_artifact(config: ConstraintTableSpec, vocab_size: int) -> TrieLayout:
+    """Check a single bounded snapshot before any device allocation."""
+    if config.format != TRIE_TABLE_FORMAT or not config.path:
+        raise ValueError("expected a Trie table")
+    data = _read_artifact(Path(config.path))
+    if _sha256_bytes(data) != config.artifact_digest:
+        raise ValueError("Trie artifact digest mismatch")
+    meta, header, offset = _parse_safetensors_header(data)
+    depth = _metadata_int(meta, "depth", minimum=TRIE_MIN_DEPTH)
+    if depth > TRIE_MAX_DEPTH:
+        raise ValueError("unsupported Trie depth")
+    if meta != {
+        "depth": str(depth),
+        "format": TRIE_TABLE_FORMAT,
+        "vocab_size": str(vocab_size),
+        "tokenizer_digest": config.tokenizer_digest,
+    }:
+        raise ValueError("Trie format, vocabulary or tokenizer digest mismatch")
+    size = len(data) - offset
+    columns = depth + 1
+    count, remainder = divmod(size, columns * np.dtype("<i4").itemsize)
+    if not count or remainder or size > MAX_CONSTRAINT_TABLE_BYTES:
+        raise ValueError("invalid Trie payload size")
+    tensor = header.get("paths")
+    if (
+        set(header) != {"__metadata__", "paths"}
+        or not isinstance(tensor, dict)
+        or tensor != {"dtype": "I32", "shape": [count, columns], "data_offsets": [0, size]}
+        # JSON booleans and floats can compare equal to integer dimensions.
+        or any(type(x) is not int for x in tensor["shape"] + tensor["data_offsets"])
+    ):
+        raise ValueError("expected one int32 Trie paths tensor with shape [N, depth + 1]")
+    paths = np.frombuffer(data, dtype="<i4", offset=offset).reshape(count, columns)
+    return TrieLayout.from_paths(
+        paths,
+        vocab_size=vocab_size,
+        tokenizer_digest=meta["tokenizer_digest"],
+        artifact_digest=config.artifact_digest,
+    )
+
+
 def load_constraint_table_artifact(
     path: str | Path,
     *,
@@ -337,11 +433,6 @@ def _build_artifact_header(table: ConstraintTable) -> bytes:
     }
     if table.metadata.format == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         metadata["trie_count"] = str(table.metadata.trie_count)
-    # safetensors.numpy.save currently routes metadata through a hash map, so
-    # repeated calls can emit a different JSON-key order and therefore a
-    # different whole-file digest. Build the small safetensors header directly
-    # in ABI order. The payload remains standard safetensors; header length is
-    # padded to an 8-byte boundary as required by the format.
     header: dict[str, object] = {"__metadata__": metadata}
     offset = 0
     for name in table.tensor_names:
@@ -355,6 +446,12 @@ def _build_artifact_header(table: ConstraintTable) -> bytes:
             "data_offsets": [offset, offset + tensor.nbytes],
         }
         offset += tensor.nbytes
+    return _encode_header(header)
+
+
+def _encode_header(header: dict[str, object]) -> bytes:
+    # safetensors.numpy.save can reorder metadata keys. Preserve ABI order
+    # for reproducible whole-file digests across builds and online reloads.
     header_bytes = json.dumps(
         header,
         ensure_ascii=False,

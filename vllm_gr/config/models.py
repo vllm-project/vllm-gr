@@ -13,6 +13,9 @@ from vllm_gr.config.schema import ConfigFieldSpec
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
 MULTI_TRIE_CONSTRAINT_TABLE_FORMAT = "constraint_table_v2"
+TRIE_TABLE_FORMAT = "constraint_trie_v1"
+TRIE_MIN_DEPTH = 3
+TRIE_MAX_DEPTH = 6
 CONSTRAINT_TABLE_MAX_DECODE_STEPS = 3
 # Global Beam width ceiling.  This constant also gates the raw Beam operators,
 # so it is raised only together with the kernels that make W > 256 correct:
@@ -308,6 +311,11 @@ class ConstraintTableSpec:
         from vllm_gr.config.validation import validate_config_fields
 
         validate_config_fields(self)
+        if self.format == TRIE_TABLE_FORMAT and self.backend not in (
+            ConstraintBackendKind.AUTO,
+            ConstraintBackendKind.PLATFORM,
+        ):
+            raise ValueError("Trie layout requires the native Ascend platform backend")
         if self.enabled:
             missing = [
                 name
@@ -571,6 +579,18 @@ class GRConfig:
 
     def _resolve_beam_widths(self) -> None:
         widths = self.deployment.beam_width
+        table = runtime_constraint_table(self)
+        if table is not None and table.format == TRIE_TABLE_FORMAT:
+            if widths is None or not TRIE_MIN_DEPTH <= len(widths) <= TRIE_MAX_DEPTH:
+                raise ValueError(
+                    f"Trie layout requires {TRIE_MIN_DEPTH} to {TRIE_MAX_DEPTH} fixed Beam steps"
+                )
+        elif (
+            table is not None
+            and widths is not None
+            and len(widths) != CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        ):
+            raise ValueError("constraint tables require exactly three Beam steps")
         if widths is None:
             result_width = self.deployment.result_width
             if (
@@ -586,12 +606,6 @@ class GRConfig:
             raise ValueError(
                 "gr.max_decode_steps must be at least the number of entries in gr.beam_width"
             )
-        if (
-            self.constraint is not None
-            and self.constraint.mode is ConstraintMode.TABLE
-            and len(widths) != CONSTRAINT_TABLE_MAX_DECODE_STEPS
-        ):
-            raise ValueError("constraint tables require exactly three Beam steps")
         max_width = max(widths)
         # Matching dynamic schedules select candidates per step; a scalar K
         # would instead override request defaults during admission.
@@ -607,6 +621,15 @@ class GRConfig:
             raise ValueError("beam_candidate_width conflicts with gr.candidate_width")
         object.__setattr__(self, "beam_max_width", max_width)
         object.__setattr__(self, "beam_candidate_width", candidate_capacity)
+
+    @property
+    def constraint_depth(self) -> int:
+        """Expected SID length. The worker checks this against the loaded layout."""
+        table = runtime_constraint_table(self)
+        if table is not None and table.format == TRIE_TABLE_FORMAT:
+            assert self.deployment.beam_width is not None
+            return len(self.deployment.beam_width)
+        return CONSTRAINT_TABLE_MAX_DECODE_STEPS
 
     @property
     def beam_graph_active(self) -> bool:

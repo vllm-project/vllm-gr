@@ -1,9 +1,76 @@
 # Constraint tables
 
-A constraint table limits each generated three-token semantic ID (SID) to a
+A constraint table limits each generated semantic ID (SID) to a
 path in a catalog. Use a single Trie when every prompt uses the same catalog.
 Use a multi-Trie artifact when prompts need different catalogs, such as two
 regions served by the same model and tokenizer.
+
+## Fixed-depth Tries on native Ascend
+
+Use `constraint_trie_v1` for fixed-width Eager requests with three to six
+generated SID tokens. The checkpoint, tokenizer and catalog must agree on
+the depth. Existing three-token v1/v2 tables retain the xLLM fast path.
+A three-token model with a synthetic fourth level can exercise the execution
+path but cannot establish recommendation quality.
+
+Build the artifact from token IDs, excluding begin and end markers. This
+example uses two catalogs with different fourth tokens. Replace the model
+path and example rows with your own. Each outer list index is a Trie ID.
+
+```python
+import hashlib
+from pathlib import Path
+
+from transformers import AutoConfig, AutoTokenizer
+
+from vllm_gr.constraints.artifact import build_trie_artifact
+from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+
+model = "/models/trie"
+tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+digest = compute_tokenizer_digest(tokenizer)
+data = build_trie_artifact(
+    [[(1, 3, 4, 5), (1, 3, 4, 7)], [(1, 3, 4, 8), (2, 3, 4, 9)]],
+    vocab_size=AutoConfig.from_pretrained(model, local_files_only=True).vocab_size,
+    tokenizer_digest=digest,
+)
+Path("trie.safetensors").write_bytes(data)
+print("artifact", "sha256:" + hashlib.sha256(data).hexdigest())
+print("tokenizer", digest)
+```
+
+Set the native option `enforce_eager=True` in `GRLLM` or pass
+`--enforce-eager` to `vllm serve --gr`. Use the same GR settings for both
+entrypoints and substitute the printed digests.
+
+```yaml
+gr:
+  beam_width: [2, 2, 2, 2]
+  candidate_width: [2, 2, 2, 2]
+  max_decode_steps: 4
+  beam_batch_sizes: [1, 2]
+  worker_decision: true
+  constraint_mode: table
+  constraint_table:
+    path: /absolute/path/to/trie.safetensors
+    backend: auto
+    format: constraint_trie_v1
+    max_top_k: 2
+    digests:
+      artifact: "sha256:<artifact-digest>"
+      tokenizer: "sha256:<tokenizer-digest>"
+```
+
+Use one width entry per SID token in both schedules. Set `max_decode_steps`
+to at least that depth. Startup and reload reject a different table depth.
+The request budget after excluding boundary tokens must equal the depth.
+
+For two prompts in this four-level example, pass `trie_ids=[0, 1]` to `beam_search`. Use
+`max_tokens=4` without boundary tokens, or `max_tokens=6` when requesting
+both a begin and an end token. The runtime uses the full LM head and native
+Beam updates. Stage-specific projections and graph replay are unsupported.
+The [layout and state transitions](../design/module/constraint_tables.md#fixed-depth-ascend-tries)
+are separate from the three-token formats described below.
 
 ## Build
 
@@ -155,7 +222,7 @@ For HTTP, use the [saved-response verifier](../../examples/online_serving/catalo
 | Symptom | Check |
 | --- | --- |
 | Table digest or tokenizer mismatch | Rebuild with the tokenizer used by the inference engine and update both digests. |
-| Generation-step error | Set the request budget to cover three SID tokens plus any requested boundary markers. |
+| Generation-step error | Set the request budget to cover the configured SID depth plus any requested boundary markers. |
 | Prefill admission error | Fit the full prompt into the [unchunked Prefill budget](README.md#batch-sizes-and-token-budgets). |
 | A prompt list runs as independent Beam sessions | Check the [HTTP batching conditions](../serving/completions.md#batching-several-prompts-in-one-http-request). |
 
