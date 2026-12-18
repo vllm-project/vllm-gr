@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import signal
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -120,6 +125,37 @@ def _normalize_inputs(example_inputs, compile_range):
     ]
 
 
+@contextmanager
+def _preserve_shutdown_handlers() -> Iterator[None]:
+    """Keep the caller's signal handlers across torch-npu's lazy compiler import."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        # The short npugraph_ex name is a lazy proxy. Only undo registrations
+        # by the loaded compiler itself. Its atexit finalizer stays registered.
+        module = sys.modules.get("torch_npu.dynamo.npugraph_ex")
+        handler = getattr(module, "_signal_handler", None)
+        if callable(handler):
+            for sig, previous in saved.items():
+                if previous is None or previous is handler:
+                    continue
+                if signal.getsignal(sig) is handler:
+                    signal.signal(sig, previous)
+
+
+def load_static_kernel():
+    """Static Kernel can load npugraph_ex without invoking AscendCompiler."""
+    with _preserve_shutdown_handlers():
+        from npugraph_ex._acl_concrete_graph import static_kernel
+
+    return static_kernel
+
+
 class AscendCompiler(CompilerInterface):
     # Distinguish this JIT-only backend from previously persisted FX handles.
     name = "ascend_npugraph_ex_jit"
@@ -142,9 +178,11 @@ class AscendCompiler(CompilerInterface):
         }
 
     def compile(self, graph, example_inputs, compiler_config, compile_range, key=None):
-        import npugraph_ex
+        with _preserve_shutdown_handlers():
+            import npugraph_ex
 
-        config = npugraph_ex.CompilerConfig()
+            config = npugraph_ex.CompilerConfig()
+
         for name, value in getattr(self, "_options", COMPILER_OPTIONS).items():
             setattr(config, name, value)
         manager = compiler_config.get("post_grad_custom_post_pass")

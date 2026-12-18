@@ -494,10 +494,10 @@ class AscendGraphManager:
 
         from vllm import envs
 
-        from .compilation import SUPER_KERNEL_OPTIONS
+        from .compilation import SUPER_KERNEL_OPTIONS, load_static_kernel
 
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
-        from npugraph_ex._acl_concrete_graph import static_kernel
+        static_kernel = load_static_kernel()
 
         if not getattr(static_kernel, "_use_process_isolation", False):
             raise RuntimeError("Static Kernel requires the isolated TorchNPU compilation runtime")
@@ -813,11 +813,9 @@ class AscendGraphManager:
     def _reset_graphs(self):
         with ExitStack() as cleanup:
             if self._static_kernel_initialized:
-                from npugraph_ex._acl_concrete_graph.static_kernel import (
-                    uninstall_static_kernel,
-                )
+                from .compilation import load_static_kernel
 
-                cleanup.callback(uninstall_static_kernel)
+                cleanup.callback(load_static_kernel().uninstall_static_kernel)
             for entry in (*self.decode.values(), *self.prefill.values()):
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)
