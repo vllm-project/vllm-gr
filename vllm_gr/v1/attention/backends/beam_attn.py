@@ -63,6 +63,12 @@ class BeamAttentionImpl(AttentionImpl):
     def _cache_beam_kv(self, pool, key, value, session, metadata):
         raise NotImplementedError("The attention implementation must define its Beam cache write")
 
+    def _try_fused_beam_decode(
+        self, output, query, key, value, key_cache, value_cache, metadata, session, pool
+    ) -> bool:
+        """Return True only if the backend handled both KV append and attention."""
+        return False
+
     def _select_beam_rows(
         self, tensor: torch.Tensor, metadata: BeamAttentionMetadata
     ) -> torch.Tensor:
@@ -191,6 +197,11 @@ class BeamAttentionImpl(AttentionImpl):
             if not 0 <= layer_idx < len(pools) or pools[layer_idx] is None:
                 raise RuntimeError("Beam decode requires a KV pool for the attention layer")
             pool = pools[layer_idx]
+
+            if self._try_fused_beam_decode(
+                output, query, key, value, key_cache, value_cache, attn_metadata, beam_session, pool
+            ):
+                return output
 
             # Extract the beam tokens' KV from the key/value tensors (they
             # contain all scheduled tokens).  The gather runs inside the

@@ -37,6 +37,9 @@ logger = init_logger(__name__)
 
 cache_unshared_kv = write_eager_step
 
+# CUDA adapters providing different FlashAttention implementations opt in separately.
+can_fuse_kv_append = torch.version.hip is None
+
 if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import (
         flash_attn_supports_sinks,
@@ -517,8 +520,9 @@ def prefix_attention(
     s_aux: torch.Tensor | None = None,
     plan: Any = None,
     ops: FlashAttnOps = VLLM_FLASH_ATTN,
+    defer_empty_mask: bool = False,
 ) -> AttentionState:
-    """Compute a canonical state; suffix fusion is independent of the plan."""
+    """Compute a prefix state. Only defer clearing for a length-aware consumer."""
     from vllm_gr.v1.attention.backends.beam_prefix_policy import (
         available_prefix_versions,
         device_fingerprint,
@@ -645,7 +649,7 @@ def prefix_attention(
         paged_kv=attn_metadata.prefix_block_table is not None,
         swaps_single_query_gqa_lse=ops.swaps_single_query_gqa_lse,
     )
-    if attn_metadata.prefix_block_table is not None:
+    if attn_metadata.prefix_block_table is not None and not defer_empty_mask:
         state = clear_empty_prefix_states(
             state,
             attn_metadata.prefix_cu_seqlens_q_device,
