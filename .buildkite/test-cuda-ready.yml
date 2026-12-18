@@ -147,3 +147,17 @@ steps:
       pytest
       --run-slow --durations=10 -sv -m 'gpu_test and (l2 or cuda_ready)'
       tests/e2e
+
+  - label: "OneRec Prefill startup diagnostics for #1136"
+    key: gr1136-startup
+    depends_on: upload-ready-pipeline
+    timeout_in_minutes: 150
+    mirror_hardwares: l4_1
+    env:
+      GR1136_MODES: "memcheck,initcheck,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,plain,plain,plain,plain,progress,ops,blocking,boundary"
+    command: python3 tools/diag/diagnose_1136.py
+    artifact_paths:
+      - "gr1136_results/*.log"
+      - "gr1136_results/*.csv"
+      - "gr1136_results/*.txt"
+      - "gr1136_results/*.json"
