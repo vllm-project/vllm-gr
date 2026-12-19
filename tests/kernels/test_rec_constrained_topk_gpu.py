@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton.language as tl
 
 from tests.constraints.test_table import make_table
 from vllm_gr.constraints.scoring import score_selected_tokens
@@ -493,6 +494,45 @@ def test_cuda_exact_tie_uses_lower_table_offset(step: int) -> None:
     )
     assert torch.equal(actual[0], expected_tokens.to(torch.int32))
     torch.testing.assert_close(actual[1], expected_logprobs, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_cuda_constrained_topk_sort_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(tl, "topk", raising=False)
+    inputs = list(_inputs(torch.float16))
+    device = inputs[0].device
+    # The two prefix pairs have six and two continuations. Four scores tie at rank three.
+    inputs[6] = torch.tensor([0, 6, 7, 9], dtype=torch.int32, device=device)
+    inputs[7] = torch.tensor([0, 1, 2, 3, 4, 5, 3, 1, 4], dtype=torch.int32, device=device)
+    inputs[0][0, :3] = 3.0
+    expected_tokens, expected_logprobs = rec_constrained_topk_torch(
+        *inputs, current_step=2, top_k=3, max_prefix2_degree=6
+    )
+
+    # The sort returns eight lanes. Guard the five lanes beyond the last output row.
+    tokens = torch.full((4, 3), -1, dtype=torch.int32, device=device)
+    logprobs = torch.full((4, 3), 1.0, dtype=torch.float32, device=device)
+    mask = torch.ones((4, 3), dtype=torch.bool, device=device)
+    counts = torch.empty(2, dtype=torch.int32, device=device)
+    rec_constrained_topk_cuda_out(
+        *inputs,
+        current_step=2,
+        top_k=3,
+        max_prefix1_degree=2,
+        max_prefix2_degree=6,
+        out_token_ids=tokens[:2],
+        out_logprobs=logprobs[:2],
+        out_valid_mask=mask[:2],
+        out_valid_counts=counts,
+    )
+    assert torch.equal(tokens[:2], expected_tokens.to(torch.int32))
+    torch.testing.assert_close(logprobs[:2], expected_logprobs, rtol=2e-3, atol=2e-3)
+    assert mask[:2].tolist() == [[True, True, True], [True, True, False]]
+    assert counts.tolist() == [6, 2]
+    assert (tokens[2:] == -1).all()
+    assert (logprobs[2:] == 1.0).all()
+    assert mask[2:].all()
 
 
 def test_cuda_invalid_prefix_returns_only_padding() -> None:

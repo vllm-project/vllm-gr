@@ -9,6 +9,7 @@ nav:
         - CUDA: getting_started/installation/gpu.md
         - AMD ROCm: getting_started/installation/rocm.md
         - Ascend NPU: getting_started/installation/npu.md
+        - MUSA: user_guide/musa_quickstart.md
     - OneRec model: models/onerec.md
     - Serving:
       - serving/README.md
