@@ -26,6 +26,9 @@ run `vllm bench --gr --list` and see the
 [CLI benchmark reference](../cli/bench.md) for arguments and backend support.
 For pull request acceptance criteria, see the [CI benchmark gates](../contributing/ci/benchmark_acceptance.md#benchmark-gates).
 
+To visualize daily inference performance, use the
+[benchmark dashboard skill](../../.agents/skills/vllm-gr-benchmark-dashboard/SKILL.md).
+
 For tuning Beam performance on CUDA, see the
 [GPU performance tuning guide](../configuration/gpu_tuning.md). For Ascend,
 see the [configuration guide](../configuration/README.md) and
