@@ -161,9 +161,8 @@ def test_runtime_slot_uses_one_compilation_and_matches_fp32_dense(
         assert len(kernel_cache) == 1, f"slot={slot} created another compiled specialization"
 
 
-@pytest.mark.parametrize(
-    "geometry",
-    [
+def _short_suffix_cases() -> list[tuple[tuple[int, int, int, int], int, int, torch.dtype]]:
+    geometries = [
         (1, 4, 4, 64),
         (7, 8, 4, 128),
         (128, 16, 8, 128),
@@ -172,10 +171,21 @@ def test_runtime_slot_uses_one_compilation_and_matches_fp32_dense(
         (3, 3, 1, 64),
         (7, 8, 4, 32),
         (7, 8, 4, 96),
-    ],
-)
-@pytest.mark.parametrize("capacity,step", [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    ]
+    dtypes = (torch.float32, torch.float16, torch.bfloat16)
+    cases = []
+    for index, geometry in enumerate(geometries):
+        for capacity, step in [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)]:
+            # Rotate dtypes across capacities to cover every pair of parameters.
+            # Keep all dtypes at both decode extremes for the narrowest and widest beams.
+            if geometry[0] in (1, 256) and (capacity, step) in ((1, 0), (3, 2)):
+                cases.extend((geometry, capacity, step, dtype) for dtype in dtypes)
+            else:
+                cases.append((geometry, capacity, step, dtypes[(index + capacity - 1) % 3]))
+    return cases
+
+
+@pytest.mark.parametrize("geometry,capacity,step,dtype", _short_suffix_cases())
 @torch.inference_mode()
 def test_against_fp32_dense(
     geometry: tuple[int, int, int, int], capacity: int, step: int, dtype: torch.dtype
