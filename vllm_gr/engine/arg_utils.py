@@ -23,6 +23,7 @@ from vllm_gr.config.models import (
     resolve_constraint_backend,
 )
 from vllm_gr.config.parser import (
+    BEAM_QUANTIZATION_KEY,
     GR_CONFIG_KEY,
     validate_additional_keys,
 )
@@ -140,7 +141,17 @@ def create_engine_config(self, usage_context=None, headless=False):
     needs_worker = beam_configured or gr_custom
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
+    # Keep the requested format out of native Ascend configuration validation.
+    if BEAM_QUANTIZATION_KEY in additional:
+        raise ValueError("Pass quantization directly instead of setting vllm_gr_beam_quantization")
+    requested = getattr(native_args, "quantization", None)
+    backend = requested
+    if effective_gr_config.beam_max_width is not None and requested is not None:
+        backend = service.beam_quantization_backend(requested)
+        native_args.quantization = backend
     config = origin_create_engine_config(native_args, usage_context, headless)
+    if backend != requested:
+        config.additional_config[BEAM_QUANTIZATION_KEY] = requested
     worker_decision = _beam_worker_decision_default(
         service,
         beam_width_configured=beam_configured,

@@ -216,8 +216,13 @@ Both modes require:
 - TP, PP, DP, DCP, and PCP sizes equal to 1.
 - Set the request `beam_width` to the maximum value in `gr.beam_width`.
 - Token/text prompts rather than embedding prompts.
-- No speculative decoding, LoRA, quantization, hybrid model, encoder-decoder
-  model, or multimodal model.
+- No speculative decoding, LoRA, hybrid model, encoder-decoder model, or
+  multimodal model.
+- For [Ascend 950 MXFP4 and MXFP8](../../../docs/configuration/README.md#ascend-mxfp-beam-inference),
+  use a pre-quantized dense Qwen3 checkpoint with
+  `--constraint-backend npu` and either `--quantization mxfp4` or
+  `--quantization mxfp8`. The checkpoint must match the selected format. Other Beam quantization
+  schemes are unsupported.
 
 For catalog-constrained generation, pass `--catalog`, set
 `catalog_strategy=None`, and generate exactly three tokens. Without a catalog,

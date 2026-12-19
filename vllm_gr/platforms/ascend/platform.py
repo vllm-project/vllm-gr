@@ -78,6 +78,17 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
 
+    def beam_quantization_backend(self, name: str) -> str:
+        from .quantization.mxfp import parse_format
+
+        parse_format(name)
+        return "ascend"
+
+    def validate_beam_quantization(self, config: VllmConfig) -> None:
+        from .quantization import validate_mxfp_beam
+
+        validate_mxfp_beam(config)
+
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig
 
