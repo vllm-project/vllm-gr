@@ -162,6 +162,7 @@ def create_engine_config(self, usage_context=None, headless=False):
 
         validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
+    effective_gr_config = GRConfig.from_vllm_config(config)
     from vllm_gr.config.scheduler import select_gr_scheduler
 
     select_gr_scheduler(config)
