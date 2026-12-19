@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from vllm.v1.engine import EngineCoreRequestType
@@ -39,6 +40,7 @@ def process_input_sockets(
         decode_engine_core_payload,
     )
 
+    self._gr_input_thread = threading.current_thread()
     decoders = build_engine_core_decoders(self.tensor_ipc_receiver)
 
     with ExitStack() as stack, zmq.Context() as ctx:
@@ -78,8 +80,8 @@ def process_input_sockets(
 
         ready_event.set()
         del ready_event
-        while True:
-            for input_socket, _ in poller.poll():
+        while not self._gr_stop_input.is_set():
+            for input_socket, _ in poller.poll(250):
                 type_frame, *data_frames = input_socket.recv_multipart(copy=False)
                 if type_frame.buffer == b"READY":
                     assert input_socket == coord_socket
@@ -106,12 +108,6 @@ def process_input_sockets(
                         self._handle_request_preproc_error(req)
                         continue
 
-                elif request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:
-                    # Preserve the caller-formed batch as one queue item. The
-                    # busy-loop handler preprocesses and admits every member
-                    # before native scheduling can run.
-                    request = decoded_payload
-
                 elif request_type == EngineCoreRequestType.UTILITY:
                     request = decoded_payload
                     client_idx, call_id, method, args = request
@@ -120,6 +116,7 @@ def process_input_sockets(
                         continue
 
                 else:
+                    # Decoded GR batches reach the Core thread as one queue item.
                     request = decoded_payload
 
                     if request_type == EngineCoreRequestType.ABORT:

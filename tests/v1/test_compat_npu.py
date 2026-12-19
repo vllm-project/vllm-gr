@@ -47,6 +47,7 @@ def _install_fake_ascend_config(
     monkeypatch.setitem(sys.modules, "vllm_ascend.ascend_config", config_module)
     entry = ModuleType("vllm_ascend.patch.platform.patch_engine_core")
     setattr(entry, "init_ascend_config", initialize)
+    setattr(entry, "_run_engine_core_patch_func", mock.Mock())
     worker = ModuleType("vllm_ascend.worker.worker")
     setattr(worker, "init_ascend_config", initialize)
     monkeypatch.setitem(sys.modules, entry.__name__, entry)
@@ -157,52 +158,23 @@ def test_ascend_config_filter_leaves_ordinary_config_untouched(
 def test_ascend_entry_installs_filter_before_delegating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import vllm_gr.patch as runtime_patch
+    from tests.helpers.ascend_platform import AscendGRPlatform
 
-    config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"beam_width": [4], "candidate_width": [4]}}}
-    )
-    initialize_child = mock.Mock()
-    monkeypatch.setattr(runtime_patch, "initialize_engine_core_beam_patches", initialize_child)
+    additional = {"vllm_gr": {"gr": {}}, "refresh": True}
+    config = SimpleNamespace(additional_config=additional)
+    calls = []
 
     def initialize(received: Any) -> None:
         assert received is config
-        assert received.additional_config == {}
+        calls.append(received.additional_config)
 
-    _, entry = _install_fake_ascend_config(monkeypatch, initialize)
-
-    def native_entry(*args: Any, **kwargs: Any) -> str:
-        initialize_child.assert_called_once_with()
-        assert args == ("socket-address",)
-        assert kwargs == {"vllm_config": config, "dp_rank": 2, "local_dp_rank": 1}
-        entry.init_ascend_config(config)
-        assert config.additional_config == {
-            "vllm_gr": {"gr": {"beam_width": [4], "candidate_width": [4]}}
-        }
-        return "ready"
-
-    entry._run_engine_core_patch_func = native_entry
-
-    class EngineCoreProc:
-        run_engine_core = staticmethod(native_entry)
-
-    monkeypatch.setattr(config_compat, "is_npu_platform", lambda: False)
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
-    assert EngineCoreProc.run_engine_core is native_entry
-
-    monkeypatch.setattr(config_compat, "is_npu_platform", lambda: True)
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
-    assert EngineCoreProc.run_engine_core is config_compat._sanitize_engine_core_entry
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 0
-
-    monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
-    assert config_compat.apply_engine_core_config_sanitizer(EngineCoreProc) == 1
-    assert (
-        EngineCoreProc.run_engine_core(
-            "socket-address", vllm_config=config, dp_rank=2, local_dp_rank=1
-        )
-        == "ready"
-    )
+    _, entry = _install_fake_ascend_config(monkeypatch, initialize, install=False)
+    platform = AscendGRPlatform()
+    platform.prepare_gr_engine_child()
+    platform.prepare_gr_core_config(config)
+    assert calls == [{"refresh": True}]
+    assert config.additional_config is additional
+    assert entry.init_ascend_config is not initialize
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -211,69 +183,36 @@ def test_ascend_entry_installs_filter_before_delegating(
 def test_ascend_child_activates_live_trie_capacity_before_first_core_initialization(
     monkeypatch: pytest.MonkeyPatch, trie_count: int, beam: bool
 ) -> None:
-    """Exercise the real child plan/installer, including an incomplete prior patch."""
-    from queue import Queue
-
+    """Exercise child initialization without changing the native constructor."""
     import msgspec
     import vllm.v1.engine.core as native_core
 
     import vllm_gr.patch as runtime_patch
+    from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.beam_requests import make_multi_batch_request
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine import engine_core_patch
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
+    from vllm_gr.v1.engine.core import GREngineCore, _validate_gr_submission
 
     config = config_host(
         {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
         if beam
-        else {},
+        else {"vllm_gr": {"gr": {}}},
         device="npu",
     )
     config.device_config = SimpleNamespace(device="npu")
     if beam:
         publish_test_limits(config, "npu")
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            constraint_backend=SimpleNamespace(
-                info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=trie_count))
-            )
-        )
-    )
 
-    class Core:
-        def _initialize_kv_caches(self, vllm_config: Any) -> None:
-            raise AssertionError("Native KV initialization is outside this startup test")
+    class Scheduler:
+        def bind_gr_trie_count(self, count: int) -> None:
+            self.gr_trie_count = count
 
-        def __init__(self, vllm_config: Any) -> None:
-            self.vllm_config = vllm_config
-            self.scheduler = SimpleNamespace()
-            self.model_executor = SimpleNamespace(
-                collective_rpc=mock.Mock(side_effect=lambda function: [function(worker)])
-            )
-            self.input_queue: Queue[Any] = Queue()
+    def native_init(self: Any, vllm_config: Any, *args: Any) -> None:
+        self.vllm_config = vllm_config
+        self.scheduler = Scheduler()
+        self.model_executor = SimpleNamespace(collective_rpc=mock.Mock())
 
-        def pause_scheduler(
-            self, mode: str = "abort", clear_cache: bool = True, reset_connector: bool = True
-        ) -> None:
-            raise AssertionError("Native pause is outside this startup test")
-
-    class CoreProc(Core):
-        def _handle_client_request(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("Native dispatch is outside this startup test")
-
-        def process_input_sockets(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("No socket thread is started by this test")
-
-        def _process_engine_step(self) -> None:
-            raise AssertionError("No Worker/model is started by this test")
-
-    class DPCoreProc(CoreProc):
-        pass
-
-    monkeypatch.setattr(native_core, "EngineCore", Core)
-    monkeypatch.setattr(native_core, "EngineCoreProc", CoreProc)
-    monkeypatch.setattr(native_core, "DPEngineCoreProc", DPCoreProc)
-    monkeypatch.setattr(engine_core_patch, "UPSTREAM_PROCESS_INPUT_SOCKETS", None)
+    monkeypatch.setattr(native_core.EngineCore, "__init__", native_init)
     monkeypatch.setattr(runtime_patch, "_LAST_BEAM_PATCH_REPORT", None)
     # Keep the real requests applicator and verifier. Other child capabilities
     # do not own startup capacity and would require a device/model fixture.
@@ -282,44 +221,34 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     # This test isolates child capacity activation. Full worker readiness has
     # independent cross-rank coverage in test_worker_readiness.py.
     monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", mock.Mock()
+        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness",
+        mock.Mock(return_value=trie_count),
     )
-    raw_initialize = Core.__init__
-    engine_core_patch.apply_engine_core_request_patches()
-    Core.__init__ = raw_initialize  # type: ignore[method-assign]
-    assert engine_core_patch.validate_engine_core_request_patch() is not None
 
     def initialize_ascend(received: Any) -> None:
         assert received is config and received.additional_config == {}
 
-    _, entry = _install_fake_ascend_config(monkeypatch, initialize_ascend, install=False)
-
-    def native_entry(*args: Any, **kwargs: Any) -> CoreProc:
-        entry.init_ascend_config(config)
-        assert engine_core_patch.validate_engine_core_request_patch() is None
-        return CoreProc(kwargs["vllm_config"])
-
-    entry._run_engine_core_patch_func = native_entry
-    initialize = None
+    _install_fake_ascend_config(monkeypatch, initialize_ascend, install=False)
+    platform = AscendGRPlatform()
     for _ in range(2):
-        core = config_compat._sanitize_engine_core_entry(vllm_config=config)
-        if initialize is None:
-            initialize = Core.__init__
-        assert Core.__init__ is initialize, "Repeated child activation stacked init wrappers"
+        platform.prepare_gr_engine_child()
+        runtime_patch.initialize_engine_core_beam_patches()
+        platform.prepare_gr_core_config(config)
+        core = GREngineCore(config, mock.Mock(), False)
+        assert native_core.EngineCore.__init__ is native_init
         if not beam:
-            assert not hasattr(core, "_gr_trie_count")
+            assert not hasattr(core.scheduler, "gr_trie_count")
             core.model_executor.collective_rpc.assert_not_called()
             continue
-        assert core._gr_trie_count == core.scheduler._gr_trie_count == trie_count
-        core.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
+        assert core.scheduler.gr_trie_count == trie_count
+        core.model_executor.collective_rpc.assert_not_called()
         request = make_multi_batch_request()
         bad = msgspec.structs.replace(
             request,
             items=(request.items[0], msgspec.structs.replace(request.items[1], trie_id=trie_count)),
         )
         with pytest.raises(GRAdmissionError, match="trie_id"):
-            core._handle_submit_gr_session(bad)
-        assert core.input_queue.empty()
+            _validate_gr_submission(core, bad)
         good = msgspec.structs.replace(
             request,
             items=(
@@ -327,26 +256,37 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
                 request.items[1],
             ),
         )
-        core._handle_submit_gr_session(good)
-        assert core.input_queue.get_nowait()[1] is good and core.input_queue.empty()
+        _validate_gr_submission(core, good)
 
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import vllm_gr.patch as runtime_patch
+    from vllm.v1.engine.core import EngineCoreProc
 
-    _, entry = _install_fake_ascend_config(monkeypatch, mock.Mock(), install=False)
-    native_entry = mock.Mock()
-    entry._run_engine_core_patch_func = native_entry
+    import vllm_gr.patch as runtime_patch
+    from tests.helpers.ascend_platform import AscendGRPlatform
+    from vllm_gr import platforms
+    from vllm_gr.v1.engine import engine_core_patch
+
+    _, vendor = _install_fake_ascend_config(monkeypatch, mock.Mock(), install=False)
+    native_entry = vendor._run_engine_core_patch_func
+    monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
+    monkeypatch.setattr(
+        platforms, "get_current_gr_platform", mock.Mock(return_value=AscendGRPlatform())
+    )
+    config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {}}},
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
     monkeypatch.setattr(
         runtime_patch,
         "initialize_engine_core_beam_patches",
         mock.Mock(side_effect=RuntimeError("required child patch failed")),
     )
     with pytest.raises(RuntimeError, match="required child patch failed"):
-        config_compat._sanitize_engine_core_entry(vllm_config=SimpleNamespace(additional_config={}))
+        engine_core_patch.run_engine_core(vllm_config=config)
     native_entry.assert_not_called()
 
 

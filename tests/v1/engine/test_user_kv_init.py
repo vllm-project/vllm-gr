@@ -5,10 +5,11 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
 from tests.helpers.ascend_platform import AscendGRPlatform
@@ -18,8 +19,7 @@ from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
 from vllm_gr.v1.engine import worker_readiness
-from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
+from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -38,7 +38,7 @@ _INVALID_CONFIGS = [
 
 
 def _runtime(*, enabled: bool = True) -> SimpleNamespace:
-    runtime = config_host()
+    runtime: SimpleNamespace = config_host()
     runtime.device_config = SimpleNamespace(device_type="npu")
     runtime.model_config.enforce_eager = False
     runtime.model_config.disable_cascade_attn = False
@@ -60,9 +60,10 @@ def _invalid_runtime(reason: str) -> tuple[SimpleNamespace, GRPlatform]:
 
 
 @pytest.fixture
-def engine() -> SimpleNamespace:
+def engine() -> GREngineCore:
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
     scheduler = SimpleNamespace(
+        bind_gr_trie_count=Mock(),
         cache_config=SimpleNamespace(block_size=16),
         kv_cache_manager=SimpleNamespace(
             enable_caching=True,
@@ -70,15 +71,17 @@ def engine() -> SimpleNamespace:
             kv_cache_config=SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)]),
         ),
     )
-    return SimpleNamespace(
-        vllm_config=_runtime(),
-        scheduler=scheduler,
-        model_executor=SimpleNamespace(collective_rpc=Mock(), shutdown=Mock()),
-    )
+    core = object.__new__(GREngineCore)
+    core.shutdown = Mock()
+    core.vllm_config = _runtime()
+    core.scheduler = scheduler
+    core.model_executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    return core
 
 
-def _native_init(engine: SimpleNamespace, vllm_config: SimpleNamespace) -> None:
-    engine.vllm_config = vllm_config
+def _initialize(engine: GREngineCore, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(EngineCore, "__init__", Mock(return_value=None))
+    GREngineCore.__init__(engine, engine.vllm_config, Mock(), False)
 
 
 @pytest.mark.parametrize(("reason", "message"), _INVALID_CONFIGS)
@@ -104,31 +107,30 @@ def test_user_kv_engine_rejects_static_config_before_native_init(
     runtime, platform = _invalid_runtime(reason)
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: platform)
 
-    def native_init(_owner: SimpleNamespace, vllm_config: SimpleNamespace) -> None:
-        pytest.fail("invalid User KV settings reached native Worker startup")
+    native_init = Mock()
+    monkeypatch.setattr(EngineCore, "__init__", native_init)
 
     with pytest.raises(ValueError, match=message):
-        make_patched_engine_init(native_init)(SimpleNamespace(), vllm_config=runtime)
+        GREngineCore(runtime, Mock(), False)
+    native_init.assert_not_called()
 
 
 def test_user_kv_init_accepts_ascend_normalized_config(
-    monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore
 ) -> None:
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
-    ready = Mock()
+    ready = Mock(return_value=1)
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
 
     def rpc(method: object) -> list[object]:
         ready.assert_called_once_with(engine)
-        return [_CAPTURES] if method == _GRAPH_RPC else [1]
+        return [_CAPTURES]
 
     engine.model_executor.collective_rpc.side_effect = rpc
-    make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+    _initialize(engine, monkeypatch)
 
-    assert engine.model_executor.collective_rpc.call_args_list == [
-        call(_GRAPH_RPC),
-        call(loaded_constraint_trie_count),
-    ]
+    engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
+    engine.scheduler.bind_gr_trie_count.assert_called_once_with(1)
     policy = engine.scheduler._gr_user_kv_cache.graph_policy
     policy.validate_prefill(16, 32)
     policy.validate_decode_width(8)
@@ -153,7 +155,7 @@ def test_user_kv_init_accepts_ascend_normalized_config(
     ],
 )
 def test_user_kv_native_kv_validation_precedes_graph_probe(
-    monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace, reason: str
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore, reason: str
 ) -> None:
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
     manager = engine.scheduler.kv_cache_manager
@@ -205,36 +207,37 @@ def test_user_kv_native_kv_validation_precedes_graph_probe(
     ],
 )
 def test_user_kv_engine_shutdown_after_graph_probe_failure(
-    monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace, reports: list[object], message: str
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore, reports: list[object], message: str
 ) -> None:
     monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
-    ready = Mock()
+    ready = Mock(return_value=1)
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
     engine.model_executor.collective_rpc.return_value = reports
 
     with pytest.raises(ValueError, match=message):
-        make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+        _initialize(engine, monkeypatch)
 
     ready.assert_called_once_with(engine)
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
-    engine.model_executor.shutdown.assert_called_once_with()
+    engine.shutdown.assert_called_once_with()
+    engine.model_executor.shutdown.assert_not_called()
+    engine.scheduler.bind_gr_trie_count.assert_not_called()
     assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
 
 
 def test_disabled_user_kv_keeps_standard_engine_startup(
-    monkeypatch: pytest.MonkeyPatch, engine: SimpleNamespace
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore
 ) -> None:
     engine.vllm_config = _runtime(enabled=False)
     discover = Mock()
     monkeypatch.setattr(platforms, "get_current_gr_platform", discover)
-    ready = Mock()
+    ready = Mock(return_value=1)
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
-    engine.model_executor.collective_rpc.return_value = [1]
 
-    make_patched_engine_init(_native_init)(engine, engine.vllm_config)
+    _initialize(engine, monkeypatch)
 
     discover.assert_not_called()
     ready.assert_called_once_with(engine)
-    engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
-    assert engine._gr_trie_count == 1
+    engine.model_executor.collective_rpc.assert_not_called()
+    engine.scheduler.bind_gr_trie_count.assert_called_once_with(1)
     assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
