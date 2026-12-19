@@ -200,7 +200,7 @@ class AscendBeamExecution:
                         self._prepare_prefix_table if self._prefix_lens is not None else None
                     ),
                     user_kv_prefill=(
-                        (cached_tokens, metadata.num_prompt_tokens)
+                        (cached_tokens[0], metadata.num_prompt_tokens)
                         if cached_tokens is not None
                         else None
                     ),

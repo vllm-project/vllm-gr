@@ -42,6 +42,7 @@ def test_decode_updates_stable_binding_and_miss(graph_module: Any) -> None:
     manager.cols = 4
     manager.misses = 0
     manager.replays = {"decode": 0}
+    manager.decode_dispatches = {}
     bank = m.PackedSuffixKV(("layer",), 1, 2, 1, 3, 1, device="cpu", dtype=torch.float32)
     target = m.BeamDecodeMetadata(
         torch.zeros(1, 4, dtype=torch.int32),
@@ -96,6 +97,10 @@ def test_decode_updates_stable_binding_and_miss(graph_module: Any) -> None:
     metadata.suffix_caches = {"layer": tuple(t.clone() for t in src)}
     assert manager._replay_decode(torch.tensor([8, 9]), torch.tensor([250, 250]), metadata) is None
     assert manager.misses == 2
+    metadata.suffix_caches = bank.caches
+    assert manager._replay_decode(torch.tensor([8, 9]), torch.tensor([250]), metadata) is None
+    assert manager.misses == 3
+    assert manager.decode_dispatches == {"1:2": 1}
 
 
 def _prefill_entry(m: Any, layout: str, capacity: int = 8) -> Any:
@@ -256,7 +261,7 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
             torch.arange(query),
             torch.arange(prompt - query, prompt),
             metadata,
-            user_kv_prefill_tokens=prompt,
+            user_kv_prefill_tokens=(prompt,),
         )
         if query == 5:
             assert result is None  # A larger padded capture is not a managed replay.
@@ -265,6 +270,26 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
     assert updates[0][:2] == ([8], [136])
     assert updates[0][2].tolist() == [[1, 2, 0, 0]]
     assert manager.replays == {"TND": 1, "BSND": 0}
+
+    # A single eight-token capture, with one warm and one cold row.
+    starts = (0, 2, 8)
+    lengths = (130, 6)
+    metadata = m.AscendAttentionMetadata(
+        starts,
+        lengths,
+        torch.tensor([[1, 2], [3, 0]], dtype=torch.int32),
+        torch.tensor([256, 257, *range(384, 390)], dtype=torch.int32),
+    )
+    for prompts in (lengths[::-1], lengths):
+        result = manager._replay_prefill(
+            torch.arange(8),
+            torch.tensor([128, 129, *range(6)]),
+            metadata,
+            user_kv_prefill_tokens=prompts,
+        )
+        assert (result is not None) == (prompts == lengths)
+    assert updates[-1][:2] == ([2, 8], [130, 6])
+    assert manager.replays == {"TND": 2, "BSND": 0}
 
 
 @pytest.mark.parametrize("updating", [False, True])  # type: ignore[misc]
@@ -491,7 +516,7 @@ def test_piecewise_decode_positions_fit_short_context(
     assert manager._piecewise_shape(config) is None
 
 
-def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module: Any) -> None:
+def test_user_kv_rejects_unpaired_large_tnd_capture(graph_module: Any) -> None:
     from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
 
     manager = _multi_batch_graph_manager(
@@ -724,7 +749,9 @@ def test_multi_batch_exact_banks_reserved_and_reused(graph_module: Any) -> None:
             bank.caches,
             0,
         )
-        output = manager._replay_decode(ids, ids, metadata)
+        if batch == 4:
+            assert manager.replay(ids, ids, metadata, require_full_decode=True) is None
+        output = manager.replay(ids, ids, metadata, require_full_decode=batch <= 2)
         assert output is entry.output and torch.equal(output[:, 0], ids)
     assert manager.replays["decode"] == 4
     assert manager.decode_bank(3, 2, manager.steps) is None
@@ -744,6 +771,7 @@ def test_multi_batch_exact_banks_reserved_and_reused(graph_module: Any) -> None:
     assert manager.misses == 1
     status = manager.status()
     assert status["full_dispatches"] == 4
+    assert status["gr_decode_dispatches"] == {"1:2": 2, "2:2": 1, "4:4": 1}
     assert status["fallbacks"] == 1
     manager.close()
     assert len(reset) == len(banks) and not manager.decode

@@ -191,9 +191,11 @@ performed it.
 With `gr.user_kv.enabled`, the constructor also checks static requirements
 before native startup, including for direct EngineCore callers. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
-binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
-Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
-graphs. A shape or binding miss for a managed request produces a terminal
+binds the directory if at least one allowed size (one or two prompts)
+has both TND Prefill and xllm Beam Decode FULL captures at the configured
+width. The native Ascend policy checks each request against its own live
+shapes. Partial admission rolls back inserted requests and their mappings.
+A shape or binding miss for a managed request produces a terminal
 failure receipt with zero sampled tokens. Already issued stages drain before
 Worker retirement releases the session.
 
@@ -241,12 +243,15 @@ guard and allocation overrides are restored when scheduling exits.
 
 The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation
-after reclaiming idle history. If an idle hit pins unused pages and blocks
-the first Prefill allocation, the scheduler may reclaim the hit and try one
-cold Prefill on the next schedule. An unserviceable request finishes through
-the User KV admission failure path. The lifecycle publishes staged history
-only after the Worker has retired and the session has succeeded. A busy reset is rejected,
-and a failed native reset restores the directory pins.
+after reclaiming idle history. For a single request, the scheduler may
+reclaim a hit that pins unused pages and try one cold Prefill on the next
+schedule. For a managed batch, the scheduler protects all selected histories
+and reserves every row before dispatch. It rolls back incomplete reservations
+and reports one batch failure. The platform graph policy controls the allowed
+batch sizes. A member error or abort stops the batch and preserves any
+pending retirement. Staged histories are published together after Worker
+release and validation of the complete terminal result. A busy reset is
+rejected, and a failed native reset restores the directory pins.
 
 The MLU Beam scheduler combines the Cambricon scheduling policy with shared GR
 admission, dispatch metadata and retirement. The focused scheduler test covers

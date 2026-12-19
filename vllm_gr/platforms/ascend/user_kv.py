@@ -18,12 +18,17 @@ class AscendUserKVGraphPolicy:
     prefill_bounds: Mapping[int, int]
     decode_widths: frozenset[int]
 
-    def validate_decode_width(self, width: int) -> None:
-        if width not in self.decode_widths:
+    def validate_deployment(self, width: int, batch_sizes: tuple[int, ...]) -> None:
+        if 1 not in batch_sizes:
+            raise ValueError("Legacy Ascend User KV requires B=1 in gr.beam_batch_sizes")
+        self.validate_decode_width(width)
+
+    def validate_decode_width(self, width: int, *, batch_size: int = 1) -> None:
+        if batch_size != 1 or width not in self.decode_widths:
             raise ValueError("user_kv requires a captured xllm Beam FULL width for B=1")
 
-    def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
-        if self.prefill_bounds.get(query_tokens, 0) < kv_tokens:
+    def validate_prefill(self, query_tokens: int, kv_tokens: int, *, batch_size: int = 1) -> None:
+        if batch_size != 1 or self.prefill_bounds.get(query_tokens, 0) < kv_tokens:
             raise ValueError(
                 f"user_kv requires an exact TND Prefill capture for Q={query_tokens}, KV={kv_tokens}"
             )

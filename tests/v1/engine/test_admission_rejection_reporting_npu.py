@@ -87,8 +87,12 @@ def _config(
         ),
     )
     from tests.helpers.gr_config import publish_test_limits
+    from vllm_gr.platforms import get_current_gr_platform
 
-    publish_test_limits(config, device)
+    # Device validation only runs when the snapshot and the selected platform
+    # agree. These cases exercise both the legacy and native NPU policies.
+    platform = get_current_gr_platform() if device == "npu" else None
+    publish_test_limits(config, device, platform=platform)
     return config
 
 
@@ -238,10 +242,10 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
     from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
     from vllm_gr.v1.beam.admission import engine_request_validator
 
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
     config = _config(catalog=catalog, capacity=8)
     core = _core(config)
     del core.output_queue
-    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
     core._gr_validate_platform_request = engine_request_validator(config)
     widths = (2, 4, 2)
     # A larger table K must not enlarge the worker's four-column workspace.
