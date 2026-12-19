@@ -33,6 +33,22 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         cuda_family.check_and_update_gr_config(config, "CUDA")
 
+    def install_ranking_attention_hooks(self) -> None:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+        from vllm_gr.v1.worker.cuda.v2 import ranking
+
+        GPUModelRunner.execute_model = ranking.make_patched_execute_model(
+            GPUModelRunner.execute_model
+        )
+        GPUModelRunner.add_requests = ranking.make_patched_add_requests(GPUModelRunner.add_requests)
+        GPUModelRunner.prepare_inputs = ranking.make_patched_prepare_inputs(
+            GPUModelRunner.prepare_inputs
+        )
+        GPUModelRunner.sample_tokens = ranking.make_patched_sample_tokens(
+            GPUModelRunner.sample_tokens
+        )
+
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime
 

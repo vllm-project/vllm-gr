@@ -94,6 +94,12 @@ class GRPlatform(Platform):
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""
 
+    def configure_ranking_model(self, config: VllmConfig) -> None:
+        """Apply platform-specific dense ranking constraints to a native config."""
+
+    def install_ranking_attention_hooks(self) -> None:
+        """Install dense ranking hooks on this platform's native V2 runner."""
+
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         from vllm_gr.v1.beam.admission import BeamLimits
 

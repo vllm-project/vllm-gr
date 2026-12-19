@@ -27,6 +27,7 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
     startup paths in the main process. Each process checks its native platform before installing runtime patches.
     """
     from vllm_gr.engine.startup import configure_model_runner_default
+    from vllm_gr.models.registry import register_ranking_gr_models
     from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.platforms.errors import UnsupportedBackendError
 
@@ -37,6 +38,8 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
             raise
         return {"patch_count": 0, "patches": {}}
     configure_model_runner_default()
+    register_ranking_gr_models()
+    _install_ranking_hooks(integration)
     integration.check_environment()
 
     from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
@@ -50,6 +53,11 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
     }
     logger.debug("vllm-gr runtime initialized: patches=%d", patch_count)
     return state
+
+
+def _install_ranking_hooks(integration) -> None:
+    """Delegate ranking hook installation to the selected GR platform."""
+    integration.install_ranking_attention_hooks()
 
 
 def register() -> None:

@@ -18,6 +18,7 @@ from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
 )
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_patch as gr
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as resources
+from vllm_gr.v1.worker.cuda.v2 import ranking
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
@@ -27,8 +28,16 @@ from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 
 class CudaGRModelRunnerV2(GPUModelRunner):
-    execute_model = gr.make_patched_execute_model_v2(GPUModelRunner.execute_model)
-    sample_tokens = sample_gr_tokens(gr.make_patched_sample_tokens_v2(GPUModelRunner.sample_tokens))
+    execute_model = ranking.make_patched_execute_model(
+        gr.make_patched_execute_model_v2(GPUModelRunner.execute_model)
+    )
+    sample_tokens = sample_gr_tokens(
+        gr.make_patched_sample_tokens_v2(
+            ranking.make_patched_sample_tokens(GPUModelRunner.sample_tokens)
+        )
+    )
+    add_requests = ranking.make_patched_add_requests(GPUModelRunner.add_requests)
+    prepare_inputs = ranking.make_patched_prepare_inputs(GPUModelRunner.prepare_inputs)
     capture_model = gr.make_patched_capture_model_v2(GPUModelRunner.capture_model)
     initialize_kv_cache = gr.make_patched_initialize_kv_cache_v2(GPUModelRunner.initialize_kv_cache)
     profile_cudagraph_memory = gr.make_patched_profile_cudagraph_memory_v2(
