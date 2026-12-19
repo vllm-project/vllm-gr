@@ -26,6 +26,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     GRAdmissionError,
     admission_rejected,
 )
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 from vllm_gr.v1.beam.dispatch import (
     GR_BATCH_RESULT_ATTR,
     GR_RETIRE_OUTPUT_ATTR,
@@ -215,12 +216,36 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
+def _hybrid_prefill_cache_pins(scheduler, owner):
+    """Reserve capacity for a single cold prompt across all native cache groups."""
+    manager = scheduler.kv_cache_manager
+    req = scheduler.requests[owner.request_ids[0]]
+    if req.num_prompt_tokens > _prefill_token_budget(scheduler):
+        raise _PrefillBudgetExceeded("Hybrid Beam prompt exceeds budget")
+    need = manager.num_kv_cache_groups * cdiv(
+        req.num_prompt_tokens + owner.max_decode_steps, scheduler.cache_config.block_size
+    )
+    if need > manager.block_pool.num_gpu_blocks - 1:
+        raise GRAdmissionError("Hybrid cache capacity exceeded")
+    if scheduler.running or need > manager.block_pool.get_num_free_blocks():
+        return None
+    return ()
+
+
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
     if manager.num_kv_cache_groups != 1:
+        if (
+            manager.num_kv_cache_groups > 1
+            and beam_capabilities(getattr(scheduler, "vllm_config", None)).supports_hybrid_cache
+            and len(owner.request_ids) == 1
+            and owner.user_kv is None
+            and not manager.enable_caching
+        ):
+            return _hybrid_prefill_cache_pins(scheduler, owner)
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
     block_size = scheduler.block_size
