@@ -1,0 +1,22 @@
+{
+  "case": "07-rejected",
+  "generator": "tests.helpers.gr_wire_samples",
+  "gr": "529be4b630684ebe05e0f24a82738024c4939927",
+  "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "protocol": 2,
+  "fields": [
+    "protocol_version",
+    "batch_id",
+    "items",
+    "beam_params",
+    "output_options"
+  ],
+  "threshold": 4096,
+  "failure_stage": "admission",
+  "sha256": {
+    "input.json": "9cf7f1bcc112b2b2555230afcbe48720dd8b8ddb39ffb764c3e041ed517f6d39",
+    "request.frames.json": "7cc5e1d83aae341dcfb965ddfed4d044f400ba2862c4d28fa6b2ac5415898f9a",
+    "response.frames.json": "34fe9a61e41236cd0510c7aa2852bb1feb278e755f108dcdc3f62a78129fae36",
+    "expected.json": "5a8f867280b7bb51558f2d5b48782a7d93645cd1ccc5792f2fdb44d958484bf3"
+  }
+}

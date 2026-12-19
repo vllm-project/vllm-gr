@@ -1,0 +1,3 @@
+[workspace]
+members = ["gr-protocol"]
+resolver = "2"

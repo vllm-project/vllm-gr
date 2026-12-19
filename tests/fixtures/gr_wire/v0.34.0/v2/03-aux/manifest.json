@@ -1,0 +1,22 @@
+{
+  "case": "03-aux",
+  "generator": "tests.helpers.gr_wire_samples",
+  "gr": "529be4b630684ebe05e0f24a82738024c4939927",
+  "vllm": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "protocol": 2,
+  "fields": [
+    "protocol_version",
+    "batch_id",
+    "items",
+    "beam_params",
+    "output_options"
+  ],
+  "threshold": 16,
+  "failure_stage": null,
+  "sha256": {
+    "input.json": "8263d1d7088d2a699394570e71f1c40aa28c225f914c4c8ce188e5525297cf1d",
+    "request.frames.json": "91187f6b4e8fe60763253d92654208925f1d3e74e6c7159d844ace10a6199fb4",
+    "response.frames.json": "4b6f5020599239d43f9992f26ca2f4037c2c66e6a0a80fcd81d4b60f0fef6762",
+    "expected.json": "c1c83267a46e759d69711fad37bf9896ebdbef4ff6cedef56e76387af7a39d8f"
+  }
+}
