@@ -69,6 +69,13 @@ the two, supply the same model, prompt and triples to both. See the
 [HTTP guide](online_serving/beam_search/README.md) for custom inputs and
 instructions for keeping a server running.
 
+## Run dense HSTU offline ranking
+
+Follow the [HSTU ranking guide](offline_inference/ranking/README.md) to build
+the FBGEMM HSTU operators, convert the MLCommons DLRMv3 checkpoint, and run
+offline candidate ranking on CUDA. The same guide includes the initial
+Ascend A5 `ops-rec` operator path.
+
 ## Run gRPC
 
 - [Check the CUDA gRPC installation](online_serving/grpc/README.md#check-the-grpc-installation)
