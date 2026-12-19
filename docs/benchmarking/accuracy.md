@@ -18,6 +18,11 @@ table constrains three generated SID tokens. Together with the two boundary
 tokens, the request budget is five tokens. Without a table, this offline
 accuracy runner accepts one to three generated tokens within engine capacity.
 
+Offline reports record both the search width (`beam_width`) and the number of
+candidates returned per prompt (`result_width`). With `--n 128`, returning 32
+candidates writes `*_bw128_rw32_<count>.json`. Returning all 128 keeps the
+original `*_bw128_<count>.json` filename.
+
 ```bash
 python -m benchmarks.open_one_rec.one_rec_acc_test \
   --model "$ONEREC_MODEL" \
