@@ -41,17 +41,23 @@ def test_v1_requires_native_async() -> None:
 
 def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
     preprocess = Mock()
     error = Mock()
     core = SimpleNamespace(
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True)),
+        scheduler=SimpleNamespace(gr_trie_count=1),
+        vllm_config=SimpleNamespace(
+            additional_config={}, scheduler_config=SimpleNamespace(async_scheduling=False)
+        ),
         preprocess_add_request=preprocess,
         _handle_request_preproc_error=error,
     )
+    GRConfig(beam_max_width=4).write_to_vllm_config(core.vllm_config)
     request = make_batch_request(3)
-    _handle_submit_gr_session(core, request)
+    engine = object.__new__(GREngineCoreProc)
+    engine.__dict__.update(vars(core))
+    engine.submit_gr_session(request)
     preprocess.assert_not_called()
     error.assert_called_once_with(request.items[0].request)
 

@@ -86,15 +86,15 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/logprobs_patch.py`
+Owner: `vllm_gr/v1/engine/compat/logprobs.py`
 
-Installer: `vllm_gr.v1.engine.logprobs_patch.patch_flat_logprobs`
+Installer: `vllm_gr.v1.engine.compat.logprobs.patch_flat_logprobs`
 
 Risk: `medium`; process roles: `offline_frontend`, `api_server`
 
 The frontend appends flattened log probabilities through the GR implementation
 of the native fast-append method in
-[logprobs_patch.py](../../vllm_gr/v1/engine/logprobs_patch.py).
+[logprobs.py](../../vllm_gr/v1/engine/compat/logprobs.py).
 Its arguments and the upstream flattened representation must stay compatible.
 The patch test checks offsets, ranks, and decoded tokens for empty and nonempty
 entries and omitted optional columns.
@@ -142,9 +142,18 @@ and publishes compact Beam admission limits before Worker startup.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core_client.py, core_client_patch.py, beam_session_client.py, and output_processor.py`
+Owner: `vllm_gr/v1/engine/compat/creation.py, compat/frontend.py and compat/output_processor.py`
 
 Installer: `vllm_gr.patch.install_engine_session_hooks`
+
+The static `EngineCoreClient.make_client` factory selects `GRInprocClient`
+for synchronous in-process engines with explicit GR configuration. This
+subclass creates one `GREngineCore` and owns Beam submission and failure
+handling. The native `InprocClient` class remains unchanged. Ordinary
+engines and multiprocess clients use the original factory. BeamSearchClient and
+AsyncBeamSearchClient own session lifetimes and use explicit send helpers
+with native MP clients. The native frontend wrappers roll back ordinary
+request registrations after a failed hand-off.
 
 When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their
@@ -156,54 +165,46 @@ Client extensions submit a whole Beam session and route its wait, abort and
 release operations. A rejected submission must preserve the identity that the
 frontend uses to complete the request.
 
-### GR-PATCH-008 — EngineCoreRequestType Extension
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/wire.py`
-
-Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
-
-Risk: `critical`; process roles: `api_server`, `engine_core`
-
-GR adds a wire discriminator for grouped session submission to the native
-request type. An upstream enum value collision could send a valid message to
-the wrong handler.
-
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/engine/core.py, core_socket.py, engine_core_patch.py, and hot_update.py`
+Owner: `vllm_gr/v1/engine/core.py, core_proc.py, compat/sockets.py, compat/creation.py, compat/process.py, and hot_update.py`
 
-Shared helpers: `vllm_gr/v1/engine/user_kv_init.py` and `vllm_gr/v1/engine/worker_readiness.py`
+Shared helpers: `vllm_gr/v1/core/user_kv_cache.py` and `vllm_gr/v1/engine/startup.py`
 
 Installer: `vllm_gr.patch.install_engine_session_hooks` calls
-`vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches` and
-`vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
+`vllm_gr.v1.engine.compat.creation.patch_engine_core_process_entrypoint`.
 
-A direct EngineCore can first load GR inside the native constructor. The
-new constructor wrapper only handles subsequent calls. In that first call,
-`EngineCore._initialize_kv_caches` selects the Beam scheduler before native
-scheduler lookup. The wrapper skips selection if the constructor already
-performed it.
+Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
+An ordinary configuration calls the prepared native or vendor delegate once.
+Data-parallel engines without Beam, CUSTOM attention or User KV keep that
+delegate and both rank arguments even when they carry a GR configuration.
+Beam and User KV require DP size 1 and rank 0. Without Beam, CUSTOM attention
+on dense models uses one independent GR Core per DP rank. Each Core retains
+its global engine index and local device rank and checks Worker readiness
+before READY. Coordinated MoE DP requires a different process lifecycle and
+is unsupported for CUSTOM attention.
+Both synchronous and asynchronous clients use the native manager, handshake,
+busy loop and shutdown state machine.
 
-With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
-readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
-binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
-Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
-graphs. A shape or binding miss for a managed request produces a terminal
-failure receipt with zero sampled tokens. Already issued stages drain before
-Worker retirement releases the session.
+`GREngineCoreProc(EngineCoreProc, GREngineCore)` runs the same startup checks as
+the in-process GR client before READY. The GR Core selects the scheduler, checks
+opt-in User KV settings, verifies Worker readiness and binds live Trie capacity.
+A failed constructor releases its own resources. After construction, the child
+entry owns signal handling, failure notification and cleanup. Direct construction
+of native `EngineCore` does not activate GR. A cleanup error overrides a
+successful loop exit. A runtime failure or nonzero exit keeps its original status.
 
-The spawned GR entrypoint calls `prepare_gr_engine_child()` with the native
-delegate exposed so the platform can prepare it before GR installs EngineCore
-hooks. MLU uses this hook to prepare vendor startup. The default hook does
-nothing. If an outer plugin wraps the GR entrypoint through `__wrapped__`, GR
-keeps that wrapper installed and delegates only to the prepared native entry.
+The spawned entry exposes its delegate during `prepare_gr_engine_child()`.
+It restores cooperative outer wrappers afterwards. GR can replace a vendor
+entry only when the platform returns that exact callable. The default hook
+returns `None` and supports the native vLLM entry. MLU registers its hooks here.
+Ascend initializes its native config through `prepare_gr_core_config`
+with GR transport fields temporarily filtered out. Unsupported vendor targets
+fail before GR model loading.
 
-Beam readiness requires a live EngineCore BatchQueue and at least two
+At startup, Beam readiness requires a live EngineCore BatchQueue and at least two
 configured slots. A bounded queue must hold all configured slots.
 
 Risk: `critical`; process roles: `engine_core`
@@ -211,7 +212,7 @@ Risk: `critical`; process roles: `engine_core`
 EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
-The native pause methods reject a cache clear while keeping an active GR
+The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
@@ -331,6 +332,7 @@ installer and no entry in the checked list above.
 
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
+| GR-PATCH-008 | EngineCoreRequestType | The GR decoder handles 0x0a and delegates native bytes to vLLM. Startup checks for collisions. |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |

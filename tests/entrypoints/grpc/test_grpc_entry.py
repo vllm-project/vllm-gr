@@ -704,25 +704,25 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
 def test_invalid_trie_uses_core_admission_and_service_recovers(
     trie_count: int, method: str, device: str
 ) -> None:
-    from queue import Queue
-
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
-
-    register_engine_core_request_types()
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.request_processor import BeamRequestProcessor
 
     async def run() -> None:
         async with connection() as (stub, backend, submitted, servicer):
             backend.vllm_config = SimpleNamespace(device_config=SimpleNamespace(device=device))
             publish_test_limits(backend.vllm_config, device)
+            GRConfig(beam_max_width=2).write_to_vllm_config(backend.vllm_config)
             original_submit = backend.submit_gr_session
             core = SimpleNamespace(
-                _gr_trie_count=trie_count, input_queue=Queue(), vllm_config=backend.vllm_config
+                scheduler=SimpleNamespace(gr_trie_count=trie_count),
+                vllm_config=backend.vllm_config,
             )
 
             async def submit(request: Any) -> Any:
                 # Exercise the real Core admission boundary against the loaded count.
-                _handle_submit_gr_session(core, request)
+                BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+                    request, core.scheduler.gr_trie_count
+                )
                 return await original_submit(request)
 
             backend.submit_gr_session = submit
@@ -740,12 +740,11 @@ def test_invalid_trie_uses_core_admission_and_service_recovers(
                 await invoke()
             assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
             assert "trie_id is outside the loaded constraint table" in caught.value.details()
-            assert not submitted and core.input_queue.empty()
+            assert not submitted
             assert not servicer._beam_tasks
             request.ClearField("trie_id")
             await invoke()
             assert len(submitted) == 1 and submitted[0].items[0].trie_id == 0
-            assert not core.input_queue.empty()
 
     asyncio.run(run())
 
@@ -761,12 +760,12 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.engine.output_processor import OutputProcessor
 
-    from tests.v1.engine.test_gr_admission_queue import worker_receipt
-    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
-    from vllm_gr.v1.engine.beam_session_client import (
+    from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
+    from vllm_gr.entrypoints.beam_search.client import (
         submit_gr_session_async,
         wait_gr_session_async,
     )
+    from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
 
     core = grpc_admission_core
     import torch
@@ -774,7 +773,6 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     core.vllm_config.device_config.device = torch.device("cuda")
     core.vllm_config.scheduler_config.async_scheduling = True
     core.vllm_config.scheduler_config.enable_chunked_prefill = False
-    core._gr_trie_count = core.scheduler._gr_trie_count = 2
     core.add_request = Mock(wraps=core.add_request)
     core.preprocess_add_request = Mock(wraps=core.preprocess_add_request)
     free_blocks = core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
@@ -820,7 +818,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
                 submitted.append(request)
                 for item in request.items:
                     item.request.client_index = 3
-                core._handle_submit_gr_session(request)
+                enqueue_gr_batch(core, request)
                 core._process_input_queue()
                 if core.scheduler.has_requests():
                     finish_batch(request)

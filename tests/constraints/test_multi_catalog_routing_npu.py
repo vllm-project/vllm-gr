@@ -180,64 +180,38 @@ def test_catalog_free_prefill_accepts_only_trie_zero() -> None:
 
 
 @pytest.mark.parametrize("count", [1, 2, 5])
-def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
-    count: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
-    from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
+def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(count: int) -> None:
+    from tests.helpers.worker_readiness import config, worker_with_attention
+    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
-    # Readiness is covered through native RPCs in test_worker_readiness.
-    readiness_gate = Mock()
-    monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
-    )
-    backend = SimpleNamespace(
+    worker = worker_with_attention(config(), BeamAttentionBackend)
+    worker.model_runner.constraint_backend = SimpleNamespace(
         info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=count))
     )
-    worker = SimpleNamespace(model_runner=SimpleNamespace(constraint_backend=backend))
-    engine = SimpleNamespace()
-
-    def initialize(owner: Any) -> None:
-        owner.vllm_config = SimpleNamespace(
-            device_config=SimpleNamespace(device="npu"),
-            additional_config={
-                "vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}
-            },
-        )
-        owner.scheduler = SimpleNamespace()
-        owner.model_executor = SimpleNamespace(
-            collective_rpc=Mock(side_effect=lambda function: [function(worker)])
-        )
-
-    make_patched_engine_init(initialize)(engine)
-    readiness_gate.assert_called_once_with(engine)
-    assert engine._gr_trie_count == engine.scheduler._gr_trie_count == count
-    engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
+    assert worker_backend_readiness(worker)["trie_count"] == count
 
 
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("bad_root", ["outside", -1, True])
-def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry(
+def test_npu_core_rejects_invalid_later_member_before_registration_and_accepts_retry(
     count: int, bad_root: Any
 ) -> None:
-    from queue import Queue
-
     import msgspec
 
     from tests.helpers.beam_requests import make_multi_batch_request
     from tests.helpers.gr_config import publish_test_limits
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.beam.request_processor import BeamRequestProcessor
 
-    register_engine_core_request_types()
     core = SimpleNamespace(
-        _gr_trie_count=count,
-        input_queue=Queue(),
+        scheduler=SimpleNamespace(gr_trie_count=count),
         vllm_config=SimpleNamespace(
             device_config=SimpleNamespace(device="npu"), additional_config={}
         ),
     )
+    GRConfig(beam_max_width=4).write_to_vllm_config(core.vllm_config)
     publish_test_limits(core.vllm_config, "npu")
     request = make_multi_batch_request()
     bad = msgspec.structs.replace(
@@ -250,8 +224,9 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
         ),
     )
     with pytest.raises(GRAdmissionError, match="trie_id"):
-        _handle_submit_gr_session(core, bad)
-    assert core.input_queue.empty()
+        BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+            bad, core.scheduler.gr_trie_count
+        )
     good = msgspec.structs.replace(
         request,
         items=(
@@ -259,6 +234,6 @@ def test_npu_core_rejects_invalid_later_member_before_queueing_and_accepts_retry
             request.items[1],
         ),
     )
-    _handle_submit_gr_session(core, good)
-    assert core.input_queue.get_nowait()[1] is good
-    assert core.input_queue.empty()
+    BeamRequestProcessor(core.vllm_config, Mock()).validate_request(
+        good, core.scheduler.gr_trie_count
+    )

@@ -19,7 +19,11 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
+from vllm_gr.v1.engine.protocol import (
+    GRRequestType,
+    decode_request_type,
+    validate_gr_wire_values,
+)
 
 UPSTREAM_REQUEST_WIRE_VALUES = {
     "ADD": b"\x00",
@@ -174,15 +178,11 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
     """Real ZMQ transport; only poll termination is supplied by the test."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    import vllm_gr.v1.engine.engine_core_patch as ecp
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    ecp.apply_engine_core_request_patches()
     loop = (
-        ecp.UPSTREAM_PROCESS_INPUT_SOCKETS
-        if implementation == "native"
-        else EngineCoreProc.process_input_sockets
-    )
-    assert loop is not None
+        EngineCoreProc if implementation == "native" else GREngineCoreProc
+    ).process_input_sockets
     stop = Event()
     ready = Event()
     errors = []
@@ -198,7 +198,7 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
         def register(self, *args):
             return self.poller.register(*args)
 
-        def poll(self):
+        def poll(self, timeout=None):
             while not stop.is_set():
                 events = self.poller.poll(20)
                 if events:
@@ -207,6 +207,7 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
 
     monkeypatch.setattr(zmq, "Poller", StoppablePoller)
     engine = _transport_engine(optional_features)
+    engine._gr_stop_input = stop
     identity = b"engine-1"
     sockets = []
     with zmq.Context() as context:
@@ -401,9 +402,9 @@ def test_gr_socket_queues_whole_batch_with_tensor_frames(monkeypatch, batch_size
     )
     source = msgspec.structs.replace(source, items=items)
     with _socket_loop(monkeypatch) as transport:
-        transport.send(EngineCoreRequestType.SUBMIT_GR_SESSION, source)
+        transport.send(GRRequestType.SUBMIT_GR_SESSION, source)
         kind, decoded = transport.engine.input_queue.get(timeout=5)
-        assert kind == EngineCoreRequestType.SUBMIT_GR_SESSION
+        assert kind == GRRequestType.SUBMIT_GR_SESSION
         assert isinstance(decoded, BeamBatchRequest)
         assert decoded.batch_id == source.batch_id
         assert decoded.beam_params == source.beam_params
@@ -419,39 +420,42 @@ def test_gr_socket_queues_whole_batch_with_tensor_frames(monkeypatch, batch_size
         assert transport.engine.input_queue.empty()
 
 
-def test_only_v1_extends_native_wire_types() -> None:
-    register_engine_core_request_types()
-    register_engine_core_request_types()
+def test_gr_wire_type_preserves_native_enum() -> None:
     actual = {name: member.value for name, member in EngineCoreRequestType.__members__.items()}
-    expected = UPSTREAM_REQUEST_WIRE_VALUES | {"SUBMIT_GR_SESSION": b"\x0a"}
-    assert actual == expected
-    for name, value in expected.items():
-        assert EngineCoreRequestType(value) is getattr(EngineCoreRequestType, name)
+    assert actual == UPSTREAM_REQUEST_WIRE_VALUES
+    assert validate_gr_wire_values() is None
+    assert decode_request_type(b"\x0a") is GRRequestType.SUBMIT_GR_SESSION
+    with pytest.raises(ValueError):
+        EngineCoreRequestType(b"\x0a")
+    for name, value in actual.items():
+        assert decode_request_type(value) is getattr(EngineCoreRequestType, name)
 
 
 @pytest.mark.parametrize("value", [b"\x06", b"\x07", b"\x08", b"\x09"])
 def test_retired_wire_bytes_rejected(value: bytes) -> None:
-    register_engine_core_request_types()
     with pytest.raises(ValueError):
-        EngineCoreRequestType(value)
+        decode_request_type(value)
 
 
 def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
-    from vllm_gr.v1.engine import core
+    from vllm.v1.engine.core import EngineCoreProc
 
-    register_engine_core_request_types()
-    handled = []
-    engine = SimpleNamespace()
-    batch = object()
-    monkeypatch.setattr(core, "_admit_gr_session", lambda *args: handled.append(args))
-    for kind in UPSTREAM_REQUEST_WIRE_VALUES:
-        assert not core.dispatch_gr_engine_core_input(
-            engine, getattr(EngineCoreRequestType, kind), batch
-        )
-    assert core.dispatch_gr_engine_core_input(
-        engine, EngineCoreRequestType.SUBMIT_GR_SESSION, batch
-    )
-    assert handled == [(engine, batch)]
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+
+    engine = object.__new__(GREngineCoreProc)
+    engine.submit_gr_session = Mock()
+    engine._reject_add_in_shutdown = Mock(return_value=False)
+    batch = SimpleNamespace(items=[SimpleNamespace(request=_native_request())])
+    native = Mock()
+    monkeypatch.setattr(EngineCoreProc, "_handle_client_request", native)
+    for name in UPSTREAM_REQUEST_WIRE_VALUES:
+        kind = getattr(EngineCoreRequestType, name)
+        engine._handle_client_request(kind, batch)
+        native.assert_called_with(kind, batch)
+    engine.submit_gr_session.assert_not_called()
+    engine._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, batch)
+    engine.submit_gr_session.assert_called_once_with(batch)
+    assert native.call_count == len(UPSTREAM_REQUEST_WIRE_VALUES)
 
 
 @pytest.mark.l1
@@ -459,7 +463,7 @@ def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
     ("old", "owner"),
     [
         ("engine.arg_utils_gr", "engine.arg_utils"),
-        ("v1.engine.async_llm", "v1.engine.output_processor"),
+        ("v1.engine.async_llm", "v1.engine.compat.output_processor"),
     ],
 )
 def test_legacy_engine_import_uses_same_module(old, owner):
@@ -468,12 +472,13 @@ def test_legacy_engine_import_uses_same_module(old, owner):
 
 @pytest.mark.l1
 def test_legacy_engine_symbols_resolve_to_runtime_owners():
-    from vllm_gr.v1.engine import core, core_client, core_client_patch, core_socket
-    from vllm_gr.v1.engine.engine_core_patch import run_engine_core
+    from vllm_gr.v1.engine import core_proc
+    from vllm_gr.v1.engine.compat import sockets as core_socket
+    from vllm_gr.v1.engine.compat.creation import run_engine_core
 
-    assert core.process_input_sockets is core_socket.process_input_sockets
-    assert core_client_patch.inproc_engine_failure is core_client.inproc_engine_failure
-    assert run_engine_core.__module__ == "vllm_gr.v1.engine.engine_core_patch"
+    assert core_proc.GREngineCoreProc.process_input_sockets is core_socket.process_input_sockets
+
+    assert run_engine_core.__module__ == "vllm_gr.v1.engine.compat.creation"
 
 
 @pytest.mark.l1
@@ -483,7 +488,7 @@ def test_legacy_engine_symbols_resolve_to_runtime_owners():
         ("patch_batch_and_fork", "vllm_gr.patch", "install_engine_session_hooks"),
         (
             "patch_engine_core_process_entrypoint",
-            "vllm_gr.v1.engine.engine_core_patch",
+            "vllm_gr.v1.engine.compat.creation",
             "patch_engine_core_process_entrypoint",
         ),
     ],

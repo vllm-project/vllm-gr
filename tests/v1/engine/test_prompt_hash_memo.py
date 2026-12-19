@@ -3,6 +3,7 @@
 """GR prompt hash reuse preserves the native vLLM hashing contract."""
 
 from collections import deque
+from contextlib import nullcontext
 from copy import copy
 from types import SimpleNamespace
 from typing import Any, cast
@@ -16,12 +17,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.engine.core import EngineCore
 
 from tests.helpers.beam_requests import make_batch_request
-from vllm_gr.v1.engine.core import _admit_gr_session
-from vllm_gr.v1.engine.prompt_hash_memo import (
+from vllm_gr.v1.core.prompt_hash_memo import (
     _entry_charge,
     _PromptHashMemo,
     preprocess_gr_prompt,
 )
+from vllm_gr.v1.engine.core import GREngineCore
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -30,7 +31,11 @@ _SEED = b"a" * 32
 
 
 class _Core:
-    """No GPU or scheduler required; preprocessing and hashing remain native."""
+    """Preprocessing and hashing remain native."""
+
+    beam_processor = GREngineCore.beam_processor
+    _prepare_gr_batch = GREngineCore._prepare_gr_batch
+    scheduler = SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext())
 
     def __init__(self) -> None:
         if not hasattr(native_engine, "PrefixHashConfig"):
@@ -263,18 +268,19 @@ def test_gr_admission_keeps_native_preprocessing_and_wire_request_ownership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.config import execution
-    from vllm_gr.v1.engine import beam_admission
+    from vllm_gr.v1.beam import admission as beam_admission
 
     core = _core(monkeypatch)
-    monkeypatch.setattr(execution, "validate_gr_execution_config", Mock())
+    monkeypatch.setattr(execution, "require_beam_config", Mock())
+    monkeypatch.setattr(execution, "validate_gr_execution_runtime", Mock())
     monkeypatch.setattr(beam_admission, "validate_gr_device_config", Mock())
     monkeypatch.setattr(beam_admission, "validate_gr_request", Mock())
     batch = make_batch_request(prompt_token_ids=[1, 2, 3, 4])
     wire_request = batch.items[0].request
     assert wire_request.prompt_token_ids.dtype == np.int64
 
-    _admit_gr_session(core, batch)
-    _admit_gr_session(core, batch)
+    GREngineCore.submit_gr_session(core, batch)
+    GREngineCore.submit_gr_session(core, batch)
     assert core.preprocessed == 2
     assert core.hashed_blocks == 1
     assert len(core.added) == 2

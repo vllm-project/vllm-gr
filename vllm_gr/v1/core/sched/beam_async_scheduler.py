@@ -17,6 +17,10 @@ from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.v1.beam.admission import (
+    validate_gr_device_config,
+    validate_gr_request,
+)
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -47,10 +51,6 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRStageCompletion,
 )
 from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
-from vllm_gr.v1.engine.beam_admission import (
-    validate_gr_device_config,
-    validate_gr_request,
-)
 
 if TYPE_CHECKING:
     from vllm_gr.v1.core.user_kv_cache import UserKVCache
@@ -600,18 +600,27 @@ def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
 
 
 def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
-    """Validate admission without mutating session, owner or capacity state."""
-    if not scheduler.scheduler_config.async_scheduling:
-        raise RuntimeError("beam_search requires vLLM async_scheduling")
-    user_kv = None
+    """Standalone Scheduler calls must check the complete wire and deployment contract."""
+    config = getattr(scheduler, "vllm_config", None)
     try:
-        config = getattr(scheduler, "vllm_config", None)
         validate_gr_request(
             request, config=config, trie_count=getattr(scheduler, "_gr_trie_count", None)
         )
         if config is not None:
             validate_gr_execution_config(config)
             validate_gr_device_config(config, request)
+    except ValueError as error:
+        raise GRAdmissionError(str(error)) from error
+    return _prepare_validated_session(scheduler, request)
+
+
+def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
+    """Check live scheduler limits before any native member is registered."""
+    if not scheduler.scheduler_config.async_scheduling:
+        raise RuntimeError("beam_search requires vLLM async_scheduling")
+    config = getattr(scheduler, "vllm_config", None)
+    user_kv = None
+    try:
         for item in request.items:
             extra = getattr(item.request.sampling_params, "extra_args", None)
             if extra is None or USER_KV_EXTRA_ARG not in extra:
@@ -698,7 +707,7 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
 
 
 def _register_gr_session(scheduler: Any, session: GRSessionState) -> None:
-    """Publish validated state after the native ADD succeeds on the core thread."""
+    """Publish once all native members have been accepted by the Core."""
     _install_gr_prompt_cache_guard(scheduler)
     if getattr(scheduler, "_gr_execution_capacity", None) is None:
         scheduler._gr_execution_capacity = GRExecutionCapacity(

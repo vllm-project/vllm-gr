@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     SUPPORTED_BEAM_BATCH_SIZES,
     ConstraintMode,
     configured_constraint_mode,
@@ -19,7 +20,7 @@ from vllm_gr.config.models import (
 from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendError
 
 if TYPE_CHECKING:
-    from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamBatchRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,24 +121,34 @@ def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
         raise ValueError(error)
 
 
-def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = None) -> None:
+def validate_gr_device_config(
+    config: Any,
+    request: BeamBatchRequest | None = None,
+    *,
+    platform_validator: Callable[[BeamBatchRequest], None] | None = None,
+) -> None:
     """Check execution support without importing a device runtime."""
     limits = beam_limits(config)
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_sid_stage_vocab and not limits.supports_sid_stage_vocab:
         raise ValueError("The admitted GR platform does not support beam.sid_stage_vocab")
-    from vllm_gr.platforms import get_current_gr_platform
+    if platform_validator is not None and request is not None:
+        # Worker readiness already bound the engine's active platform.
+        platform_validator(request)
+    else:
+        from vllm_gr.platforms import get_current_gr_platform
 
-    try:
-        platform = get_current_gr_platform()
-    except UnsupportedBackendError:
-        platform = None
-    same_platform = (
-        platform is not None
-        and limits.platform_class == f"{type(platform).__module__}.{type(platform).__qualname__}"
-    )
-    if same_platform and platform is not None:
-        platform.validate_gr_request(config, request)
+        try:
+            platform = get_current_gr_platform()
+        except UnsupportedBackendError:
+            platform = None
+        same_platform = (
+            platform is not None
+            and limits.platform_class
+            == f"{type(platform).__module__}.{type(platform).__qualname__}"
+        )
+        if same_platform and platform is not None:
+            platform.validate_gr_request(config, request)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
         raise ValueError("The admitted GR platform does not support unconstrained beam_search")
     if (
@@ -202,3 +213,77 @@ def validate_frontend_constraint_mode(
         )
     if catalog_strategy is not None:
         raise ValueError("catalog_strategy is not applicable to the constraint_table backend")
+
+
+def _reject_candidate_width_below_dynamic_schedule(
+    gr_config: Any,
+    params: BeamBatchParams,
+) -> None:
+    """A configured K must cover every dynamic stage width.
+
+    An explicit request-level ``per_parent_beam_widths`` schedule takes
+    precedence over the configured scalar and is validated on its own.
+
+    K is forwarded to every stage, so each stage samples K candidates per
+    parent and keeps its own ``output_width``: ``K=4`` with ``(2, 2, 2)`` runs
+    TopK=4 and retains 2.  The one unsupported combination is a stage that
+    retains more beams than its parents supply candidates.  This reads the
+    *configured* K so the rejection is a request-level error at admission
+    instead of a contract failure deep in the worker.  Leaving K unset keeps
+    dynamic Beam widths working exactly as before.
+    """
+
+    if params.per_parent_beam_widths is not None:
+        return
+    widths = params.dynamic_beam_widths
+    if widths is None:
+        return
+    configured = gr_config.beam_candidate_width
+    if configured is None:
+        return
+    for index, width in enumerate(widths):
+        if width > configured:
+            raise ValueError(
+                f"vllm-gr gr.candidate_width={configured} is below "
+                f"dynamic_beam_widths[{index}]={width}: each parent must supply at "
+                "least as many candidates as the stage retains"
+            )
+
+
+def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
+    """Fix constrained SID length to table depth; otherwise bound it by capacity."""
+    table = runtime_constraint_table(gr_config)
+    if table is not None and table.enabled and max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
+        raise ValueError(
+            f"effective generation length {max_tokens} must equal {table.format} depth "
+            f"({CONSTRAINT_TABLE_MAX_DECODE_STEPS})"
+        )
+    if max_tokens > gr_config.beam_max_decode_steps:
+        raise ValueError(
+            f"Decode steps {max_tokens} exceed runtime limit {gr_config.beam_max_decode_steps}"
+        )
+
+
+def validate_gr_batch_size(gr_config: GRConfig, count: int) -> None:
+    """Apply the engine's exact prompt counts on every backend, even with graphs off."""
+    sizes = gr_config.deployment.beam_batch_sizes
+    if count not in sizes:
+        raise ValueError(
+            f"Beam batch size {count} is not in gr.beam_batch_sizes={list(sizes)}. "
+            "List every required prompt count explicitly at startup."
+        )
+
+
+def validate_gr_request(
+    request: BeamBatchRequest, *, config: Any = None, trie_count: int | None = None
+) -> None:
+    """Enforce the same deployment limits at the frontend and on direct Core submissions."""
+    from vllm_gr.v1.beam.dispatch import validate_dispatch_request
+
+    validate_dispatch_request(request, trie_count=trie_count)
+    if config is not None:
+        gr_config = GRConfig.from_vllm_config(config)
+        validate_gr_batch_size(gr_config, len(request.items))
+        validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
+        _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
+        validate_decode_token_budget(request, config)
