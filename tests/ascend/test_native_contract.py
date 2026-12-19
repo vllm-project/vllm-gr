@@ -27,7 +27,7 @@ class LoadConfig:
 @pytest.fixture  # type: ignore[misc]
 def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     events = []
-    state = SimpleNamespace(distributed=False, workspace=False)
+    state = SimpleNamespace(distributed=False, workspace=False, stance="default")
 
     def module(name: str, **attrs: Any) -> Any:
         result = ModuleType(name)
@@ -93,8 +93,17 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     def inference_mode() -> Iterator[None]:
         yield
 
+    @contextmanager
+    def set_stance(stance: str) -> Iterator[None]:
+        previous, state.stance = state.stance, stance
+        try:
+            yield
+        finally:
+            state.stance = previous
+
     torch = module(
         "torch",
+        compiler=SimpleNamespace(set_stance=set_stance),
         inference_mode=inference_mode,
         __version__="2.10.0+vendor",
         npu=npu,
@@ -349,6 +358,24 @@ def test_platform_config(native: SimpleNamespace) -> None:
         platform.check_and_update_config(native.config)
 
 
+def test_ascend_disables_compilation_without_forcing_eager(native: SimpleNamespace) -> None:
+    config = native.config
+    config.model_config.enforce_eager = False
+    platform = native.platform
+    platform.apply_config_platform_defaults(config)
+    assert config.compilation_config.mode == "none"
+    assert config.compilation_config.cudagraph_mode == "none"
+    assert config.model_config.enforce_eager is False
+    for check in (platform.apply_config_platform_defaults, platform.check_and_update_config):
+        config.compilation_config.mode = "vllm_compile"
+        with pytest.raises(ValueError, match="torch.compile"):
+            check(config)
+        config.compilation_config.mode = "none"
+        config.compilation_config.cudagraph_mode = "piecewise"
+        with pytest.raises(ValueError, match="cudagraph_mode=NONE"):
+            check(config)
+
+
 @pytest.mark.parametrize("value", ["0", "false", "off"])  # type: ignore[misc]
 def test_native_platform_and_worker_reject_v1(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, value: str
@@ -445,6 +472,7 @@ def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
     worker = make_worker(native)
     worker.init_device()
     try:
+        assert native.state.stance == "force_eager"
         native.distributed.init_distributed_environment.assert_called_once_with(
             world_size=1,
             rank=0,
@@ -489,6 +517,7 @@ def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
         assert native.events[-3:] == ["empty_cache", "empty_cache", "config_exit"]
     finally:
         worker.shutdown()
+    assert native.state.stance == "default"
     assert native.events[-4:] == [
         "reset_workspace",
         "destroy_model_parallel",
@@ -563,6 +592,7 @@ def test_partial_startup_rolls_back(
     with pytest.raises(RuntimeError, match="startup failed"):
         worker.init_device()
         worker.load_model()
+    assert native.state.stance == "default"
     assert not native.state.distributed and not native.state.workspace
     assert worker.device is None and worker.model_runner is None
     native.distributed.destroy_model_parallel.assert_called_once()

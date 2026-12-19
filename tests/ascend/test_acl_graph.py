@@ -414,24 +414,22 @@ def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
     assert manager.decode_shapes == ((2, 4), (2, 2), (1, 4), (1, 2))
 
 
-def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
+def test_full_capture_and_graph_miss_skip_compilation(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.config import CUDAGraphMode
 
     from vllm_gr.platforms.npu.model_runner import AscendModelRunner
 
     manager = _multi_batch_graph_manager(graph_module)
     runner = manager.runner
-    runner.vllm_config.compilation_config = SimpleNamespace(
-        mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.PIECEWISE
-    )
     runner._forward_hidden = AscendModelRunner._forward_hidden.__get__(runner)
     runner.get_model = Mock()
     context = Mock(side_effect=lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr("vllm.forward_context.set_forward_context", context)
     monkeypatch.setattr("vllm.config.set_current_vllm_config", lambda _: nullcontext())
     npu = Mock()
+    npu.get_soc_version.return_value = 230
     npu.stream.return_value = nullcontext()
     npu.graph.return_value = nullcontext()
     monkeypatch.setattr(torch, "npu", npu, raising=False)
@@ -442,53 +440,13 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
     manager._capture(entry, metadata)
     assert context.call_count == 3  # two warmups and one FULL capture
     for call in context.call_args_list:
-        assert not call.kwargs["skip_compiled"]
+        assert call.kwargs["skip_compiled"]
         assert call.kwargs["cudagraph_runtime_mode"] == CUDAGraphMode.NONE
-        assert call.kwargs["batch_descriptor"] is None
+        assert call.kwargs.get("batch_descriptor") is None
 
     # A graph miss at serving time must not trigger compilation.
     runner._forward_hidden(entry.ids, entry.positions, metadata)
     assert context.call_args.kwargs["skip_compiled"]
-
-
-def test_piecewise_decode_positions_fit_short_context(
-    graph_module: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from vllm_gr.ops import sliced_logits
-    from vllm_gr.platforms.npu import piecewise_graph
-
-    manager = _multi_batch_graph_manager(
-        graph_module,
-        max_context=128,
-        max_rows=128,
-        beam_width=[32] * 3,
-        candidate_width=[32] * 3,
-        beam_graph_enabled=False,
-        decode_graph_batch_size=1,
-    )
-    runner = manager.runner
-    runner.kv_cache.block_size = 128
-    runner.get_model = Mock()
-    runner._forward_hidden = Mock()
-    config = runner.vllm_config
-    config.compilation_config = SimpleNamespace(
-        cudagraph_mode=SimpleNamespace(has_piecewise_cudagraphs=lambda: True),
-        is_attention_compiled_piecewise=lambda: True,
-        cudagraph_capture_sizes=[32],
-    )
-    monkeypatch.setattr(sliced_logits, "uses_direct_qwen_logits", lambda _: True)
-    monkeypatch.setattr(piecewise_graph, "capture_piecewise", lambda *_: nullcontext())
-    manager.piecewise_shape = manager._piecewise_shape(config)
-    assert manager.piecewise_shape == (1, 32)
-    manager._capture_piecewise_decode()
-    assert runner._forward_hidden.call_count == 2
-    for call in runner._forward_hidden.call_args_list:
-        _, positions, metadata = call.args
-        assert positions.tolist() == [126] * 32
-        assert metadata.prefix_lens.tolist() == [126]
-
-    config.model_config.max_model_len = manager.steps
-    assert manager._piecewise_shape(config) is None
 
 
 def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module: Any) -> None:
@@ -537,7 +495,7 @@ def _profile_setup(manager: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
 
 
 @pytest.mark.parametrize(
-    "decode,prefill", [("full", False), ("full", True), ("piecewise", True), (None, True)]
+    "decode,prefill", [("full", False), ("full", True), (None, True)]
 )  # type: ignore[misc]
 def test_profile_counts_capture_once_and_restores_kv(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch, decode: str | None, prefill: bool
@@ -546,12 +504,6 @@ def test_profile_counts_capture_once_and_restores_kv(
     spec, layer = _profile_setup(manager, monkeypatch)
     if decode != "full":
         manager.decode_shapes = ()
-    if decode == "piecewise":
-        from vllm_gr.platforms.npu import piecewise_graph
-
-        manager.piecewise_shape = (2, 4)
-        manager.runner._forward_hidden = Mock()
-        monkeypatch.setattr(piecewise_graph, "capture_piecewise", lambda *_: nullcontext())
     captured = []
 
     def capture(entry: Any, metadata: Any) -> None:
@@ -570,8 +522,6 @@ def test_profile_counts_capture_once_and_restores_kv(
     )
     if prefill:
         assert captured[-1].shared_workspaces is captured[-2].shared_workspaces is not None
-    if decode == "piecewise":
-        assert manager.runner._forward_hidden.call_count == 2
     for entry in captured:
         entry.graph.reset.assert_called_once()
     assert layer.kv_cache is None and manager.runner.kv_cache is None

@@ -300,6 +300,20 @@ patches:
   risk: high
   contract: mlu-config-additional-config-keys
   removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
+- id: GR-PATCH-026
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/platforms/npu/qkv_fusion.py
+  installer: vllm_gr.platforms.npu.qkv_fusion.full_graph_qkv
+  activation: A2 FULL graph warmup and capture with compilation disabled, on compatible attention instances only
+  validator_or_test:
+  - tests/ascend/test_onerec_gr_beam.py::test_offline_eight_prompt_prefill_with_xllm_decisions_disabled
+  process_roles:
+  - worker
+  target: Qwen3Attention.forward and Qwen3MoeAttention.forward on the captured model
+  risk: high
+  contract: ascend-full-graph-qkv
+  removal_condition: vLLM exposes a platform hook for fused QKV split, Q/K RMSNorm and RoPE
 retired_patches:
 - id: GR-PATCH-019
   historical_target: Ascend configuration sanitizer

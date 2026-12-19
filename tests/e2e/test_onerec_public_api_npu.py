@@ -5,7 +5,7 @@
 
 The graph test uses two different raw 127-token prompts (128 each after SID),
 exact Prefill bucket 256, and strict same-B ordered tokens/scores. It retains
-native compilation, Beam FULL Decode, repeats and B=2 -> B=1 -> B=2 reuse.
+Beam FULL Decode, repeats and B=2 -> B=1 -> B=2 reuse.
 VLLM_GR_TEST_PADDED_PREFILL=1 selects the original 129+161-token case with
 caller-configured buckets, preserving the known padding precision reproducer.
 Only small forward metadata is observed; no operator hooks or tensor dumps.
@@ -573,46 +573,18 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
 
     if not graph:
         return
-    # Exercise the native piecewise path while keeping GR Prefill and leaving
-    # the Beam FULL Decode graph disabled.
+    # Isolate FULL Decode from Prefill by replaying only the Prefill graph.
     config.update(beam_graph_enabled=False, decode_graph_batch_size=2)
-    with (
-        GRLLM(
-            attention_config={"backend": "CUSTOM"},
-            gr=config,
-            **engine_kwargs,
-            enforce_eager=False,
-            compilation_config={
-                "cudagraph_mode": "PIECEWISE",
-                "cudagraph_capture_sizes": [_BEAM_WIDTH, 2 * _BEAM_WIDTH],
-            },
-        ) as llm,
-    ):
-        native_before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+    with GRLLM(
+        attention_config={"backend": "CUSTOM"}, gr=config, **engine_kwargs, enforce_eager=False
+    ) as llm:
         native_outputs, native_trace = _run_traced_case(
             llm, tokenizer, comparison_prompts, legal, "native-no-beam-full-n3"
         )
         native_after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
-        print(f"NPU native control dispatch: stats={native_after}", flush=True)
-        _diagnose_batch(
-            tokenizer,
-            comparison_prompts,
-            batched_outputs,
-            native_outputs,
-            "eager/native control B=2 N=3",
-        )
         assert not native_after["captured_shapes"]
-        assert native_after["full_dispatches"] == native_before["full_dispatches"] == 0
-        assert native_after["fallbacks"] == native_before["fallbacks"]
-        assert (
-            native_after["replays"]["piecewise_decode"]
-            - native_before["replays"]["piecewise_decode"]
-            == 2
-        )
-        for event in native_trace:
-            assert event["enforce_eager"] is False
-            if event["stage"]:
-                assert event["runtime_mode"] == "PIECEWISE"
+        assert native_after["full_dispatches"] == 0
+        assert [event["runtime_mode"] for event in native_trace] == ["FULL", "NONE", "NONE"]
 
     config.update(beam_graph_enabled=True, decode_graph_batch_size=2)
     with (

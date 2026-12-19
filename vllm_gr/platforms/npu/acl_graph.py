@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
@@ -20,8 +20,7 @@ from .attention import (
 from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
 
-if TYPE_CHECKING:
-    from .piecewise_graph import BeamPiecewiseDescriptor
+SUPER_KERNEL_OPTIONS = {"dcci_after_kernel_end": [".*"]}
 
 
 @contextmanager
@@ -188,14 +187,6 @@ class DecodeGraph:
         return self.graph is not None and self.output is not None
 
 
-@dataclass
-class PiecewiseDecode:
-    descriptor: BeamPiecewiseDescriptor
-    ids: torch.Tensor
-    positions: torch.Tensor
-    ready: bool = False
-
-
 @contextmanager
 def super_kernel_scope(enabled):
     if not enabled:
@@ -228,8 +219,6 @@ class AscendGraphManager:
         self.batch_sizes = tuple(b for b in gr.deployment.beam_batch_sizes if b <= self.max_batch)
         self.max_kvlen = min(max_context, gr.deployment.prefill_kv_bound or max_context)
         self.steps = max(0, gr.beam_max_decode_steps - 1)
-        self.piecewise_shape = self._piecewise_shape(config)
-        self.piecewise: PiecewiseDecode | None = None
         widths = set(gr.beam_graph_widths or ())
         if gr.beam_graph_active:
             widths.add(gr.beam_max_width)
@@ -272,8 +261,6 @@ class AscendGraphManager:
         self.update_stream = None
         self.replays = {"decode": 0, "TND": 0, "BSND": 0}
         self.last_prefill_replay: tuple[str, int] | None = None
-        if self.piecewise_shape is not None:
-            self.replays["piecewise_decode"] = 0
         self.misses = 0
         self.decode_fallbacks = 0
         self.captured = False
@@ -281,42 +268,13 @@ class AscendGraphManager:
         self._static_kernel_initialized = False
         self._profile_cache_restore: ExitStack | None = None
 
-    def _piecewise_shape(self, config):
-        compilation = getattr(config, "compilation_config", None)
-        mode = getattr(compilation, "cudagraph_mode", None)
-        if (
-            self.gr.beam_graph_active
-            or not self.steps
-            or config.model_config.max_model_len <= self.steps
-            or compilation is None
-            or mode is None
-            or not mode.has_piecewise_cudagraphs()
-            or not compilation.is_attention_compiled_piecewise()
-            or getattr(config, "lora_config", None) is not None
-            or getattr(config, "speculative_config", None) is not None
-        ):
-            return None
-        from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
-
-        batch, width = self.gr.beam_graph_batch_size, self.gr.beam_max_width
-        if (
-            width is None
-            or batch not in self.batch_sizes
-            or batch * width > config.scheduler_config.max_num_batched_tokens
-            or batch * width not in (compilation.cudagraph_capture_sizes or ())
-            or not uses_direct_qwen_logits(self.runner.get_model())
-        ):
-            return None
-        return batch, width
-
     def _has_capture_shapes(self) -> bool:
-        return bool(self.decode_shapes or self.bsnd_specs or self.buckets or self.piecewise_shape)
+        return bool(self.decode_shapes or self.bsnd_specs or self.buckets)
 
     def startup_plan_factors(self) -> dict[str, object]:
         """Include the resolved graph shapes used by the memory probe."""
         return {
             "decode_shapes": self.decode_shapes,
-            "piecewise_shape": self.piecewise_shape,
             "bsnd_specs": self.bsnd_specs,
             "tnd_buckets": self.buckets,
             "max_batch": self.max_batch,
@@ -333,7 +291,6 @@ class AscendGraphManager:
             or self.capture_stream is not None
             or self.update_stream is not None
             or bool(self.decode or self.prefill)
-            or self.piecewise is not None
             or self._profile_cache_restore is not None
         )
 
@@ -376,7 +333,7 @@ class AscendGraphManager:
     @torch.inference_mode()
     def capture_startup(self):
         if self.captured:
-            return bool(self.decode or self.prefill or self.piecewise)
+            return bool(self.decode or self.prefill)
         if self._has_graph_resources():
             self.close()
         if not self._has_capture_shapes():
@@ -387,7 +344,7 @@ class AscendGraphManager:
         with _cleanup_on_graph_error(self.close):
             self._capture_graphs()
         self.captured = True
-        return bool(self.decode or self.prefill or self.piecewise)
+        return bool(self.decode or self.prefill)
 
     def _capture_graphs(self):
         self.pool = torch.npu.graph_pool_handle()
@@ -395,7 +352,6 @@ class AscendGraphManager:
         self.update_stream = torch.npu.Stream(device=self.device)
         for batch, width in self.decode_shapes:
             self._capture_decode(batch, width)
-        self._capture_piecewise_decode()
         for total, batch in self.bsnd_specs:
             self._capture_prefill("BSND", total, batch)
         # TND replays are serialized on the serving stream. Capture the largest
@@ -406,53 +362,17 @@ class AscendGraphManager:
                 "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
             )
 
-    def _capture_piecewise_decode(self):
-        if self.piecewise_shape is None:
-            return
-        from .piecewise_graph import BeamPiecewiseDescriptor, capture_piecewise
-
-        batch, width = self.piecewise_shape
-        rows = batch * width
-        cache = self.runner.kv_cache
-        bank = PackedSuffixKV.from_cache(cache.caches, batch, width, 1, self.device)
-        # The first Decode position is zero-based. Leave room for all Decode steps.
-        max_prefix = self.runner.vllm_config.model_config.max_model_len - self.steps
-        prefix = min(cache.block_size, self.max_kvlen, max_prefix)
-        metadata = BeamDecodeMetadata(
-            torch.zeros((batch, 1), dtype=torch.int32, device=self.device),
-            torch.full((batch,), prefix, dtype=torch.int32, device=self.device),
-            bank.caches,
-            0,
-        )
-        entry = PiecewiseDecode(
-            BeamPiecewiseDescriptor(rows),
-            torch.zeros(rows, dtype=torch.long, device=self.device),
-            torch.full((rows,), prefix, dtype=torch.long, device=self.device),
-        )
-        self.piecewise = entry
-        self.runner._forward_hidden(entry.ids, entry.positions, metadata, use_compiled=True)
-        self.runner.synchronize()
-        with capture_piecewise(entry.descriptor, self.pool):
-            self.runner._forward_hidden(
-                entry.ids, entry.positions, metadata, piecewise=entry.descriptor
-            )
-        self.runner.synchronize()
-        entry.ready = True
-
     def _capture(self, entry, metadata: AscendAttentionMetadata | BeamDecodeMetadata):
+        from .qkv_fusion import full_graph_qkv
+
         assert self.capture_stream is not None
 
         def forward():
-            # Run the same optimized FX fragments for warmup and FULL capture.
-            # No piecewise descriptor: the outer ACL graph owns replay, while
-            # the compiler can still fuse QKV split, Q/K RMSNorm and RoPE.
-            return self.runner._forward_hidden(
-                entry.ids, entry.positions, metadata, use_compiled=True
-            )
+            return self.runner._forward_hidden(entry.ids, entry.positions, metadata)
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
-        with torch.npu.stream(self.capture_stream):
+        with torch.npu.stream(self.capture_stream), full_graph_qkv(self.runner):
             self._warm_capture(forward)
             self.capture_stream.synchronize()
             entry.graph = torch.npu.NPUGraph()
@@ -468,8 +388,6 @@ class AscendGraphManager:
                     with super_kernel_scope(super_kernel):
                         output = forward()
                 if super_kernel:
-                    from .compilation import SUPER_KERNEL_OPTIONS
-
                     entry.graph.super_kernel_optimize(optimize_options=SUPER_KERNEL_OPTIONS)
             finally:
                 if isinstance(entry, PrefillGraph):
@@ -479,13 +397,7 @@ class AscendGraphManager:
         entry.output = output
 
     def _warm_capture(self, forward):
-        from vllm.config import CompilationMode
-
-        # npugraph_ex handles static kernels for compiled fragments itself.
-        compilation = self.runner.vllm_config.compilation_config
-        if not self.options.get("enable_static_kernel", False) or (
-            compilation.mode == CompilationMode.VLLM_COMPILE
-        ):
+        if not self.options.get("enable_static_kernel", False):
             for _ in range(2):
                 forward()
             return
@@ -494,7 +406,7 @@ class AscendGraphManager:
 
         from vllm import envs
 
-        from .compilation import SUPER_KERNEL_OPTIONS, load_static_kernel
+        from .compilation import load_static_kernel
 
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
         static_kernel = load_static_kernel()
@@ -603,17 +515,6 @@ class AscendGraphManager:
         if isinstance(metadata, BeamDecodeMetadata):
             if require_full_decode and metadata.prefix_lens.numel() != 1:
                 return None
-            if not require_full_decode and self.piecewise is not None and self.piecewise.ready:
-                batch = metadata.prefix_lens.numel()
-                if self.piecewise_shape == (batch, ids.numel() // batch):
-                    entry = self.piecewise
-                    entry.ids.copy_(ids)
-                    entry.positions.copy_(positions)
-                    hidden = self.runner._forward_hidden(
-                        entry.ids, entry.positions, metadata, piecewise=entry.descriptor
-                    )
-                    self.replays["piecewise_decode"] += 1
-                    return hidden
             hidden = self._replay_decode(ids, positions, metadata)
             if hidden is None and not require_full_decode:
                 self.decode_fallbacks += 1
@@ -778,12 +679,9 @@ class AscendGraphManager:
             if batch <= bucket and (bucket + batch - 1) // batch <= entry.max_kvlen
         }
         decode_shapes = sorted(shape for shape, entry in self.decode.items() if entry.ready)
-        piecewise_shape = (
-            self.piecewise_shape if self.piecewise is not None and self.piecewise.ready else None
-        )
         prefill_shapes = sorted(shape for shape, entry in self.prefill.items() if entry.ready)
-        status = {
-            "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
+        return {
+            "mode": "acl_graph" if decode_shapes or prefill_shapes else "eager",
             "decode_shapes": decode_shapes,
             "full_dispatches": self.replays["decode"],
             "fallbacks": self.decode_fallbacks,
@@ -797,18 +695,6 @@ class AscendGraphManager:
             "replays": dict(self.replays),
             "misses": self.misses,
         }
-        if self.piecewise is not None and self.piecewise.ready:
-            from .piecewise_graph import (
-                piecewise_capture_count,
-                piecewise_fragment_replays,
-            )
-
-            status.update(
-                piecewise_decode_shape=self.piecewise_shape,
-                piecewise_fragments=piecewise_capture_count(self.piecewise.descriptor),
-                piecewise_fragment_replays=piecewise_fragment_replays(self.piecewise.descriptor),
-            )
-        return status
 
     def _reset_graphs(self):
         with ExitStack() as cleanup:
@@ -819,10 +705,6 @@ class AscendGraphManager:
             for entry in (*self.decode.values(), *self.prefill.values()):
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)
-            if self.piecewise is not None:
-                from .piecewise_graph import release_piecewise
-
-                cleanup.callback(release_piecewise, self.piecewise.descriptor, synchronized=True)
 
     def close(self):
         if self._has_graph_resources():
@@ -831,7 +713,6 @@ class AscendGraphManager:
         try:
             self._reset_graphs()
         finally:
-            self.piecewise = None
             self.decode.clear()
             self.prefill.clear()
             self.pool = self.capture_stream = self.update_stream = None

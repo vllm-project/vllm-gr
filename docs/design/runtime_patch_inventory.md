@@ -324,6 +324,22 @@ the live config without replacing its `additional_config` mapping.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+### GR-PATCH-026 — Ascend FULL graph QKV fusion
+
+Scope: `backend`; backend ID: `ascend`
+
+Owner: `vllm_gr/platforms/npu/qkv_fusion.py`
+
+Installer: `vllm_gr.platforms.npu.qkv_fusion.full_graph_qkv`
+
+With compilation disabled, the A2 worker temporarily binds `forward` on
+compatible Qwen3 and Qwen3 MoE attention instances during FULL graph warmup
+and capture. The binding calls the fused QKV split, Q/K RMSNorm and RoPE
+operator. Exiting capture restores the original methods even on failure.
+Replay executes the recorded kernels directly.
+
+Risk: `high`; process role: `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

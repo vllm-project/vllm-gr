@@ -86,7 +86,7 @@ def test_exact_prefill_requires_real_replay(
 
 @pytest.mark.parametrize(
     ("mode", "batch_size"),
-    [("NONE", 2), ("PIECEWISE", 2), ("FULL", 2), ("FULL", 1)],
+    [("NONE", 2), ("FULL", 2), ("FULL", 1)],
 )
 @pytest.mark.parametrize("fails", [False, True])
 def test_forward_probe_observes_real_arguments_and_restores(
@@ -108,15 +108,13 @@ def test_forward_probe_observes_real_arguments_and_restores(
         request_ids=ids,
     )
     monkeypatch.setattr(BeamBatchExecutionView, "from_stage_metadata", lambda _: view)
-    graph = SimpleNamespace(
-        replays={"TND": 0, "piecewise_decode": 0}, last_prefill_replay=("TND", 8)
-    )
+    graph = SimpleNamespace(replays={"TND": 0}, last_prefill_replay=("TND", 8))
 
     def forward(*args: Any) -> str:
         if fails:
             raise RuntimeError("forward failed")
-        if mode != "NONE":
-            graph.replays["TND" if mode == "FULL" else "piecewise_decode"] += 1
+        if mode == "FULL":
+            graph.replays["TND"] += 1
         return "observed"
 
     lengths = (2,) * batch_size

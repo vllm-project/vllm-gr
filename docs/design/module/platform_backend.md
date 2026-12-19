@@ -275,10 +275,9 @@ With request draining disabled, native Ascend allows 15 seconds for EngineCore
 to release device resources. Set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to
 override that window. A positive request timeout keeps its original deadline.
 
-During native Ascend compilation, importing `npugraph_ex` can replace the
-EngineCore SIGTERM and SIGINT handlers. [AscendCompiler](../../../vllm_gr/platforms/npu/compilation.py)
-and the [Static Kernel loader](../../../vllm_gr/platforms/npu/acl_graph.py)
-share a main-thread guard. It restores a saved handler only if the compiler's
+Loading the optional TorchNPU Static Kernel runtime can replace the EngineCore
+SIGTERM and SIGINT handlers. The [Static Kernel loader](../../../vllm_gr/platforms/npu/compilation.py)
+guards the import on the main thread. It restores a saved handler only if the compiler's
 own callback is still installed. The compiler keeps its `atexit` cleanup.
 A signal already consumed during import cannot be replayed.
 

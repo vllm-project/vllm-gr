@@ -76,8 +76,14 @@ def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         distributed_init_method=get_distributed_init_method("127.0.0.1", get_open_port()),
         is_driver_worker=True,
     )
+    # Model-independent helpers may already be decorated before startup.
+    def probe(x: torch.Tensor) -> torch.Tensor:
+        return x + int(torch.compiler.is_compiling())
+
+    decorated = torch.compile(probe, backend="eager")
     try:
         worker.init_device()
+        assert decorated(torch.zeros(1, device=worker.device)).item() == 0
         assert worker.device.type == "npu"
         assert torch.distributed.get_backend() == "hccl"
         assert torch.distributed.get_world_size() == 1

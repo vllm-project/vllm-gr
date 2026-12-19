@@ -100,6 +100,10 @@ class AscendWorker(WorkerBase):
         device = torch.device("npu", visible_rank)
 
         try:
+            # vLLM helpers can have their own torch.compile decorators. Keep
+            # them eager for this worker's lifetime, including model loading.
+            # ExitStack restores the caller's stance even on startup failure.
+            self._resources.enter_context(torch.compiler.set_stance("force_eager"))
             self.current_platform.set_device(device)
             self.device = device
             self._resources.callback(torch.npu.empty_cache)
@@ -231,7 +235,7 @@ class AscendWorker(WorkerBase):
 
     def _measure_kv_budget(self, runner: AscendModelRunner, suffix: int) -> int:
         # Explicit KV and a cache hit both give the final scheduler budget.
-        # Warm the compiler and ops without charging the graph plan twice.
+        # Warm the model without charging the graph plan twice.
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
@@ -256,8 +260,7 @@ class AscendWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         from vllm.v1.worker.worker_base import CompilationTimes
 
-        # Memory profiling has already executed and warmed the model at
-        # its configured compile sizes before allocating persistent KV.
+        # Memory profiling already warmed the model before persistent KV allocation.
         self._require_runner().capture_startup_graphs()
         if self._save_kv_plan and self._kv_budget is not None:
             from vllm.v1.worker.startup_plan import maybe_save_startup_plan

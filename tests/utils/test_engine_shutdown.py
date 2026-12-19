@@ -125,13 +125,10 @@ def test_shutdown_error_is_not_retried_without_the_budget() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "stage", ["compile", "config_error", "import_error", "warmup", "unload"]
-)
-def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
-    from torch.fx import symbolic_trace
-    from vllm.config import CompilationMode
-
+@pytest.mark.parametrize("stage", ["import_error", "warmup", "unload"])  # type: ignore[misc]
+def test_static_kernel_preserves_shutdown_handlers(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
     from vllm_gr.platforms.npu import compilation
     from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
 
@@ -155,12 +152,6 @@ def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, s
         )
         active.update(dict.fromkeys(original, handler))
 
-    def configure() -> SimpleNamespace:
-        if stage == "config_error":
-            take_over()
-            raise RuntimeError("compiler setup failed")
-        return SimpleNamespace()
-
     def check_restored(*args: object, **kwargs: object) -> Mock:
         assert active == original
         return Mock()
@@ -170,31 +161,22 @@ def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, s
         compile_static_kernel=Mock(side_effect=check_restored),
         uninstall_static_kernel=Mock(side_effect=check_restored),
     )
-    vendor = SimpleNamespace(CompilerConfig=configure, get_npu_backend=check_restored)
     imported = []
 
     def load(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name != "npugraph_ex" and not name.startswith("npugraph_ex._acl_concrete_graph"):
+        if name != "npugraph_ex._acl_concrete_graph":
             return real_import(name, *args, **kwargs)
         imported.append(name)
-        if stage != "config_error":
-            take_over()
+        take_over()
         if stage == "import_error":
             raise ImportError("compiler import failed")
-        if name.endswith(".static_kernel"):
-            return static
-        return vendor if name == "npugraph_ex" else SimpleNamespace(static_kernel=static)
+        return SimpleNamespace(static_kernel=static)
 
-    compiler = compilation.AscendCompiler()
-    graph = symbolic_trace(lambda x: (x,))
-    config = SimpleNamespace(compilation_config=SimpleNamespace(mode=CompilationMode.NONE))
     manager = SimpleNamespace(
         options={"enable_static_kernel": True},
-        runner=SimpleNamespace(vllm_config=config),
         _static_kernel_initialized=True,
         decode={},
         prefill={},
-        piecewise=None,
     )
     with patch("builtins.__import__", load):
         if stage == "warmup":
@@ -203,14 +185,9 @@ def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, s
         elif stage == "unload":
             AscendGraphManager._reset_graphs(manager)
             static.uninstall_static_kernel.assert_called_once()
-        elif stage == "config_error":
-            with pytest.raises(RuntimeError, match="compiler setup failed"):
-                compiler.compile(graph, [], {}, None)
-        elif stage == "import_error":
-            with pytest.raises(ImportError, match="compiler import failed"):
-                compiler.compile(graph, [], {}, None)
         else:
-            compiler.compile(graph, [], {}, None)
+            with pytest.raises(ImportError, match="compiler import failed"):
+                AscendGraphManager._warm_capture(manager, Mock())
     assert len(imported) == 1
     assert active == original
     handler.assert_not_called()

@@ -126,10 +126,8 @@ If a Beam step misses its graph, it can run eagerly.
 requires B=1, exact TND Prefill and FULL Decode. A missed required replay
 rejects the stage.
 
-With `gr.beam_graph_enabled: false`, PIECEWISE Decode can use compiled
-subgraphs at `gr.decode_graph_batch_size` and the maximum width. This requires
-piecewise attention, an eligible direct logits projection, a matching
-capture size, no LoRA adapters and no speculative decoding.
+With `gr.beam_graph_enabled: false`, Decode runs eagerly. GR can still replay
+eligible Prefill graphs when `gr.prefill_graph_enabled` is enabled.
 
 ## Configuration
 

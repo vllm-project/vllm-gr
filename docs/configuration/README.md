@@ -155,6 +155,14 @@ Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.
 
+Native Ascend requires `compilation_config.mode=NONE` and
+`compilation_config.cudagraph_mode=NONE`. Both default to `NONE`. Remove
+explicit compilation and PIECEWISE settings when migrating. Keep
+`enforce_eager=False` to allow GR FULL Prefill and Decode capture. On A2,
+compatible Qwen3 attention layers use explicit QKV fusion during capture.
+The worker disables PyTorch compilation for its lifetime. With in-process
+execution, this also affects other code in the process until worker shutdown.
+
 CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
 to `false` when the compilation backend is Inductor. This keeps the reduction
 order stable across independently compiled Beam engines. An explicit native
@@ -257,8 +265,7 @@ requests are never combined to fill a batch.
 
 Workers can use the list to plan storage, warmup and graph capture. CUDA
 ModelRunner V2 uses it for Prefill and Decode capture. Native Ascend plans
-FULL Decode for the admitted batch sizes. `gr.decode_graph_batch_size`
-selects the PIECEWISE Decode shape. Graph settings cannot
+FULL Decode for the admitted batch sizes. Graph settings cannot
 admit another size. Listed sizes remain subject to these capacity limits.
 
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For

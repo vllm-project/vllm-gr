@@ -288,10 +288,7 @@ class AscendModelRunner:
                 graphs.close()
             else:
                 self.synchronize()
-        # Native reload keeps model parameter storage stable. Compiled FX
-        # fragments receive live weights (never frozen), so their structural
-        # cache remains valid; GR projections and prompt KV are refreshed
-        # through the existing reload lifecycle.
+        # Live ACL graphs rely on stable parameter storage across reloads.
         try:
             reload_weights(
                 self.vllm_config, self.model, weights_iterator, weights_path, is_checkpoint_format
@@ -428,9 +425,7 @@ class AscendModelRunner:
             self._causal_mask = create_causal_mask(self.device)
         return self._causal_mask
 
-    def _forward_hidden(
-        self, input_ids, position_ids, metadata, *, piecewise=None, use_compiled=False
-    ):
+    def _forward_hidden(self, input_ids, position_ids, metadata):
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
@@ -439,12 +434,6 @@ class AscendModelRunner:
         slot_mapping = (
             dict.fromkeys(names, metadata.slot_mapping) if metadata.slot_mapping is not None else {}
         )
-        compilation = getattr(self.vllm_config, "compilation_config", None)
-        piecewise_mode = getattr(CUDAGraphMode, "PIECEWISE", None)
-        use_piecewise = (
-            piecewise_mode is not None
-            and getattr(compilation, "cudagraph_mode", None) == piecewise_mode
-        )
         with (
             torch.inference_mode(),
             set_current_vllm_config(self.vllm_config),
@@ -452,11 +441,8 @@ class AscendModelRunner:
                 attn_metadata,
                 self.vllm_config,
                 num_tokens=len(input_ids),
-                cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
-                if piecewise is not None
-                else CUDAGraphMode.NONE,
-                batch_descriptor=piecewise,
-                skip_compiled=use_piecewise and piecewise is None and not use_compiled,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                skip_compiled=True,
                 slot_mapping=slot_mapping,
             ),
         ):
@@ -627,28 +613,14 @@ class AscendModelRunner:
         return EagerStepOutput(req_ids, logits)
 
     def profile_run(self) -> None:
-        """Profile memory and warm all configured compiler shapes before serving."""
-        from vllm.config import CompilationMode
-
+        """Profile the largest supported batch before serving."""
         config = self.vllm_config
         max_len = config.model_config.max_model_len
         total = min(
             config.scheduler_config.max_num_batched_tokens,
             max_len * config.scheduler_config.max_num_seqs,
         )
-        compilation = config.compilation_config
-        sizes = (
-            compilation.compile_sizes or []
-            if compilation.mode == CompilationMode.VLLM_COMPILE
-            else []
-        )
-        for size in sizes:
-            if type(size) is not int or not 1 <= size <= total:
-                raise ValueError(f"Unsupported Ascend compile size: {size}")
         self._profile_tokens(total)
-        for size in sorted(set(sizes)):
-            if size != total:
-                self._profile_tokens(size)
         if self.beam_execution is not None:
             from .ops.warmup import warmup_beam_ops
 
