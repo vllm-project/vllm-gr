@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.exceptions import VLLMValidationError
@@ -20,13 +21,17 @@ from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
 
 from tests.helpers.gr_config import publish_test_limits
+from tests.helpers.sid_lists import canonical_rows, random_rows
 from vllm_gr.entrypoints.beam_search import input_processor as input_module
 from vllm_gr.entrypoints.beam_search.client import (
     AsyncBeamSearchClient,
     BeamSearchClient,
 )
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
-from vllm_gr.entrypoints.beam_search.input_processor import BeamSearchInputProcessor
+from vllm_gr.entrypoints.beam_search.input_processor import (
+    BeamSearchInputProcessor,
+    normalize_excluded_sids,
+)
 from vllm_gr.entrypoints.beam_search.protocol import (
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
@@ -1368,3 +1373,150 @@ def select_test_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: AscendGRPlatform()
     )
+
+
+_OUTSIDE = r"has a token outside \[0, 2147483648\)"
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("value", [None, [], np.empty((0, 3), dtype=np.int32)])  # type: ignore[misc]
+def test_normalize_excluded_sids_returns_none_without_rows(value: Any) -> None:
+    assert normalize_excluded_sids(value, prompt_index=0) is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("top", [5, 2**31 - 1])  # type: ignore[misc]
+def test_normalize_excluded_sids_matches_sorted_unique_rows(top: int) -> None:
+    rows = random_rows(top, 40, top)
+    listed = rows.tolist()
+    canonical = np.array(canonical_rows(rows), dtype=np.int32)
+    forms = (
+        listed,
+        tuple(map(tuple, listed)),
+        [[np.int64(token) for token in sid] for sid in listed],
+        rows,
+        rows.astype(np.int32),
+        canonical,
+        np.asfortranarray(canonical),
+        np.ma.asarray(canonical),
+    )
+    for value in forms:
+        result = normalize_excluded_sids(value, prompt_index=0)
+        assert type(result) is np.ndarray and result.dtype == np.int32
+        assert result.flags.c_contiguous and not np.shares_memory(result, value)
+        assert list(map(tuple, result.tolist())) == canonical_rows(rows)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "value,message",
+    [
+        # One case per check.
+        ([[1, 2, 3], [4, 5]], r"excluded_sids\[1\]\[1\] has 2 tokens; each SID needs 3"),
+        # Refused from its length alone: the row is never converted.
+        ([[1, 2, 3], [0] * 100_000], r"excluded_sids\[1\]\[1\] has 100000 tokens"),
+        ([[1, 2, 3], [4, 5, -1]], r"excluded_sids\[1\]\[1\] " + _OUTSIDE),
+        ([[1, 2, 3], [True, 5, 6]], r"excluded_sids\[1\]\[1\] has a bool token"),
+        ([[1, 2, 3], [4, 5, 2**64]], r"excluded_sids\[1\]\[1\] " + _OUTSIDE),
+        ([[1, 2, 3], [4, 5, 6.0]], r"excluded_sids\[1\]\[1\] .*integer"),
+        ([[1, 2, 3], 7], r"excluded_sids\[1\]\[1\] must be a list of 3 tokens"),
+        ([1, 2, 0], r"^excluded_sids\[1\]\[0\] .* wrap this prompt's SIDs in a list$"),
+        ([[np.uint64(1), 2, 3]], r"^excluded_sids\[1\] could not .* one integer dtype$"),
+        (np.zeros((2, 2), dtype=np.int32), r"excluded_sids\[1\] .*shape \[n, 3\], got int32"),
+        (np.zeros((2, 3), dtype=np.float32), r"excluded_sids\[1\] .*integer"),
+        (np.array([[-1, 0, 0], [1, 2, 3]], dtype=np.int32), r"excluded_sids\[1\]\[0\] " + _OUTSIDE),
+        (
+            np.ma.masked_less(np.array([[1, 2, 3], [4, 5, -1]], dtype=np.int32), 0),
+            r"excluded_sids\[1\]\[1\] " + _OUTSIDE,
+        ),
+        ("abc", r"excluded_sids\[1\] must be a list"),
+    ],
+)
+def test_normalize_excluded_sids_rejects_with_position(value: Any, message: str) -> None:
+    with pytest.raises(BeamSearchRequestError, match=message):
+        normalize_excluded_sids(value, prompt_index=1)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_normalize_excluded_sids_caps_entries_as_sent() -> None:
+    half = np.arange(2048 * 3, dtype=np.int32).reshape(-1, 3)
+    assert normalize_excluded_sids(np.tile(half, (2, 1)), prompt_index=0).shape == (2048, 3)
+    # Counted before any conversion: duplicates count, and no entry is inspected.
+    cap = r"excluded_sids\[0\] has 4097 entries; at most 4,096 entries per prompt"
+    for over in (np.zeros((4097, 3), np.int32), [[0, 0, 0]] * 4096 + ["x"]):
+        with pytest.raises(BeamSearchRequestError, match=cap):
+            normalize_excluded_sids(over, prompt_index=0)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_unsupported_platform_refuses_excluded_sids_before_converting() -> None:
+    engine = _make_engine()
+    engine.vllm_config.additional_config["vllm_gr_limits"]["supports_sid_exclusions"] = False
+    # The second list is malformed too; the capability is checked first.
+    with pytest.raises(BeamSearchRequestError, match="^excluded_sids is not supported on this"):
+        _prepare_with_exclusions(engine, _TWO_PROMPTS, False, excluded_sids=[[], [[1, 2]]])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
+def test_excluded_sids_attach_per_prompt_in_order(online: bool) -> None:
+    engine = _make_engine()
+    engine.vllm_config.additional_config["vllm_gr_limits"]["supports_sid_exclusions"] = True
+    request = _prepare_with_exclusions(
+        engine, _TWO_PROMPTS, online, excluded_sids=[[(1, 2, 0), (1, 2, 0)], None]
+    )
+    first, second = (item.excluded_sids for item in request.items)
+    assert first is not None and first.tolist() == [[1, 2, 0]]
+    assert second is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "value,message",
+    [
+        ([[(1, 2, 0)]], "excluded_sids must contain one entry"),
+        ("ab", "excluded_sids must contain one entry"),
+        ([[(1, 2, 0)]] * 3, "excluded_sids must contain one entry"),
+        (
+            np.zeros((2, 1, 3), dtype=np.int32),
+            r"one entry per prompt, not an array of shape \[2, 1, 3\]",
+        ),
+    ],
+)
+def test_excluded_sids_count_must_match_prompts(value: Any, message: str) -> None:
+    with pytest.raises(BeamSearchRequestError, match=message):
+        _prepare_with_exclusions(_make_engine(), _TWO_PROMPTS, False, excluded_sids=value)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("value", [None, [[], []]])  # type: ignore[misc]
+def test_no_exclusions_leave_items_without_arrays(value: Any) -> None:
+    request = _prepare_with_exclusions(_make_engine(), _TWO_PROMPTS, False, excluded_sids=value)
+    assert [item.excluded_sids for item in request.items] == [None, None]
+
+
+def _prepare_with_exclusions(
+    engine: Any, prompts: list[Any], online: bool, **extra: Any
+) -> BeamBatchRequest:
+    params = BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True)
+    tokenizer = SimpleNamespace(eos_token_id=2)
+    processor = BeamSearchInputProcessor(engine)
+    if online:
+        serving = SimpleNamespace(input_processor=SimpleNamespace(tokenizer=tokenizer))
+        return asyncio.run(
+            processor.process_online_inputs(
+                serving, OnlineBeamSearchRequest(tuple(prompts), "request-1", params, **extra)
+            )
+        )
+    engine.get_supported_tasks = lambda: ("generate",)
+    llm = SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        _preprocess_cmpl=lambda items: items,
+        _lora_request_to_seq=lambda lora, size: [lora] * size,
+    )
+    return processor.process_offline_inputs(
+        llm, OfflineBeamSearchRequest(list(prompts), params, **extra)
+    )
+
+
+_TWO_PROMPTS = [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3, 4]}]

@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Callable
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
 from vllm_gr.entrypoints.openai.beam_search_patch import (
@@ -33,6 +34,7 @@ def _dispatch(
     session_id: str | None = None,
     *,
     trie_ids: list[int] | None = None,
+    excluded_sids: list[Any] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
     serving_engine = ModuleType("vllm_gr.entrypoints.openai.serving_engine")
@@ -53,6 +55,7 @@ def _dispatch(
                 {"trace": "id"},
                 session_id=session_id,
                 trie_ids=trie_ids,
+                excluded_sids=excluded_sids,
             )
         ]
         assert len(outputs) == 1
@@ -120,16 +123,31 @@ def test_trie_ids_are_forwarded_only_to_gr(monkeypatch: Any) -> None:
         {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}},
         monkeypatch,
         trie_ids=[1, 0],
+        excluded_sids=[[[1, 2, 3]]],
     )
+    # Forwarded only when given: the upstream-arguments test sees neither key.
     assert calls[0][1]["trie_ids"] == [1, 0]
+    assert calls[0][1]["excluded_sids"] == [[[1, 2, 3]]]
     with pytest.raises(ValueError, match="gr.beam_width"):
         _dispatch(None, monkeypatch, trie_ids=[1])
+
+
+def test_fallback_records_running_out_is_a_clear_error(monkeypatch: Any) -> None:
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
+
+    config = {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}}
+    token = _COMPLETION_PROMPTS.set(iter(()))
+    try:
+        with pytest.raises(RuntimeError, match="more Beam calls than prompts"):
+            _dispatch(config, monkeypatch)
+    finally:
+        _COMPLETION_PROMPTS.reset(token)
 
 
 def test_completion_fallback_binds_ids_before_iteration(monkeypatch: Any) -> None:
     from vllm_gr.entrypoints.openai import completion_batch_patch as completion
     from vllm_gr.entrypoints.openai import serving_engine
-    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_TRIE_IDS
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
 
     calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(serving_engine, "beam_search", _recorder("v1", calls))
@@ -154,13 +172,17 @@ def test_completion_fallback_binds_ids_before_iteration(monkeypatch: Any) -> Non
 
     async def run() -> None:
         requests = [
-            SimpleNamespace(request_id=name, vllm_xargs={"trie_ids": ids})
+            SimpleNamespace(request_id=name, prompt=["x"] * 3, vllm_xargs={"trie_ids": ids})
             for name, ids in (("a", [0, 1, 2]), ("b", [2, 0, 1]))
         ]
+        exclusions = [[np.array([[n, 0, 0]], dtype=np.int32), None, None] for n in range(2)]
         batches = await asyncio.gather(
-            *[completion._delegate_completion(serving, request, None) for request in requests]
+            *[
+                completion._delegate_completion(serving, request, None, sids)
+                for request, sids in zip(requests, exclusions)
+            ]
         )
-        assert _COMPLETION_TRIE_IDS.get() is None
+        assert _COMPLETION_PROMPTS.get() is None
         for generators in batches:
             for generator in reversed(generators):
                 assert [output async for output in generator] == ["v1"]
@@ -170,15 +192,21 @@ def test_completion_fallback_binds_ids_before_iteration(monkeypatch: Any) -> Non
 
     asyncio.run(run())
     assert [
-        (kwargs["request_id"], kwargs["prompt"], kwargs.get("trie_ids")) for _, kwargs in calls
+        (
+            kwargs["request_id"],
+            kwargs["prompt"],
+            kwargs.get("trie_ids"),
+            [sids.tolist() for sids in kwargs.get("excluded_sids") or ()],
+        )
+        for _, kwargs in calls
     ] == [
-        ("a", 2, [2]),
-        ("a", 1, [1]),
-        ("a", 0, [0]),
-        ("b", 2, [1]),
-        ("b", 1, [0]),
-        ("b", 0, [2]),
-        ("c", "default", None),
+        ("a", 2, [2], []),
+        ("a", 1, [1], []),
+        ("a", 0, [0], [[[0, 0, 0]]]),
+        ("b", 2, [1], []),
+        ("b", 1, [0], []),
+        ("b", 0, [2], [[[1, 0, 0]]]),
+        ("c", "default", None, []),
     ]
 
 
@@ -187,7 +215,14 @@ def test_completion_schema_accepts_trie_id_list(monkeypatch: pytest.MonkeyPatch)
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 
     from vllm_gr import patch as runtime_patch
-    from vllm_gr.entrypoints.openai.protocol import to_beam_search_params
+    from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
+    from vllm_gr.entrypoints.openai.completion_batch_patch import (
+        _excluded_sids_per_prompt,
+    )
+    from vllm_gr.entrypoints.openai.protocol import (
+        refusing_chat_excluded_sids,
+        to_beam_search_params,
+    )
 
     sampling_patch = next(
         patch
@@ -200,6 +235,11 @@ def test_completion_schema_accepts_trie_id_list(monkeypatch: pytest.MonkeyPatch)
             changes.setattr(runtime_patch, "_LAST_BEAM_PATCH_REPORT", None)
             changes.setattr(ChatCompletionRequest, "to_beam_search_params", to_beam_search_params)
             changes.setattr(CompletionRequest, "to_beam_search_params", to_beam_search_params)
+            changes.setattr(
+                ChatCompletionRequest,
+                "to_sampling_params",
+                refusing_chat_excluded_sids(ChatCompletionRequest.to_sampling_params),
+            )
             changes.setattr(field, "annotation", dict[str, str | int | float] | None)
             CompletionRequest.model_rebuild(force=True)
 
@@ -212,10 +252,28 @@ def test_completion_schema_accepts_trie_id_list(monkeypatch: pytest.MonkeyPatch)
                     "model": "test",
                     "prompt": ["a", "b"],
                     "use_beam_search": True,
-                    "vllm_xargs": {"trie_ids": [1, 0]},
+                    "vllm_xargs": {"trie_ids": [1, 0], "excluded_sids": [[[1, 2, 3]], []]},
                 }
             )
             assert request.vllm_xargs["trie_ids"] == [1, 0]
+            assert request.vllm_xargs["excluded_sids"] == [[[1, 2, 3]], []]
+            flat = CompletionRequest.model_validate(
+                {"model": "test", "prompt": "a", "vllm_xargs": {"excluded_sids": [[1, 2, 3]]}}
+            )
+            assert flat.vllm_xargs["excluded_sids"] == [[1, 2, 3]]
+            # The schema leaves elements to the normalizer: null is "no list", and
+            # a bad token gets one positional message instead of a union error.
+            loose = CompletionRequest.model_validate(
+                {
+                    "model": "test",
+                    "prompt": ["a", "b"],
+                    "vllm_xargs": {"excluded_sids": [None, [[1, 2, "x"]]]},
+                }
+            )
+            with pytest.raises(
+                BeamSearchRequestError, match=r"^excluded_sids\[1\]\[0\] has a str token"
+            ):
+                _excluded_sids_per_prompt(loose, supported=True)
 
             # Drift at only the Completion method must also trigger repair.
             changes.setattr(CompletionRequest, "to_beam_search_params", lambda *args: None)

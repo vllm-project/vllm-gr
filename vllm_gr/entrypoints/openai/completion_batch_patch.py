@@ -11,8 +11,10 @@ Check the caller's prompt count against gr.beam_batch_sizes before routing.
 An unlisted count is a client error. An admitted list can use upstream's
 per-prompt fallback only when the deployment also allows singletons.
 
-Explicit per-prompt Trie selectors use the same path for a single prompt.
-On a batch decline, selectors follow upstream's per-prompt Beam calls.
+Explicit per-prompt Trie selectors and excluded_sids use the same path for a
+single prompt. Their form is checked before routing; EngineCore admission
+checks their values against the loaded Tries and the model. On a batch decline
+they follow upstream's per-prompt Beam calls.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import asyncio
 import time
 from contextlib import aclosing
 from http import HTTPStatus
+from itertools import repeat
 from typing import TYPE_CHECKING
 
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
@@ -29,7 +32,11 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.renderers.inputs.preprocess import prompt_to_seq
 
 from vllm_gr.config import GRConfig
-from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchPrefillBudgetError
+from vllm_gr.entrypoints.beam_search.exceptions import (
+    BeamSearchPrefillBudgetError,
+    BeamSearchRequestError,
+)
+from vllm_gr.entrypoints.beam_search.input_processor import normalize_excluded_sids
 from vllm_gr.entrypoints.beam_search.request_params import resolve_request_widths
 from vllm_gr.logger import init_logger
 from vllm_gr.v1.beam.admission import (
@@ -41,6 +48,7 @@ from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.v1.engine.beam_admission import validate_gr_batch_size
 
 if TYPE_CHECKING:
+    import numpy as np
     from fastapi import Request
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
     from vllm.outputs import RequestOutput
@@ -142,6 +150,7 @@ async def _create_completion_batched(
     raw_request: Request | None,
     engine_inputs: list,
     batch_params: BeamSearchParams,
+    excluded_sids: list[np.ndarray | None] | None = None,
 ) -> object:
     """Run one session holding every input and convert the result once."""
     request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
@@ -179,6 +188,7 @@ async def _create_completion_batched(
         session_id=self._get_session_id(request, raw_request),
         priority=self._get_priority(request, raw_request),
         trie_ids=(getattr(request, "vllm_xargs", None) or {}).get("trie_ids"),
+        excluded_sids=excluded_sids,
     )
     try:
         async with aclosing(generator):
@@ -210,7 +220,12 @@ async def _create_completion_batched(
 
 
 async def _decline(
-    serving, request: CompletionRequest, raw_request: Request | None, count: int, reason: str
+    serving,
+    request: CompletionRequest,
+    raw_request: Request | None,
+    exclusions: list[np.ndarray | None] | None,
+    count: int,
+    reason: str,
 ) -> object:
     """Delegate a declined batch while preserving per-prompt selectors."""
     sizes = GRConfig.from_vllm_config(serving.engine_client.vllm_config).deployment.beam_batch_sizes
@@ -226,27 +241,54 @@ async def _decline(
         count,
         reason,
     )
-    return await _delegate_completion(serving, request, raw_request)
+    return await _delegate_completion(serving, request, raw_request, exclusions)
 
 
-async def _delegate_completion(serving, request, raw_request):
-    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_TRIE_IDS
+def _excluded_sids_per_prompt(request, *, supported: bool) -> list[np.ndarray | None] | None:
+    """Normalize each prompt's SIDs from ``vllm_xargs``.
+
+    The value holds one list per prompt, also for a single prompt; null means no list.
+    """
+    value = (getattr(request, "vllm_xargs", None) or {}).get("excluded_sids")
+    if value is None:
+        return None
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != len(prompt_to_seq(request.prompt))
+        or any(entry is not None and not isinstance(entry, (list, tuple)) for entry in value)
+    ):
+        raise BeamSearchRequestError("excluded_sids must contain one list per prompt")
+    return [
+        normalize_excluded_sids(entry, prompt_index=index, supported=supported)
+        for index, entry in enumerate(value)
+    ]
+
+
+async def _delegate_completion(serving, request, raw_request, exclusions):
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
 
     trie_ids = (getattr(request, "vllm_xargs", None) or {}).get("trie_ids")
-    token = _COMPLETION_TRIE_IDS.set(None if trie_ids is None else iter(trie_ids))
+    records = None
+    if trie_ids is not None or exclusions is not None:
+        records = iter(zip(trie_ids or repeat(None), exclusions or repeat(None)))
+    token = _COMPLETION_PROMPTS.set(records)
     try:
         assert _original_create_completion is not None
         return await _original_create_completion(serving, request, raw_request)
     finally:
-        _COMPLETION_TRIE_IDS.reset(token)
+        _COMPLETION_PROMPTS.reset(token)
 
 
 async def create_completion_batch_dispatch(
     self, request: CompletionRequest, raw_request: Request | None = None
 ) -> object:
     """Route a completion request to the batched or the original handler."""
-    trie_ids = (getattr(request, "vllm_xargs", None) or {}).get("trie_ids")
-    if trie_ids is not None:
+    xargs = getattr(request, "vllm_xargs", None) or {}
+    trie_ids = xargs.get("trie_ids")
+    excluded_sids = xargs.get("excluded_sids")
+    exclusions = None
+    if trie_ids is not None or excluded_sids is not None:
+        name = "trie_ids" if trie_ids is not None else "excluded_sids"
         config = GRConfig.from_vllm_config(self.engine_client.vllm_config)
         if (
             not request.use_beam_search
@@ -254,11 +296,11 @@ async def create_completion_batch_dispatch(
             or config.beam_max_width is None
         ):
             return self.create_error_response(
-                "trie_ids require GR Beam completion with token or text prompts",
+                f"{name} requires GR Beam completion with token or text prompts",
                 err_type="BadRequestError",
                 status_code=HTTPStatus.BAD_REQUEST,
             )
-        if (
+        if trie_ids is not None and (
             not isinstance(trie_ids, (list, tuple))
             or len(trie_ids) != len(prompt_to_seq(request.prompt))
             or any(type(value) is not int or value < 0 for value in trie_ids)
@@ -269,18 +311,33 @@ async def create_completion_batch_dispatch(
                 status_code=HTTPStatus.BAD_REQUEST,
             )
     count = _batch_size(self, request)
+    if count is not None:
+        try:
+            validate_gr_batch_size(GRConfig.from_vllm_config(self.engine_client.vllm_config), count)
+        except ValueError as error:
+            return self.create_error_response(
+                str(error), err_type="BadRequestError", status_code=HTTPStatus.BAD_REQUEST
+            )
+    if excluded_sids is not None:
+        # Converted only once the batch size is known to be served.
+        try:
+            # Every route below, including the per-prompt fallback, reuses these arrays.
+            exclusions = _excluded_sids_per_prompt(
+                request,
+                supported=beam_limits(self.engine_client.vllm_config).supports_sid_exclusions,
+            )
+        except BeamSearchRequestError as error:
+            return self.create_error_response(
+                str(error), err_type="BadRequestError", status_code=HTTPStatus.BAD_REQUEST
+            )
     if count is None:
-        return await _delegate_completion(self, request, raw_request)
-    try:
-        validate_gr_batch_size(GRConfig.from_vllm_config(self.engine_client.vllm_config), count)
-    except ValueError as error:
-        return self.create_error_response(
-            str(error), err_type="BadRequestError", status_code=HTTPStatus.BAD_REQUEST
-        )
-    if count == 1 and (trie_ids is None or request.stream):
-        return await _delegate_completion(self, request, raw_request)
+        return await _delegate_completion(self, request, raw_request, exclusions)
+    if count == 1 and ((trie_ids is None and excluded_sids is None) or request.stream):
+        return await _delegate_completion(self, request, raw_request, exclusions)
     if request.stream:
-        return await _decline(self, request, raw_request, count, "streaming uses per-prompt Beam")
+        return await _decline(
+            self, request, raw_request, exclusions, count, "streaming uses per-prompt Beam"
+        )
 
     result = await self.render_completion_request(request)
     if isinstance(result, ErrorResponse):
@@ -300,6 +357,7 @@ async def create_completion_batch_dispatch(
             self,
             request,
             raw_request,
+            exclusions,
             count,
             f"prompt count {count} exceeds the sequence capacity {max_active}",
         )
@@ -311,6 +369,7 @@ async def create_completion_batch_dispatch(
             self,
             request,
             raw_request,
+            exclusions,
             count,
             f"generation budgets differ across prompts: {budgets}",
         )
@@ -319,16 +378,16 @@ async def create_completion_batch_dispatch(
     if reason is not None:
         # Delegating re-renders. Trading that for a simpler single-session
         # route is deliberate here; the split planner is a separate change.
-        return await _decline(self, request, raw_request, count, reason)
+        return await _decline(self, request, raw_request, exclusions, count, reason)
 
     try:
         return await _create_completion_batched(
-            self, request, raw_request, engine_inputs, batch_params
+            self, request, raw_request, engine_inputs, batch_params, exclusions
         )
     except BeamSearchPrefillBudgetError as error:
         if count == 1:
             raise
-        return await _decline(self, request, raw_request, count, str(error))
+        return await _decline(self, request, raw_request, exclusions, count, str(error))
 
 
 def patch_completion_batch() -> None:
