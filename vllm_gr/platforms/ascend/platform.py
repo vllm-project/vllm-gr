@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
 
+    from vllm_gr.ops.contracts import GROpsBundle
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
@@ -102,6 +103,12 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from .admission import validate_npu_device_config
 
         validate_npu_device_config(GRConfig.from_vllm_config(config), request)
+
+    def get_ops_bundle(self) -> GROpsBundle:
+        """Return the lazy Ascend NPU operator bundle."""
+        from vllm_gr.ops.npu.bundle import NpuOpsBundle
+
+        return NpuOpsBundle()
 
     def validate_user_kv_startup(self, config: VllmConfig) -> None:
         from .user_kv import validate_ascend_user_kv_startup

@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
 
+from vllm_gr.ops.contracts import GROpsBundle as GROpsBundle
+from vllm_gr.ops.contracts import OpsBundleProvider as OpsBundleProvider
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backends.registry import AttentionBackendEnum

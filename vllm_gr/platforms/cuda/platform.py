@@ -14,6 +14,8 @@ from ..interface import GRPlatform
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_gr.ops.contracts import GROpsBundle
+
 
 class CudaGRPlatform(GRPlatform, CudaPlatform):
     native_platform_type = CudaPlatformBase
@@ -42,3 +44,9 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
+
+    def get_ops_bundle(self) -> GROpsBundle:
+        """Return the lazy CUDA operator bundle."""
+        from vllm_gr.ops.cuda.bundle import CudaOpsBundle
+
+        return CudaOpsBundle()
