@@ -26,6 +26,7 @@ Use this guide to set up a checkout, validate a change and open a pull request.
 | Change a dependency or verify a package | [Dependency and packaging policy](dependency_policy.md) |
 | <a id="pull-request-ci"></a>Prepare a PR, read CI results, or request a retry | [Pull request checks](ci/pr_merge_loop.md) |
 | Reproduce a OneRec benchmark gate or review its baseline | [OneRec benchmark acceptance](ci/benchmark_acceptance.md) |
+| Run or review the GPU nightly offline matrix | [GPU offline matrix](ci/gpu_offline_matrix.md) |
 
 <a id="change-and-validation-workflow"></a>
 <a id="issues-and-design-proposals"></a>

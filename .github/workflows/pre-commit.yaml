@@ -46,3 +46,7 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python tools/ci/check_test_markers.py --base "$PR_BASE_SHA"
+      - name: Install documentation dependencies
+        run: python -m pip install -r requirements/docs.txt
+      - name: Build documentation
+        run: python -m mkdocs build --strict --site-dir "$RUNNER_TEMP/mkdocs-site"
