@@ -29,7 +29,7 @@ from vllm_gr.entrypoints.beam_search.request_params import (
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
 from vllm_gr.v1.beam.admission import (
     beam_limits,
-    validate_dynamic_width_support,
+    validate_beam_width_options,
     validate_frontend_constraint_mode,
 )
 from vllm_gr.v1.beam.batch_contracts import (
@@ -253,7 +253,11 @@ def _create_batch_request(
     result_width = getattr(params, "result_width", None)
     if dynamic_widths is not None or result_width is not None:
         try:
-            validate_dynamic_width_support(vllm_config)
+            validate_beam_width_options(
+                vllm_config,
+                dynamic_widths=dynamic_widths is not None,
+                result_width=result_width is not None,
+            )
         except ValueError as error:
             raise BeamSearchRequestError(str(error)) from error
     if dynamic_widths is not None and (

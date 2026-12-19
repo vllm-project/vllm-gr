@@ -37,6 +37,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_static_result_width: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -57,6 +58,7 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_static_result_width) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):
@@ -140,15 +142,16 @@ def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = No
         platform.validate_gr_request(config, request)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
         raise ValueError("The admitted GR platform does not support unconstrained beam_search")
-    if (
-        not limits.supports_dynamic_width
-        and request is not None
-        and (
-            request.beam_params.dynamic_beam_widths is not None
-            or request.output_options.num_return_sequences != request.beam_params.beam_width
-        )
-    ):
-        raise GRDeviceRequestError("The admitted GR platform does not support dynamic Beam widths")
+    if request is not None and not limits.supports_dynamic_width:
+        if request.beam_params.dynamic_beam_widths is not None:
+            raise GRDeviceRequestError(
+                "The admitted GR platform does not support dynamic Beam widths"
+            )
+        if (
+            not limits.supports_static_result_width
+            and request.output_options.num_return_sequences != request.beam_params.beam_width
+        ):
+            raise GRDeviceRequestError("The admitted GR platform does not support result_width")
 
 
 def engine_request_validator(config: Any) -> Callable[[BeamBatchRequest], None] | None:
@@ -176,11 +179,12 @@ def beam_execution_batch_limit(scheduler_config: Any) -> int:
     return min(protocol_limit, active_sequence_limit(scheduler_config, default=protocol_limit))
 
 
-def validate_dynamic_width_support(config: Any) -> None:
-    if not beam_limits(config).supports_dynamic_width:
-        raise ValueError(
-            "The admitted GR platform does not support dynamic_beam_widths or result_width"
-        )
+def validate_beam_width_options(config: Any, *, dynamic_widths: bool, result_width: bool) -> None:
+    limits = beam_limits(config)
+    if dynamic_widths and not limits.supports_dynamic_width:
+        raise ValueError("The admitted GR platform does not support dynamic_beam_widths")
+    if result_width and not (limits.supports_dynamic_width or limits.supports_static_result_width):
+        raise ValueError("The admitted GR platform does not support result_width")
 
 
 def validate_frontend_constraint_mode(

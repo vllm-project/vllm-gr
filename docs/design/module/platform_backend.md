@@ -144,13 +144,12 @@ It owns the native KV budget and asks the runner to capture the serving graphs.
 
 MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
 through the vendor ModelRunner V2 factory. The built-in Beam path in this
-integration is eager BF16, with one request, a single Trie, three generated
-tokens, and width four. Leave `gr.result_width` unset: this configuration
-returns up to four sequences and does not support a separate result width.
-Set `gr.worker_decision: true`, `gr.prefill_graph_enabled: false`, and
-`gr.head_slice: 0`. Leave `gr.npu_decode_execution` unset; Cascade and xllm
-are Ascend options, not MLU Beam execution modes. The MLU build uses the prepared
-[vendor runtime](../../getting_started/installation.md#mlu-runtime).
+integration uses BF16, one request, a single Trie, and three generated tokens.
+Choose a fixed Beam and candidate width of 1, 4, 32, or 128. Set
+`gr.result_width` to a positive limit within that width to compact the output.
+Set `gr.worker_decision: true` and `gr.head_slice: 0`. Leave
+`gr.npu_decode_execution` unset. See the [MLU installation guide](../../getting_started/installation/mlu.md)
+for the paired vendor runtime and the opt-in paged Decode and graph profiles.
 
 [MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
 the GR scheduler mixin with the vendor's asynchronous scheduler. GR selects

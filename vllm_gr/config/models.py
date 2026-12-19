@@ -95,6 +95,8 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    mlu_paged_decode: bool = False
+    """Use single-pass paged Beam Decode on a supported MLU profile."""
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -147,6 +149,7 @@ class DeploymentOptions:
         for key in (
             "beam_only",
             "prefill_graph_enabled",
+            "mlu_paged_decode",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):

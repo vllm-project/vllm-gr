@@ -54,7 +54,12 @@ def _config(**overrides: object) -> SimpleNamespace:
     gr.update(overrides)
     return SimpleNamespace(
         additional_config={"vllm_gr": {"gr": gr, "attention-config": {"backend": "CUSTOM"}}},
-        model_config=SimpleNamespace(enforce_eager=True, dtype="torch.bfloat16"),
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            dtype="torch.bfloat16",
+            max_model_len=256,
+            hf_config=SimpleNamespace(model_type="qwen3"),
+        ),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8,
@@ -133,7 +138,6 @@ def test_non_beam_keeps_native_validation(platform_and_scheduler: tuple[Any, Moc
     ("name", "actual", "required"),
     [
         ("worker_decision", False, True),
-        ("prefill_graph_enabled", True, False),
         ("head_slice", "auto", 0),
     ],
 )
@@ -145,4 +149,34 @@ def test_identifies_single_incompatible_beam_option(
     with pytest.raises(ValueError) as error:
         platform.check_and_update_gr_config(_config(**{name: actual}))
     assert expected in str(error.value)
+    resolve_scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("prefill_graph_enabled", [False, True])  # type: ignore[misc]
+def test_accepts_qualified_mlu_graph_profiles(
+    platform_and_scheduler: tuple[Any, Mock], prefill_graph_enabled: bool
+) -> None:
+    platform, resolve_scheduler = platform_and_scheduler
+    config = _config(beam_graph_enabled=True, prefill_graph_enabled=prefill_graph_enabled)
+    platform.check_and_update_gr_config(config)
+    resolve_scheduler.assert_called_once_with(sentinel.native_scheduler_cls)
+
+
+def test_rejects_prefill_graph_without_decode_graph(
+    platform_and_scheduler: tuple[Any, Mock],
+) -> None:
+    platform, resolve_scheduler = platform_and_scheduler
+    with pytest.raises(ValueError, match="Prefill graphs require GR Decode graphs"):
+        platform.check_and_update_gr_config(_config(prefill_graph_enabled=True))
+    resolve_scheduler.assert_not_called()
+
+
+def test_rejects_graph_profile_beyond_maximum_model_length(
+    platform_and_scheduler: tuple[Any, Mock],
+) -> None:
+    platform, resolve_scheduler = platform_and_scheduler
+    config = _config(beam_graph_enabled=True)
+    config.model_config.max_model_len = 257
+    with pytest.raises(ValueError, match="max-model-len <= 256"):
+        platform.check_and_update_gr_config(config)
     resolve_scheduler.assert_not_called()

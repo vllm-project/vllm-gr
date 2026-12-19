@@ -113,3 +113,6 @@ gr:
   npu_decode_execution: null               # Native Ascend requires xLLM XAttention for Beam Decode.
   npu_xllm_beam_decision: true             # Use xLLM selection and grouped KV reorder for supported Ascend V2 Beam shapes.
   npu_stage_lm_head: true                  # Allow stage-specific SID LM heads on NPU.
+
+  # MLU: single-pass paged Beam Decode
+  mlu_paged_decode: false                  # Opt in for the BF16 Qwen3 Beam profile with W=K=4.

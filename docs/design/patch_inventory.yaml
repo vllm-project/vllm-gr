@@ -300,6 +300,20 @@ patches:
   risk: high
   contract: mlu-config-additional-config-keys
   removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
+- id: GR-PATCH-026
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/v1/worker/mlu/prefill_graph.py
+  installer: vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap
+  activation: the MLU GR runner scopes the wrap to native Prefill when the GR Prefill graph is enabled
+  validator_or_test:
+  - tests/platforms/test_mlu_platform.py::ModelRunnerTest::test_prefill_graph_restores_forward_after_an_exception
+  process_roles:
+  - worker
+  target: the loaded native Qwen3 model instance forward called by MLUModelRunner.execute_model
+  risk: high
+  contract: null
+  removal_condition: Cambricon ModelRunner V2 exposes a model-forward graph callback for native Prefill
 retired_patches:
 - id: GR-PATCH-019
   historical_target: Ascend configuration sanitizer

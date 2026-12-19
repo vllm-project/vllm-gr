@@ -7,9 +7,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm_mlu.v1.worker.gpu_worker import MLUWorker
 
+from vllm_gr.config import GRConfig
 from vllm_gr.platforms import get_current_gr_platform, install_gr_platform_on_worker
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -49,6 +53,37 @@ class MLUGRWorker(MLUWorker):
         if self.vllm_config.is_mm_encoder_only or VLLM_MLU_DP_AR_OVERLAP:
             raise ValueError("MLUGRWorker requires the native decoder Runner without DP overlap")
         return MLUGRModelRunner(self.vllm_config, self.device)
+
+    def determine_available_memory(self) -> int:
+        available = super().determine_available_memory()
+        gr = GRConfig.from_vllm_config(self.vllm_config)
+        width = gr.beam_max_width
+        if (
+            not gr.deployment.mlu_paged_decode
+            or width is None
+            or self.cache_config.kv_cache_memory_bytes
+        ):
+            return available
+
+        from vllm_gr.v1.attention.backends.beam_attn_mlu import MLUPagedBeamKVPool
+
+        workspace = MLUPagedBeamKVPool.estimate_device_bytes(
+            self.get_kv_cache_spec(), width, self.model_config.max_model_len
+        )
+        available -= workspace
+        if available <= 0:
+            raise ValueError(
+                f"MLU paged Beam workspace requires {workspace} bytes within the KV memory budget"
+            )
+        # The pinned vendor profiler publishes total KV and non-KV bytes here.
+        # block_memory and peak_memory are the values returned by get_memory_usage().
+        self.available_kv_cache_memory_bytes -= workspace
+        self.block_memory -= workspace
+        self.peak_memory += workspace
+        # Native vLLM uses this value for its persisted KV startup plan.
+        self.peak_activation_memory += workspace
+        logger.info("Reserved %d bytes from native KV memory for paged Beam Decode", workspace)
+        return available
 
     def reload_trie(self, path: str, version: str) -> dict:
         raise ValueError("MLU GR requires an engine restart to load a new catalog")

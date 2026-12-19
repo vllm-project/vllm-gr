@@ -113,6 +113,8 @@ def create_engine_config(self, usage_context=None, headless=False):
     else:
         effective_gr_config = load_gr_config()
     service = get_current_gr_platform()
+    if effective_gr_config.deployment.mlu_paged_decode and service.backend_id != "mlu":
+        raise ValueError("gr.mlu_paged_decode requires the MLU backend")
     # Publish the worker's actual capability to the shared admission path.
     if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
         effective_gr_config = replace(

@@ -324,6 +324,20 @@ the live config without replacing its `additional_config` mapping.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+### GR-PATCH-026 — MLU Prefill Graph Forward Scope
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/v1/worker/mlu/prefill_graph.py`
+
+Installer: `vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap`
+
+The wrapper applies to the loaded model instance during GR Prefill. The
+native runner still prepares inputs, KV slots and Attention metadata for each
+request. The wrapper restores the model forward before GR projects logits.
+
+Risk: `high`; process roles: `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

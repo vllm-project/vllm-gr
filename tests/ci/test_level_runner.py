@@ -172,7 +172,6 @@ class TestLevelRunner(unittest.TestCase):
             ("l1", "npu", False): {"test_cpu", "test_npu", "test_both"},
             ("l1", "mlu", False): {"test_cpu", "test_mlu", "test_cpu_mlu"},
             ("pr-device", "cpu", False): {"test_l2_cpu"},
-            ("pr-device", "mlu", False): {"test_mlu", "test_cpu_mlu", "test_l2_cpu", "test_l2_mlu"},
             ("pr-device", "cuda", False): {
                 "test_gpu",
                 "test_both",
@@ -181,6 +180,7 @@ class TestLevelRunner(unittest.TestCase):
                 "test_l2_gpu",
             },
             ("pr-device", "npu", False): {"test_npu", "test_both", "test_l2_cpu", "test_l2_npu"},
+            ("pr-device", "mlu", False): {"test_mlu", "test_cpu_mlu", "test_l2_cpu", "test_l2_mlu"},
             ("pr-device", "cuda", True): {"test_gpu", "test_both", "test_cpu_gpu", "test_l2_cpu"},
             ("pr-device", "npu", True): {"test_npu", "test_both", "test_l2_cpu", "test_l2_npu"},
             ("l3", "cuda", True): {"test_l3"},
