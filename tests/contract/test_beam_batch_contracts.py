@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.exceptions import VLLMValidationError
@@ -16,7 +17,11 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 import vllm_gr.v1.beam as beam_package
 import vllm_gr.v1.beam.batch_contracts as contracts
-from vllm_gr.config import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
+from vllm_gr.config import (
+    MAX_BEAM_WIDTH,
+    MAX_CANDIDATE_WIDTH,
+    MAX_EXCLUDED_SIDS_PER_PROMPT,
+)
 from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
@@ -705,6 +710,63 @@ def test_wire_decode_and_request_validation_have_distinct_boundaries() -> None:
     decoded = decoder.decode([msgspec.msgpack.encode(raw)])
     with pytest.raises(BeamContractError, match="protocol_version"):
         validate_beam_batch_request(decoded)
+
+
+def _sids(rows: int = 2, dtype: type = np.int32) -> np.ndarray:
+    return np.arange(rows * 3, dtype=dtype).reshape(rows, 3)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_excluded_sids_is_a_trailing_wire_field_old_payloads_still_decode() -> None:
+    decoder = build_engine_core_decoders(None).submit_gr_session
+    item = BeamBatchItem(0, _engine_request("request-0", [1, 2]), 1, _sids())
+    decoded = decoder.decode(MsgpackEncoder().encode(_request(items=(item,))))
+    assert decoded.items[0].trie_id == 1
+    np.testing.assert_array_equal(decoded.items[0].excluded_sids, _sids())
+    validate_beam_batch_request(decoded)
+
+    frames = MsgpackEncoder().encode(_request())
+    raw = msgspec.msgpack.decode(frames[0])
+    assert all(len(entry) == 4 and entry[3] is None for entry in raw[2])
+    raw[2] = [entry[:3] for entry in raw[2]]
+    old = decoder.decode([msgspec.msgpack.encode(raw), *frames[1:]])
+    assert all(entry.excluded_sids is None for entry in old.items)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "rows",
+    [
+        _sids(1),
+        np.array([[0, 0, 2**31 - 1], [0, 1, 0]], np.int32),
+        np.array([[0, 2**22], [1, 0]], np.int32),
+        _sids(MAX_EXCLUDED_SIDS_PER_PROMPT),
+    ],
+)
+def test_request_validation_accepts_canonical_rows_of_any_width(rows: np.ndarray) -> None:
+    item = BeamBatchItem(0, _engine_request("request-0", [1]), 0, rows)
+    validate_beam_batch_request(_request(items=(item,)))
+
+
+# One case per check; the canonical-row check has its own tests.
+_MALFORMED_SIDS = {
+    "masked_subclass": np.ma.masked_less(np.array([[0, 0, -1]], np.int32), 0),
+    "dtype": _sids(dtype=np.int64),
+    "non_contiguous": np.asfortranarray(_sids()),
+    "too_many": np.zeros((MAX_EXCLUDED_SIDS_PER_PROMPT + 1, 3), dtype=np.int32),
+    "unsorted": _sids(5)[::-1].copy(),
+}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("bad", _MALFORMED_SIDS.values(), ids=_MALFORMED_SIDS.keys())  # type: ignore[misc]
+def test_request_validation_rejects_malformed_excluded_sids(bad: object) -> None:
+    items = (
+        BeamBatchItem(0, _engine_request("request-0", [1])),
+        BeamBatchItem(1, _engine_request("request-1", [2]), 0, bad),
+    )
+    with pytest.raises(BeamContractError, match=r"items\[1\]\.excluded_sids"):
+        validate_beam_batch_request(_request(items=items))
 
 
 pytestmark = pytest.mark.cpu_test
