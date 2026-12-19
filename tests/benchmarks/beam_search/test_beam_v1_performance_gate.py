@@ -284,6 +284,8 @@ def test_shared_driver_imports_each_selected_runtime(
         )
     candidate_metrics = roots[1] / "benchmarks/metrics.py"
     candidate_metrics.write_bytes((benchmark_dir.parent / "metrics.py").read_bytes())
+    candidate_cli_utils = roots[1] / "benchmarks/beam_search/cli_utils.py"
+    candidate_cli_utils.write_bytes((benchmark_dir / "cli_utils.py").read_bytes())
     candidate_driver = roots[1] / "benchmarks/beam_search/measure_latency.py"
     candidate_driver.write_bytes(Path(gate.__file__).read_bytes())
     assert not (roots[0] / "benchmarks/metrics.py").exists()

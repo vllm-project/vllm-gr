@@ -291,8 +291,11 @@ def _table_for_reload(degree: int, vocab: int, first_count: int = 1) -> Any:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("head_dtype", [None, torch.float32])
+@pytest.mark.parametrize("quantization", [None, "fp8", "fp8_per_channel"])
 @torch.inference_mode()
-def test_head_slice_matches_native_gemm(dtype: torch.dtype, head_dtype: torch.dtype | None) -> None:
+def test_head_slice_matches_native_gemm(
+    dtype: torch.dtype, head_dtype: torch.dtype | None, quantization: str | None
+) -> None:
     from tests.kernels.beam_stage_test_utils import (
         dispatch,
         metadata,
@@ -321,6 +324,7 @@ def test_head_slice_matches_native_gemm(dtype: torch.dtype, head_dtype: torch.dt
     def sample_decode(streaming: bool) -> tuple[torch.Tensor, ...]:
         owner = runtime(dtype, gr_options={"head_slice": 8192 if streaming else 0})
         owner.backend = backend
+        owner.worker.model_config.quantization = quantization
         _worker_model(owner.worker, weight, head_dtype)
         owner.admit(dispatch(metadata()))
         owner.logits = owner.worker.model.compute_logits(hidden[:1])

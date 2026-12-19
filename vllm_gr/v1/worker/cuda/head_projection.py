@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm_gr.config.execution import BEAM_ONLINE_FP8_QUANTIZATIONS
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE
 from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
 
@@ -27,13 +28,14 @@ def eligible_head(
     )
 
     parallel = getattr(worker, "parallel_config", None)
+    quantization = getattr(worker.model_config, "quantization", None)
     if (
         envs.VLLM_BATCH_INVARIANT
         or parallel is None
         or parallel.tensor_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
         or getattr(worker, "lora_config", None) is not None
-        or getattr(worker.model_config, "quantization", None) is not None
+        or (quantization is not None and quantization not in BEAM_ONLINE_FP8_QUANTIZATIONS)
     ):
         return None
     model = getattr(worker, "model", None)

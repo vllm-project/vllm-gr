@@ -200,14 +200,15 @@ def test_to_int64_tokens_normalizes_or_fails_closed() -> None:
     assert tokens.tolist() == [1, 2, 3]
     # Canonical arrays cross the boundary without a copy.
     assert to_int64_tokens(tokens) is tokens
-    for bad in (
+    bad_values: tuple[object, ...] = (
         np.array([1, 2], dtype=np.int32),
         np.array([[1, 2], [3, 4]], dtype=np.int64),
         np.arange(8, dtype=np.int64)[::2],
         np.array([], dtype=np.int64),
         [1.5, 2.5],
         [[1, 2], [3, 4]],
-    ):
+    )
+    for bad in bad_values:
         with pytest.raises(BeamContractError, match="int64"):
             to_int64_tokens(bad)
 
@@ -225,11 +226,12 @@ def test_batch_contract_rejects_non_canonical_token_arrays() -> None:
         values["prompt_token_ids"] = tokens
         return BeamEngineCoreRequest(**values)
 
-    for bad in (
+    bad_values: tuple[object, ...] = (
         np.array([[1, 2], [3, 4]], dtype=np.int64),
         np.array([1, 2], dtype=np.int32),
         np.arange(8, dtype=np.int64)[::2],
-    ):
+    )
+    for bad in bad_values:
         request = _request(
             batch_id="request-0",
             items=(BeamBatchItem(0, beam_request(bad)),),

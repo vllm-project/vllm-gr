@@ -19,6 +19,27 @@ from types import ModuleType
 from typing import Any
 
 
+def _load_json_object():
+    try:
+        from benchmarks.beam_search.cli_utils import json_object
+    except ModuleNotFoundError as exc:
+        # The A/B driver can run from a candidate checkout against an older
+        # base checkout that does not contain this shared helper yet.
+        if exc.name != "benchmarks.beam_search.cli_utils":
+            raise
+        path = Path(__file__).with_name("cli_utils.py")
+        spec = spec_from_file_location("_gr_beam_cli_utils", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load benchmark CLI helpers from {path}") from exc
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        json_object = module.json_object
+    return json_object
+
+
+json_object = _load_json_object()
+
+
 def _load_sid_validator() -> ModuleType:
     root = os.environ.get("V1_PERF_REPO_ROOT")
     if root is None:
@@ -328,9 +349,10 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
     from vllm_gr.sampling_params import BeamSearchParams
 
     runtime_source = Path(gr.__file__).resolve()
-    if root := os.environ.get("V1_PERF_REPO_ROOT"):
-        if not runtime_source.is_relative_to(Path(root).resolve() / "vllm_gr"):
-            raise RuntimeError(f"benchmark imported the wrong runtime: {runtime_source}")
+    if (root := os.environ.get("V1_PERF_REPO_ROOT")) and not runtime_source.is_relative_to(
+        Path(root).resolve() / "vllm_gr"
+    ):
+        raise RuntimeError(f"benchmark imported the wrong runtime: {runtime_source}")
     result["runtime_source"] = str(runtime_source)
     gr = json.loads((args.output_dir / "setup.json").read_text(encoding="utf-8"))["gr"]
     engine_args = {
@@ -353,6 +375,14 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
         engine_args.update(gr=gr, attention_config={"backend": "CUSTOM"})
     if args.revision:
         engine_args["revision"] = args.revision
+    quantization = getattr(args, "quantization", None)
+    quantization_config = getattr(args, "quantization_config", None)
+    if quantization is not None:
+        engine_args["quantization"] = quantization
+        result["quantization"] = quantization
+    if quantization_config is not None:
+        engine_args["quantization_config"] = quantization_config
+        result["quantization_config"] = quantization_config
     params = BeamSearchParams(
         beam_width=args.beam_width,
         max_tokens=args.generated_steps + 2,
@@ -494,6 +524,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.7)
     parser.add_argument("--request-timeout", type=float, default=180)
     parser.add_argument("--port", type=int, default=7001)
+    parser.add_argument("--quantization", help="Offline only: native vLLM quantization method")
+    parser.add_argument(
+        "--quantization-config",
+        type=json_object,
+        help="Offline only: native vLLM quantization_config JSON object",
+    )
     parser.add_argument(
         "--prefill-grid",
         "--ab-prefill-grid",
@@ -507,6 +543,10 @@ def parse_args() -> argparse.Namespace:
         help="Use schema-v1 startup for an offline A/B pass",
     )
     args = parser.parse_args()
+    if (
+        args.quantization is not None or args.quantization_config is not None
+    ) and args.mode != "offline":
+        parser.error("--quantization and --quantization-config require offline mode")
     if args.ab_legacy_config and (not args.ab_prefill_grid or args.mode == "online"):
         parser.error("--ab-legacy-config requires an offline A/B pass")
     if (

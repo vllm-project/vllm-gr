@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import Mock
 
 import pytest
 
+from benchmarks.beam_search.measure_latency import parse_args as parse_latency_args
 from benchmarks.beam_search.measure_latency import validate_online_response
 from benchmarks.beam_search.measure_onerec_recall import (
     RECALL_PREFILL_BUCKETS,
@@ -15,6 +17,9 @@ from benchmarks.beam_search.measure_onerec_recall import (
     graph_delta,
     infer_batch,
     infer_recall_task,
+)
+from benchmarks.beam_search.measure_onerec_recall import parse_args as parse_recall_args
+from benchmarks.beam_search.measure_onerec_recall import (
     recall_gr_config,
     recall_prefill_buckets,
     recall_runtime_prefill_buckets,
@@ -55,6 +60,81 @@ def test_online_requires_complete_sid_and_consistent_usage() -> None:
     body["usage"]["completion_tokens"] = 0
     with pytest.raises(RuntimeError, match="token usage"):
         validate_online_response(body, index=0, beam_width=2, prompt_tokens=1023)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "parser,argv,error",
+    [
+        (
+            parse_latency_args,
+            [
+                "measure_latency.py",
+                "online",
+                "--model",
+                "unused",
+                "--triples",
+                "unused",
+                "--prompt",
+                "unused",
+                "--output-dir",
+                "unused",
+                "--quantization-config",
+                "{}",
+            ],
+            "require offline mode",
+        ),
+        (
+            parse_latency_args,
+            [
+                "measure_latency.py",
+                "offline",
+                "--model",
+                "unused",
+                "--triples",
+                "unused",
+                "--prompt",
+                "unused",
+                "--output-dir",
+                "unused",
+                "--quantization-config",
+                "null",
+            ],
+            "must be a JSON object",
+        ),
+        (
+            parse_recall_args,
+            [
+                "measure_onerec_recall.py",
+                "--model",
+                "unused",
+                "--dataset-path",
+                "unused",
+                "--catalog-path",
+                "unused",
+                "--result-dir",
+                "unused",
+                "--task-type",
+                "ad",
+                "--quantization-config",
+                "null",
+            ],
+            "must be a JSON object",
+        ),
+    ],
+    ids=["latency-online-empty-object", "latency-null", "recall-null"],
+)  # type: ignore[misc]
+def test_quantization_config_cli_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    parser: Callable[[], object],
+    argv: list[str],
+    error: str,
+) -> None:
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="2"):
+        parser()
+    assert error in capsys.readouterr().err
 
 
 def test_recall_rejects_malformed_or_truncated_beam_after_rank_32() -> None:

@@ -246,6 +246,27 @@ def test_ab_rejects_different_prompt_tokens(tmp_path: Path) -> None:
         compare(base, pr, BASE_SHA, PR_SHA)
 
 
+@pytest.mark.parametrize("key", ["quantization", "quantization_config"])  # type: ignore[misc]
+def test_ab_rejects_different_quantization(tmp_path: Path, key: str) -> None:
+    base = tmp_path / "base"
+    pr = tmp_path / "pr"
+    write_run(base, BASE_SHA, [10.0, 20.0, 30.0])
+    write_run(pr, PR_SHA, [10.0, 20.0, 30.0])
+    for root in (base, pr):
+        for result_path in sorted(root.glob("*/offline.json")):
+            result = json.loads(result_path.read_text())
+            if key == "quantization_config":
+                result["quantization"] = "fp8_per_channel"
+            if result_path == pr / "1" / "offline.json":
+                result[key] = (
+                    "fp8_per_channel" if key == "quantization" else {"ignore": ["model.layers.0.*"]}
+                )
+            result_path.write_text(json.dumps(result), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=f"different {key} in"):
+        compare(base, pr, BASE_SHA, PR_SHA)
+
+
 def test_ab_accepts_runtime_specific_tokenizer_metadata_for_same_workload(
     tmp_path: Path,
 ) -> None:

@@ -37,6 +37,7 @@ SETUP_KEYS = (
     "chunked_prefill",
 )
 RUNTIME_IDENTITY_KEYS = ("artifact_digest", "tokenizer_digest")
+QUANTIZATION_KEYS = ("quantization", "quantization_config")
 CROSS_RUNTIME_SETUP_KEYS = tuple(key for key in SETUP_KEYS if key not in RUNTIME_IDENTITY_KEYS)
 
 
@@ -132,9 +133,15 @@ def artifact_workload_digest(
 
 
 def measured_cases(
-    root: Path, mode: str, measured_runs: int, input_len: int
+    root: Path,
+    mode: str,
+    measured_runs: int,
+    input_len: int,
+    *,
+    data: dict[str, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    data = read_json(root / f"{mode}.json")
+    if data is None:
+        data = read_json(root / f"{mode}.json")
     if data.get("mode") != mode or data.get("complete") is not True:
         raise ValueError(f"incomplete {mode} result in {root}")
     cases = data.get("cases")
@@ -223,6 +230,13 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
         raise ValueError("A/B runs used different constraint table contents")
     constraint_workload_digest = next(iter(artifact_workloads))
 
+    offline = {root: read_json(root / "offline.json") for root, _ in runs}
+    baseline_offline = offline[base_roots[0]]
+    for root, data in offline.items():
+        for key in QUANTIZATION_KEYS:
+            if data.get(key) != baseline_offline.get(key):
+                raise ValueError(f"A/B runs used different {key} in {root}")
+
     rows = []
     failures = []
     base_cases = [
@@ -231,6 +245,7 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
             "offline",
             base_setup["measured_runs"],
             base_setup["input_tokens_including_sid_begin"],
+            data=offline[root],
         )
         for root in base_roots
     ]
@@ -240,6 +255,7 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
             "offline",
             base_setup["measured_runs"],
             base_setup["input_tokens_including_sid_begin"],
+            data=offline[root],
         )
         for root in pr_roots
     ]
@@ -345,6 +361,7 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
         {
             "base_sha": base_sha,
             "pr_sha": pr_sha,
+            **{key: baseline_offline[key] for key in QUANTIZATION_KEYS if key in baseline_offline},
             "rows": rows,
             "max_regression_percent": MAX_OFFLINE_REGRESSION_PERCENT,
             "gated_modes": ["offline"],
@@ -378,6 +395,9 @@ def combine_retry_results(
         raise ValueError("A/B confirmation is only allowed for one affected batch size")
     for key in ("base_sha", "pr_sha", "max_regression_percent", "gated_metrics"):
         if initial_result[key] != confirmation_result[key]:
+            raise ValueError(f"A/B confirmation differs in {key}")
+    for key in QUANTIZATION_KEYS:
+        if initial_result.get(key) != confirmation_result.get(key):
             raise ValueError(f"A/B confirmation differs in {key}")
 
     passed = not confirmation_result["failures"]

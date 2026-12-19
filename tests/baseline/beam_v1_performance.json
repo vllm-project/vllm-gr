@@ -15,7 +15,7 @@
       "graph_replay_verified": false
     },
     "settings": {
-      "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+      "benchmark_driver_sha256": "041ce7be79794e38b95ec73262a537e4ada92fa8e4e8308ebc824edcc540e6d7",
       "model": "OpenOneRec/OneRec-1.7B",
       "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
       "input_tokens_including_sid_begin": 1024,
@@ -81,7 +81,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "041ce7be79794e38b95ec73262a537e4ada92fa8e4e8308ebc824edcc540e6d7",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -210,7 +210,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "041ce7be79794e38b95ec73262a537e4ada92fa8e4e8308ebc824edcc540e6d7",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -339,7 +339,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "041ce7be79794e38b95ec73262a537e4ada92fa8e4e8308ebc824edcc540e6d7",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -468,7 +468,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "041ce7be79794e38b95ec73262a537e4ada92fa8e4e8308ebc824edcc540e6d7",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
