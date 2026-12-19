@@ -5,11 +5,23 @@
 # mypy: disallow-untyped-decorators=False
 """Dense references and exact FA2 comparisons for short-suffix attention."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from itertools import product
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
+
+from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+    PrefixShape,
+    device_fingerprint,
+)
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodeConfig,
+    resolve_fused_plan,
+)
 
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -74,14 +86,16 @@ def reference(
     step: int,
     active: torch.Tensor,
     slot: int = 1,
+    scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Materialize full prefix+suffix attention in FP32, without FlashAttention."""
     width, heads, dim = query.shape
     group = heads // key.shape[2]
+    scale = dim**-0.5 if scale is None else scale
 
     q = query.float()
     pkey, pval = pk.float().repeat_interleave(group, 1), pv.float().repeat_interleave(group, 1)
-    ps = torch.einsum("bhd,thd->bht", q, pkey) * dim**-0.5
+    ps = torch.einsum("bhd,thd->bht", q, pkey) * scale
     if pk.shape[0]:
         lse = torch.logsumexp(ps, -1)
         prefix = torch.einsum("bht,thd->bhd", ps.softmax(-1), pval)
@@ -96,7 +110,7 @@ def reference(
     k = torch.where(live[:, None, None, None], k, 0)
     v = torch.where(live[:, None, None, None], v, 0)
 
-    ss = torch.einsum("bhd,bhtd->bht", q, k) * dim**-0.5
+    ss = torch.einsum("bhd,bhtd->bht", q, k) * scale
     scores = torch.cat((ps, ss), -1)
     weights = scores.softmax(-1)
     dense = torch.einsum("bht,thd->bhd", weights[..., : pk.shape[0]], pval)
@@ -121,6 +135,435 @@ def launch(
     merge_short_suffix_attention(
         output, q, prefix, lse, k, v, slot, step, q.shape[-1] ** -0.5, active
     )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "batch,width,heads,kv_heads,dim,page,max_prefix,graph_replay",
+    [
+        pytest.param(1, 128, 16, 8, 128, 32, 1025, False, id="onerec"),
+        pytest.param(2, 7, 8, 2, 64, 16, 33, True, id="graph"),
+        # Exercise a partial GQA tile at the end of the request. Three Q heads share a KV head.
+        pytest.param(2, 65, 6, 2, 64, 16, 33, True, id="partial-beam-tile"),
+        # A 128-token tile spans multiple 48-token pages.
+        pytest.param(2, 1, 4, 4, 64, 48, 97, False, id="mha"),
+        # A single GQA group spans two or more query tiles.
+        pytest.param(1, 3, 64, 1, 64, 16, 33, False, id="mqa"),
+    ],
+)
+@torch.inference_mode()
+def test_fused_beam_decode_against_dense(
+    batch: int,
+    width: int,
+    heads: int,
+    kv_heads: int,
+    dim: int,
+    page: int,
+    max_prefix: int,
+    graph_replay: bool,
+    dtype: torch.dtype,
+) -> None:
+    _check_fused_beam_decode(
+        batch,
+        width,
+        max_prefix,
+        graph_replay,
+        heads=heads,
+        kv_heads=kv_heads,
+        dim=dim,
+        page=page,
+        dtype=dtype,
+    )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 2, 4], ids=["b1", "b2", "b4"])
+@torch.inference_mode()
+def test_fused_beam_decode_onerec_page16(batch: int) -> None:
+    # The two-request graph replays lengths on both sides of a 128-token tile boundary.
+    _check_fused_beam_decode(batch, 128, 257, graph_replay=batch == 2)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "fa_version,page,batch,capacity,max_prefix",
+    [
+        pytest.param(2, 16, 1, 4, 513, id="2"),
+        pytest.param(2, 64, 2, 3, 513, id="2-page64"),
+        pytest.param(3, 16, 1, 4, 513, id="3"),
+        pytest.param(3, 64, 2, 4, 513, id="3-page64"),
+        pytest.param(3, 16, 1, 1, 2049, id="3-page16-cap1"),
+        pytest.param(3, 64, 2, 3, 2049, id="3-page64-cap3"),
+    ],
+)
+@torch.inference_mode()
+def test_fused_beam_decode_replays_changing_prefix_and_suffix(
+    fa_version: int, page: int, batch: int, capacity: int, max_prefix: int
+) -> None:
+    # Generic capture cannot select a tile from the initial host prefix lengths.
+    shape = PrefixShape(batch, 128, 0, 16, 8, 128, "torch.bfloat16", page)
+    config = FUSED_CONFIG if fa_version == 2 else _fused_config(shape, fa_version, [], 1)
+    # Includes an empty prefix, a ragged final tile, inactive beams and changing steps.
+    _check_fused_beam_decode(
+        batch, 128, max_prefix, graph_replay=True, page=page, config=config, capacity=capacity
+    )
+
+
+def _fused_config(
+    shape: PrefixShape, version: int, lengths: list[int], suffix: int
+) -> BeamDecodeConfig:
+    device = device_fingerprint(torch.accelerator.current_device_index())
+    if version == 3 and tuple(device["capability"]) != (9, 0):
+        pytest.skip("the fused FA3 kernel requires SM90")
+    plan = resolve_fused_plan(
+        shape, prefix_lengths=lengths, suffix_length=suffix, fa_version=version, fingerprint=device
+    )
+    if plan.reason == "unsupported_device":
+        pytest.skip("fused decode is not enabled on this device")
+    assert plan.config is not None and plan.config.fa_version == version, plan.reason
+    return plan.config
+
+
+def _fused_runner(
+    case: Case,
+    output: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    cu_q: torch.Tensor,
+    step: torch.Tensor,
+    *,
+    graph_replay: bool,
+    config: BeamDecodeConfig = FUSED_CONFIG,
+    slot: int = 1,
+    scale: float = 1.0,
+) -> Callable[[], None]:
+    """Bind stable buffers once, then run eager or replay with their updated contents."""
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
+
+    query, k, v, pk, pv, active = case
+
+    def run() -> None:
+        fused_beam_decode_attention_(
+            output=output,
+            query=query,
+            prefix_key=pk,
+            prefix_value=pv,
+            prefix_block_table=table,
+            prefix_lengths=lengths,
+            cu_query=cu_q,
+            suffix_key=k,
+            suffix_value=v,
+            slot=slot,
+            decode_step=step,
+            active_mask=active if graph_replay else None,
+            beam_width=query.shape[0] // lengths.numel(),
+            scale=scale,
+            config=config,
+        )
+
+    if not graph_replay:
+        return run
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    return cast(Callable[[], None], graph.replay)
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_fused_fa2_output_rounding() -> None:
+    """For zero scores, rounding a three-token mean before merging leaves a residual."""
+    q, k, v, pk, pv, active = make_case(1, 2, 1, 128, 3, torch.bfloat16, prefix_len=64)
+    q.zero_()
+    pv.zero_()
+    v.zero_()
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    length = table.new_zeros((1,))
+    step = table.new_zeros((1,))
+    output = torch.empty_like(q)
+    case = (q, k, v, pk[None], pv[None], active)
+    cu_q = table.new_tensor([0, 1])
+    replay = _fused_runner(case, output, table, length, cu_q, step, graph_replay=True)
+    # BF16(1/3) = 171/512. Test each side of the merge with the same cancellation.
+    for n, pos in ((3, 0), (1, 2)):
+        length.fill_(n)
+        step.fill_(pos)
+        pv[0] = 1 if n == 3 else -1
+        v[1, :, :, 0] = -pv[0]
+        replay()
+        torch.testing.assert_close(output, torch.full_like(q, 2**-11), atol=4e-6, rtol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("scale", [0.0, -0.17], ids=["zero", "negative"])
+@torch.inference_mode()
+def test_fused_fa2_nonpositive_scale(scale: float) -> None:
+    _check_fused_beam_decode(2, 17, 135, True, heads=4, kv_heads=2, dim=64, scale=scale)
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_fused_fa2_private_suffix_rounding() -> None:
+    """Compare controlled BF16 boundaries with the native FA2 merge and dense attention."""
+    from vllm_gr.v1.attention.backends.beam_short_suffix_fa2 import merge_short_suffix_fa2
+
+    width = 17  # Two Q heads per KV head, with a partial final tile.
+    q, k, v, pk, pv, active = make_case(width, 4, 2, 128, 3, torch.bfloat16, prefix_len=64)
+    q.zero_()
+    q[:, ::2, 0] = 1
+    q[:, 1::2, 0] = -1
+    k[1].zero_()
+    k[1, :, :, 1, 0] = -0.5
+    k[1, :, :, 2, 0] = 0.5
+    # Even heads see scores (0, -0.5, 0.5). Channels 0 and 3 cancel
+    # BF16(exp(-0.5)) and BF16(exp(-1)) at the second and third token.
+    v[1].zero_()
+    v[1, :, :, 0, :4] = v.new_tensor([-0.60546875, 7 / 8, 255 / 256, 0])
+    v[1, :, :, 1, :4] = v.new_tensor([1, 0, 0, 1])
+    v[1, :, :, 2, 3] = -0.3671875
+    v[1, :, 1].neg_()
+    v[1, 1::2].neg_()
+    pk.zero_()
+    pv.fill_(1)
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    lengths = table.new_zeros((1,))
+    cu_q = table.new_tensor([0, width])
+    step_buf = table.new_full((1,), -1)
+    output = torch.empty_like(q)
+    native = torch.empty_like(q)
+
+    case = (q, k, v, pk[None], pv[None], active)
+    replay = _fused_runner(case, output, table, lengths, cu_q, step_buf, graph_replay=True)
+    for step, length in ((0, 1), (1, 0), (2, 0), (1, 1), (-1, 1)):
+        step_buf.fill_(step)
+        lengths.fill_(length)
+        active.logical_not_()
+        replay()
+        prefix, lse, dense = reference(q, k, v, pk[:length], pv[:length], step, active, scale=1.0)
+        merge_short_suffix_fa2(native, q, prefix.bfloat16(), lse, k, v, 1, step_buf, 1.0, active)
+        torch.testing.assert_close(output, native, atol=0, rtol=0)
+        torch.testing.assert_close(output.float(), dense, atol=0.002, rtol=0)
+        if length == 0 and step == 1:
+            # Dividing by 1 + exp(-0.5) gives 139/256 and 159/256 after BF16
+            # rounding. Rounding the weights or their sum changes one of them.
+            expected = q.new_tensor([0, 139 / 256, 159 / 256])
+            assert (output[active, ::2, :3].abs() == expected).all()
+        if length == 0 and step == 2:
+            # The third token raises the maximum, so all three weights must
+            # use that maximum before their conversion to BF16.
+            assert (output[active, ::2, 3] == 0).all()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("page,graph_replay", [(16, False), (64, True)], ids=["eager", "graph"])
+@torch.inference_mode()
+def test_fused_fa3_private_suffix(page: int, graph_replay: bool) -> None:
+    """Two private positions with cancellation that exposes BF16 weight rounding."""
+    width, heads, kv_heads, dim = 33, 4, 2, 128
+    rows = width * 2
+    shape = PrefixShape(2, width, 1, heads, kv_heads, dim, "torch.bfloat16", page)
+    config = _fused_config(shape, 3, [0, 1], 2)
+    q, keys, values, _, _, active = make_case(rows, heads, kv_heads, dim, 2, torch.bfloat16)
+    q.zero_()
+    q[:, ::2, 0] = 1
+    q[:, 1::2, 0] = -1
+    pk = q.new_zeros((1, page, kv_heads, dim))
+    pv = torch.ones_like(pk)
+    table = torch.zeros((2, 1), dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    cu_q = torch.tensor([0, width, rows], device="cuda", dtype=torch.int32)
+    step_buf = torch.tensor([-1], device="cuda", dtype=torch.int32)
+    output = q.new_full((rows + 1, heads, dim), 91)
+    case = (q, keys, values, pk, pv, active)
+    run = _fused_runner(
+        case,
+        output[:rows],
+        table,
+        lengths,
+        cu_q,
+        step_buf,
+        graph_replay=graph_replay,
+        config=config,
+    )
+
+    # Closed forms for the four heads. The first score is +/-1, the second
+    # is zero, and the second KV head negates both values. Compute the dense
+    # answer and the two native BF16 rounding boundaries independently.
+    score = q.new_tensor([-1, 1, -1, 1], dtype=torch.float64)
+    sign = q.new_tensor([1, 1, -1, -1], dtype=torch.float64)
+    mass = score.exp() + 1
+    dense_sum = sign * (128 * score.exp() - 47)
+    maximum = score.clamp_min(0)
+    p0, p1 = (score - maximum).exp(), (-maximum).exp()
+    rounded_sum = sign * (128 * p0.bfloat16().double() - 47 * p1.bfloat16().double())
+    rounded_suffix = (rounded_sum / (p0 + p1)).bfloat16().double()
+
+    for step in (1, 2, -1):
+        active.logical_not_()
+        live = active if graph_replay else torch.ones_like(active)
+        step_buf.fill_(step)
+        keys.fill_(float("nan"))
+        values.fill_(float("nan"))
+        if step >= 0:
+            # For the first query head, BF16(exp(-1)) * 128 - 47 is exactly zero.
+            # FP32 weights leave a nonzero residual after normalization.
+            keys[1, :rows].zero_()
+            keys[1, :rows, :, 0, 0] = -1
+            values[1, :rows, :, 0] = 128
+            values[1, :rows, :, 1] = -47
+            values[1, :rows, 1].neg_()
+            keys[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
+            values[1, :rows].masked_fill_(~live[:, None, None, None], float("nan"))
+        run()
+        for request, length in enumerate((0, 1)):
+            sl = slice(request * width, (request + 1) * width)
+            _, _, dense = reference(
+                q[sl],
+                keys[:, sl],
+                values[:, sl],
+                pk[0, :length],
+                pv[0, :length],
+                step,
+                live[sl],
+                scale=1.0,
+            )
+            # A prefix token has score zero and value one. Masked suffix
+            # tokens have score zero and value zero, so still add unit mass.
+            valid = (live[sl] & (step >= 0))[:, None]
+            zero_kv = length / (length + (2 if step >= 0 else 1))
+            exact = torch.where(valid, (length + dense_sum) / (length + mass), zero_kv)
+            native = torch.where(valid, (length + rounded_suffix * mass) / (length + mass), zero_kv)
+            torch.testing.assert_close(
+                dense.bfloat16(), exact.bfloat16()[..., None].expand_as(dense), atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                output[sl], native.bfloat16()[..., None].expand_as(dense), atol=0, rtol=0
+            )
+            if step >= 0 and length == 0:
+                assert (dense[live[sl], 0] > 0).all()
+                assert (output[sl][live[sl], 0] == 0).all()
+        assert (output[rows] == 91).all()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("graph_replay", [False, True], ids=["eager", "graph"])
+@torch.inference_mode()
+def test_static_fused_tiles_against_dense(graph_replay: bool) -> None:
+    checked = set()
+    # Check each distinct FA2 specialization selected on this device once.
+    for length, batch, width, suffix in product(
+        (128, 256, 512, 1024, 2048, 4096), (1, 2, 4), (128, 256), (1, 2)
+    ):
+        shape = PrefixShape(batch, width, length, 16, 8, 128, "torch.bfloat16", 16)
+        config = _fused_config(shape, 2, [length] * batch, suffix)
+        if config not in checked:
+            _check_fused_beam_decode(
+                batch, width, length, graph_replay, config=config, suffix_length=suffix
+            )
+            checked.add(config)
+
+
+def _check_fused_beam_decode(
+    batch: int,
+    width: int,
+    max_prefix: int,
+    graph_replay: bool,
+    *,
+    heads: int = 16,
+    kv_heads: int = 8,
+    dim: int = 128,
+    page: int = 16,
+    dtype: torch.dtype = torch.bfloat16,
+    config: BeamDecodeConfig = FUSED_CONFIG,
+    suffix_length: int | None = None,
+    capacity: int = 3,
+    scale: float = 0.17,
+) -> None:
+    """Joint softmax over paged prefixes and per-beam histories at stable addresses."""
+    rows = batch * width
+    slot = 1 if batch == 1 else 0
+    query, source_keys, source_values, _, _, active = make_case(
+        rows, heads, kv_heads, dim, capacity, dtype
+    )
+    keys, values = source_keys.clone(), source_values.clone()
+    # Native HND storage interleaves K/V. Both views have a non-packed head stride.
+    pages = (max_prefix + page - 1) // page
+    cache = torch.randn(batch * pages, kv_heads, page, 2 * dim, device="cuda", dtype=dtype)
+    pk, pv = cache.transpose(1, 2).split(dim, dim=-1)
+    outputs = torch.full((rows + 2, heads, dim), 91.0, device="cuda", dtype=dtype)
+    # Strided views with nonzero storage offsets expose assumptions about packed metadata.
+    cu_q = torch.zeros(batch + 1, 2, device="cuda", dtype=torch.int32)[:, 1]
+    cu_q.copy_(torch.arange(batch + 1, device="cuda", dtype=torch.int32) * width)
+    lengths = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)[:, 1]
+    table = torch.zeros(batch, pages * 2, device="cuda", dtype=torch.int32)[:, 1::2]
+    table.copy_(torch.randperm(batch * pages, device="cuda").reshape(batch, pages))
+    step_buf = torch.zeros(2, device="cuda", dtype=torch.int32)[1:]
+    case = (query, keys, values, pk, pv, active)
+    run = _fused_runner(
+        case,
+        outputs[:rows],
+        table,
+        lengths,
+        cu_q,
+        step_buf,
+        graph_replay=graph_replay,
+        config=config,
+        slot=slot,
+        scale=scale,
+    )
+
+    cases = [
+        (0, [0, page + 1, page - 1, page]),
+        (2, [page - 1, page * 2, 0, page + 1]),
+        (1, [max_prefix, page, max_prefix // 2, max_prefix - 1]),
+    ]
+    if capacity > 3:
+        cases.append((3, [0, page - 1, page + 1, max_prefix]))
+    if graph_replay:
+        cases.append((-1, [page * 2 - 1, 0]))
+    if suffix_length is not None:
+        cases = [(suffix_length - 1, [max_prefix] * batch)]
+    for replay, (step, host_lengths) in enumerate(cases, 1):
+        lengths.copy_(torch.tensor(host_lengths[:batch], device="cuda", dtype=torch.int32))
+        # Change physical pages, masks, inputs and histories after capture.
+        table.copy_((table + 1) % cache.shape[0])
+        step_buf.fill_(step)
+        active.logical_not_()
+        query.neg_()
+        keys.copy_(source_keys)
+        values.copy_(source_values.roll(replay, 1))
+        # Poison padding: a masked weight times an accidentally loaded NaN value is still NaN.
+        keys[..., step + 1 :, :].fill_(float("nan"))
+        values[..., step + 1 :, :].fill_(float("nan"))
+        run()
+
+        for request, length in enumerate(host_lengths[:batch]):
+            sl = slice(request * width, (request + 1) * width)
+            page_ids = table[request].long()
+            _, _, expected = reference(
+                query[sl],
+                keys[:, sl],
+                values[:, sl],
+                pk[page_ids].flatten(0, 1)[:length],
+                pv[page_ids].flatten(0, 1)[:length],
+                step,
+                active[sl] if graph_replay else torch.ones_like(active[sl]),
+                slot=slot,
+                scale=scale,
+            )
+            tolerance = 0.002 if dtype == torch.float16 else 0.016
+            torch.testing.assert_close(
+                outputs[sl].float(), expected, atol=tolerance, rtol=tolerance
+            )
+        assert (outputs[rows:] == 91.0).all()
 
 
 @torch.inference_mode()

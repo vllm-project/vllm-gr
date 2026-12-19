@@ -343,6 +343,8 @@ Change capture geometry and caching one at a time.
 | `gr.dense_prefill` | Default `off`. On eligible fresh prompts, `fa2` or `cudnn` can read contiguous K/V during Prefill. cuDNN additionally requires an eligible single-request shape and minimum token count. Compatible dense batches can use FA2; other shapes use paged attention. Compare actual kernels and graph eligibility on fresh inputs. |
 | `gr.prefill_flash_attn_version` | Default `auto` can select FA3 for eligible FA2 Prefill shapes. Explicit 2 or 3 selects the version subject to support; `null` follows Decode. Compare supported versions with equal input shape and dtype and check actual backend dispatch. |
 | Native `attention-config.flash_attn_version` | Controls the Decode FlashAttention version. Eligible FA2 shapes allow the GR prefix segmentation strategy, while FA3 and FA4 use their native splitting. Test version changes together with their actual prefix execution mode. |
+| `gr.enable_fused_beam_decode` | Defaults to `false`. Allows a single launch for eligible CUDA Beam Decode after calibrated FA2 segmentation has been considered. Compare at the same resolved FA version and [check the actual backend](../design/feature/cuda_decode_attention.md#inspect-actual-dispatch). |
+| `gr.beam_decode_strict` | Require a fused launch on every Beam Decode layer. Set `enable_fused_beam_decode: true` and pin the native Decode FA version to test a specific implementation. [Strict fusion](../design/feature/cuda_decode_attention.md#strict-fusion) still permits fused eager execution. |
 | `gr.enable_short_suffix_attention` | Default true. Permits the fused short Decode suffix attention and prefix-state merge for eligible pure single-query Beam shapes. Its benefit depends on suffix length, KV/head geometry, backend version and kernel resources. Compare against the packed path when investigating Decode attention. |
 
 ### Shared prefix segmentation
@@ -356,7 +358,7 @@ native setting.
 
 | Setting | Principle and tuning guidance |
 | --- | --- |
-| `gr.prefix_policy` | Default `off` keeps native attention. `auto` selects calibrated segmentation for eligible paged FA2 shapes. Compare long-context workloads with `auto` and `off` at fixed cache state and Beam geometry. `auto` is rejected on ROCm. |
+| `gr.prefix_policy` | Default `off` disables segmentation. `auto` gives a beneficial calibrated split priority over full fusion for eligible paged FA2 shapes. Compare `auto` and `off` at fixed cache state and Beam geometry. `auto` is rejected on ROCm. |
 | `gr.prefix_min_chain_us` | Default 150 microseconds. Requires the predicted unsplit prefix chain to reach this threshold before considering segmentation. Sweep around the predicted chain costs of production shapes and measure actual segments, attention latency and merge overhead. |
 | `gr.prefix_calibration` | Default true. Enables use or creation of compatible device/geometry calibration data. Setting false disables segmentation. Keep enabled for an `auto` experiment. |
 | `gr.prefix_calibration_path` | Default null, using the standard user cache location. Selects the calibration YAML. Use compatible hardware, software and model geometry; do not reuse incompatible coefficients across devices. Check resolved calibration and actual dispatch. |

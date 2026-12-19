@@ -41,9 +41,9 @@ from vllm_gr.v1.attention.backends.cuda.metadata import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture(autouse=True)  # type: ignore[misc]
+@pytest.fixture  # type: ignore[misc]
 def cuda_gr_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CUDA tests here need the CUDA GR platform on any host (ROCm included)."""
+    """Only CUDA tests should replace the native platform used by VllmConfig."""
     from tests.helpers.native_platform import use_cuda_gr_platform
 
     use_cuda_gr_platform(monkeypatch)
@@ -413,6 +413,7 @@ def test_plugin_capability_overrides_and_combination_restrictions(
 
 
 def test_cuda_impl_supplies_real_kernel_signature_arguments(
+    cuda_gr_platform: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
@@ -447,6 +448,7 @@ def test_cuda_impl_supplies_real_kernel_signature_arguments(
 
 
 def test_cuda_impl_keeps_its_initialized_flash_attention_version(
+    cuda_gr_platform: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
@@ -464,6 +466,7 @@ def test_cuda_impl_keeps_its_initialized_flash_attention_version(
 
 
 def test_cuda_impl_rejects_unresolved_flash_attention_version(
+    cuda_gr_platform: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
@@ -502,7 +505,7 @@ def test_pure_prefill_runs_vendor_metadata_finalizer(capture: bool) -> None:
 @pytest.mark.parametrize("capture", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("batch_invariant", [False, True])  # type: ignore[misc]
 def test_cuda_pure_prefill_finalizes_split_policy(
-    monkeypatch: pytest.MonkeyPatch, capture: bool, batch_invariant: bool
+    cuda_gr_platform: None, monkeypatch: pytest.MonkeyPatch, capture: bool, batch_invariant: bool
 ) -> None:
     from vllm import envs
 
@@ -525,7 +528,7 @@ def test_cuda_pure_prefill_finalizes_split_policy(
 
 @pytest.mark.parametrize("kv_cache_dtype", ["int8", "float32", "fp8_e5m2"])  # type: ignore[misc]
 def test_cuda_rejects_unsupported_cache_dtype_with_actual_name(
-    monkeypatch: pytest.MonkeyPatch, kv_cache_dtype: str
+    cuda_gr_platform: None, monkeypatch: pytest.MonkeyPatch, kv_cache_dtype: str
 ) -> None:
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
@@ -558,7 +561,7 @@ with (
 
 @pytest.mark.parametrize("available", [False, True])  # type: ignore[misc]
 def test_cuda_capabilities_do_not_resolve_gr_platform(
-    monkeypatch: pytest.MonkeyPatch, available: bool
+    cuda_gr_platform: None, monkeypatch: pytest.MonkeyPatch, available: bool
 ) -> None:
     from vllm.platforms import current_platform
 

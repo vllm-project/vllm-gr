@@ -10,6 +10,7 @@ import torch
 
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeStats
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
 
@@ -48,6 +49,7 @@ class V2RuntimeState:
     capture_failed: bool = False
     capture_error: str | None = None
     graphs_discarded: bool = False
+    decode_stats: DecodeStats = field(default_factory=DecodeStats)
 
 
 def get_v2_runtime(worker: Any) -> V2RuntimeState:
@@ -77,17 +79,17 @@ class V2BeamDecodeGraph(BeamDecodeGraph):
             raise RuntimeError("Beam graph runtime generation changed after capture")
         if self.input_buffers is not runtime.inputs:
             raise RuntimeError("Beam graph input storage changed after capture")
-        if self.worker.model is not self.original_model and self.worker.model is not self.wrapper:
+        if self.worker.model is not (self.wrapper if self.capturing else self.original_model):
             raise RuntimeError("Beam graph model changed after capture")
 
-    def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
+    def capture(self, forward: Callable[[bool], Any]) -> None:
         if self.runtime is None:
             self.runtime = get_v2_runtime(self.worker)
             self.input_buffers = self.runtime.inputs
         # Selecting an uncaptured shape must not rebind a graph registry whose
         # other shapes still borrow a previous generation, input set or model.
         self._check_runtime_binding()
-        super().capture(forward, persistent_install=persistent_install)
+        super().capture(forward)
 
 
 def _require_released_v2_runtime(runner: Any) -> None:
@@ -147,7 +149,6 @@ def close_v2_runtime(runner: Any) -> None:
     uninstall_prefill_graph_manager_v2(runner)
     graph = getattr(runner, "_beam_decode_graph", None)
     if graph is not None:
-        graph.uninstall()
         graph.clear()
         runner._beam_decode_graph = None
     pool = getattr(runner, "_beam_postprocess_workspaces", None)
@@ -202,7 +203,7 @@ def capture_multibatch_forward(
             graph = getattr(worker, "_beam_decode_graph", None)
             for batch in batches:
                 if batch not in runtime.startup_failures and (
-                    graph is None or not graph.select(batch, width).ready
+                    graph is None or not graph.startup_ready(batch, width)
                 ):
                     raise RuntimeError("Published Decode graph is not ready")
             return len(runtime.startup_failures) < len(batches)

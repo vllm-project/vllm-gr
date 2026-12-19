@@ -2,19 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """ModelRunner V2 execution hooks for the persistent GR stage runner.
 
-The stage-runner core (``gpu_beam_stage_runner.GPUBeamStageRunner``) is
-runner-agnostic; only the native execution surface differs.  This module maps
-that surface onto the V2 ModelRunner
-(``vllm.v1.worker.gpu.model_runner.GPUModelRunner``):
+Adapt ``vllm.v1.worker.gpu.model_runner.GPUModelRunner`` to the shared CUDA stage core.
 
-- forward: ``set_forward_context`` + the torch.compile'd ``runner.model``
-  (V2 has no ``_model_forward`` helper; the same route is proven by the V2
-  beam-decode graph capture, ``gpu_model_runner_v2_resources``).
+- forward: ``set_forward_context`` + the torch.compile'd ``runner.model``.
 - prefill logits: native ``execute_model`` publishes ``ExecuteModelState``
   carrying ``hidden_states``; logits are computed from
   ``hidden_states[logits_indices]`` (the ``patched_sample_v2`` contract).
-- CPU input fence: not needed — V2 builds a fresh ``InputBatch`` per step and
-  never reuses pinned CPU input buffers across steps.
 - native state consumption: the V2 per-step state machine
   (``finish_requests`` → ``free_states`` → ``add_requests`` →
   ``update_requests`` → ``block_tables.apply_staged_writes``), with
@@ -28,40 +21,63 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    BeamDecodeStrictError,
+)
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
-from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
+from vllm_gr.v1.worker.cuda.beam_decode_graph import (
+    BeamDecodeCaptureUnsupported,
+    attention_graph_variant,
+)
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeStats, observe_decode
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
     GPUBeamStageRunner,
     _hidden_logits,
-    should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
-from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    V2BeamDecodeGraph,
+    V2InputBuffers,
+    get_v2_runtime,
+)
+from vllm_gr.v1.worker.gr_context import _get_gr_config
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
 
 
+def _eager_decode(
+    owner: GPUBeamStageRunner, stats: DecodeStats, graph_fallback: str | None, *, strict: bool
+) -> torch.Tensor | None:
+    metadata = getattr(owner, "metadata", None)
+    plan = getattr(metadata, "beam_decode_plan", None)
+    if plan is None:
+        return owner._forward()
+    with observe_decode(metadata) as observation:
+        logits = owner._forward()
+    actual, reason = observation.result(plan.kind, len(owner.attention))
+    if strict and (actual != "fused" or reason):
+        raise BeamDecodeStrictError(reason or actual, fa_version=plan.config.fa_version)
+    stats.record(
+        plan.kind,
+        actual,
+        replay=False,
+        reason=reason or plan.reason,
+        graph_fallback=graph_fallback,
+    )
+    return logits
+
+
 class CudaStageHooksV2(CudaStageHooks):
     """V2 native operations and graph policy for the shared CUDA stage core."""
 
-    persistent_graph_install: ClassVar[bool] = False
-    # Both runners allocate and use the transposed head only when slicing is requested.
-    supports_transposed_head: ClassVar[bool] = True
-    specialize_constraint_steps: ClassVar[bool] = True
-
     def initialize_inputs(self, owner: GPUBeamStageRunner, rows: int) -> None:
-        from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
-            V2InputBuffers,
-        )
-
         worker, beam = self.worker, owner.beam
         block_size = worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
         runtime = get_v2_runtime(worker)
@@ -89,63 +105,63 @@ class CudaStageHooksV2(CudaStageHooks):
         owner.slots = inputs.slots[:rows]
         owner.execution_mask = inputs.execution_mask[:rows]
 
-    @staticmethod
-    def required_constraint_rows(batch_size: int, beam_width: int) -> int:
-        return batch_size * beam_width
-
-    def prepare_new_adapter(self, view: BeamBatchExecutionView) -> None:
-        # Every V2 adapter uses the same Worker storage. Keep captured graphs.
-        pass
-
     def decode_graph(self, batch_size: int, beam_width: int) -> Any:
-        from vllm_gr.v1.worker.cuda.beam_decode_graph import get_beam_decode_graph
-        from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
-            V2BeamDecodeGraph,
-        )
-
-        return get_beam_decode_graph(
-            self.worker,
-            batch_size=batch_size,
-            beam_width=beam_width,
-            graph_type=V2BeamDecodeGraph,
-        )
+        graph = getattr(self.worker, "_beam_decode_graph", None)
+        if graph is None:
+            width = int(_get_gr_config(self.worker).beam_max_width)
+            graph = V2BeamDecodeGraph(self.worker, width)
+            self.worker._beam_decode_graph = graph
+        return graph.select(batch_size, beam_width)
 
     def decode_logits(self, owner: GPUBeamStageRunner) -> torch.Tensor | None:
-        assert owner.inputs is not None
-        from vllm_gr.v1.worker.gr_context import (
-            _get_gr_config,
-        )
-
         worker = self.worker
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
-        bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
-        geometry = (
-            (batch_size, owner.inputs.width, bucket) if bucket else (batch_size, owner.inputs.width)
-        )
-        if geometry in runtime.runtime_failures:
-            owner.graph = None
-            return owner._forward()
+        metadata = getattr(owner, "metadata", None)
+        plan = getattr(metadata, "beam_decode_plan", None)
+        strict = getattr(cfg, "beam_decode_strict", False)
+        if strict:
+            # Replays bypass Python attention, so validate before selecting any graph.
+            if plan is None:
+                raise BeamDecodeStrictError("missing_plan")
+            plan.require_fused(getattr(metadata, "explicit_fa_version", None))
+        startup_failed = runtime.capture_failed or batch_size in (runtime.startup_failures or {})
         enabled = (
             not worker.model_config.enforce_eager
             and cfg.beam_graph_enabled
             and batch_size in cfg.deployment.beam_batch_sizes
-            and not runtime.capture_failed
-            and batch_size not in (runtime.startup_failures or {})
+            and not startup_failed
         )
+        eager_plan = plan
+        if enabled and plan is not None:
+            plan = plan.for_graph(strict=strict)
+        variant = plan.graph_variant if plan is not None else attention_graph_variant(metadata)
+        geometry = (batch_size, owner.inputs.width, *variant)
+        if enabled and geometry in runtime.runtime_failures:
+            owner.graph = None
+            return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
+        if plan is not eager_plan:
+            metadata.beam_decode_plan = plan
         owner.graph = self.decode_graph(batch_size, owner.inputs.width) if enabled else None
-        if owner.graph is not None and bucket:
-            owner.graph.select(batch_size, owner.inputs.width, bucket)
+        if owner.graph is not None and variant:
+            owner.graph.select(batch_size, owner.inputs.width, *variant)
         # Dynamic sessions own per-width buffers. Rebuild after schedule/batch
         # changes, including the first fixed-width session following them.
+        # A fused startup can also leave the native variant uncaptured.
+        # A missing or damaged startup graph must still fail loudly.
         if (
             owner.graph is not None
             and not owner.graph.ready
-            and (bucket or owner.dynamic is not None or runtime.graphs_discarded)
+            and (
+                variant
+                or owner.dynamic is not None
+                or runtime.graphs_discarded
+                or (plan is not None and owner.graph.can_capture_native_variant())
+            )
         ):
             try:
-                owner.graph.capture(owner._forward_hidden, persistent_install=False)
+                owner.graph.capture(owner._forward_hidden)
             except BeamDecodeCaptureUnsupported as error:
                 # Capture has restored the model wrapper. Drain its side stream
                 # before reusing live request buffers; unhealthy devices must fail.
@@ -155,16 +171,28 @@ class CudaStageHooksV2(CudaStageHooks):
                 owner.graph.discard_selected()
                 runtime.runtime_failures[geometry] = str(error)
                 owner.graph = None
+                if plan is not eager_plan:
+                    metadata.beam_decode_plan = eager_plan
                 logger.warning(
                     "GR runtime Decode capture unsupported; using eager for B=%d W=%d: %s",
                     batch_size,
                     owner.inputs.width,
                     error,
                 )
-                return owner._forward()
+                return _eager_decode(owner, runtime.decode_stats, "runtime_capture", strict=strict)
         if should_replay_decode_graph_v2(worker, owner.graph, batch_size=batch_size):
-            return _hidden_logits(owner, owner.graph.replay())
-        return owner._forward()
+            logits = _hidden_logits(owner, owner.graph.replay())
+            # The graph validated every layer before publishing this variant.
+            # Replays run no Python attention code.
+            if plan is not None:
+                runtime.decode_stats.record(plan.kind, plan.kind, replay=True, reason=plan.reason)
+            return logits
+        return _eager_decode(
+            owner,
+            runtime.decode_stats,
+            "startup_capture" if startup_failed else None,
+            strict=strict,
+        )
 
     def consume_retirement_state(
         self, scheduler_output: Any, bindings: tuple[BeamRequestBinding, ...]
@@ -189,12 +217,8 @@ class CudaStageHooksV2(CudaStageHooks):
         from vllm.forward_context import BatchDescriptor, set_forward_context
 
         worker = self.worker
-        # The V2 model is torch.compile'd (no _model_forward helper).  Capture
-        # runs under the shared BeamDecodeGraph, whose _BeamDecodeModel routes
-        # a FULL runtime mode + the fixed-width BatchDescriptor into the graph
-        # registration (the descriptor must match the startup capture width —
-        # same contract as the V1 hooks); eager decode keeps the
-        # metadata-rebuild path (NONE).
+        # Beam FULL capture requires the fixed-width descriptor. Eager Decode
+        # and capture warmup use the native model with fresh metadata.
         with set_forward_context(
             attention,
             worker.vllm_config,
@@ -281,11 +305,6 @@ class CudaStageHooksV2(CudaStageHooks):
         """Finish output submission without repeating native Prefill updates."""
         self.worker.execute_model_state = None
 
-    def prefill_stage_fence(self) -> None:
-        # V2 prepares a fresh InputBatch per execute_model call; there are no
-        # reused pinned CPU input buffers to fence against.
-        return None
-
     def consume_native_state(self, scheduler_output: Any) -> None:
         worker = self.worker
         # Preserve native lifecycle and KV updates on every dispatch.
@@ -296,31 +315,23 @@ class CudaStageHooksV2(CudaStageHooks):
         worker.update_requests(scheduler_output)
         worker.block_tables.apply_staged_writes()
 
-    def decode_block_ids(self, session_id: str) -> list[list[int]]:
-        # The scheduler publishes kv_blocks on every dispatch; V2 has no
-        # host-side request state to consult.  Reaching here means the
-        # metadata path was not used — a protocol error upstream.
-        raise RuntimeError(
-            "V2 stage execution requires GRStageMetadata.kv_blocks "
-            f"(session {session_id} dispatched without scheduler block publication)"
-        )
-
 
 def should_replay_decode_graph_v2(worker: Any, graph: Any, *, batch_size: int) -> bool:
     """Unselected/refused shapes fall back; missing selected graphs remain fatal."""
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
-
     cfg = _get_gr_config(worker)
-    requested = not worker.model_config.enforce_eager and cfg.beam_graph_enabled
-    if requested and batch_size not in cfg.deployment.beam_batch_sizes:
+    if worker.model_config.enforce_eager or not cfg.beam_graph_enabled:
+        return False
+    if batch_size not in cfg.deployment.beam_batch_sizes:
         if graph is not None:
             raise RuntimeError("Unconfigured Decode shape has a published graph")
         return False
     runtime = get_v2_runtime(worker)
-    if requested and batch_size in (runtime.startup_failures or {}):
+    if runtime.capture_failed or batch_size in (runtime.startup_failures or {}):
         if graph is not None:
             raise RuntimeError("Decode capture failed but a graph is still published")
         return False
-    return should_replay_decode_graph(worker, graph, capture_failed=runtime.capture_failed)
+    if graph is None:
+        raise RuntimeError("Asynchronous scheduling graph mode requires successful startup capture")
+    if not graph.ready:
+        raise RuntimeError("Published Decode graph is not ready")
+    return True

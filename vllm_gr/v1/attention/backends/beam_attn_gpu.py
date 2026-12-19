@@ -20,6 +20,7 @@ from vllm.v1.attention.backends.fa_utils import (
     is_flash_attn_varlen_func_available,
 )
 
+from vllm_gr.v1.attention.backends import beam_prefix_policy
 from vllm_gr.v1.attention.backends.beam_attention_state import (
     AttentionState,
     clear_empty_prefix_states,
@@ -28,6 +29,13 @@ from vllm_gr.v1.attention.backends.beam_attention_state import (
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     require_beam_decode_session,
     resolve_beam_pool,
+)
+from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan, PrefixShape
+from vllm_gr.v1.attention.backends.cuda import beam_decode_dispatch
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    BeamDecodePlan,
+    BeamDecodeStrictError,
+    segmented_prefix_fits,
 )
 from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
 from vllm_gr.v1.beam.attention_pool import write_eager_step
@@ -443,6 +451,20 @@ def short_suffix_head_size_supported(head_size: int) -> bool:
     return 0 < head_size <= 256 and head_size % 8 == 0
 
 
+def _plain_attention(
+    sliding_window: list[int] | tuple[int, int] | None,
+    softcap: float,
+    alibi_slopes: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+) -> bool:
+    return (
+        sliding_window in (None, (-1, -1), [-1, -1])
+        and not softcap
+        and alibi_slopes is None
+        and sinks is None
+    )
+
+
 def validate_short_suffix_attention(
     num_heads: int,
     num_kv_heads: int,
@@ -475,12 +497,7 @@ def validate_short_suffix_attention(
         raise ValueError(
             "Short suffix attention requires an available FlashAttention 2, 3 or 4 backend"
         )
-    if (
-        sliding_window not in (None, (-1, -1), [-1, -1])
-        or softcap
-        or alibi_slopes is not None
-        or sinks is not None
-    ):
+    if not _plain_attention(sliding_window, softcap, alibi_slopes, sinks):
         raise ValueError(
             "Short suffix attention does not support sliding window, softcap, ALiBi or sinks"
         )
@@ -503,6 +520,232 @@ def _is_pure_beam_decode(attn_metadata: CudaBeamAttentionMetadata, beam_width: i
     )
 
 
+def _prefix_shape(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    widths: list[int],
+    length: int,
+) -> PrefixShape:
+    """Build geometry from actual layer tensors for unplanned attention only."""
+    return PrefixShape(
+        batch=len(widths),
+        width=widths[0],
+        length=length,
+        heads=query.shape[1],
+        kv_heads=key_cache.shape[2],
+        dim=query.shape[2],
+        dtype=str(query.dtype),
+        block_size=key_cache.shape[1],
+    )
+
+
+def _generic_fused_plan(
+    metadata: CudaBeamAttentionMetadata,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    fa_version: int,
+) -> BeamDecodePlan:
+    """Resolve a tile for a caller with no stage plan or static graph key."""
+    if query.ndim != 3 or key_cache.ndim != 4 or key_cache.shape[3] != query.shape[2]:
+        return BeamDecodePlan(reason="tensor_layout")
+    widths = metadata.prefix_seqlens_q_cpu
+    if not widths:
+        return BeamDecodePlan(reason="missing_metadata")
+    width = widths[0]
+    if width < 1 or query.shape[0] != width * len(widths) or any(w != width for w in widths):
+        return BeamDecodePlan(reason="beam_width_mismatch")
+    # Generic capture cannot specialize on the first request's lengths.
+    lengths = (
+        [] if torch.cuda.is_current_stream_capturing() else metadata.prefix_seqlens_kv_cpu or []
+    )
+    return beam_decode_dispatch.resolve_fused_plan(
+        _prefix_shape(query, key_cache, widths, max(lengths, default=0)),
+        prefix_lengths=lengths,
+        suffix_length=metadata.incremental_suffix_kv_len,
+        fa_version=fa_version,
+        fingerprint=beam_prefix_policy.device_fingerprint(query.device.index),
+        geometry_error="tensor_layout",
+    )
+
+
+def _layer_decode_plan(
+    metadata: CudaBeamAttentionMetadata,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    fa_version: int,
+    plain: bool,
+    *,
+    fused_enabled: bool = False,
+    pure: bool = False,
+) -> BeamDecodePlan | None:
+    """Validate the stage specialization. Only unkeyed calls may select a new tile."""
+    plan = getattr(metadata, "beam_decode_plan", None)
+    if plan is not None:
+        launch = plan.config or plan.prefix
+        if launch is None:
+            return plan
+        if launch.fa_version != fa_version:
+            return plan.as_native("fa_version_mismatch")
+    if plan is None or plan.config is not None:
+        if not fused_enabled:
+            return None if plan is None else plan.as_native("fused_disabled")
+        if not pure or not query.is_cuda:
+            if getattr(metadata.beam_session.context, "beam_decode_strict", False):
+                return BeamDecodePlan(reason="non_uniform_beam_rows" if not pure else "not_cuda")
+            return BeamDecodePlan(reason="ineligible_attention")
+    elif not query.is_cuda:
+        return plan.as_native("device_or_dtype")
+    if envs.VLLM_BATCH_INVARIANT:
+        return BeamDecodePlan(reason="batch_invariant")
+    if plan is None and getattr(metadata, "prefix_length_bucket", False):
+        return BeamDecodePlan(reason="prefix_bucket")
+    if not plain:
+        return BeamDecodePlan(reason="attention_features")
+    if query.dtype not in (torch.float16, torch.bfloat16):
+        return BeamDecodePlan(reason="unsupported_dtype" if plan is None else "dtype_mismatch")
+    if key_cache.shape != value_cache.shape:
+        return BeamDecodePlan(reason="tensor_layout" if plan is None else "geometry_mismatch")
+    if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
+        return BeamDecodePlan(reason="device_or_dtype" if plan is None else "dtype_mismatch")
+
+    staged = plan is not None
+    if plan is None:
+        plan = _generic_fused_plan(metadata, query, key_cache, fa_version)
+        if plan.config is None:
+            return plan
+    shape = plan.shape
+    assert shape is not None
+    if staged:
+        if (
+            query.shape != (shape.batch * shape.width, shape.heads, shape.dim)
+            or key_cache.shape[1:] != (shape.block_size, shape.kv_heads, shape.dim)
+            or metadata.num_heads != shape.heads
+            or metadata.num_kv_heads != shape.kv_heads
+            or metadata.block_size != shape.block_size
+            or metadata.prefix_max_q_len != shape.width
+            or metadata.prefix_seqlens_q_cpu != [shape.width] * shape.batch
+        ):
+            return plan.as_native("geometry_mismatch")
+        if str(query.dtype) != shape.dtype:
+            return plan.as_native("dtype_mismatch")
+
+    table = metadata.prefix_block_table
+    lengths = metadata.prefix_seqlens_kv_device
+    starts = metadata.prefix_cu_seqlens_q_device
+    if table is None or lengths is None or starts is None:
+        return plan.as_native("prefix_layout" if plan.prefix else "missing_metadata")
+    if (
+        table.ndim != 2
+        or table.shape[0] != shape.batch
+        or lengths.shape != (shape.batch,)
+        or starts.shape != (shape.batch + 1,)
+    ):
+        return plan.as_native("prefix_layout" if plan.prefix else "tensor_layout")
+    if (
+        key_cache.device != query.device
+        or value_cache.device != query.device
+        or any(t.device != query.device or t.dtype != torch.int32 for t in (table, lengths, starts))
+    ):
+        return plan.as_native("device_or_dtype")
+    # Segmented kernels index columns and vectors with unit strides, but
+    # accept padded table rows. Fused launches receive explicit strides.
+    if plan.prefix is not None and (
+        metadata.max_num_splits
+        or metadata.prefix_max_seq_len != shape.length
+        or table.stride(1) != 1
+        or not segmented_prefix_fits(shape, plan.prefix.segments, table.shape[1])
+        or lengths.stride(0) != 1
+        or starts.stride(0) != 1
+    ):
+        return plan.as_native("prefix_layout")
+    return plan
+
+
+def _try_fused_beam_decode(
+    output: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    metadata: CudaBeamAttentionMetadata,
+    session: Any,
+    pool: Any,
+    *,
+    plan: BeamDecodePlan,
+    scale: float,
+) -> str | None:
+    """Validate the private pool and launch the selected tile, without replanning."""
+    shape, config = plan.shape, plan.config
+    assert shape is not None and config is not None
+    step = getattr(session.context, "decode_step_buf", None)
+    if step is None:
+        return "missing_metadata"
+    rows = query.shape[0]
+    suffix_k, suffix_v = pool.unshared_key, pool.unshared_value
+    if (
+        suffix_k.ndim != 5
+        or suffix_k.shape != suffix_v.shape
+        or not 0 <= session.slot < suffix_k.shape[0]
+        or suffix_k.shape[1] < rows
+        or suffix_k.shape[2] != shape.kv_heads
+        or suffix_k.shape[3] == 0
+        or suffix_k.shape[4] != shape.dim
+        or output.shape != query.shape
+        or step.shape != (1,)
+    ):
+        return "tensor_layout"
+    if (
+        step.device != query.device
+        or step.dtype != torch.int32
+        or any(
+            t.device != query.device or t.dtype != query.dtype for t in (output, suffix_k, suffix_v)
+        )
+    ):
+        return "device_or_dtype"
+    mask = getattr(metadata, "beam_active_mask", None)
+    if mask is not None and (
+        mask.device != query.device or mask.dtype != torch.bool or mask.shape != (rows,)
+    ):
+        return "active_mask"
+    if config.fa_version == 3 and any(
+        cache.stride(-1) != 1
+        or cache.data_ptr() % 16
+        or any(stride % 8 for stride in cache.stride()[:-1])
+        for cache in (key_cache, value_cache)
+    ):
+        # The Hopper producer copies eight BF16 values along D per 16-byte transaction.
+        return "fa3_alignment"
+
+    from vllm_gr.v1.attention.backends.beam_fused_decode import (
+        fused_beam_decode_attention_,
+    )
+
+    fused_beam_decode_attention_(
+        output=output,
+        query=query,
+        prefix_key=key_cache,
+        prefix_value=value_cache,
+        prefix_block_table=metadata.prefix_block_table,
+        prefix_lengths=metadata.prefix_seqlens_kv_device,
+        cu_query=metadata.prefix_cu_seqlens_q_device,
+        suffix_key=suffix_k,
+        suffix_value=suffix_v,
+        slot=session.slot,
+        decode_step=step,
+        active_mask=mask,
+        beam_width=shape.width,
+        scale=scale,
+        config=config,
+    )
+    # A planned launch can be a warmup. The worker reports completed stages.
+    if getattr(metadata, "beam_decode_plan", None) is None and not getattr(
+        session.context, "_reported_fused_launch", False
+    ):
+        logger.info("Launched fused Beam decode with FA%d configuration", config.fa_version)
+        session.context._reported_fused_launch = True
+    return None
+
+
 def prefix_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -515,58 +758,48 @@ def prefix_attention(
     logits_soft_cap: float,
     alibi_slopes: torch.Tensor | None = None,
     s_aux: torch.Tensor | None = None,
-    plan: Any = None,
+    plan: PrefixPlan | BeamDecodePlan | None = None,
     ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> AttentionState:
     """Compute a canonical state; suffix fusion is independent of the plan."""
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-        available_prefix_versions,
-        device_fingerprint,
-        multi_processor_count,
-    )
-
+    session = getattr(attn_metadata, "beam_session", None)
+    if getattr(attn_metadata, "is_beam_decode", False) and getattr(
+        getattr(session, "context", None), "beam_decode_strict", False
+    ):
+        raise BeamDecodeStrictError("prefix_only", fa_version=fa_version)
+    plain = _plain_attention(sliding_window_size, logits_soft_cap, alibi_slopes, s_aux)
+    if plan is None and getattr(attn_metadata, "beam_decode_plan", None) is not None:
+        # Prefix-only callers must validate keyed launches too.
+        plan = _layer_decode_plan(attn_metadata, query, key_cache, value_cache, fa_version, plain)
     plain = (
-        attn_metadata.prefix_block_table is not None
-        and alibi_slopes is None
-        and s_aux is None
-        and not logits_soft_cap
-        and sliding_window_size in (None, (-1, -1), [-1, -1])
+        plain
+        and attn_metadata.prefix_block_table is not None
         and query.dtype in (torch.float16, torch.bfloat16)
         and key_cache.dtype == query.dtype == value_cache.dtype
     )
-    # Only a bucketed call carries a meaningful prefix length: without a length
-    # bucket ``prefix_max_seq_len`` is the model bound, so deriving a plan from it
-    # would segment a 1K prefix as if it were 8K (measured: 5% slower on
-    # 1024/B1/W128).
-    if (
+    if isinstance(plan, BeamDecodePlan):
+        # A stage fallback is final. Its original bucket must never re-enable
+        # segmentation after the layer rejected a static specialization.
+        plan = plan.prefix
+    elif (
         plan is None
         and plain
         and attn_metadata.max_num_splits == 0
         and getattr(attn_metadata, "prefix_length_bucket", False)
     ):
-        from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-            PrefixShape,
-            resolve_prefix_plan,
-        )
-
+        # Only unplanned generic metadata may derive a prefix plan here.
+        # Without a bucket, prefix_max_seq_len is the model bound.
         widths = attn_metadata.prefix_seqlens_q_cpu
         if widths and all(w == attn_metadata.prefix_max_q_len for w in widths):
-            shape = PrefixShape(
-                batch=len(widths),
-                width=widths[0],
-                length=attn_metadata.prefix_max_seq_len,
-                heads=query.shape[1],
-                kv_heads=key_cache.shape[-2],
-                dim=query.shape[2],
-                dtype=str(query.dtype),
-                block_size=key_cache.shape[1],
-            )
-            plan = resolve_prefix_plan(
+            shape = _prefix_shape(query, key_cache, widths, attn_metadata.prefix_max_seq_len)
+            device = query.device.index
+            fingerprint = beam_prefix_policy.device_fingerprint(device)
+            plan = beam_prefix_policy.resolve_prefix_plan(
                 shape,
                 default_version=fa_version,
-                fingerprint=device_fingerprint(query.device.index),
-                supported_versions=available_prefix_versions(query.device.index),
-                sm_count=multi_processor_count(query.device.index),
+                fingerprint=fingerprint,
+                supported_versions=beam_prefix_policy.available_prefix_versions(device),
+                sm_count=fingerprint["sm_count"],
                 explicit_version=attn_metadata.explicit_fa_version,
                 policy=attn_metadata.prefix_policy,
                 min_chain_us=attn_metadata.prefix_min_chain_us,
@@ -576,12 +809,9 @@ def prefix_attention(
             if plan is not None and plan.segments > 1:
                 # A segment layout may never address pages the graph did not
                 # allocate; drop the plan instead of raising inside capture.
-                pages = -(-attn_metadata.prefix_max_seq_len // key_cache.shape[1])
-                chunk = max(1, -(-pages // plan.segments))
                 block_table = attn_metadata.prefix_block_table
                 assert block_table is not None
-                columns = block_table.shape[1]
-                if chunk * plan.segments > columns:
+                if not segmented_prefix_fits(shape, plan.segments, block_table.shape[1]):
                     plan = None
     scheduler = attn_metadata.prefix_scheduler_metadata
     splits = _num_splits(attn_metadata.max_num_splits)
@@ -589,8 +819,6 @@ def prefix_attention(
         if not plain:
             raise ValueError("Prefix plans require plain paged FP16/BF16 attention")
         if envs.VLLM_BATCH_INVARIANT:
-            from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan
-
             plan = PrefixPlan(fa_version, 1)
         fa_version, splits = plan.fa_version, plan.num_splits
         # A schedule belongs to one backend/split configuration. Never reuse
@@ -670,8 +898,27 @@ def cascade_attention(
     prefill_flash_attn_version: int | None = None,
     ops: FlashAttnOps = VLLM_FLASH_ATTN,
 ) -> None:
+    strict = False
     if attn_metadata.is_beam_decode or attn_metadata.prefix_indices is not None:
         beam_session = require_beam_decode_session(attn_metadata)
+        context = getattr(beam_session, "context", None)
+        strict = getattr(context, "beam_decode_strict", False)
+        enabled = getattr(context, "enable_fused_beam_decode", False)
+        if strict:
+            # Reject mixed batches before writing any standard attention rows.
+            if attn_metadata.prefix_indices is None:
+                raise BeamDecodeStrictError("missing_beam_rows")
+            if attn_metadata.std_indices is not None:
+                raise BeamDecodeStrictError("mixed_batch")
+            if not enabled:
+                raise BeamDecodeStrictError("fused_disabled")
+            requested = getattr(attn_metadata, "explicit_fa_version", None)
+            if requested is not None and requested != vllm_flash_attn_version:
+                raise BeamDecodeStrictError(
+                    "fa_version_mismatch",
+                    fa_version=vllm_flash_attn_version,
+                    requested_version=requested,
+                )
         if attn_metadata.prefix_indices is not None:
             pool = resolve_beam_pool(attn_metadata, beam_pool)
 
@@ -715,6 +962,58 @@ def cascade_attention(
         else:
             beam_query = query[attn_metadata.prefix_indices]
 
+        pure = _is_pure_beam_decode(attn_metadata, beam_session.beam_width)
+        observer = getattr(attn_metadata, "beam_decode_observer", None)
+        plan = _layer_decode_plan(
+            attn_metadata,
+            beam_query,
+            key_cache,
+            value_cache,
+            vllm_flash_attn_version,
+            _plain_attention(sliding_window_size, logits_soft_cap, alibi_slopes, s_aux),
+            fused_enabled=enabled,
+            pure=pure,
+        )
+        if strict:
+            assert plan is not None
+            plan.require_fused(vllm_flash_attn_version)
+        if plan is not None and plan.config is not None:
+            rejection = _try_fused_beam_decode(
+                output[: attn_metadata.num_prefix_indices],
+                beam_query,
+                key_cache,
+                value_cache,
+                attn_metadata,
+                beam_session,
+                pool,
+                plan=plan,
+                scale=scale,
+            )
+            if rejection is None:
+                if observer is not None:
+                    observer.record("fused", None)
+                return
+            if strict:
+                raise BeamDecodeStrictError(rejection, fa_version=vllm_flash_attn_version)
+            plan = plan.as_native(rejection)
+        stage = getattr(attn_metadata, "beam_decode_plan", None)
+        if (
+            pure
+            and plan is not None
+            and plan.reason
+            and (stage is None or stage.config is not None)
+        ):
+            logger.warning_once(
+                "Fused Beam decode fell back to native (%s): FA%d, beam widths=%s, query shape=%s",
+                plan.reason,
+                vllm_flash_attn_version,
+                tuple(attn_metadata.prefix_seqlens_q_cpu or ()),
+                tuple(beam_query.shape),
+            )
+        if stage is None:
+            # An unkeyed fallback may still have an independent prefix policy.
+            plan = None
+
         prefix_out, prefix_lse = prefix_attention(
             beam_query,
             key_cache,
@@ -726,6 +1025,7 @@ def cascade_attention(
             logits_soft_cap=logits_soft_cap,
             alibi_slopes=alibi_slopes,
             s_aux=s_aux,
+            plan=plan,
             ops=ops,
         )
 
@@ -736,10 +1036,8 @@ def cascade_attention(
         max_steps = pool.max_decode_steps
         # Pure incremental short decode: consume the pool directly and
         # merge into the final output, avoiding packed KV and suffix FA2.
-        decode_step_buf = getattr(beam_session.context, "decode_step_buf", None)
-        if getattr(
-            beam_session.context, "enable_short_suffix_attention", False
-        ) and _is_pure_beam_decode(attn_metadata, W):
+        decode_step_buf = getattr(context, "decode_step_buf", None)
+        if pure and getattr(context, "enable_short_suffix_attention", False):
             from vllm_gr.v1.attention.backends.beam_short_suffix import (
                 merge_short_suffix_attention,
             )
@@ -756,6 +1054,8 @@ def cascade_attention(
                 scale,
                 getattr(attn_metadata, "beam_active_mask", None),
             )
+            if observer is not None and plan is not None:
+                observer.record(plan.kind, plan.reason)
             return
 
         suffix_k_buf = beam_session.suffix_k_buf
@@ -768,7 +1068,6 @@ def cascade_attention(
         # runtime.  The eager path below uses host-side Python slices
         # (`: step + 1`), which CUDA Graph capture would bake in — a
         # graph captured at step=1 would forever copy only 2 KV rows.
-        decode_step_buf = getattr(beam_session.context, "decode_step_buf", None)
         if decode_step_buf is not None and decode_step_buf.is_cuda:
             from vllm_gr.ops.cuda.beam_kv_cache import copy_suffix_kv_graph
 
@@ -837,3 +1136,5 @@ def cascade_attention(
             output[: attn_metadata.num_prefix_indices] = out
         else:
             output[attn_metadata.prefix_indices] = out
+        if observer is not None and plan is not None:
+            observer.record(plan.kind, plan.reason)

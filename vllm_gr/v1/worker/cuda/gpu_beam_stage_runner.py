@@ -274,30 +274,6 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         return out
 
 
-def should_replay_decode_graph(
-    worker: Any, graph: Any, *, capture_failed: bool | None = None
-) -> bool:
-    """Resolve decode graph replay, preserving unexpected-missing invariants."""
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
-
-    requested = not worker.model_config.enforce_eager and _get_gr_config(worker).beam_graph_enabled
-    if not requested:
-        return False
-    if capture_failed is None:
-        capture_failed = getattr(worker, "_gr_async_decode_graph_capture_failed", False)
-    if capture_failed:
-        if graph is not None:
-            raise RuntimeError("Decode capture failed but a graph is still published")
-        return False
-    if graph is not None:
-        if not graph.ready:
-            raise RuntimeError("Published Decode graph is not ready")
-        return True
-    raise RuntimeError("Asynchronous scheduling graph mode requires successful startup capture")
-
-
 def _get_unconstrained_head_layout(
     worker: Any,
 ) -> tuple[torch.Tensor, torch.Event] | None:
@@ -505,7 +481,7 @@ class GPUBeamStageRunner:
         self.execution_error: Exception | None = None
         self.dynamic: Any = None
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
-        self.inputs: GRInputBuffers | None = None
+        self.inputs: GRInputBuffers
         self.prepared: PreparedGRInputs | None = None
         self.final_output: GPUBeamFinalOutput
         self.metadata: Any = None
@@ -519,7 +495,7 @@ class GPUBeamStageRunner:
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        if backend is None:
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -675,21 +651,12 @@ class GPUBeamStageRunner:
         groups = worker.kv_cache_config.kv_cache_groups
         if len(groups) != 1:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
-        if self.inputs is None:
-            self.inputs = GRInputBuffers(
-                self.beam.state.beam_width,
-                worker.model_config.max_model_len,
-                groups[0].kv_cache_spec.block_size,
-                self.beam.state.device,
-                max_batch=len(self.bindings),
+        if m.kv_blocks is None:
+            raise RuntimeError(
+                "V2 stage execution requires GRStageMetadata.kv_blocks "
+                f"(session {m.session_id} dispatched without scheduler block publication)"
             )
-        block_ids = (
-            tuple([list(row)] for row in m.kv_blocks)
-            if m.kv_blocks is not None
-            else tuple(
-                self.hooks.decode_block_ids(binding.native_request_id) for binding in self.bindings
-            )
-        )
+        block_ids = tuple([list(row)] for row in m.kv_blocks)
         return self.inputs.prepare_cpu_batch(
             m, self.bindings, block_ids_by_request=block_ids, slot=slot
         )
@@ -700,7 +667,7 @@ class GPUBeamStageRunner:
         )
         from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
-        if self.prepared is None or self.prepared.metadata != m or self.inputs is None:
+        if self.prepared is None or self.prepared.metadata != m:
             raise RuntimeError(
                 "Asynchronous scheduling attention requires this dispatch's CPU preparation"
             )
@@ -749,15 +716,13 @@ class GPUBeamStageRunner:
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
-        graph = self.hooks.decode_graph(
-            len(self.bindings),
-            self.inputs.width if self.inputs is not None else self.beam.state.beam_width,
-        )
-        bucket = getattr(getattr(self, "metadata", None), "prefix_length_bucket", 0)
-        if bucket:
-            assert self.inputs is not None
-            graph.select(len(self.bindings), self.inputs.width, bucket)
-        graph.capture(self._forward_hidden, persistent_install=self.hooks.persistent_graph_install)
+        from vllm_gr.v1.worker.cuda.beam_decode_graph import attention_graph_variant
+
+        graph = self.hooks.decode_graph(len(self.bindings), self.inputs.width)
+        variant = attention_graph_variant(getattr(self, "metadata", None))
+        if variant:
+            graph.select(len(self.bindings), self.inputs.width, *variant)
+        graph.capture(self._forward_hidden)
         return graph
 
     def _forward(self) -> torch.Tensor | None:
@@ -858,15 +823,10 @@ class GPUBeamStageRunner:
     def execute(
         self, scheduler_output: Any, original: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
-        previous_kind = self.previous.kind if self.previous is not None else None
         execution = self.admit(scheduler_output)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
         )
-        worker = self.worker
-        worker._current_scheduler_output = scheduler_output
-        worker._current_beam_data = {}
-        worker._current_beam_info = None
         for entry in execution.entries:
             m = entry.metadata
             if m.kind is GRStageKind.PREFILL:
@@ -875,16 +835,8 @@ class GPUBeamStageRunner:
                 self.hidden = None
                 self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
             else:
-                # Pure CPU work can run before the native Prefill staging fence.
                 assert self.pending is not None
                 self.prepared = self.prepare_cpu(m, self.pending[1])
-                if previous_kind is GRStageKind.PREFILL:
-                    # Native Prefill may asynchronously read reused CPU input
-                    # buffers that the native state update mutates.  The
-                    # runner-specific fence orders those Host writes.
-                    self.hooks.prefill_stage_fence()
-                # Decode does not upload these native input buffers again, so
-                # subsequent Decode dispatches need no Host input-prep wait.
                 self.hooks.consume_native_state(scheduler_output)
                 self._bind_attention(m)
                 self.prepare_decode(entry)
@@ -973,7 +925,7 @@ class GPUBeamStageRunner:
                             out_valid_mask=candidates[2],
                             out_valid_counts=self.counts[:rows],
                             device_step=self.constraint_steps,
-                            specialize_steps=self.hooks.specialize_constraint_steps,
+                            specialize_steps=True,
                         )
                 else:
                     sliced = self.hidden is not None
@@ -1220,7 +1172,6 @@ def execute_gr_retirement(worker: Any, scheduler_output: Any) -> AsyncGRRetireOu
         raise RuntimeError("Asynchronous scheduling retirement has no matching live Worker owner")
     result = owner.request_release(metadata)
     # Preserve the native finished_req_ids cleanup entry, without Forward or sampling.
-    owner.hooks.prefill_stage_fence()
     owner.hooks.consume_retirement_state(scheduler_output, owner.bindings)
     worker._gr_retirement_output = result
     return result
@@ -1293,8 +1244,7 @@ def get_stage_runner(
     # A request-level per-stage K schedule overrides the configured scalar K.
     required_top_k = max(m.beam_params.per_parent_beam_widths or (candidate_width,))
     if backend is not None and (
-        current.info.max_rows
-        < hooks_type.required_constraint_rows(len(m.request_ids), cfg.beam_max_width)
+        current.info.max_rows < len(m.request_ids) * cfg.beam_max_width
         or current.info.max_top_k < required_top_k
     ):
         raise ValueError(
@@ -1400,14 +1350,10 @@ def get_stage_runner(
     )
 
     dynamic_requested = uses_dynamic_beam(m.beam_params)
-    # Captures refer to an adapter's input/attention buffers. Keep one drained
-    # adapter per B instead of replacing those addresses on every B transition.
+    # The optional cache retains a drained adapter per batch size.
     # A new schedule or resource binding invalidates the whole bounded cache.
     cache_enabled = (
-        (
-            getattr(cfg, "beam_adapter_cache_enabled", False)
-            or (hooks_type.persistent_graph_install and len(cfg.deployment.beam_batch_sizes) > 1)
-        )
+        getattr(cfg, "beam_adapter_cache_enabled", False)
         and not getattr(worker.model_config, "enforce_eager", False)
         and getattr(cfg, "beam_graph_enabled", False)
     )
@@ -1544,7 +1490,6 @@ def get_stage_runner(
         workspace.execution_owner = adapter
     else:
         assert hooks is not None
-        hooks.prepare_new_adapter(view)
         adapter = GPUBeamStageRunner(
             worker, beam, binding_tuple, backend, hooks=hooks, trie_ids=trie_ids
         )
@@ -1600,11 +1545,7 @@ def execute_cuda_stage(
 def _stage_graph_status(worker: Any) -> dict[str, Any]:
     graph = getattr(worker, "_beam_decode_graph", None)
     runtime = getattr(worker, "_gr_v2_runtime", None)
-    failures = (
-        getattr(runtime, "startup_failures", None)
-        if runtime is not None
-        else getattr(worker, "_gr_decode_capture_failures", None)
-    )
+    failures = getattr(runtime, "startup_failures", None)
     return {
         "captured": graph.captured_shapes() if graph is not None else [],
         "fallback": {str(batch): "capture_unsupported" for batch in (failures or {})},

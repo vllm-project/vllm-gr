@@ -281,10 +281,17 @@ def install_decode_model(
 ) -> None:
     """Use a tiny real model with the production graph wrapper and context."""
     from vllm.config import CompilationConfig, ParallelConfig
+    from vllm.forward_context import get_forward_context
 
     class Model(torch.nn.Module):  # type: ignore[misc]
         def forward(self, input_ids, positions):
-            return forward(input_ids, positions)
+            hidden = forward(input_ids, positions)
+            # This arithmetic stub stands in for the worker's native attention layers.
+            # Report only completed forwards and never echo a requested fused plan.
+            for metadata in get_forward_context().attn_metadata.values():
+                if metadata.beam_decode_observer is not None:
+                    metadata.beam_decode_observer.record("native", None)
+            return hidden
 
         def compute_logits(self, hidden):
             return hidden

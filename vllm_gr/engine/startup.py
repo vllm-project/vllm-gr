@@ -115,7 +115,20 @@ def resolve_native_settings(
             if key in native_names and isinstance(value, str)
         }
     )
-    values = {**defaults, **supplied, **selected_overrides, **converted}
+    selected_overrides.update(converted)
+    values = {**defaults, **supplied, **selected_overrides}
+    # An explicit backend selection can coexist with a configured FA version.
+    # Typed native AttentionConfig objects remain complete replacements.
+    attention = defaults.get("attention_config")
+    for layer in (supplied, selected_overrides):
+        if "attention_config" in layer:
+            override = layer["attention_config"]
+            if isinstance(attention, Mapping) and isinstance(override, Mapping):
+                attention = {**attention, **override}
+            else:
+                attention = override
+    if "attention_config" in values:
+        values["attention_config"] = attention
     model_len = values.get("max_model_len")
     budget = values.get("max_num_batched_tokens")
     if (

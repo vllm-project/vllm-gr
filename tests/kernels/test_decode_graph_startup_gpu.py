@@ -67,13 +67,14 @@ def test_decode_capture_and_clean_fallback(failure: str | None) -> None:
         assert any("previous error during capture" in message for message in errors), errors
         assert not get_v2_runtime(worker).capture_failed
         assert worker._gr_gpu_stage_runner.graph is None
+        assert worker.model is original
         return
 
     captured = capture_multibatch_forward(worker, allow_eager_fallback=True)
     owner = worker._gr_gpu_stage_runner
     assert owner.closed and not worker._beam_sessions
     assert worker.model is original
-    assert not worker._beam_decode_graph.installed
+    assert not worker._beam_decode_graph.capturing
     assert captured is (failure is None)
     assert should_replay_decode_graph_v2(worker, owner.graph, batch_size=1) is captured
     if failure:

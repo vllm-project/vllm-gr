@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Startup graph publication is conditional on capture, release and GPU health."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -16,11 +17,18 @@ from tests.helpers.gr_config import (
 )
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT, DeploymentOptions
+from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan, PrefixShape
+from vllm_gr.v1.attention.backends.cuda.beam_decode_dispatch import (
+    FUSED_CONFIG,
+    BeamDecodePlan,
+)
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
 from vllm_gr.v1.worker.cuda import stage_capture as startup
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
-from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
-from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
+from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import (
+    CudaStageHooksV2,
+    should_replay_decode_graph_v2,
+)
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
     capture_multibatch_forward,
     get_v2_runtime,
@@ -30,24 +38,6 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
 # The test mypy group skips production imports, so it sees this base as Any.
 class _OtherHooks(CudaStageHooksV2):  # type: ignore[misc]
     """A distinct hooks type, used to exercise the exact-type binding rule."""
-
-
-def _capture_failed(worker: SimpleNamespace) -> bool:
-    runtime = getattr(worker, "_gr_v2_runtime", None)
-    return bool(
-        runtime.capture_failed
-        if runtime is not None
-        else getattr(worker, "_gr_async_decode_graph_capture_failed", False)
-    )
-
-
-def _capture_error(worker: SimpleNamespace) -> str | None:
-    runtime = getattr(worker, "_gr_v2_runtime", None)
-    return (
-        runtime.capture_error
-        if runtime is not None
-        else getattr(worker, "_gr_async_decode_graph_capture_error", None)
-    )
 
 
 CaptureRuntime = tuple[SimpleNamespace, SimpleNamespace, SimpleNamespace, Mock, Mock]
@@ -71,10 +61,8 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
                 scheduler_config=SimpleNamespace(async_scheduling=True, max_num_seqs=1)
             ),
         ),
-        _gr_async_decode_graph_capture_failed=False,
-        _gr_async_decode_graph_capture_error=None,
     )
-    graph = SimpleNamespace(ready=True, clear=Mock())
+    graph = SimpleNamespace(ready=True, clear=Mock(), mark_startup_ready=Mock())
     owner = SimpleNamespace(
         graph=None,
         closed=False,
@@ -93,7 +81,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
 
     def release(*args: Any, **kwargs: Any) -> None:
         assert owner.graph is None, "graph published before release"
-        assert not _capture_failed(worker)
+        assert not get_v2_runtime(worker).capture_failed
         owner.closed = True
 
     owner.release = Mock(side_effect=release)
@@ -102,7 +90,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
     def synchronize() -> None:
         assert owner.closed
         assert owner.graph is None, "graph published before synchronization"
-        assert not _capture_failed(worker)
+        assert not get_v2_runtime(worker).capture_failed
 
     stream.synchronize.side_effect = synchronize
     monkeypatch.setattr(stages, "get_stage_runner", Mock(return_value=owner))
@@ -229,10 +217,8 @@ def test_radix_capture_refusal_requires_healthy_device(
     graph.clear.assert_called_once_with()
 
 
-@pytest.mark.parametrize("hooks_type", [CudaStageHooksV2])  # type: ignore[misc]
 def test_success_publishes_only_after_release_and_sync(
     capture_runtime: CaptureRuntime,
-    hooks_type: type[CudaStageHooks],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worker, owner, graph, stream, health = capture_runtime
@@ -240,7 +226,7 @@ def test_success_publishes_only_after_release_and_sync(
     monkeypatch.setattr(startup.logger, "info", info)
     assert capture_multibatch_forward(worker)
     assert cast(Mock, stages.get_stage_runner).call_args.kwargs == {
-        "hooks_type": hooks_type,
+        "hooks_type": CudaStageHooksV2,
         "for_startup_capture": True,
     }
     decode = owner.prepare_cpu.call_args.args[0]
@@ -260,13 +246,33 @@ def test_success_publishes_only_after_release_and_sync(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "hooks_type,profile_only",
-    [(CudaStageHooksV2, False), (CudaStageHooksV2, True)],
-)
+def test_startup_drops_the_entire_segmented_plan(capture_runtime: CaptureRuntime) -> None:
+    from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
+
+    worker, owner, graph, _, _ = capture_runtime
+    owner.inputs = SimpleNamespace(max_model_len=2050, block_size=16)
+    md = object.__new__(CudaBeamAttentionMetadata)
+    md.beam_decode_plan = BeamDecodePlan(
+        shape=PrefixShape(1, 4, 1024, 4, 2, 128, "torch.bfloat16", 16), prefix=PrefixPlan(2, 1, 4)
+    )
+    md.prefix_max_seq_len = 1024
+    owner.metadata = md
+
+    def capture() -> Any:
+        assert md.beam_decode_plan == BeamDecodePlan()
+        assert md.prefix_length_bucket == 0 and md.prefix_max_seq_len == 2064
+        return graph
+
+    owner.capture_forward.side_effect = capture
+    assert capture_multibatch_forward(worker)
+    graph.mark_startup_ready.assert_called_once_with()
+    assert not any(get_v2_runtime(worker).decode_stats.snapshot().values())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("profile_only", [False, True])  # type: ignore[misc]
 def test_startup_summarizes_radix_capture_across_batches(
     capture_runtime: CaptureRuntime,
-    hooks_type: type[CudaStageHooks],
     profile_only: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -411,15 +417,13 @@ def test_recoverable_failure_records_reason_only_after_cleanup(
     worker, owner, _graph, stream, health = capture_runtime
     owner.capture_forward.side_effect = BeamDecodeCaptureUnsupported("capture unsupported")
     assert not _capture(worker)
-    assert _capture_failed(worker)
-    assert _capture_error(worker) == "capture unsupported"
+    assert get_v2_runtime(worker).capture_failed
+    assert get_v2_runtime(worker).capture_error == "capture unsupported"
     assert owner.graph is None and owner.closed
     owner.release.assert_called_once()
     health.assert_called_once_with(worker.device)
     stream.synchronize.assert_called_once()
-    assert not stages.should_replay_decode_graph(
-        worker, owner.graph, capture_failed=get_v2_runtime(worker).capture_failed
-    )
+    assert not should_replay_decode_graph_v2(worker, owner.graph, batch_size=1)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -437,7 +441,7 @@ def test_unclassified_failure_cannot_enable_fallback(
     with pytest.raises(type(error)) as raised:
         _capture(worker)
     assert raised.value is error
-    assert not _capture_failed(worker)
+    assert not get_v2_runtime(worker).capture_failed
     assert owner.graph is None
     owner.release.assert_called_once()
     health.assert_not_called()
@@ -456,8 +460,8 @@ def test_cleanup_failure_never_publishes_graph_or_fallback(
     with pytest.raises(RuntimeError) as raised:
         _capture(worker)
     assert raised.value is error
-    assert not _capture_failed(worker)
-    assert _capture_error(worker) is None
+    assert not get_v2_runtime(worker).capture_failed
+    assert get_v2_runtime(worker).capture_error is None
     assert owner.graph is None
     assert graph.clear.call_count == int(not recoverable)
 
@@ -468,7 +472,7 @@ def test_failed_device_health_check_cannot_enable_fallback(capture_runtime: Capt
     health.side_effect = RuntimeError("CUDA illegal memory access")
     with pytest.raises(RuntimeError, match="illegal memory"):
         _capture(worker)
-    assert not _capture_failed(worker)
+    assert not get_v2_runtime(worker).capture_failed
     assert owner.graph is None
     owner.release.assert_called_once()
 
@@ -481,7 +485,7 @@ def test_capture_mode_must_have_ended(
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="did not leave capture mode"):
         _capture(worker)
-    assert not _capture_failed(worker)
+    assert not get_v2_runtime(worker).capture_failed
     health.assert_not_called()
 
 
@@ -502,12 +506,13 @@ def test_repeated_startup_accepts_only_completed_capture(
     worker._gr_gpu_stage_runner = owner
     get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock(return_value=graph.ready)
     owner.hooks = CudaStageHooksV2(worker)
     owner.graph = graph
     owner.closed = ready
     if ready:
         assert _capture(worker)
+        graph.startup_ready.assert_called_once_with(1, 4)
     else:
         with pytest.raises(RuntimeError, match="incomplete capture state"):
             _capture(worker)
@@ -523,7 +528,7 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
     worker._gr_gpu_stage_runner = owner
     get_v2_runtime(worker).startup_failures = {}
     worker._beam_decode_graph = graph
-    graph.select = Mock(return_value=graph)
+    graph.startup_ready = Mock(return_value=graph.ready)
     hooks = _OtherHooks(worker)
     owner.hooks = hooks
     owner.graph = graph
@@ -534,36 +539,22 @@ def test_repeated_startup_rejects_different_hooks_without_recapture(
     assert owner.graph is graph
     assert owner.closed
     assert get_v2_runtime(worker).startup_failures == {}
-    graph.select.assert_not_called()
+    graph.startup_ready.assert_not_called()
     owner.capture_forward.assert_not_called()
     cast(Mock, stages.get_stage_runner).assert_not_called()
 
 
-def test_decode_graph_capture_failure_falls_back_only_when_recorded() -> None:
-    worker = SimpleNamespace(
-        model_config=SimpleNamespace(enforce_eager=False),
-        vllm_config=worker_config(
-            GRConfig(
-                deployment=DEFAULT_DEPLOYMENT,
-                beam_graph_enabled=True,
-            )
-        ),
-        _gr_async_decode_graph_capture_failed=True,
-    )
-    assert stages.should_replay_decode_graph(worker, graph=None) is False
-
-    worker._gr_async_decode_graph_capture_failed = False
+def test_decode_graph_capture_failure_falls_back_only_when_recorded(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    worker, _, graph, _, _ = capture_runtime
+    runtime = get_v2_runtime(worker)
     with pytest.raises(RuntimeError, match="requires successful startup capture"):
-        stages.should_replay_decode_graph(worker, graph=None)
-
-    assert stages.should_replay_decode_graph(worker, graph=SimpleNamespace(ready=True)) is True
-    with pytest.raises(RuntimeError, match="not ready"):
-        stages.should_replay_decode_graph(worker, graph=SimpleNamespace(ready=False))
-    worker._gr_async_decode_graph_capture_failed = True
+        should_replay_decode_graph_v2(worker, None, batch_size=1)
+    runtime.capture_failed = True
+    assert not should_replay_decode_graph_v2(worker, None, batch_size=1)
     with pytest.raises(RuntimeError, match="failed.*published"):
-        stages.should_replay_decode_graph(worker, graph=SimpleNamespace(ready=True))
-    worker.model_config.enforce_eager = True
-    assert stages.should_replay_decode_graph(worker, graph=None) is False
+        should_replay_decode_graph_v2(worker, graph, batch_size=1)
 
 
 def test_startup_batch_plan_is_shared(
@@ -634,7 +625,6 @@ def test_eager_decode_keeps_forward_entry_and_slices_before_logits() -> None:
         _decode_logits=Mock(return_value="logits"),
     )
     hooks = CudaStageHooksV2(worker)
-    assert hooks.supports_transposed_head
 
     assert hooks.decode_logits(owner) == "logits"
     owner._forward.assert_called_once_with()
@@ -704,6 +694,133 @@ def test_graph_replay_consumes_hidden_through_shared_logits(sliced: bool) -> Non
     owner._forward.assert_not_called()
 
 
+def _decode_hooks(
+    worker: SimpleNamespace, owner: SimpleNamespace, *, strict: bool
+) -> CudaStageHooksV2:
+    update_worker_config(worker, enable_fused_beam_decode=True, beam_decode_strict=strict)
+    owner.bindings = (object(),)
+    owner.inputs = SimpleNamespace(width=4)
+    plan = BeamDecodePlan(
+        shape=PrefixShape(1, 4, 128, 4, 2, 128, "torch.bfloat16", 16), config=FUSED_CONFIG
+    )
+    owner.metadata = SimpleNamespace(beam_decode_plan=plan)
+    owner.attention = {"layer0": owner.metadata, "layer1": owner.metadata}
+    return CudaStageHooksV2(worker)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_diagnostics_count_completed_decode_stages_only(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+    from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
+
+    worker, owner, graph, _, _ = capture_runtime
+    worker.gr_graph_runtime_stats = lambda: CudaGRModelRunnerV2.gr_graph_runtime_stats(worker)
+    rpc = SimpleNamespace(model_runner=worker)
+    assert not any(get_beam_graph_runtime_stats(rpc)["beam_decode"].values())
+    assert not hasattr(worker, "_gr_v2_runtime")
+    hooks = _decode_hooks(worker, owner, strict=False)
+    md = owner.metadata
+    owner.dynamic = None
+    owner._head_slice_request = 0
+    owner._head_buffers = SimpleNamespace(release_slice=Mock())
+    owner._decode_logits = Mock(return_value="logits")
+    owner._forward_hidden = Mock()
+    hooks.decode_graph = Mock(return_value=graph)
+    graph.select = Mock()
+    graph.replay = Mock(side_effect=[RuntimeError("replay failed"), "hidden"])
+    with pytest.raises(RuntimeError, match="replay failed"):
+        hooks.decode_logits(owner)
+    assert hooks.decode_logits(owner) == "logits"
+    before = get_beam_graph_runtime_stats(rpc)["beam_decode"]
+    assert before["replay"] == before["actual"] == before["planned"] == {"fused": 1}
+    assert not before["eager"]
+
+    def fallback() -> str:
+        md.beam_decode_observer.record("native", "tensor_layout")
+        md.beam_decode_observer.record("native", "tensor_layout")
+        return "eager"
+
+    # The next stage prefers the native graph but should still retry fused in eager.
+    md.beam_decode_plan = replace(md.beam_decode_plan, native_graph="always")
+    graph.ready = False
+    graph.can_capture_native_variant = Mock(return_value=True)
+    graph.capture = Mock(side_effect=BeamDecodeCaptureUnsupported("capture refused"))
+    graph.discard_selected = Mock()
+    owner._forward = Mock(side_effect=[RuntimeError("forward failed")])
+    with pytest.raises(RuntimeError, match="forward failed"):
+        hooks.decode_logits(owner)
+    assert md.beam_decode_observer is None
+    assert md.beam_decode_plan.kind == "fused"
+    assert get_v2_runtime(worker).runtime_failures == {(1, 4): "capture refused"}
+    owner._forward = fallback
+    assert hooks.decode_logits(owner) == "eager"
+    graph.capture.assert_called_once()
+    graph.discard_selected.assert_called_once()
+    assert get_beam_graph_runtime_stats(rpc)["beam_decode"] == {
+        "planned": {"fused": 2},
+        "actual": {"native": 1, "fused": 1},
+        "eager": {"native": 1},
+        "replay": {"fused": 1},
+        "fallbacks": {"tensor_layout": 1},
+        "graph_fallbacks": {"runtime_capture": 1},
+    }
+    assert before["planned"] == {"fused": 1}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_strict_decode_rejects_missing_or_incompatible_plans_before_graph_lookup(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    worker, owner, _, _, _ = capture_runtime
+    hooks = _decode_hooks(worker, owner, strict=True)
+    hooks.decode_graph = Mock()
+    owner.metadata.explicit_fa_version = 3
+    for plan, reason in (
+        (None, "missing_plan"),
+        (BeamDecodePlan(reason="batch_invariant"), "batch_invariant"),
+        (owner.metadata.beam_decode_plan, "fa_version_mismatch"),
+    ):
+        owner.metadata.beam_decode_plan = plan
+        with pytest.raises(RuntimeError, match=f"beam_decode_strict.*{reason}"):
+            hooks.decode_logits(owner)
+    hooks.decode_graph.assert_not_called()
+    assert not any(get_v2_runtime(worker).decode_stats.snapshot().values())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_strict_decode_requires_complete_fused_evidence_on_eager_retry(
+    capture_runtime: CaptureRuntime,
+) -> None:
+    worker, owner, _, _, _ = capture_runtime
+    hooks = _decode_hooks(worker, owner, strict=True)
+    md = owner.metadata
+    plan = md.beam_decode_plan
+    runtime = get_v2_runtime(worker)
+    runtime.runtime_failures[1, 4, *plan.graph_variant] = "capture refused"
+    launches = ["fused"]
+
+    def forward() -> str:
+        for kind in launches:
+            md.beam_decode_observer.record(kind)
+        return "logits"
+
+    owner._forward = forward
+    with pytest.raises(RuntimeError, match="beam_decode_strict.*incomplete_observation"):
+        hooks.decode_logits(owner)
+    launches.append("native")
+    with pytest.raises(RuntimeError, match="beam_decode_strict.*backend_mismatch"):
+        hooks.decode_logits(owner)
+    assert md.beam_decode_observer is None
+    assert not any(runtime.decode_stats.snapshot().values())
+    launches[1] = "fused"
+    assert hooks.decode_logits(owner) == "logits"
+    snapshot = runtime.decode_stats.snapshot()
+    assert snapshot["eager"] == {"fused": 1}
+    assert snapshot["graph_fallbacks"] == {"runtime_capture": 1}
+
+
 def test_mode_switch_releases_the_inactive_logits_buffer() -> None:
     layout = (torch.empty((4, 8)), torch.Event())
     buffers = stages._HeadLogits(layout, torch.device("cpu"))
@@ -735,10 +852,6 @@ def test_mode_switch_releases_the_inactive_logits_buffer() -> None:
 def test_v2_decode_captures_only_configured_batches(
     capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch, sizes: tuple[int, ...]
 ) -> None:
-    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import (
-        should_replay_decode_graph_v2,
-    )
-
     worker = capture_runtime[0]
     worker.vllm_config.scheduler_config.max_num_seqs = 8
     update_worker_config(worker, deployment=DeploymentOptions(beam_batch_sizes=sizes))
@@ -759,10 +872,6 @@ def test_v2_decode_captures_only_configured_batches(
 def test_startup_failure_is_local_to_batch(
     capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import (
-        should_replay_decode_graph_v2 as should_replay_decode_graph,
-    )
-
     worker = capture_runtime[0]
     worker.vllm_config.scheduler_config.max_num_seqs = 4
     captured = []
@@ -775,11 +884,11 @@ def test_startup_failure_is_local_to_batch(
     assert capture_multibatch_forward(worker)
     assert captured == [1, 2, 4]
     assert get_v2_runtime(worker).startup_failures == {2: "capture unsupported"}
-    assert not _capture_failed(worker)
-    assert not should_replay_decode_graph(worker, None, batch_size=2)
-    assert should_replay_decode_graph(worker, SimpleNamespace(ready=True), batch_size=4)
+    assert not get_v2_runtime(worker).capture_failed
+    assert not should_replay_decode_graph_v2(worker, None, batch_size=2)
+    assert should_replay_decode_graph_v2(worker, SimpleNamespace(ready=True), batch_size=4)
     with pytest.raises(RuntimeError, match="not ready"):
-        should_replay_decode_graph(worker, SimpleNamespace(ready=False), batch_size=4)
+        should_replay_decode_graph_v2(worker, SimpleNamespace(ready=False), batch_size=4)
 
 
 pytestmark = pytest.mark.cpu_test

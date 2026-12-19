@@ -375,8 +375,12 @@ def test_capture_order_publication_registry_and_instance_scope(
     manager.capture()
     assert observed == [(m, k) for m in (Mode.PIECEWISE, Mode.FULL) for k in (512, 128, 16, 1)]
     assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
-    with pytest.raises(ValueError), manager.prefill_scope(scheduled()):
+    request = scheduled()
+    with pytest.raises(ValueError), manager.prefill_scope(request):
         assert manager.dispatch(1, 127, None).cg_mode == Mode.FULL
+        request.beam_data = {"r0": {}}
+        assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
+        request.beam_data = {}
         # A cached Prefill suffix can use FULL, while a Decode batch cannot.
         runner.req_states.num_computed_tokens_np[0] = 1024
         assert manager.dispatch(1, 127, None).cg_mode == Mode.PIECEWISE
@@ -393,6 +397,49 @@ def test_capture_order_publication_registry_and_instance_scope(
     assert manager._prefill_scope is None
     manager.capture()
     assert len(observed) == 8
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("piecewise", [False, True])  # type: ignore[misc]
+def test_prefill_subplans_reuse_one_capture_stream_per_manager(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, piecewise: bool
+) -> None:
+    # Exercise vLLM's real ModelCudaGraphManager.capture. The lower-level
+    # manager creates a new stream when none is passed and saves it on self.
+    captures: list[tuple[Mode, object]] = []
+
+    def capture(
+        manager: Any,
+        create_forward_fn: native.CreateForwardFn,
+        progress_bar_desc: str,
+        stream: object | None = None,
+    ) -> None:
+        manager.capture_stream = stream if stream is not None else object()
+        captures.append((next(iter(manager._capture_descs)), manager.capture_stream))
+
+    monkeypatch.setattr(native.CudaGraphManager, "capture", capture)
+    monkeypatch.setattr(native, "has_compiled_submodule", lambda model: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: None)
+    modes = ([Mode.PIECEWISE] if piecewise else []) + [Mode.FULL] * 4
+    first = make_manager(runner, piecewise=piecewise)
+    second = make_manager(runner, piecewise=piecewise)
+    for manager in (first, second):
+        captures.clear()
+        manager.capture(
+            model=torch.nn.Identity(),
+            model_state=None,
+            input_buffers=None,
+            intermediate_tensors=None,
+            block_tables=None,
+            attn_groups=[],
+            kv_cache_config=None,
+        )
+        assert manager.capture_stream is not None
+        assert captures == [(mode, manager.capture_stream) for mode in modes]
+    assert first.capture_stream is not second.capture_stream
+    first.clear()
+    assert first.capture_stream is None
+    assert second.capture_stream is not None
 
 
 @pytest.mark.parametrize("limit", [0, 1, 2, None])  # type: ignore[misc]
