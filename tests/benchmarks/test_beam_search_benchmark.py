@@ -110,8 +110,13 @@ def test_invalid_workload_parameters(tmp_path: Path, overrides: dict[str, int]) 
         workload.build_workload(workload_args(tmp_path, **overrides))
 
 
-def test_synthetic_constraint_document_has_one_path_per_beam(
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("widths", "paths_per_root"), [(None, 1), ([1, 2, 4], 4)]
+)
+def test_synthetic_constraint_document_supports_requested_widths(
     monkeypatch: pytest.MonkeyPatch,
+    widths: list[int] | None,
+    paths_per_root: int,
 ) -> None:
     monkeypatch.setitem(
         __import__("sys").modules,
@@ -126,12 +131,111 @@ def test_synthetic_constraint_document_has_one_path_per_beam(
         layout="spread",
         token_id_start=100,
         token_id_end=500,
+        alternate_beam_widths=widths,
     )
 
-    assert len(document["triples"]) == 4
-    assert all(len(triple) == 3 for triple in document["triples"])
-    flattened = [token for triple in document["triples"] for token in triple]
-    assert len(set(flattened)) == 12
+    triples = {tuple(triple) for triple in document["triples"]}
+    assert len(triples) == len(document["triples"]) == 4 * paths_per_root
+    for root in {triple[0] for triple in triples}:
+        branches = {(child, leaf) for first, child, leaf in triples if first == root}
+        assert len(branches) == paths_per_root
+        assert len({child for child, _ in branches}) == (1 if widths is None else 2)
+    assert len({token for triple in triples for token in triple}) == 12
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("repeat", "expected_calls", "steady_count", "switch_count"),
+    [(1, "aabbaba", 0, 6), (2, "aaabbbababa", 2, 10)],
+)
+def test_width_switch_keeps_batch_and_counts_same_schedule_outputs(
+    repeat: int, expected_calls: str, steady_count: int, switch_count: int
+) -> None:
+    calls: list[str] = []
+    captures = 0
+
+    class Engine:
+        def collective_rpc(self, method: Any) -> list[dict[str, int]]:
+            assert method is benchmark._cuda_snapshot
+            return [{"captures": captures, "allocated_bytes": 20, "reserved_bytes": 32}]
+
+        def beam_search(
+            self, prompts: list[dict[str, list[int]]], params: Any, **kwargs: Any
+        ) -> list[SimpleNamespace]:
+            nonlocal captures
+            assert prompts == [{"prompt_token_ids": [1]}, {"prompt_token_ids": [2]}]
+            assert kwargs["concurrency_limit"] == 2
+            if not calls or params.label != calls[-1]:
+                captures += 1
+            calls.append(params.label)
+            # Mismatch all of A's second measured batch (if present) and
+            # one request on the final switch back to A.
+            second_a = repeat == 2 and len(calls) == 3
+            final_switch = len(calls) == len(expected_calls)
+            output = []
+            for row, prompt in enumerate(prompts):
+                offset = 0 if params.label == "a" else 10
+                mismatch = second_a or (final_switch and row == 0)
+                output.append(
+                    SimpleNamespace(
+                        sequences=[
+                            SimpleNamespace(
+                                tokens=[*prompt["prompt_token_ids"], 20 + offset + rank],
+                                cum_logprob=-float(rank + mismatch),
+                            )
+                            for rank in range(2)
+                        ]
+                    )
+                )
+            return output
+
+    workload = [{"request_id": str(i), "input_ids": [i]} for i in (1, 2)]
+    params = {
+        "a": SimpleNamespace(label="a", dynamic_beam_widths=[2, 2, 2]),
+        "b": SimpleNamespace(label="b", dynamic_beam_widths=[1, 2, 2]),
+    }
+    result = benchmark._run_width_switch(
+        Engine(), workload, params, Namespace(beam_width=2, warmup_runs=1, repeat=repeat)
+    )
+
+    assert calls == list(expected_calls)
+    assert result["batch_size"] == 2
+    for phase in ("steady_a", "steady_b"):
+        steady = result["phases"][phase]
+        assert steady["cuda_graph_captures"] == 0
+        assert len(steady["batches"]) == repeat
+        assert steady["batches"][0]["batch_latency_ms"] >= 0
+        assert steady["batches"][0]["outputs_compared"] == 0
+        assert steady["outputs_compared"] == steady_count
+        assert steady["exact_outputs"] == (0 if phase == "steady_a" else steady_count)
+    switched = result["phases"]["switching"]
+    assert switched["cuda_graph_captures"] == 2 * repeat + 1
+    assert switched["outputs_compared"] == switch_count
+    assert switched["exact_outputs"] == switched["outputs_compared"] - 1
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("widths", [[4, 8], [9, 8, 8], [4, 8, 4], [8, 8, 8]])  # type: ignore[misc]
+def test_width_switch_rejects_incompatible_schedules(widths: list[int]) -> None:
+    args = benchmark.build_parser().parse_args(
+        [
+            "--model",
+            "model",
+            "--output-json",
+            "result.json",
+            "--workload-jsonl",
+            "workload.jsonl",
+            "--token-id-start",
+            "1000",
+            "--token-id-end",
+            "2000",
+            "--beam-width",
+            "8",
+        ]
+    )
+    args.alternate_beam_widths = widths
+    with pytest.raises(ValueError, match="--alternate-beam-widths"):
+        benchmark.validate_args(args)
 
 
 def test_run_once_calls_beam_search_and_reports_metrics() -> None:
