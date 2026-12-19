@@ -11,18 +11,14 @@ from typing import Any
 
 import torch
 
+# Re-exported for the NPU test and the benchmark, which import them from here.
+from tests.kernels.attention.cascade_beam_attn_cases import NPU_CASES as NPU_CASES
+from tests.kernels.attention.cascade_beam_attn_cases import NUM_HEADS as NUM_HEADS
 from vllm_gr.v1.attention.backends.cuda.context import CudaBeamAttentionContext
 from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadataBuilder
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.beam.session import BeamSearchSession
-
-NUM_HEADS = [(4, 4), (8, 2), (16, 2)]
-# (queries per beam, complete KV length, suffix KV length).
-CASES = [(1, 32, 8), (1, 64, 4), (1, 16, 4), (1, 16, 7), (1, 128, 1), (1, 32, 7)]
-NO_SHARED_PREFIX_CASE = (1, 8, 8)
-GPU_CASES = [NO_SHARED_PREFIX_CASE, *CASES]
-NPU_CASES = CASES
 
 
 @dataclass

@@ -22,6 +22,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache
 
+from tests.kernels.attention.cascade_beam_attn_cases import (
+    GPU_CASCADE_CASES,
+    GPU_PARAM_NAMES,
+    gpu_case_id,
+)
 from vllm_gr.v1.attention.backends.beam_attn_gpu import reshape_and_cache
 from vllm_gr.v1.attention.backends.cuda.beam_attn import (
     CudaBeamAttentionBackend as BeamAttentionBackend,
@@ -39,8 +44,6 @@ from vllm_gr.v1.beam.session import BeamSearchSession
 
 try:
     from tests.kernels.attention.cascade_beam_attn_utils import (
-        GPU_CASES,
-        NUM_HEADS,
         BeamAttnInputs,
         iter_beam_segments,
         prepare_inputs,
@@ -64,8 +67,6 @@ except ImportError:
         allow_module_level=True,
     )
 
-HEAD_SIZES = [128, 256]
-BLOCK_SIZES = [16, 32]
 DTYPES = [torch.float16, torch.bfloat16]
 
 
@@ -115,15 +116,15 @@ def run_reference_attention(inputs: BeamAttnInputs) -> torch.Tensor:
     return output
 
 
-@pytest.mark.parametrize("batch_size", [1, 4])  # type: ignore[misc]
-@pytest.mark.parametrize("beam_width", [16, 32])  # type: ignore[misc]
-@pytest.mark.parametrize("seq_lens_and_common_prefix", GPU_CASES)  # type: ignore[misc]
-@pytest.mark.parametrize("num_heads", NUM_HEADS)  # type: ignore[misc]
-@pytest.mark.parametrize("head_size", HEAD_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("dtype", DTYPES)  # type: ignore[misc]
-@pytest.mark.parametrize("block_size", BLOCK_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("soft_cap", [None, 50])  # type: ignore[misc]
-@pytest.mark.parametrize("fa_version", [2, 3])  # type: ignore[misc]
+# Every case and head layout runs every dtype, soft cap and FA version; batch,
+# beam, head size and block size are covered pairwise (see cascade_beam_attn_cases).
+@pytest.mark.parametrize(  # type: ignore[misc]
+    GPU_PARAM_NAMES,
+    [
+        pytest.param(*case[:5], getattr(torch, case[5]), *case[6:], id=gpu_case_id(case))
+        for case in GPU_CASCADE_CASES
+    ],
+)
 @torch.inference_mode()  # type: ignore[misc]
 def test_beam_cascade(
     batch_size: int,
