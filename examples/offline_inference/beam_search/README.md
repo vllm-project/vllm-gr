@@ -5,6 +5,16 @@ Run `quickstart.py` with a local OneRec model. The script calls
 to compile a temporary Constraint Table that restricts generation to your
 catalog. The commands below run from the repository root in Bash.
 
+## Entrypoints
+
+| Script | Use |
+| --- | --- |
+| [`quickstart.py`](quickstart.py) | First run with a natural-length prompt; see the [quickstart guide](quickstart.md). |
+| [`offline_beam_search.py`](offline_beam_search.py) | Advanced Beam flags, fixed prompt length, dynamic Beam widths, and profiling. |
+| [`benchmark.py`](benchmark.py) | Repeated cold-Prefill batch latency without a profiler; see [benchmark.md](benchmark.md). |
+| [`thinking.py`](thinking.py) | Ordinary thinking instead of Beam Search. |
+| [`cot.py`](cot.py) | Thinking before constrained SID Beam Search; requires `--catalog`. |
+
 ## Run the V1 example
 
 Install the [CUDA](../../../docs/getting_started/installation/gpu.md) or
@@ -18,7 +28,8 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 ```
 
 CUDA uses ModelRunner V2. On Ascend A2, add
-`--constraint-backend npu --execution eager` in the native Ascend environment.
+`--constraint-backend npu` in the native Ascend environment. Beam Decode graphs
+are enabled by default on both backends.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -68,7 +79,8 @@ python tools/constraints/build_constraint_triples.py \
 ```
 
 With `ONEREC_MODEL` set as above, run both commands with the same prompt.
-On Ascend, append `--constraint-backend npu --execution eager` to both commands.
+On native Ascend, append `--constraint-backend npu` to both commands. Beam
+Decode graphs are enabled by default.
 
 ```bash
 python examples/offline_inference/beam_search/quickstart.py \
@@ -84,7 +96,7 @@ The converter's `--catalog` reads the raw `catalog.json`. The quickstart's
 the model's tokenizer. Both runs encode the prompt at its natural length.
 
 The full-vocabulary run prints `beam_tokens` and can return candidates outside
-the catalog. In the constrained run, check that each `sid_tokens` list matches
+the catalog. In the constrained run, check that each `beam_tokens` list matches
 one of the two catalog entries, including the boundary markers. The small
 catalog can return fewer than 128 candidates, and the model and prompt determine
 their ranking.
@@ -160,11 +172,11 @@ After initializing your Ascend environment, set `ONEREC_MODEL` to the local
 checkpoint and pass the generated file explicitly:
 
 ```bash
-python examples/offline_inference/beam_search/offline_beam_search.py \
+python examples/offline_inference/beam_search/benchmark.py \
   --model "$ONEREC_MODEL" \
   --catalog "$ONEREC_WORKDIR/video_constraint_triples.json" \
   --prompt tests/resources/single_one_rec_prompt.txt \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --input-len 1024 --beam-width 128 --generated-steps 3 --batch-size 1 \
   --max-model-len 20480 --gpu-memory-utilization 0.5 \
   --warmup-runs 5 --repeat 30 \
@@ -267,7 +279,7 @@ belong to `offline_beam_search.py`. Library defaults can differ.
 
 | Parameter | Example value | How the example sets it |
 | --- | --- | --- |
-| `beam_graph_enabled` | `true` on CUDA | On Ascend, `--execution graph` enables Beam graphs and `--execution eager` disables them. CUDA ignores this flag. |
+| `beam_graph_enabled` | `true` | Beam Decode graphs are enabled by default on CUDA and Ascend; `--enforce-eager` disables them. |
 | `enable_radix_topk` | `false` | Library default; configure `gr.enable_radix_topk` to enable Radix selection on CUDA. |
 | `worker_decision` | `true` | The script enables Beam selection on the Worker. |
 | `beam_width` | `[128, 128, 128]` | `--beam-width` sets both the engine capacity and the request width. |
@@ -299,8 +311,8 @@ compiles a temporary artifact and fills in its path and digests.
 | Parameter | Example value | How to set it |
 | --- | --- | --- |
 | `gr.constraint_mode` | `table` | The script enables the table when you pass `--catalog`. It selects `none` for full-vocabulary Beam Search. |
-| `backend` | `cuda` | Use `--constraint-backend npu` on Ascend. |
-| `max_top_k` | `128` | The script sets this capacity to the candidate width. In YAML, set it to at least that width. |
+| `backend` | `cuda` | Use `--constraint-backend npu` on native Ascend; the example then writes `platform`. |
+| `max_top_k` | `128` | The script sets this capacity to the larger of `--beam-width` and `--candidate-width`. In YAML, set it to at least that width. |
 | `candidate_width` | Omitted, resolves to `128` | Use `--candidate-width` to set the candidates per Beam row independently of `--beam-width`. The accepted range is 1 through 256. Set it explicitly when the Beam width exceeds 256. |
 | `path` | `/absolute/path/to/video_constraint_table.safetensors` | In YAML, use the absolute path to the compiled artifact. |
 | `format` | `constraint_table_v1` | Use this format for the three-layer table. |
@@ -310,12 +322,11 @@ compiles a temporary artifact and fills in its path and digests.
 Use an absolute artifact path. Do not combine this canonical configuration with
 legacy `vllm_gr_*` keys in `additional_config`.
 
-The Python `vllm_gr_config` input and
-`additional_config["vllm_gr"]` use the same canonical serialization. Engine
-creation normalizes default fields in both forms and preserves unrelated
-`additional_config` entries. Equivalent GR settings therefore contribute the
-same configuration hash to vLLM's compilation cache, including when a disabled
-Constraint Table omits optional fields.
+The Python `gr` mapping and a YAML path passed as `config=` use the same
+canonical serialization. Engine creation normalizes default fields and preserves
+unrelated `additional_config` entries. Equivalent GR settings therefore
+contribute the same configuration hash to vLLM's compilation cache, including
+when a disabled Constraint Table omits optional fields.
 Normalization can change the cache key of a previously sparse configuration,
 so the first run after upgrading may compile again. Subsequent runs with the
 same normalized settings reuse the new cache key.
@@ -327,15 +338,15 @@ These values apply to the single-request CUDA command in
 
 | Parameter | Example value | How the example sets it |
 | --- | --- | --- |
-| `vllm_gr_config` | In-memory mapping | The script builds the mapping from its arguments. The Python API also accepts a YAML path. |
-| `async_scheduling` | `True` | EngineCore requires it for Beam Search V1 sessions. |
-| `enable_prefix_caching` | `True` | Enables Prefill prefix reuse. Correctness is independent of prefix caching. |
-| `enable_chunked_prefill` | `False` | The script processes the complete prompt in Prefill. |
+| `gr` (or `config`) | In-memory mapping | The script builds the mapping from its arguments and passes it with `gr=`. The Python API also accepts a YAML path via `config=`. |
+| `async_scheduling` | `True` | Packaged default; EngineCore requires it for Beam Search V1 sessions. |
+| `enable_prefix_caching` | `True` | Packaged default; enables Prefill prefix reuse. Correctness is independent of prefix caching. |
+| `enable_chunked_prefill` | `False` | Packaged default; the example processes the complete prompt in Prefill. |
 | `max_model_len` | `8192` | Set with `--max-model-len`. It must cover the prompt and generation budget. |
 | `max_num_batched_tokens` | `8192` | The script uses the larger of `max_model_len` and the batch's Prefill token budget. The full batch must fit when chunked Prefill is disabled. |
 | `max_num_seqs` | `128` | The script uses the larger of `--beam-width` and `--batch-size`. |
-| `max_logprobs` | `128` | The script uses `--candidate-width` when set and `--beam-width` otherwise. |
-| `enforce_eager` | `False` | The script sets it to `True` on Ascend with `--execution eager`. |
+| `max_logprobs` | `128` | The script uses the larger of `--beam-width` and `--candidate-width`. |
+| `enforce_eager` | `False` | `--enforce-eager` sets it to `True` on any backend; `benchmark.py` uses `--execution eager` (default `graph`). |
 
 ### Request parameters
 
@@ -365,21 +376,21 @@ tokens and an effective V1 budget of 3.
 
 ### Optional thinking before SID generation
 
-The same `--prompt` file can be used in three modes.
+The same `--prompt` file can be used with three scripts.
 
-| Options | Execution |
+| Script | Execution |
 | --- | --- |
-| Neither thinking flag | Direct Beam Search, with a Constraint Table if `--catalog` is provided |
-| `--enable-thinking` | Ordinary full-vocabulary LLM generation only; no catalog or SID Beam phase |
-| `--cot` | Ordinary thinking generation, followed by constrained SID Beam Search |
+| `offline_beam_search.py` | Direct Beam Search, with a Constraint Table if `--catalog` is provided |
+| `thinking.py` | Ordinary full-vocabulary LLM generation only; no catalog or SID Beam phase |
+| `cot.py` | Ordinary thinking generation, followed by constrained SID Beam Search |
 
-Choose either `--cot` or `--enable-thinking` with a checkpoint that
-supports thinking. The combined mode also requires dedicated `<think>` and `</think>`
-tokenizer tokens and a compatible SID catalog.
+Use `thinking.py` or `cot.py` with a checkpoint that supports thinking. The
+combined mode also requires dedicated `<think>` and `</think>` tokenizer tokens
+and a compatible SID catalog.
 
 #### CUDA setup and commands
 
-Native Ascend supports direct Beam Search only. Both thinking modes require
+Native Ascend supports direct Beam Search only. Both thinking scripts require
 ordinary generation. Run these examples in the CUDA environment with a
 checkpoint that supports thinking.
 
@@ -399,7 +410,7 @@ Direct full-vocabulary Beam Search uses fixed-length input preparation.
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend cuda --execution eager \
+  --constraint-backend cuda \
   --batch-size "$BATCH_SIZE" --beam-width 128 \
   --input-len 128 --generated-steps 3 --print-beams 5
 ```
@@ -410,10 +421,10 @@ opens the terminal thinking prefix as described below. `--max-tokens` limits the
 complete generated continuation, including any thinking and final answer:
 
 ```bash
-python -u examples/offline_inference/beam_search/offline_beam_search.py \
+python -u examples/offline_inference/beam_search/thinking.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend cuda --execution eager \
-  --batch-size "$BATCH_SIZE" --enable-thinking \
+  --constraint-backend cuda \
+  --batch-size "$BATCH_SIZE" \
   --max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 \
   --output-json "results/cot/thinking_b${BATCH_SIZE}.json"
@@ -424,20 +435,20 @@ your own catalog using the [Constraint Table instructions](#constraint-table-art
 
 ```bash
 ONEREC_TRIPLES=/absolute/path/to/constraint_triples.json
-python -u examples/offline_inference/beam_search/offline_beam_search.py \
+python -u examples/offline_inference/beam_search/cot.py \
   --model "$MODEL" --catalog "$ONEREC_TRIPLES" --prompt "$PROMPT" \
-  --constraint-backend cuda --execution eager \
+  --constraint-backend cuda \
   --batch-size "$BATCH_SIZE" --beam-width 128 --generated-steps 3 \
-  --cot --cot-max-tokens 1024 --max-model-len 8192 \
+  --cot-max-tokens 1024 --max-model-len 8192 \
   --temperature 0 --top-p 1 --top-k -1 --print-beams 5 \
   --output-json "results/cot/beam_b${BATCH_SIZE}.json"
 ```
 
 #### Input, budget and handoff contract
 
-Both thinking modes retain the complete input and ignore `--input-len`.
-Thinking-only mode also ignores `--catalog` and prints a notice when it is
-supplied. The CoT mode uses the catalog for its SID generation stage. Plain
+Both thinking scripts retain the complete input; `thinking.py` does not accept
+Beam or catalog arguments, while `cot.py` uses the catalog for its SID
+generation stage. Plain
 input uses the model's chat template. If that template emits a terminal empty
 `<think>...</think>` span, both modes reopen it without changing earlier token
 IDs. Thinking-only otherwise retains the template's output; the combined CoT
@@ -507,20 +518,23 @@ IDs, truncation status, per-row context lengths and final Beam results.
 
 These are functional examples, with no performance threshold or recommendation
 quality improvement claimed. Optional existing timing/profiling arguments are
-diagnostics. Change `--execution eager` to `--execution graph` to request the
-existing NPU graph path; normal runtime fallbacks remain applicable. A graph
-configuration or a SID Decode replay does not prove FULL Prefill replay, and
-this feature does not extend Prefill graph coverage. CUDA hardware validation
-of the combined workflow is not included.
+diagnostics. Beam Decode graphs are enabled by default; add
+`--enforce-eager` to compare against eager execution. Normal runtime fallbacks
+remain applicable. A graph configuration or a SID Decode replay does not prove
+FULL Prefill replay, and this feature does not extend Prefill graph coverage.
+CUDA hardware validation of the combined workflow is not included.
 
 ### NPU graph correctness regression
 
 With three generated steps, the NPU run performs Prefill followed by two
-Decode stages. Graph mode checks that the requested Beam graph shape was
-captured and replayed. A successful V2 PIECEWISE Decode replay increments
-`replays.piecewise_decode`. Check `fallbacks` separately for Decode graph
-fallbacks. For a Prefill-only run, `measured.fallbacks` is `null` if either
-snapshot lacks that counter.
+Decode stages. `benchmark.py` snapshots graph counters after warmup and requires
+each measured run to replay one FULL Decode graph per Decode stage with zero
+Decode fallbacks; a mismatch raises. `offline_beam_search.py` and
+`quickstart.py` report the requested Beam graph shapes and counters without
+failing on fallback. A successful V2 PIECEWISE Decode replay increments
+`replays.piecewise_decode`; check `fallbacks` separately for Decode graph
+fallbacks. For a Prefill-only benchmark run, `measured.fallbacks` is `null` if
+either snapshot lacks that counter.
 
 The focused CPU tests cover flat EngineArgs B=1/2/4 preservation, Prefill-only
 example output, native NONE/PIECEWISE/FULL shape misses, and captured-context
@@ -546,8 +560,9 @@ native compilation and Beam FULL Decode remain enabled. Captured B=2 outputs mus
 match the eager B=2 baseline (ordered tokens; scores within `abs=1e-4, rel=1e-5`).
 The uncaptured B=1 must remain valid without Beam FULL replay; cross-B exact
 determinism is not asserted. Captured context/KV/state-buffer addresses must stay
-unchanged, replay must resume for the final B=2, and N=1 must finish without Decode
-dispatches. This is a correctness test, not a profile or performance measurement.
+unchanged, replay must resume for the final B=2, and N=1/2 are rejected before
+dispatch because the enabled three-layer constraint table requires N=3. This is
+a correctness test, not a profile or performance measurement.
 
 #### Open precision limitation: NPU-PREFILL-PADDING-001
 
@@ -571,23 +586,24 @@ The default regression exercises a different, exact 256-token batch.
 
 ### Measure latency without profiling
 
-Use `--input-len` with `offline_beam_search.py` to set a fixed prompt length
-that includes the SID begin token. Its default is 1024 tokens.
+Use `--input-len` with `benchmark.py` to set a fixed prompt length that
+includes the SID begin token. Its default is 1024 tokens.
 
-Use `--repeat 20 --warmup-runs 3` to time 20 complete API calls after three
-untimed warmup batches, without configuring a profiler. Each call submits
+`benchmark.py` requires a positive `--repeat` (20 in the examples below) and
+accepts `--warmup-runs` (default 3) to time that many complete API calls after
+the untimed warmup batches. Each call submits
 `batch-size` copies of the prompt. Prefix caching stays enabled, but each row
 and run uses an independent cache salt, so Prefill is included in every sample.
 
 The `beam_benchmark` JSON log reports batch latency in milliseconds (mean, P50,
 P95, min/max), requests per second, actual returned Beams per second, and every
-sample. Percentiles use linear interpolation. `--output-json` optionally saves
+sample. `--execution eager` compares against eager execution; it defaults to
+`graph`. Percentiles use linear interpolation. `--output-json` optionally saves
 the same data and test conditions to a file. Only the last batch's Beams are
 printed. The timer covers `beam_search` until output objects return; engine
 startup, graph capture, warmup, pre-call prompt preparation, post-call result
 inspection, statistics collection and printing are excluded. Work performed
-inside the API is included. `--repeat` cannot be combined with `--profile-dir`.
-Without either option, the script still runs one batch.
+inside the API is included. `benchmark.py` does not accept profiler flags.
 
 From the repository root, run the NPU graph benchmark for B=1/2/4. Each
 invocation starts a full-vocabulary engine and captures a fixed `(B, W)` shape.
@@ -598,10 +614,10 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 BENCH_RUN="$PWD/test-results/graph_latency_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$BENCH_RUN"
 for B in 1 2 4; do
-  python -u examples/offline_inference/beam_search/offline_beam_search.py \
+  python -u examples/offline_inference/beam_search/benchmark.py \
     --model /path/to/OneRec_Qwen3_1.7B \
     --prompt tests/resources/single_one_rec_prompt.txt \
-    --constraint-backend npu --execution graph \
+    --constraint-backend npu \
     --batch-size "$B" --beam-width 128 --input-len 128 \
     --generated-steps 3 --print-beams 5 \
     --warmup-runs 3 --repeat 20 \
@@ -613,11 +629,11 @@ done
 Keep the model, prompt, generation budget, memory setting and device identical
 across B values. Request throughput is `B * repeat / total_timed_seconds`; batch
 latency divided by B is only amortized cost, not individual request latency.
-The `npu_beam_graph.measured` counters cover only measured runs. For multi-step
-generation, the example requires one FULL Decode replay per measured Decode
-stage and zero Decode fallbacks during measurement. Check `TND` and `BSND` for
-actual Prefill graph replays. The surrounding worker counters include warmup
-and are retained for diagnostics.
+The `npu_beam_graph.measured` counters in benchmark reports cover only measured
+runs. For multi-step generation, `benchmark.py` requires one FULL Decode replay
+per measured Decode stage and zero Decode fallbacks during measurement; a
+mismatch fails the run. Check `TND` and `BSND` for actual Prefill graph replays.
+The surrounding worker counters include warmup and are retained for diagnostics.
 
 ### Per-stage Beam widths through the Python API
 
@@ -772,7 +788,7 @@ parity alone do not establish unchanged recommendation quality.
 Add `--profile-dir /path/to/traces` to enable the vLLM Worker profiler. Collection
 starts after engine initialization and unprofiled warmup, and stops before graph
 statistics and Beam output printing. Without this option, no profiler is
-configured or started; use `--repeat` for separate latency measurements.
+configured or started; use `benchmark.py` for separate latency measurements.
 
 - `--profile-warmup-runs` defaults to 1; use 0 to include the first inference.
 - `--profile-runs` defaults to 1 and collects complete batches, each with one
@@ -792,7 +808,7 @@ mkdir -p "$PROFILE_RUN/logs"
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model /path/to/OneRec_Qwen3_1.7B \
   --prompt tests/resources/single_one_rec_prompt.txt \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --batch-size 2 --beam-width 128 --input-len 128 \
   --generated-steps 3 --print-beams 128 \
   --profile-dir "$PROFILE_RUN/profile/graph" \
@@ -825,9 +841,14 @@ For a schedule with Decode stages, the example configures
 These are previous-stage winner counts, hence Decode input widths; the engine
 also captures the capacity width. For `128,64,32`, the required Decode inputs
 are 128 and 64. The final 32 is a selection width, not another model-forward
-stage. With `--execution graph`, the example checks that all required `(B, W)`
-shapes were captured and that Decode replay occurred. For a single generated
-step, selection completes in Prefill and no Decode replay is required.
+stage. `benchmark.py` snapshots the NPU graph counters after warmup and strictly
+validates every measured run: a missing required `(B, W)` shape, a FULL Decode
+dispatch count mismatch, or any measured Decode fallback raises before the JSON
+report is written. `offline_beam_search.py` and `quickstart.py` report the
+requested shapes and replay counters without failing the run. Use `--execution
+eager` in `benchmark.py` (or `--enforce-eager` in the other scripts) for eager
+execution. For a single generated step, selection completes in Prefill and no
+Decode replay is required.
 
 #### Prepare paths and the NPU device
 
@@ -847,9 +868,9 @@ mkdir -p "$DYNAMIC_RUN/logs" "$DYNAMIC_RUN/json" "$DYNAMIC_RUN/profile"
 
 The directory creation must precede `tee`: the shell opens its log before Python
 runs. These commands disable independent Prefill graphs to isolate Decode;
-Beam Decode graphs remain enabled by `--execution graph`. Keep the Prefill
-setting and all other conditions unchanged when comparing schedules. Enabling
-Prefill graphs retains the precision boundary described earlier.
+Beam Decode graphs remain enabled by default. Keep the Prefill setting and all
+other conditions unchanged when comparing schedules. Enabling Prefill graphs
+retains the precision boundary described earlier.
 
 #### Benchmark B=1 and B=4
 
@@ -863,9 +884,9 @@ so the NPU full-vocabulary selector uses each stage's beam width.
 B=1:
 
 ```bash
-python -u examples/offline_inference/beam_search/offline_beam_search.py \
+python -u examples/offline_inference/beam_search/benchmark.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --batch-size 1 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --warmup-runs 3 --repeat 20 \
@@ -876,9 +897,9 @@ python -u examples/offline_inference/beam_search/offline_beam_search.py \
 B=4:
 
 ```bash
-python -u examples/offline_inference/beam_search/offline_beam_search.py \
+python -u examples/offline_inference/beam_search/benchmark.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --batch-size 4 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --warmup-runs 3 --repeat 20 \
@@ -891,22 +912,24 @@ Each invocation starts a separate engine. The B=1 Decode inputs contain 128 then
 change only the schedule to `128,128,128`, keep R=32, and use different output
 filenames. This compares two search schedules, not equal search coverage. Narrow
 widths can alter the returned set and low-precision scores; evaluate the quality
-tradeoff separately. Re-run with `--execution eager` when comparing Decode graph
-and eager execution under otherwise identical conditions.
+tradeoff separately. Re-run with `--execution eager` in `benchmark.py` (or
+`--enforce-eager` in the other scripts) when comparing Decode graph and eager
+execution under otherwise identical conditions.
 
 #### Profile B=1 and B=4 separately
 
-Use separate invocations for profiling and latency measurement. `--repeat`
-cannot be combined with `--profile-dir`; `--output-json` is a benchmark option
-and requires `--repeat`. The following collect five complete batches after one
-unprofiled warmup, and print only the last batch's results.
+Use separate invocations for profiling and latency measurement. Use
+`benchmark.py` for `--repeat` measurements and
+`offline_beam_search.py --profile-dir` for traces. The following collect five
+complete batches after one unprofiled warmup, and print only the last batch's
+results.
 
 B=1:
 
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --batch-size 1 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --profile-dir "$DYNAMIC_RUN/profile/b1_narrow" \
@@ -919,7 +942,7 @@ B=4:
 ```bash
 python -u examples/offline_inference/beam_search/offline_beam_search.py \
   --model "$MODEL" --prompt "$PROMPT" \
-  --constraint-backend npu --execution graph \
+  --constraint-backend npu \
   --batch-size 4 --beam-width 128 --input-len 128 --generated-steps 3 \
   --dynamic-beam-widths 128,64,32 --result-width 32 --print-beams 5 --no-prefill-graph \
   --profile-dir "$DYNAMIC_RUN/profile/b4_narrow" \
@@ -934,12 +957,12 @@ Graph counters include both warmup and collected batches.
 
 #### Optional increasing schedule at capacity 256, B=1
 
-This example uses eager execution within the B=1 capacity-256 validation scope;
-it does not claim B=4 capacity-256 hardware coverage. Reuse the same path/device
-setup:
+This example uses `--execution eager` within the B=1 capacity-256 validation
+scope; it does not claim B=4 capacity-256 hardware coverage. Reuse the same
+path/device setup:
 
 ```bash
-python -u examples/offline_inference/beam_search/offline_beam_search.py \
+python -u examples/offline_inference/beam_search/benchmark.py \
   --model "$MODEL" --prompt "$PROMPT" \
   --constraint-backend npu --execution eager \
   --batch-size 1 --beam-width 256 --input-len 128 --generated-steps 3 \
@@ -962,6 +985,9 @@ measurements and configuration. Optional schedule fields appear only when set.
 | Field | Meaning |
 | --- | --- |
 | `beam_width` | Engine capacity |
+| `candidate_width` | Explicit per-stage candidate width; `null` when omitted |
+| `candidate_widths` | Resolved per-stage candidate widths, e.g. `[128, 64, 64]` |
+| `prefill_graph_enabled` | Whether the Prefill graph is enabled on this run |
 | `dynamic_beam_widths` | Parsed retained widths, e.g. `[128, 64, 32]`; absent for an omitted schedule |
 | `result_width` | Explicit R; absent when omitted, in which case derive the default from the final width |
 | `batch_size`, `input_len`, `generated_steps` | Input and generation conditions |
@@ -971,16 +997,16 @@ measurements and configuration. Optional schedule fields appear only when set.
 | `runs[].returned_beams` | Actual total valid Beams returned across the whole batch in that run |
 | `requests_per_second` | Timed request throughput |
 | `returned_beams_per_second` | Timed throughput based on actual returned counts, not assumed B times R |
-| `npu_beam_graph` | Graph-run counters, including captured shapes and fallbacks; present for NPU graph benchmarking |
+| `npu_beam_graph` | Graph-run counters, including captured shapes and fallbacks; present for NPU graph runs. `benchmark.py` also includes measured deltas and fails on missing captured shapes, replay mismatch, or Decode fallback; `offline_beam_search.py` and `quickstart.py` report without failing. |
 
 The benchmark JSON contains conditions and timing/count metadata; it is not a
 serialized list of result sequences. Standard output separately prints
 `request=... returned_beams=...` for each request in the last batch, followed by
 up to `--print-beams` JSON records containing `request`, `rank`,
 `cumulative_logprob`, `finish_reason` and `stop_reason`. The records include
-`beam_token_ids` and `beam_tokens` by default. With `--catalog`, those fields
-are named `sid_token_ids` and `sid_tokens`. Both include the generated tokens
-and OneRec boundaries. Printing fewer ranks leaves the return counts intact.
+`beam_token_ids` and `beam_tokens`, including with `--catalog`. Both include the
+generated tokens and OneRec boundaries. Printing fewer ranks leaves the return
+counts intact.
 
 Compare latency only with matching model, prompt, constraint settings, device,
 B, capacity, input length, return limit, Prefill setting and measurement setup.
