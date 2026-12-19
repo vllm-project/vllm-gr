@@ -17,7 +17,10 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 
-from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
+from vllm_gr.v1.worker.cudagraph_capture import (
+    allow_native_graph_capture,
+    is_recoverable_capture_error,
+)
 
 
 class BeamDecodeCaptureUnsupported(RuntimeError):
@@ -181,7 +184,8 @@ class BeamDecodeGraph:
                     forward(False)
                     forward(False)
                     try:
-                        forward(True)
+                        with allow_native_graph_capture():
+                            forward(True)
                     except RuntimeError as error:
                         # Only the capture call can request V2's optional
                         # fallback. Warmup, synchronization and restoration

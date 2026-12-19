@@ -11,13 +11,15 @@ and vendor runtime you will use.
 | AMD Instinct and Radeon GPU (ROCm) | [ROCm installation](installation/rocm.md) |
 | Ascend NPU | [Ascend NPU installation](installation/npu.md) |
 | MLU | [MLU runtime](#mlu-runtime) |
+| MUSA (Moore Threads GPU) | [MUSA quickstart](../user_guide/musa_quickstart.md) |
 
 ## Runtime compatibility
 
-The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.34.0**. The
+The built-in CUDA, ROCm, Ascend, and MUSA platforms require **vLLM 0.34.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
 uses the native GR platform plugin and an empty-device vLLM build.
+The MUSA install uses a prepared vLLM-MUSA environment.
 
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
@@ -93,7 +95,7 @@ cd vllm-gr
 ```
 
 When installing, set `VLLM_GR_TARGET_DEVICE` to `cuda` for CUDA or ROCm,
-`npu` for Ascend, or `mlu` for MLU.
+`npu` for Ascend, `mlu` for MLU, or `musa` for MUSA.
 [ROCm vLLM-GR installation](installation/rocm.md#install-vllm-gr)
 requires extra `--no-deps` and `--no-build-isolation` arguments so the
 CUDA dependency file does not replace the [ROCm vLLM build](installation/rocm.md#install-vllm-from-source).
