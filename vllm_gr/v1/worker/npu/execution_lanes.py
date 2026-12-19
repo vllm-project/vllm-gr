@@ -8,6 +8,7 @@ disabled by default with zero impact on existing serial NPU/CUDA execution.
 
 from __future__ import annotations
 
+import uuid
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -46,14 +47,24 @@ class LaneExecutionConfig:
         """Fail fast on unsupported Phase 1 lane configurations."""
         if not self.enabled:
             return
-        if self.tp_size != 1:
+        if isinstance(self.tp_size, bool) or not isinstance(self.tp_size, int) or self.tp_size != 1:
             raise ValueError(
-                f"Core-limited NPU lanes require tp_size == 1 in Phase 1, got {self.tp_size}"
+                f"Core-limited NPU lanes require tp_size == 1 in Phase 1, got {self.tp_size!r}"
             )
-        if self.num_lanes < 1:
-            raise ValueError(f"num_lanes must be >= 1, got {self.num_lanes}")
-        if self.max_pending_requests < 1:
-            raise ValueError(f"max_pending_requests must be >= 1, got {self.max_pending_requests}")
+        if (
+            isinstance(self.num_lanes, bool)
+            or not isinstance(self.num_lanes, int)
+            or self.num_lanes < 1
+        ):
+            raise ValueError(f"num_lanes must be an integer >= 1, got {self.num_lanes!r}")
+        if (
+            isinstance(self.max_pending_requests, bool)
+            or not isinstance(self.max_pending_requests, int)
+            or self.max_pending_requests < 1
+        ):
+            raise ValueError(
+                f"max_pending_requests must be an integer >= 1, got {self.max_pending_requests!r}"
+            )
         if self.allow_graph_replay:
             raise ValueError(
                 "allow_graph_replay=True is unsupported until Phase 2 graph qualification"
@@ -84,12 +95,13 @@ class LaneExecutionConfig:
 
 @dataclass(frozen=True)
 class LaneLease:
-    """Generation-fenced ownership token binding a batch to a specific lane."""
+    """Generation- and dispatcher-fenced ownership token binding a batch to a lane."""
 
     lane_id: int
     batch_id: str
     generation: int
     budget: CoreBudget
+    dispatcher_token: str = ""
 
 
 @dataclass
@@ -127,6 +139,7 @@ class BoundedLaneDispatcher:
     ) -> None:
         config.validate(capability)
         self.config = config
+        self._dispatcher_token = uuid.uuid4().hex
         self._pending: deque[str] = deque()
         self._generation = 0
         self._draining = False
@@ -166,8 +179,13 @@ class BoundedLaneDispatcher:
 
     def get_lane(self, lane_id: int) -> LaneExecutionState:
         """Return the state holder for ``lane_id``."""
-        if lane_id < 0 or lane_id >= len(self._lanes):
-            raise ValueError(f"invalid lane_id: {lane_id}")
+        if (
+            isinstance(lane_id, bool)
+            or not isinstance(lane_id, int)
+            or lane_id < 0
+            or lane_id >= len(self._lanes)
+        ):
+            raise ValueError(f"invalid lane_id: {lane_id!r}")
         return self._lanes[lane_id]
 
     def submit_or_admit(self, batch_id: str) -> LaneLease | None:
@@ -224,6 +242,24 @@ class BoundedLaneDispatcher:
             )
         lane.clear_transient_state()
         lane.state = self._settled_state()
+
+    def cancel_pending(self, batch_id: str) -> bool:
+        """Withdraw a queued (not yet admitted) ``batch_id`` from the pending queue.
+
+        Returns ``True`` if ``batch_id`` was removed, or ``False`` if it was not pending.
+        Active batches must be cancelled via :meth:`cancel` with their ``LaneLease``.
+        """
+        if not batch_id:
+            raise ValueError("batch_id must be a non-empty string")
+        try:
+            self._pending.remove(batch_id)
+        except ValueError:
+            return False
+        if self._draining and not self._pending:
+            for lane in self._lanes:
+                if lane.state == LaneState.IDLE:
+                    lane.state = LaneState.DRAINING
+        return True
 
     def cancel(self, lease: LaneLease) -> LaneExecutionState:
         """Mark an active lane ``CANCELLING`` while retaining buffers until device completion."""
@@ -295,6 +331,7 @@ class BoundedLaneDispatcher:
             batch_id=batch_id,
             generation=self._generation,
             budget=lane.budget,
+            dispatcher_token=self._dispatcher_token,
         )
         lane.state = LaneState.ADMITTED
         lane.active_lease = lease
@@ -302,8 +339,14 @@ class BoundedLaneDispatcher:
         return lease
 
     def _validate_active_lease(self, lease: LaneLease) -> LaneExecutionState:
+        if not isinstance(lease, LaneLease):
+            raise ValueError(f"Stale or unknown lease {lease!r}")
         lane = self.get_lane(lease.lane_id)
-        if lane.active_lease is None or lane.active_lease != lease:
+        if (
+            lane.active_lease is None
+            or lease.dispatcher_token != self._dispatcher_token
+            or lane.active_lease is not lease
+        ):
             raise ValueError(
                 f"Stale or unknown lease {lease!r} for lane {lease.lane_id} "
                 f"(active={lane.active_lease!r})"
