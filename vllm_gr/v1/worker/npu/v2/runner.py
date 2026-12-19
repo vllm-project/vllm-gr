@@ -27,6 +27,7 @@ from vllm_gr.v1.worker.runner import (
     sample_gr_tokens,
 )
 
+from . import ranking
 from .execution import AscendBeamRuntime
 from .kv_cache import extend_kv_cache, install_beam_kv_allocation_policy
 
@@ -151,7 +152,9 @@ class AscendGRModelRunner(NPUModelRunner):
             self._gr_pending_stage_sample = True
         return result
 
-    _sample_tokens_with_gr = sample_gr_tokens(NPUModelRunner.sample_tokens)
+    _sample_tokens_with_gr = sample_gr_tokens(
+        ranking.make_patched_sample_tokens_ranking_npu(NPUModelRunner.sample_tokens)
+    )
 
     def sample_tokens(self, *args: Any, **kwargs: Any) -> Any:
         self._gr_failed_stage_owner = None

@@ -86,6 +86,33 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
 
         apply_engine_core_config_sanitizer(EngineCoreProc)
 
+    def configure_ranking_model(self, config) -> None:
+        from vllm_gr.models.registry import ranking_gr_model
+
+        if not ranking_gr_model(config):
+            return
+        config.scheduler_config.async_scheduling = False
+        if config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("Dense ranking on Ascend currently requires TP=1")
+
+    def install_ranking_attention_hooks(self) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        from vllm_gr.v1.worker.npu.v2 import ranking
+
+        NPUModelRunner.execute_model = ranking.make_patched_execute_model_ranking_npu(
+            NPUModelRunner.execute_model
+        )
+        NPUModelRunner.prepare_inputs = ranking.make_patched_prepare_inputs_ranking_npu(
+            NPUModelRunner.prepare_inputs
+        )
+        NPUModelRunner.sample_tokens = ranking.make_patched_sample_tokens_ranking_npu(
+            NPUModelRunner.sample_tokens
+        )
+        NPUModelRunner._dummy_sampler_run = ranking.make_patched_dummy_sampler_run_ranking_npu(
+            NPUModelRunner._dummy_sampler_run
+        )
+
     def get_beam_limits(self, config):
         from vllm_gr.config import GRConfig
 
