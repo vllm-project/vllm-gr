@@ -187,11 +187,11 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     import msgspec
     import vllm.v1.engine.core as native_core
 
-    import vllm_gr.patch as runtime_patch
     from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.beam_requests import make_multi_batch_request
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
-    from vllm_gr.v1.engine.core import GREngineCore, _validate_gr_submission
+    from vllm_gr.v1.engine import protocol
+    from vllm_gr.v1.engine.core import GREngineCore
 
     config = config_host(
         {"vllm_gr": {"gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}}}
@@ -213,15 +213,10 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
         self.model_executor = SimpleNamespace(collective_rpc=mock.Mock())
 
     monkeypatch.setattr(native_core.EngineCore, "__init__", native_init)
-    monkeypatch.setattr(runtime_patch, "_LAST_BEAM_PATCH_REPORT", None)
-    # Keep the real requests applicator and verifier. Other child capabilities
-    # do not own startup capacity and would require a device/model fixture.
-    requests_plan = runtime_patch._engine_core_beam_patches()[:1]
-    monkeypatch.setattr(runtime_patch, "_engine_core_beam_patches", lambda: requests_plan)
     # This test isolates child capacity activation. Full worker readiness has
     # independent cross-rank coverage in test_worker_readiness.py.
     monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness",
+        "vllm_gr.v1.engine.startup.verify_engine_backend_readiness",
         mock.Mock(return_value=trie_count),
     )
 
@@ -232,7 +227,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
     platform = AscendGRPlatform()
     for _ in range(2):
         platform.prepare_gr_engine_child()
-        runtime_patch.initialize_engine_core_beam_patches()
+        protocol.check_gr_wire_values()
         platform.prepare_gr_core_config(config)
         core = GREngineCore(config, mock.Mock(), False)
         assert native_core.EngineCore.__init__ is native_init
@@ -248,7 +243,7 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
             items=(request.items[0], msgspec.structs.replace(request.items[1], trie_id=trie_count)),
         )
         with pytest.raises(GRAdmissionError, match="trie_id"):
-            _validate_gr_submission(core, bad)
+            core.beam_processor.validate_request(bad, core.scheduler.gr_trie_count)
         good = msgspec.structs.replace(
             request,
             items=(
@@ -256,19 +251,19 @@ def test_ascend_child_activates_live_trie_capacity_before_first_core_initializat
                 request.items[1],
             ),
         )
-        _validate_gr_submission(core, good)
+        core.beam_processor.validate_request(good, core.scheduler.gr_trie_count)
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
+def test_ascend_child_does_not_start_native_core_when_wire_validation_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    import vllm_gr.patch as runtime_patch
     from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr import platforms
-    from vllm_gr.v1.engine import engine_core_patch
+    from vllm_gr.v1.engine import protocol
+    from vllm_gr.v1.engine.compat import creation as engine_core_patch
 
     _, vendor = _install_fake_ascend_config(monkeypatch, mock.Mock(), install=False)
     native_entry = vendor._run_engine_core_patch_func
@@ -281,11 +276,11 @@ def test_ascend_child_does_not_start_native_core_when_required_patching_fails(
         parallel_config=SimpleNamespace(data_parallel_size=1),
     )
     monkeypatch.setattr(
-        runtime_patch,
-        "initialize_engine_core_beam_patches",
-        mock.Mock(side_effect=RuntimeError("required child patch failed")),
+        protocol,
+        "check_gr_wire_values",
+        mock.Mock(side_effect=RuntimeError("wire validation failed")),
     )
-    with pytest.raises(RuntimeError, match="required child patch failed"):
+    with pytest.raises(RuntimeError, match="wire validation failed"):
         engine_core_patch.run_engine_core(vllm_config=config)
     native_entry.assert_not_called()
 
