@@ -21,6 +21,12 @@ from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendErr
 if TYPE_CHECKING:
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
+# The frontend and every admission layer refuse an unavailable excluded_sids with this.
+SID_EXCLUSIONS_UNAVAILABLE = (
+    "excluded_sids is not supported on this platform or deployment, "
+    "or not enabled (gr.enable_sid_exclusions)"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class BeamLimits:
@@ -37,6 +43,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_sid_exclusions: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -57,6 +64,7 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_sid_exclusions) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):
@@ -120,6 +128,40 @@ def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
         raise ValueError(error)
 
 
+def request_has_exclusions(request: BeamBatchRequest) -> bool:
+    """Return True when any item carries an ``excluded_sids`` array."""
+    return any(item.excluded_sids is not None for item in request.items)
+
+
+def validate_sid_exclusion_request(config: Any, request: BeamBatchRequest) -> None:
+    """Refuse ``excluded_sids`` that no platform can apply; platforms then add their own checks.
+
+    SID step 2 holds a SID's last token only in a request that generates exactly one
+    three-token SID, and every listed token must be inside the model vocabulary.
+    """
+    steps = request.beam_params.max_tokens
+    if steps != 3:
+        raise GRDeviceRequestError(
+            f"excluded_sids needs 3-token SIDs; this request generates {steps} tokens "
+            "besides begin/end tokens (use max_tokens=3, or 5 counting both)"
+        )
+    vocab = int(config.model_config.get_vocab_size())
+    for prompt, item in enumerate(request.items):
+        sids = item.excluded_sids
+        if sids is None:
+            continue
+        if sids.shape[1] != 3:
+            raise GRDeviceRequestError(
+                f"excluded_sids for prompt {prompt} has {sids.shape[1]} tokens per SID, not 3"
+            )
+        if int(sids.max()) >= vocab:
+            sid = sids[(sids >= vocab).any(axis=1).argmax()]
+            raise GRDeviceRequestError(
+                f"excluded_sids SID {sid.tolist()} has token {int(sid.max())}, outside the "
+                f"model vocabulary [0, {vocab})"
+            )
+
+
 def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = None) -> None:
     """Check execution support without importing a device runtime."""
     limits = beam_limits(config)
@@ -136,6 +178,8 @@ def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = No
         platform is not None
         and limits.platform_class == f"{type(platform).__module__}.{type(platform).__qualname__}"
     )
+    if limits.supports_sid_exclusions and request is not None and request_has_exclusions(request):
+        validate_sid_exclusion_request(config, request)
     if same_platform and platform is not None:
         platform.validate_gr_request(config, request)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
@@ -149,6 +193,12 @@ def validate_gr_device_config(config: Any, request: BeamBatchRequest | None = No
         )
     ):
         raise GRDeviceRequestError("The admitted GR platform does not support dynamic Beam widths")
+    if (
+        not limits.supports_sid_exclusions
+        and request is not None
+        and request_has_exclusions(request)
+    ):
+        raise GRDeviceRequestError(SID_EXCLUSIONS_UNAVAILABLE)
 
 
 def engine_request_validator(config: Any) -> Callable[[BeamBatchRequest], None] | None:

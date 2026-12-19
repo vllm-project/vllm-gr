@@ -11,6 +11,7 @@ from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 
@@ -72,7 +73,11 @@ class _BatchSelf:
                 )
             )
         )
+        self.engine_client.vllm_config.model_config = SimpleNamespace(get_vocab_size=lambda: 100)
         publish_test_limits(self.engine_client.vllm_config, "cuda")
+        self.engine_client.vllm_config.additional_config["vllm_gr_limits"][
+            "supports_sid_exclusions"
+        ] = True
         self.model_config = SimpleNamespace(max_model_len=4096)
         self.default_sampling_params: dict[str, Any] = {}
         self.override_max_tokens = None
@@ -352,7 +357,7 @@ def test_prefix_cache_prefill_budget_fallback_preserves_prompt_order_and_selecto
         BeamSearchEngineError,
         failure_exception,
     )
-    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_TRIE_IDS
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
     from vllm_gr.v1.beam.batch_contracts import (
         PREFILL_BUDGET_EXCEEDED_CODE,
         BeamBatchFailure,
@@ -377,9 +382,11 @@ def test_prefix_cache_prefill_budget_fallback_preserves_prompt_order_and_selecto
     delegated: list[tuple[str, int]] = []
 
     async def original(_serving: Any, request: Any, _raw_request: Any) -> str:
-        selectors = _COMPLETION_TRIE_IDS.get()
-        assert selectors is not None
-        delegated.extend(zip(request.prompt, selectors, strict=True))
+        records = _COMPLETION_PROMPTS.get()
+        assert records is not None
+        delegated.extend(
+            (prompt, trie_id) for prompt, (_, (trie_id, _)) in zip(request.prompt, records)
+        )
         return "per-prompt response"
 
     monkeypatch.setattr(serving, "beam_search", beam_search)
@@ -544,15 +551,230 @@ def test_invalid_selectors_are_rejected_before_fallback(
     assert not serving.beam_calls
 
 
+_SID = [1, 2, 3]
+_OTHER = [4, 5, 6]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "prompts,value,expected",
+    [
+        (1, [[_OTHER, _SID, _OTHER]], [[_SID, _OTHER]]),
+        (1, [[]], [None]),
+        (2, [None, [_OTHER, _SID]], [None, [_SID, _OTHER]]),
+        (2, ([_SID], [_OTHER]), [[_SID], [_OTHER]]),
+    ],
+)
+def test_excluded_sids_xargs_reach_the_batched_session_per_prompt(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    prompts: int,
+    value: Any,
+    expected: Any,
+) -> None:
+    serving = make_serving(engine_inputs=list(range(prompts)))
+    request = make_request(prompt=["a"] * prompts, vllm_xargs={"excluded_sids": value})
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == (
+        f"response-for-{prompts}"
+    )
+    assert _rows(serving.beam_calls[0]["excluded_sids"]) == expected
+    assert serving.beam_calls[0]["trie_ids"] is None
+
+
+def _rows(entries: list[Any]) -> list[Any]:
+    """Per-prompt normalized arrays as nested lists, after checking their wire form."""
+    for entry in entries:
+        assert entry is None or (entry.dtype == np.int32 and entry.flags.c_contiguous)
+    return [None if entry is None else entry.tolist() for entry in entries]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "overrides", [{}, {"prompt_lengths": {0: 10, 1: 20}}], ids=["batched", "per-prompt"]
+)
+def test_invalid_excluded_sids_are_refused_before_any_route(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    overrides: dict[str, Any],
+) -> None:
+    serving = make_serving(engine_inputs=[0, 1], **overrides)
+    request = make_request(
+        prompt=["a", "b"], vllm_xargs={"excluded_sids": [[], [[1, 2], [4, 5, -1]]]}
+    )
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert serving.error[1]["status_code"] == 400
+    assert "excluded_sids[1][0] has 2 tokens" in serving.error[0]
+    assert not delegate and not serving.beam_calls and not serving.render_calls
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "overrides", [{}, {"prompt_lengths": {0: 10, 1: 20}}], ids=["batched", "per-prompt"]
+)
+def test_excluded_sids_outside_the_vocabulary_name_the_callers_prompt(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    overrides: dict[str, Any],
+) -> None:
+    serving = make_serving(engine_inputs=[0, 1], **overrides)
+    serving.engine_client.vllm_config.model_config.get_vocab_size = lambda: 6
+    request = make_request(
+        prompt=["a", "b"], vllm_xargs={"excluded_sids": [[[1, 2, 3]], [[0, 0, 1], [1, 9, 0]]]}
+    )
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert serving.error[1]["status_code"] == 400
+    assert serving.error[0] == (
+        "excluded_sids[1][1] has token 9, outside the model vocabulary [0, 6)"
+    )
+    assert not delegate and not serving.beam_calls and not serving.render_calls
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_excluded_sids_are_refused_before_conversion_where_unsupported(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+) -> None:
+    serving = make_serving(engine_inputs=[0, 1])
+    serving.engine_client.vllm_config.additional_config["vllm_gr_limits"][
+        "supports_sid_exclusions"
+    ] = False
+    request = make_request(prompt=["a", "b"], vllm_xargs={"excluded_sids": [None, [[1, 2]]]})
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert serving.error[0] == (
+        "excluded_sids is not supported on this platform or deployment, "
+        "or not enabled (gr.enable_sid_exclusions)"
+    )
+    assert serving.error[1]["status_code"] == 400
+    assert not delegate and not serving.beam_calls and not serving.render_calls
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "prompts,value,message",
+    [
+        (2, [[_SID]], "must contain one list per prompt"),
+        (2, "abc", "must contain one list per prompt"),
+        (2, [5, 6], "must contain one list per prompt"),
+        (1, [], "must contain one list per prompt"),
+        (1, [_SID], "excluded_sids[0][0] must be a list of 3 tokens; excluded_sids holds one"),
+        # The batch size is checked before any list is converted.
+        (5, [[_SID]] * 4 + [[[1, 2]]], "Beam batch size 5 is not in"),
+    ],
+)
+def test_excluded_sids_xargs_must_be_nested_per_prompt(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    prompts: int,
+    value: Any,
+    message: str,
+) -> None:
+    serving = make_serving()
+    request = make_request(prompt=["a"] * prompts, vllm_xargs={"excluded_sids": value})
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert message in serving.error[0]
+    assert not delegate and not serving.beam_calls
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_fallback_carries_each_prompts_record(
+    monkeypatch: pytest.MonkeyPatch,
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+) -> None:
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
+
+    seen: list[Any] = []
+
+    async def original(*args: Any) -> str:
+        seen.extend(_COMPLETION_PROMPTS.get())
+        return "per-prompt response"
+
+    monkeypatch.setattr(patch_module, "_original_create_completion", original)
+    request = make_request(
+        prompt=["a", "b"],
+        vllm_xargs={"excluded_sids": [[_OTHER, _SID, _SID], []], "trie_ids": [1, 0]},
+    )
+    serving = make_serving(engine_inputs=[0, 1], prompt_lengths={0: 10, 1: 20})
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "per-prompt response"
+    assert [(index, trie_id) for index, (trie_id, _) in seen] == [(0, 1), (1, 0)]
+    assert _rows([sids for _, (_, sids) in seen]) == [[_SID, _OTHER], None]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "lists,message,engine_calls",
+    [
+        (
+            [None, [_OTHER], [_SID], None],
+            "excluded_sids removed every candidate of prompt 2 at SID step 2",
+            3,
+        ),
+        # Refused under the caller's index before any route, the fallback included.
+        ([None, [_OTHER], [[1, 2]], None], "excluded_sids[2][0] has 2 tokens; each SID needs 3", 0),
+    ],
+    ids=["emptied", "width"],
+)
+def test_fallback_errors_name_the_callers_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    lists: list[Any],
+    message: str,
+    engine_calls: int,
+) -> None:
+    """Each fallback session holds one prompt, which its engine call names prompt 0."""
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_gr.config import execution
+    from vllm_gr.entrypoints.beam_search.exceptions import failure_exception
+    from vllm_gr.entrypoints.openai import serving_engine
+    from vllm_gr.entrypoints.openai.beam_search_patch import beam_search_dispatch
+    from vllm_gr.v1.beam.batch_contracts import emptied_prompt_failure
+
+    calls: list[dict[str, Any]] = []
+
+    async def engine(self: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        sids = kwargs.get("excluded_sids")
+        if sids is not None and sids[0].tolist() == [_SID]:
+            raise failure_exception(emptied_prompt_failure(0))
+        yield SimpleNamespace(prompt=None)
+
+    async def upstream(serving: Any, request: Any, raw_request: Any) -> Any:
+        """Upstream's per-prompt Beam calls and its 400 for a validation error."""
+        try:
+            for prompt in request.prompt:
+                async for _ in serving.beam_search(prompt=prompt, request_id="r", params="p"):
+                    pass
+        except VLLMValidationError as error:
+            return serving.create_error_response(str(error), status_code=400)
+        return "per-prompt response"
+
+    monkeypatch.setattr(execution, "require_beam_config", lambda config: None)
+    monkeypatch.setattr(serving_engine, "beam_search", engine)
+    monkeypatch.setattr(patch_module, "_original_create_completion", upstream)
+    # Differing prompt lengths give differing budgets, which declines the batch.
+    serving = make_serving(prompt_lengths={0: 10, 1: 20, 2: 30, 3: 40})
+    serving.beam_search = MethodType(beam_search_dispatch, serving)  # type: ignore[method-assign]
+    request = make_request(prompt=["a", "b", "c", "d"], vllm_xargs={"excluded_sids": lists})
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert serving.error[0] == message and serving.error[1]["status_code"] == 400
+    assert len(calls) == engine_calls
+
+
 def test_fallback_resets_selectors_on_error(
     monkeypatch: pytest.MonkeyPatch,
     make_serving: Callable[..., _BatchSelf],
     make_request: Callable[..., Any],
 ) -> None:
-    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_TRIE_IDS
+    from vllm_gr.entrypoints.openai.beam_search_patch import _COMPLETION_PROMPTS
 
     async def fail(*args: Any) -> None:
-        assert next(_COMPLETION_TRIE_IDS.get()) == 1
+        assert next(_COMPLETION_PROMPTS.get()) == (0, (1, None))
         raise RuntimeError("upstream failure")
 
     monkeypatch.setattr(patch_module, "_original_create_completion", fail)
@@ -563,7 +785,7 @@ def test_fallback_resets_selectors_on_error(
                 make_serving(max_num_seqs=2),
                 make_request(prompt=["a"] * 4, vllm_xargs={"trie_ids": [1, 0, 1, 0]}),
             )
-        assert _COMPLETION_TRIE_IDS.get() is None
+        assert _COMPLETION_PROMPTS.get() is None
 
     asyncio.run(run())
 

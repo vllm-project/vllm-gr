@@ -25,6 +25,7 @@ from vllm.v1.engine import EngineCoreRequest
 from vllm_gr.config import (
     MAX_BEAM_WIDTH,
     MAX_CANDIDATE_WIDTH,
+    MAX_EXCLUDED_SIDS_PER_PROMPT,
     SUPPORTED_BEAM_BATCH_SIZES,
 )
 from vllm_gr.config.beam_widths import (
@@ -32,12 +33,17 @@ from vllm_gr.config.beam_widths import (
     final_retained_width,
     per_parent_width_error,
 )
+from vllm_gr.v1.beam.sid_exclusions import check_canonical_sids
 
 BEAM_BATCH_PROTOCOL_VERSION = 2
 DEFAULT_CONSTRAINT_RESOURCE_ID = "default"
 # Terminal codes for requests the engine refused before the session started.
 ADMISSION_REJECTED_CODE = "admission_rejected"
 PREFILL_BUDGET_EXCEEDED_CODE = "prefill_budget_exceeded"
+# Terminal code for a prompt whose own excluded_sids removed every candidate at SID step 2.
+EMPTIED_PROMPT_CODE = "excluded_sids_emptied_prompt"
+# Terminal code for a request whose final stage kept no candidate.
+NO_VALID_BEAMS_CODE = "no_valid_beams"
 # Terminal result key on ``EngineCoreOutput.kv_transfer_params``. The field is
 # untyped IPC, so every reader has to tolerate the shapes in
 # ``admission_rejection`` below.
@@ -97,6 +103,29 @@ def to_int64_tokens(
     return tokens
 
 
+def _validate_excluded_sids(value: object, index: int) -> None:
+    """Check that one item's ``excluded_sids`` rows are canonical (see ``sid_exclusions``).
+
+    The SID width and the vocabulary bound depend on the model; platform admission checks them.
+    """
+    if value is None:
+        return
+    label = f"items[{index}].excluded_sids"
+    # Exact type: a masked array can hide a negative token from min().
+    if type(value) is not np.ndarray:
+        _fail(f"{label} must be an int32 ndarray or None")
+    if value.dtype != np.int32 or value.ndim != 2:
+        _fail(f"{label} must be a 2-D int32 array")
+    if not value.flags.c_contiguous:
+        _fail(f"{label} must be C-contiguous")
+    if not 1 <= value.shape[0] <= MAX_EXCLUDED_SIDS_PER_PROMPT:
+        _fail(f"{label} must contain between 1 and {MAX_EXCLUDED_SIDS_PER_PROMPT} rows")
+    try:
+        check_canonical_sids(value)
+    except ValueError as error:
+        _fail(f"{label} {error}")
+
+
 class BeamBatchItem(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -107,6 +136,8 @@ class BeamBatchItem(
     item_index: int
     request: BeamEngineCoreRequest
     trie_id: int = 0
+    # Trailing field, no protocol bump: canonical SID rows this prompt must not return.
+    excluded_sids: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # Existing frontend/native input processors may still produce lists.
@@ -249,6 +280,12 @@ class BeamBatchFailure(
     code: str
     message: str
     item_index: int | None
+
+
+def emptied_prompt_failure(prompt: int) -> BeamBatchFailure:
+    """The failure for a ``prompt`` whose own ``excluded_sids`` left it without a beam."""
+    message = f"excluded_sids removed every candidate of prompt {prompt} at SID step 2"
+    return BeamBatchFailure(EMPTIED_PROMPT_CODE, message, prompt)
 
 
 class BeamBatchResult(
@@ -520,6 +557,7 @@ def validate_beam_batch_request(request: BeamBatchRequest) -> None:
             _fail("item.request must be an EngineCoreRequest")
         if type(item.trie_id) is not int or item.trie_id < 0:
             _fail("item.trie_id must be a non-negative integer")
+        _validate_excluded_sids(item.excluded_sids, expected_index)
         request_id = _non_empty_string(
             f"items[{expected_index}].request.request_id",
             item.request.request_id,
@@ -862,6 +900,8 @@ __all__ = [
     "ADMISSION_REJECTED_CODE",
     "BEAM_BATCH_PROTOCOL_VERSION",
     "DEFAULT_CONSTRAINT_RESOURCE_ID",
+    "EMPTIED_PROMPT_CODE",
+    "NO_VALID_BEAMS_CODE",
     "SUPPORTED_BEAM_BATCH_SIZES",
     "BeamBatchFailure",
     "BeamBatchItem",
@@ -877,6 +917,7 @@ __all__ = [
     "BeamOutputSequence",
     "BeamRequestOutput",
     "GRAdmissionError",
+    "emptied_prompt_failure",
     "materialize_beam_result",
     "sequence_columns",
     "to_int64_tokens",

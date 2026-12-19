@@ -727,6 +727,8 @@ def _completion_inputs(work_dir: Path) -> tuple[Any, ...]:
     configured_sizes = os.environ.get("VLLM_GR_TEST_CAPTURE_BATCH_SIZES")
     sizes = (1, 2, 3, 4, 8) if configured_sizes is None else tuple(json.loads(configured_sizes))
     config["beam_batch_sizes"] = list(sizes)
+    # Off unless a request sends a list; the exclusion check below sends one.
+    config["enable_sid_exclusions"] = True
     kwargs = _engine_kwargs(model, config) | dict(
         max_num_seqs=max(sizes),
         max_num_batched_tokens=4096,
@@ -1014,6 +1016,10 @@ async def _run_online_completion_batch(work_dir: Path, *, parity_only: bool = Fa
                 assert invalid.status_code == 400, invalid.text
                 assert not await stages_since(before)
                 await check_released()
+                if not _UNCONSTRAINED:  # CUDA enforces lists in table mode
+                    await _check_excluded_sids(
+                        engine, serving, client, body, prompts[: sizes[1]], legal
+                    )
 
                 references = []
                 for prompt in prompts[:2]:
@@ -1159,6 +1165,63 @@ async def _run_online_completion_batch(work_dir: Path, *, parity_only: bool = Fa
     shutdown = [dict(pid=p.pid, exitcode=p.exitcode, alive=p.is_alive()) for p in processes]
     (work_dir / "completion-batch-lifecycle.json").write_text(json.dumps(shutdown, indent=2))
     assert shutdown and all(not p["alive"] and p["exitcode"] == 0 for p in shutdown), shutdown
+
+
+async def _check_excluded_sids(
+    engine: Any,
+    serving: Any,
+    client: Any,
+    body: dict[str, Any],
+    batch: list[list[int]],
+    legal: Any,
+) -> None:
+    """Drop prompt 0's two best SIDs on a real model; the other prompts send no list."""
+    from vllm.inputs import tokens_input
+
+    async def run(request_id: str, **kwargs: Any) -> list[Any]:
+        assert await engine.reset_prefix_cache()
+        inputs = [tokens_input(p) for p in batch]
+        return [o async for o in serving.beam_search(inputs, request_id, _params(3), **kwargs)]
+
+    def sid(tokens: Any) -> tuple[int, ...]:
+        return tuple(tokens[1:-1])  # between the begin and end tokens
+
+    plain = await run("exclusion-plain")
+    banned = [list(sid(c.token_ids)) for c in plain[0].outputs[:2]]
+    lists = [banned, *[None] * (len(batch) - 1)]
+    listed = await run("exclusion-listed", excluded_sids=lists)
+    kept = {sid(c.token_ids): c.cumulative_logprob for c in listed[0].outputs}
+    assert not kept.keys() & {tuple(s) for s in banned}
+    # Every SID the list did not ban is still returned, with its full-window score.
+    before = {sid(c.token_ids): c.cumulative_logprob for c in plain[0].outputs[2:]}
+    assert before.keys() <= kept.keys()
+    error = max(abs(kept[s] - score) for s, score in before.items())
+    _MEASUREMENTS["exclusion_kept_score_max_abs_error"] = error
+    _persist_measurements()
+    print(f"exclusion_kept_score_max_abs_error={error:.3e}", flush=True)
+    assert error < 1e-3, error
+    # Prompts without a list are untouched, bit for bit.
+    assert [[(c.token_ids, c.cumulative_logprob) for c in o.outputs] for o in listed[1:]] == [
+        [(c.token_ids, c.cumulative_logprob) for c in o.outputs] for o in plain[1:]
+    ]
+    # HTTP takes the same list nested per prompt and returns the same SIDs.
+    assert await engine.reset_prefix_cache()
+    xargs = {**body["vllm_xargs"], "excluded_sids": lists}
+    response = await client.post(
+        "/v1/completions", json={**body, "prompt": batch, "vllm_xargs": xargs}
+    )
+    assert response.status_code == 200, response.text
+    assert [tuple(c["token_ids"]) for c in response.json()["choices"]] == [
+        tuple(c.token_ids) for output in listed for c in output.outputs
+    ]
+    assert all(sid(c.token_ids) in legal for output in listed for c in output.outputs)
+    # A SID outside the vocabulary is a 400 before any stage runs.
+    xargs["excluded_sids"] = [[[0, 0, engine.model_config.get_vocab_size()]], *lists[1:]]
+    response = await client.post(
+        "/v1/completions", json={**body, "prompt": batch, "vllm_xargs": xargs}
+    )
+    assert response.status_code == 400, response.text
+    assert "outside the model vocabulary" in response.json()["error"]["message"]
 
 
 def _run_completion_pair(

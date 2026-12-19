@@ -267,6 +267,7 @@ def initialize_beam_postprocess_workspaces(
     from vllm_gr.config import resolve_candidate_width
     from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
     from vllm_gr.ops.cuda.unconstrained_topk_mcap import flash_logits_rows
+    from vllm_gr.v1.beam.admission import beam_limits
     from vllm_gr.v1.worker.gr_context import (
         _get_gr_config,
     )
@@ -293,6 +294,15 @@ def initialize_beam_postprocess_workspaces(
         raise RuntimeError(
             f"CUDA Beam postprocess workspace requires model_config.dtype, got {dtype!r}"
         )
+    if (
+        gr_cfg.enable_sid_exclusions
+        and configured_constraint_mode(gr_cfg) is ConstraintMode.TABLE
+        and beam_limits(runner.vllm_config).supports_sid_exclusions
+    ):
+        # Once per worker, where admission can take lists; a table reload compiles nothing.
+        from vllm_gr.v1.worker.cuda.sid_exclusions import prewarm_step2_exclusions
+
+        prewarm_step2_exclusions(device, runner.model_config)
 
     # Flash Top-K serves only the unconstrained selector. Reserve its input here,
     # once per worker, rather than lazily in the first request.

@@ -4,7 +4,7 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -281,6 +281,40 @@ def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
     runner = _flash_runner(constrained=True)
     workspace_support.initialize_beam_postprocess_workspaces(runner)
     assert allocate.call_args.kwargs["flash_logits_rows"] == 0
+
+
+@pytest.mark.parametrize("constrained", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("supported", [False, True])  # type: ignore[misc]
+def test_workspace_prewarms_exclusions_where_admission_takes_lists(
+    monkeypatch: pytest.MonkeyPatch, supported: bool, constrained: bool
+) -> None:
+    from dataclasses import asdict, replace
+
+    from tests.helpers.cuda_platform import CudaGRPlatform
+    from tests.helpers.gr_config import update_worker_config
+    from vllm_gr.v1.worker.cuda import sid_exclusions
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        BeamPostprocessWorkspace,
+    )
+
+    prewarm = Mock()
+    monkeypatch.setattr(sid_exclusions, "prewarm_step2_exclusions", prewarm)
+    workspace = SimpleNamespace(
+        key=workspace_support.BeamPostprocessWorkspaceKey(64, 64, torch.bfloat16),
+        device_memory_bytes=0,
+    )
+    monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", Mock(return_value=workspace))
+    runner = _flash_runner(constrained=constrained)
+    runner.model_config.head_dtype = torch.float32
+    update_worker_config(runner, enable_sid_exclusions=True)
+    runner.vllm_config.model_config = runner.model_config
+    # The published limits decide, not the setting: ROCm runs this worker but takes no lists.
+    limits = CudaGRPlatform().get_beam_limits(runner.vllm_config)
+    limits = replace(limits, supports_sid_exclusions=supported)
+    runner.vllm_config.additional_config["vllm_gr_limits"] = asdict(limits)
+    workspace_support.initialize_beam_postprocess_workspaces(runner)
+    warmed = call(runner.device, runner.model_config)
+    assert prewarm.call_args_list == [warmed] * (supported and constrained)
 
 
 @pytest.mark.l1  # type: ignore[misc]

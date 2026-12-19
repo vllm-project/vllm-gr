@@ -1002,6 +1002,26 @@
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_shrink_beam_count": "l2",
     "tests/kernels/test_select_unshared_kv_npu.py::test_select_unshared_kv_npu_matches_torch_reference": "l2",
     "tests/kernels/test_select_unshared_kv_npu.py::test_select_unshared_kv_npu_untouched_blocks_stay_intact": "l2",
+    "tests/kernels/test_sid_exclusions_gpu.py::test_real_ops_match_oracle": {
+      "default": "l4",
+      "rules": [
+        {
+          "level": "l2",
+          "when": {
+            "all": [
+              {
+                "eq": 128,
+                "ref": "params.top_k"
+              },
+              {
+                "eq": "per_row",
+                "ref": "params.temperature"
+              }
+            ]
+          }
+        }
+      ]
+    },
     "tests/kernels/test_sid_stage_topk_npu.py::test_npu_full_and_compact_sid_stages_match_independent_normalization": "l2",
     "tests/kernels/test_sid_stage_topk_npu.py::test_npu_sid_selection_consumes_updated_logits_without_reusing_padding": "l2",
     "tests/kernels/test_sid_stage_topk_npu.py::test_npu_tiny_temperature_preserves_sid_ties_and_excludes_projection_padding": "l2",
