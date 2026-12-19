@@ -14,16 +14,19 @@ discovery, the accepted vLLM versions, and the attention backend
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.platforms.rocm import RocmPlatform
 
 from .. import cuda_family
 from ..compat import SUPPORTED_ROCM_VLLM_VERSION_RANGE, check_vllm_runtime_range
-from ..interface import GRPlatform
+from ..interface import BeamDecodeMetadataBuilder, GRPlatform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 
 
 class RocmGRPlatform(GRPlatform, RocmPlatform):
@@ -40,6 +43,16 @@ class RocmGRPlatform(GRPlatform, RocmPlatform):
     def get_gr_worker_cls(self) -> str:
         # ROCm uses the CUDA-placement Worker and graphs.
         return cuda_family.WORKER_CLS
+
+    def create_beam_context(
+        self, runner: Any, gr_cfg: GRConfig, *, max_batch: int = 1
+    ) -> BeamAttentionContext:
+        from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+
+        return create_beam_context(runner, gr_cfg, max_batch=max_batch)
+
+    def get_beam_decode_metadata_builder(self, runner: Any) -> BeamDecodeMetadataBuilder:
+        return cuda_family.get_beam_decode_metadata_builder(runner)
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         from vllm_gr.config.models import deployment_for
