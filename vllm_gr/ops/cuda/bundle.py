@@ -6,12 +6,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm_gr.ops.contracts import (
     BackendCapabilities,
     OpsProbeReport,
 )
+
+if TYPE_CHECKING:
+    from vllm_gr.constraints.backend import ConstraintOutput
 
 CUDA_CAPABILITIES = BackendCapabilities(
     supports_beam_attn=True,
@@ -42,15 +45,20 @@ def probe() -> OpsProbeReport:
         torch_mod = import_module("torch")
         cuda_ns = getattr(torch_mod, "cuda", None)
         is_avail = getattr(cuda_ns, "is_available", None)
-        cuda_available = bool(callable(is_avail) and is_avail())
-        if cuda_available:
+        if bool(callable(is_avail) and is_avail()):
             device_count_fn = getattr(cuda_ns, "device_count", None)
             count = int(device_count_fn()) if callable(device_count_fn) else 1
-            details["torch_cuda"] = f"available (devices={count})"
+            if count > 0:
+                cuda_available = True
+                details["torch_cuda"] = f"available (devices={count})"
+            else:
+                details["torch_cuda"] = f"unavailable (devices={count})"
+                errors.append(f"CUDA device_count() returned {count}")
         else:
             details["torch_cuda"] = "unavailable"
             errors.append("torch.cuda.is_available() is False")
     except Exception as exc:
+        cuda_available = False
         details["torch_cuda"] = "unavailable"
         errors.append(f"torch.cuda check failed: {exc}")
 
@@ -155,10 +163,54 @@ class CudaConstraintOps:
 
         return rec_constrained_topk_cuda_out(*args, **kwargs)
 
-    def unconstrained_topk(self, *args: Any, **kwargs: Any) -> Any:
-        from vllm_gr.ops.cuda.unconstrained_topk import unconstrained_topk_out
+    def unconstrained_topk(
+        self,
+        logits: Any,
+        temperatures: Any,
+        top_k: int,
+        *,
+        scratch: Any = None,
+    ) -> ConstraintOutput:
+        """Select full-vocabulary top-k candidates and return a ``ConstraintOutput``."""
+        import torch
 
-        return unconstrained_topk_out(*args, **kwargs)
+        from vllm_gr.constraints.backend import ConstraintOutput
+
+        if not isinstance(logits, torch.Tensor) or logits.ndim != 2 or min(logits.shape) < 1:
+            raise ValueError("logits must be a nonempty [rows, vocab] tensor")
+        if type(top_k) is not int or top_k < 1:
+            raise ValueError("top_k must be a positive integer")
+        rows, vocab_size = int(logits.shape[0]), int(logits.shape[1])
+
+        unconstrained_mod = import_module("vllm_gr.ops.cuda.unconstrained_topk")
+        if scratch is None:
+            scratch = unconstrained_mod.allocate_unconstrained_topk_scratch(
+                rows, vocab_size, top_k, logits.device
+            )
+        out_token_ids = torch.empty((rows, top_k), dtype=torch.int32, device=logits.device)
+        out_logprobs = torch.empty((rows, top_k), dtype=torch.float32, device=logits.device)
+        out_valid_mask = torch.empty((rows, top_k), dtype=torch.bool, device=logits.device)
+        out_valid_counts = torch.empty((rows,), dtype=torch.int32, device=logits.device)
+        token_ids, logprobs, valid_mask, _valid_counts = unconstrained_mod.unconstrained_topk_out(
+            logits,
+            temperatures,
+            top_k,
+            scratch,
+            out_token_ids,
+            out_logprobs,
+            out_valid_mask,
+            out_valid_counts,
+        )
+        return ConstraintOutput(
+            token_ids=token_ids,
+            logprobs=logprobs,
+            valid_mask=valid_mask,
+        )
+
+    def unconstrained_topk_out(self, *args: Any, **kwargs: Any) -> Any:
+        """Run preallocated full-vocabulary top-k directly into caller output buffers."""
+        unconstrained_mod = import_module("vllm_gr.ops.cuda.unconstrained_topk")
+        return unconstrained_mod.unconstrained_topk_out(*args, **kwargs)
 
 
 class CudaBeamAttnOps:

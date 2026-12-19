@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from vllm_gr.constraints.backend import ConstraintOutput
 
 
 @dataclass(frozen=True)
@@ -87,7 +90,14 @@ class ConstraintOps(Protocol):
 
     def rec_constrained_topk(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    def unconstrained_topk(self, *args: Any, **kwargs: Any) -> Any: ...
+    def unconstrained_topk(
+        self,
+        logits: Any,
+        temperatures: Any,
+        top_k: int,
+    ) -> ConstraintOutput:
+        """Select full-vocabulary top-k candidates and return a ``ConstraintOutput``."""
+        ...
 
 
 @runtime_checkable

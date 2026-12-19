@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import sys
 from importlib import import_module
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -59,15 +61,69 @@ __all__ = [
 ]
 
 
+def _build_module_exports(
+    lazy_exports: dict[str, tuple[str, str]],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for export_name, (module_name, attr_name) in lazy_exports.items():
+        grouped.setdefault(module_name, []).append((export_name, attr_name))
+    return {module_name: tuple(items) for module_name, items in grouped.items()}
+
+
+_MODULE_EXPORTS: dict[str, tuple[tuple[str, str], ...]] = _build_module_exports(_LAZY_EXPORTS)
+
+
+def _populate_module_exports(
+    package: ModuleType,
+    module_name: str,
+    module: ModuleType,
+) -> None:
+    """Populate missing or colliding-module exports without clobbering explicit overrides."""
+    pkg_dict = package.__dict__
+    for export_name, attr_name in _MODULE_EXPORTS.get(module_name, ()):
+        if not hasattr(module, attr_name):
+            continue
+        existing = pkg_dict.get(export_name)
+        if export_name in pkg_dict and not (
+            isinstance(existing, ModuleType) and existing.__name__ == module_name
+        ):
+            continue
+        ModuleType.__setattr__(package, export_name, getattr(module, attr_name))
+
+
+class _LazyOpsPackage(ModuleType):
+    """Preserve callable package exports when colliding submodules are imported."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        target = _LAZY_EXPORTS.get(name)
+        if (
+            target is not None
+            and isinstance(value, ModuleType)
+            and value.__name__ == target[0]
+            and hasattr(value, target[1])
+        ):
+            _populate_module_exports(self, value.__name__, value)
+            return
+        super().__setattr__(name, value)
+
+
 def __getattr__(name: str) -> Any:
     target = _LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = target
-    value = getattr(import_module(module_name), attr_name)
-    globals()[name] = value
+    module = import_module(module_name)
+    package = sys.modules[__name__]
+    _populate_module_exports(package, module_name, module)
+    if name in package.__dict__:
+        return package.__dict__[name]
+    value = getattr(module, attr_name)
+    ModuleType.__setattr__(package, name, value)
     return value
 
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
+
+sys.modules[__name__].__class__ = _LazyOpsPackage
