@@ -352,6 +352,15 @@ def test_install_checks_callable_ops_before_and_after_build(
         pytest.param(True, (7, 0.125), id="wrong-score"),
         pytest.param(True, "wrong-signature", id="wrong-signature"),
         pytest.param(True, "wrong-arity", id="wrong-arity"),
+        pytest.param(True, "ImportError", id="preload-after-import-error"),
+        pytest.param(True, "OSError", id="preload-after-os-error"),
+        pytest.param(True, "missing-binding", id="retry-failed"),
+        pytest.param(True, "missing-callable", id="missing-callable"),
+        pytest.param(True, "not-tensor", id="not-tensor"),
+        pytest.param(True, "flat", id="wrong-shape"),
+        pytest.param(True, "wrong-id-type", id="wrong-id-type"),
+        pytest.param(True, "wrong-score-type", id="wrong-score-type"),
+        pytest.param(True, "wrong-device", id="wrong-device"),
     ],
 )
 def test_xllm_device_check_without_building(
@@ -367,16 +376,61 @@ def test_xllm_device_check_without_building(
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     (tmp_path / "torch.py").write_text(
-        "int32 = int64 = float32 = None\ndef tensor(*args, **kwargs): pass\nzeros = ones = tensor\n"
+        "int32, int64, float32 = 'int32', 'int64', 'float32'\n"
+        "class Tensor:\n"
+        "    def __init__(self, value, *, dtype, device='npu:0'):\n"
+        "        self.value, self.dtype, self.device = value, dtype, device\n"
+        "        self.shape = (1, 1)\n"
+        "    def item(self): return self.value\n"
+        "def tensor(value, *, dtype, device): return Tensor(value, dtype=dtype)\n"
+        "zeros = ones = tensor\n"
     )
     # With autoload off, register the device after Torch and before loading the binding.
     (tmp_path / "torch_npu.py").write_text("import sys\nsys.modules['torch'].npu = object()\n")
-    if output is None or isinstance(output, tuple):
+    binding_setup = ""
+    if output in ("ImportError", "OSError"):
+        # A separate library supplies a symbol needed when importing the binding.
+        (tmp_path / "ctypes.py").write_text(
+            "RTLD_GLOBAL = 256\n"
+            "def CDLL(name, mode):\n"
+            "    assert name == 'libxllm_ops.so' and mode == RTLD_GLOBAL\n"
+            "    open('preloaded', 'x').close()\n"
+        )
+        binding_setup = (
+            "if not os.path.exists('preloaded'):\n"
+            "    open('first_import', 'x').close()\n"
+            f"    raise {output}('unresolved xLLM symbol')\n"
+            "assert os.path.exists('first_import')\n"
+        )
+        output = (7, 0.0)
+    invalid = {
+        "not-tensor": ("return 7, 0.0", "token_ids must be a tensor"),
+        "flat": ("ids.shape = (1,)", "token_ids must have shape"),
+        "wrong-id-type": ("ids.dtype = 'int64'", "token_ids must have dtype"),
+        "wrong-score-type": ("scores.dtype = 'float16'", "logprobs must have dtype"),
+        "wrong-device": ("scores.device = 'npu:1'", "logprobs must be on"),
+    }
+    if output == "missing-binding":
+        selector = "raise ImportError('unresolved xLLM symbol')\n"
+        expected_error = "unresolved xLLM symbol"
+    elif output == "missing-callable":
+        selector = "rec_constrained_topk = None\n"
+        expected_error = "missing callable operators: rec_constrained_topk"
+    elif isinstance(output, str) and output in invalid:
+        change, expected_error = invalid[output]
+        selector = (
+            "def rec_constrained_topk(*args):\n"
+            "    ids = Tensor(7, dtype='int32')\n"
+            "    scores = Tensor(0.0, dtype='float32')\n"
+            f"    {change}\n"
+            "    return ids, scores\n"
+        )
+    elif output is None or isinstance(output, tuple):
         token, score = output or (7, 0.0)
         selector = (
             "def rec_constrained_topk(*args):\n"
             "    if os.environ['ASCEND_CUSTOM_OPP_PATH'].startswith('/vendors/xllm:'):\n"
-            f"        return Scalar(item=lambda: {token}), Scalar(item=lambda: {score})\n"
+            f"        return Tensor({token}, dtype='int32'), Tensor({score}, dtype='float32')\n"
             "    raise RuntimeError('aclnnRecConstrainedTopK missing')\n"
         )
         expected_error = (
@@ -392,7 +446,8 @@ def test_xllm_device_check_without_building(
         selector = "def rec_constrained_topk(*args): return (None,)\n"
         expected_error = "not enough values to unpack"
     (tmp_path / "custom_ops_lib.py").write_text(
-        "import os\nfrom types import SimpleNamespace as Scalar\nfrom torch import npu\n"
+        "import os\nfrom torch import Tensor, npu\n"
+        f"{binding_setup}"
         "def cache_unshared_kv(): pass\nx_attention = select_unshared_kv = cache_unshared_kv\n"
         "beam_search_group = beam_search_rec_final_select = cache_unshared_kv\n" + selector
     )

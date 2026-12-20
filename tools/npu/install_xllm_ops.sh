@@ -65,7 +65,6 @@ probe_xllm_ops() (
         load_xllm_env --if-installed || return 1
     fi
     python3 - "$@" <<'PY'
-import os
 import sys
 
 # Import Torch first, as the runtime does, to load the binding's dependencies.
@@ -75,7 +74,19 @@ check_device = sys.argv[1:] == ["--check-device"]
 if check_device:
     import torch_npu  # noqa: F401 - register torch.npu even when autoload is disabled
 
-import custom_ops_lib
+try:
+    import custom_ops_lib
+except (ImportError, OSError):
+    if not check_device:
+        raise
+    # Match the Ascend worker's lazy loader without sourcing vendor scripts.
+    import ctypes
+
+    try:
+        ctypes.CDLL("libxllm_ops.so", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        pass  # The binding may resolve the library itself on retry.
+    import custom_ops_lib
 
 required = (
     "beam_search_group",
@@ -94,22 +105,26 @@ if check_device:
     def i32(values):
         return torch.tensor(values, device="npu", dtype=torch.int32)
 
-    try:
-        ids, scores = custom_ops_lib.rec_constrained_topk(
-            torch.zeros((1, 128), device="npu", dtype=torch.float32),
-            i32([[[0, 0, 0]]]), i32([7]), i32([0] * 8 + [1] * 121), i32([8]),
-            torch.tensor([7 * 128 + 8], device="npu", dtype=torch.int64),
-            i32([0, 1]), i32([9]), torch.ones(1, device="npu", dtype=torch.float32),
-            0, 1, 1, 1,
-        )
-        result = (ids.item(), scores.item())
-        if result != (7, 0.0):
-            raise RuntimeError(f"expected token 7 with log probability 0, got {result}")
-    except (RuntimeError, OSError, TypeError, ValueError) as exc:
-        sys.exit(
-            f"rec_constrained_topk device check failed: {exc}\n"
-            f"ASCEND_CUSTOM_OPP_PATH={os.environ.get('ASCEND_CUSTOM_OPP_PATH', '<unset>')}"
-        )
+    logits = torch.zeros((1, 128), device="npu", dtype=torch.float32)
+    ids, scores = custom_ops_lib.rec_constrained_topk(
+        logits, i32([[[0, 0, 0]]]), i32([7]), i32([0] * 8 + [1] * 121), i32([8]),
+        torch.tensor([7 * 128 + 8], device="npu", dtype=torch.int64),
+        i32([0, 1]), i32([9]), torch.ones(1, device="npu", dtype=torch.float32),
+        0, 1, 1, 1,
+    )
+    # Match build_constraint_output before item() discards the tensor metadata.
+    for name, value, dtype in (("token_ids", ids, torch.int32), ("logprobs", scores, torch.float32)):
+        if not isinstance(value, torch.Tensor):
+            sys.exit(f"{name} must be a tensor, got {type(value).__name__}")
+        if value.shape != (1, 1):
+            sys.exit(f"{name} must have shape (1, 1), got {tuple(value.shape)}")
+        if value.dtype != dtype:
+            sys.exit(f"{name} must have dtype {dtype}, got {value.dtype}")
+        if value.device != logits.device:
+            sys.exit(f"{name} must be on {logits.device}, got {value.device}")
+    result = (ids.item(), scores.item())
+    if result != (7, 0.0):
+        sys.exit(f"expected token 7 with log probability 0, got {result}")
 PY
 )
 
@@ -191,7 +206,9 @@ run_build() {
 
 if (( $# )); then
     [[ $# == 1 && $1 == --check-device ]] || die "Usage: $0 [--check-device]"
-    probe_xllm_ops --check-device || die "xLLM device verification failed"
+    if ! probe_xllm_ops --check-device; then
+        die "rec_constrained_topk device check failed: ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH-<unset>}"
+    fi
     log "Verified rec_constrained_topk on the selected NPU."
     exit 0
 fi
