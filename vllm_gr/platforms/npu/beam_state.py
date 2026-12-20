@@ -9,6 +9,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .sid_plan import (
+    CompactHistory,
+    compact_views,
+    fixed_schedule,
+    layer_views,
+    plan_for_bank,
+)
+
 if TYPE_CHECKING:
     from .ops.beam_kernel import BeamAdvanceWorkspace
 
@@ -136,7 +144,7 @@ def advance_beams(
 class PackedSuffixKV:
     """One exact batch/width suffix bank, shared with captured model graphs.
 
-    Only the current Decode slot is written by XAttention. At admission a
+    Decode writes only the current slot. At admission a
     bank's entire storage is zeroed; gathering the full time axis propagates
     zero into every future slot across arbitrary parent/width changes.
     """
@@ -159,13 +167,11 @@ class PackedSuffixKV:
             dtype=dtype,
             device=device,
         )
-        self.caches = {
-            layer: (self.storage[0, index], self.storage[1, index])
-            for index, layer in enumerate(layers)
-        }
+        self.caches = layer_views(self.storage, layers)
         self.batch_size = batch_size
         self.beam_width = beam_width
         self.steps = steps
+        self.compact: CompactHistory | None = None
         self._offsets = (
             torch.arange(batch_size, dtype=torch.long, device=device)[:, None] * beam_width
         )
@@ -189,9 +195,32 @@ class PackedSuffixKV:
     def reset(self) -> None:
         self.storage.zero_()
 
-    def new_scratch(self) -> torch.Tensor:
+    def prepare_compact_history(self, widths: tuple[int, ...] | None) -> CompactHistory | None:
+        """Bind shorter graphs to this bank only for a fixed deployment schedule."""
+        if tuple(widths or ()) != (self.beam_width,) * (self.steps + 1):
+            return None
+        plan = plan_for_bank(tuple(self.storage.shape))
+        if plan is None:
+            return None
+        views = compact_views(self.storage, self.caches, plan)
+        self.compact = CompactHistory(self.storage, plan, views)
+        return self.compact
+
+    def history_for(self, params) -> CompactHistory | None:
+        """Choose a layout once per session. Width changes need the full bank."""
+        if (
+            self.compact is not None
+            and params.max_tokens == self.steps + 1
+            and fixed_schedule(
+                self.beam_width, params.dynamic_beam_widths, params.per_parent_beam_widths
+            )
+        ):
+            return self.compact
+        return None
+
+    def new_scratch(self, *, separate_kv: bool = False) -> torch.Tensor:
         """Allocate one compact stage-owned bank before same-width selection."""
-        return torch.empty_like(self.storage)
+        return torch.empty_like(self.storage[:1] if separate_kv else self.storage)
 
     @torch.inference_mode()
     def reorder_to(
@@ -208,7 +237,15 @@ class PackedSuffixKV:
         if target is self:
             if scratch is None:
                 raise ValueError("Same-width suffix reorder requires separate scratch")
-            torch.index_select(source, 2, global_parents, out=scratch.flatten(2, 3))
-            self.storage.copy_(scratch)
+            if scratch.shape == self.storage[:1].shape:
+                # K and V occupy independent planes. Keep all layers in a single
+                # gather per plane and reuse the same buffer on the serving stream.
+                tmp = scratch.flatten(2, 3)
+                for plane in source.split(1, dim=0):
+                    torch.index_select(plane, 2, global_parents, out=tmp)
+                    plane.copy_(tmp)
+            else:
+                torch.index_select(source, 2, global_parents, out=scratch.flatten(2, 3))
+                self.storage.copy_(scratch)
         else:
             torch.index_select(source, 2, global_parents, out=target.storage.flatten(2, 3))

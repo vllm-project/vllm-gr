@@ -175,7 +175,7 @@ class AscendModelRunner:
         from .beam_runner import (
             AscendBeamExecution,
             beam_capacity,
-            prepare_constraint_backend,
+            constraint_preparer,
         )
         from .gr_platform import resolve_options
 
@@ -198,12 +198,7 @@ class AscendModelRunner:
             versioned_table = versioned_constraint_table(
                 self,
                 self.constraint_backend,
-                prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                    runner,
-                    backend,
-                    stage_lm_head=bool(options.get("stage_lm_head")),
-                    expected_depth=gr.constraint_depth,
-                ),
+                prepare_backend=constraint_preparer(options, expected_depth=gr.constraint_depth),
             )
             self.constraint_backend = versioned_table
         tokenizer = None

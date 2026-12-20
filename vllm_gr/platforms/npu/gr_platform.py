@@ -27,6 +27,12 @@ from .platform import AscendPlatform, require_v2_model_runner
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"
+_BOOL_OPTIONS = (
+    "enable_trie_projection",
+    "enable_static_kernel",
+    "enable_super_kernel",
+    "enable_sid_fastpaths",
+)
 
 
 def resolve_options(config, *, model=None):
@@ -35,12 +41,9 @@ def resolve_options(config, *, model=None):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
-    if not isinstance(options, Mapping) or options.keys() - {
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    if not isinstance(options, Mapping) or options.keys() - set(_BOOL_OPTIONS):
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in _BOOL_OPTIONS:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
@@ -65,7 +68,12 @@ def resolve_options(config, *, model=None):
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
     resolved = dict(options)
-    if table is not None and table.format == TRIE_TABLE_FORMAT:
+    if (
+        table is not None
+        and table.format == TRIE_TABLE_FORMAT
+        and not options.get("enable_trie_projection", False)
+    ):
+        # Keep the default full-head path for the new format.
         resolved["stage_lm_head"] = False
     elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head

@@ -103,6 +103,7 @@ def _finalize(
     OUT_BLOCK: tl.constexpr,
     KEEP: tl.constexpr,
     BLOCK: tl.constexpr,
+    INVALID: tl.constexpr,
 ):
     row = tl.program_id(0)
     t = tl.arange(0, SUM_BLOCK)
@@ -126,7 +127,7 @@ def _finalize(
     ids = ids + tile * BLOCK
     scored = _scale(raw, max_raw, temp)
     valid = (k < COUNT) & (scored == scored) & (tl.abs(scored) < float("inf"))
-    prob = tl.where(valid, scored - normalizer, -float("inf"))
+    prob = tl.where(valid, scored - normalizer, INVALID)
     ids = tl.where(valid, ids, 0)
     tl.store(out_ids + row * TOP_K + k, ids, mask=k < TOP_K)
     tl.store(out_probs + row * TOP_K + k, prob, mask=k < TOP_K)
@@ -263,5 +264,6 @@ def select_npu_candidates(
         triton.next_power_of_2(top_k),
         keep,
         tile,
+        -float("inf"),
     )
     return ids, probs, valid

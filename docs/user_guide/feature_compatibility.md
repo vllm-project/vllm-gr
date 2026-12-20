@@ -32,7 +32,7 @@ single-rank Beam requests. Ordinary generation is unsupported.
 | Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Not validated in the ROCm guide | Asynchronous Beam with a platform table. Active sessions retain their version. | [Serving prerequisites](weight_update.md#serving-prerequisites) |
 | NPU Decode | Not applicable | Not applicable | xLLM XAttention only | [Decode execution](../design/feature/npu_decode_execution.md) |
 | SID stage projection for catalog-free generation | Not applicable | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
-| Caller-owned XAttention output binding | Not applicable | Not applicable | The native path copies into the caller's output tensor | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
+| Caller-owned XAttention output binding | Not applicable | Not applicable | Optional for SID FULL Decode, with a copy fallback | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 
 ## How to read this matrix
 

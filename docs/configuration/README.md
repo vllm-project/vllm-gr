@@ -381,6 +381,28 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
+### Optional Ascend SID fast paths
+
+Both worker options below default to `false`. For `constraint_trie_v1`,
+`enable_trie_projection` requests a compact LM head when `gr.npu_stage_lm_head`
+allows it and the model supports it. The separate `enable_sid_fastpaths`
+option leaves the projection choice unchanged.
+
+```python
+additional_config = {
+    "ascend_gr": {"enable_trie_projection": True, "enable_sid_fastpaths": True}
+}
+```
+
+For serving, pass the same object with
+`--additional-config '{"ascend_gr":{"enable_trie_projection":true,"enable_sid_fastpaths":true}}'`.
+Use `constraint_trie_v1`. Stage projection is required for the narrow selector.
+FP16 and BF16 FULL Decode graphs can bind attention outputs independently of
+the suffix layout. Shorter views require a constant beam width divisible by
+32 and a three- or four-stage schedule. Keep the default xLLM setting. Trie
+tables already use the standard Beam decision path.
+See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
+
 ### User-history KV residency
 
 Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.

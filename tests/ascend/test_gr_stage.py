@@ -483,6 +483,7 @@ def test_trie_native_eager_dispatch(
 ) -> None:
     """Run native stages with deterministic logits and two disjoint roots."""
     import hashlib
+    from dataclasses import replace
 
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
@@ -530,6 +531,15 @@ def test_trie_native_eager_dispatch(
     assert native.resolve_options(config) == {"stage_lm_head": False}
     config.model_config.enforce_eager = True
     assert native.resolve_options(config) == {"stage_lm_head": False}
+    with monkeypatch.context() as patch:
+        opts = {"enable_trie_projection": True}
+        patch.setitem(config.additional_config, "ascend_gr", opts)
+        assert native.resolve_options(config)["stage_lm_head"] is True
+        assert not native.resolve_options(config, model=torch.nn.Identity())["stage_lm_head"]
+        disabled = SimpleNamespace(additional_config={"ascend_gr": opts})
+        deployment = replace(gr.deployment, npu_stage_lm_head=False)
+        replace(gr, deployment=deployment).write_to_vllm_config(disabled)
+        assert not native.resolve_options(disabled)["stage_lm_head"]
     validate_gr_generation_budget(gr, depth)
     for steps in (depth - 1, depth + 1):
         with pytest.raises(ValueError, match="depth"):
@@ -889,13 +899,19 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
     config = SimpleNamespace(additional_config={})
     GRConfig(beam_max_width=4, beam_max_decode_steps=3).write_to_vllm_config(config)
     assert native.resolve_options(config) == {}
-    valid = {"enable_static_kernel": True, "enable_super_kernel": False}
+    valid = {
+        "enable_static_kernel": True,
+        "enable_super_kernel": False,
+        "enable_sid_fastpaths": True,
+    }
     config.additional_config["ascend_gr"] = valid
     assert native.resolve_options(config) == valid
     for options, message in (
         ({"sid_stage_vocab": True}, "Unknown Ascend"),
         ({"enable_static_kernel": 1}, "must be a boolean"),
         ({"stage_lm_head": False}, r"ascend_gr\.stage_lm_head has moved to gr\.npu_stage_lm_head"),
+        ({"enable_trie_projection": 1}, "must be a boolean"),
+        ({"enable_sid_fastpaths": 1}, "must be a boolean"),
         ({"decode_graph_widths": [2, 4]}, "Unknown Ascend"),
         ({"bsnd_capture_specs": "128,1"}, "Unknown Ascend"),
         ({"unknown": True}, "Unknown Ascend"),
