@@ -71,7 +71,7 @@ def _load_setup_module() -> _SetupModule:
     [
         (
             "cpu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -82,6 +82,7 @@ def _load_setup_module() -> _SetupModule:
                 "regex",
                 "safetensors>=0.6.2",
                 "PyYAML>=6.0",
+                "numpy==2.2.6",
             },
             {"msgspec", "regex", "safetensors", "pyyaml", "vllm"},
             set(),
@@ -104,12 +105,12 @@ def _load_setup_module() -> _SetupModule:
         (
             "musa",
             {"numpy<2", "msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
-            {"numpy", "msgspec", "regex", "safetensors", "pyyaml"},
+            {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm", "torch", "opencv-python-headless"},
         ),
         (
             "mlu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -549,6 +550,102 @@ def test_wheel_smoke_for_implicit_sdist(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert all(path.with_suffix(".ran").exists() for path in metadata_files)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("env_target", [None, "CPU"])  # type: ignore[misc]
+def test_wheel_smoke_runs_without_resolvable_target(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, env_target: str | None
+) -> None:
+    """Default invocation (unset env, git checkout without PKG-INFO) and an
+    uppercase target must not crash the numpy requirement check: with no
+    resolvable target the check is skipped, with CPU it runs normally."""
+    source = package_source
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    if env_target is None:
+        monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", env_target)
+
+    shutil.copytree(
+        REPO_ROOT / "vllm_gr",
+        source / "vllm_gr",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
+    )
+    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
+        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    (source / "scripts").mkdir()
+    (source / "scripts/build_wheel.sh").write_text(
+        '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
+        'build_sdist("dist"); build_wheel("dist")\'\n'
+    )
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    for path in metadata_files:
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "from pathlib import Path\n"
+            "def test_metadata_lane():\n"
+            "    Path(__file__).with_suffix('.ran').touch()\n"
+        )
+    (source / "tests/conftest.py").write_text("raise AssertionError('parent conftest loaded')\n")
+    result = subprocess.run(
+        ["bash", "tools/packaging/run_wheel_smoke_test.sh", "--python", sys.executable],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(path.with_suffix(".ran").exists() for path in metadata_files)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_wheel_smoke_rejects_stale_numpy_pin(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path
+) -> None:
+    """A wheel built with numpy 2.2.6 must be rejected once the source pin
+    moves to 1.26.4: this proves the check compares wheel metadata against the
+    current requirements instead of passing vacuously."""
+    source = package_source
+    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "cpu")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+
+    shutil.copytree(
+        REPO_ROOT / "vllm_gr",
+        source / "vllm_gr",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
+    )
+    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
+        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    (source / "scripts").mkdir()
+    # Build the wheel with the declared pin, then mutate the source requirement
+    # after the build so the smoke check sees a stale wheel.
+    (source / "scripts/build_wheel.sh").write_text(
+        '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
+        'build_sdist("dist"); build_wheel("dist")\'\n'
+        'sed -i "s/numpy==2.2.6/numpy==1.26.4/" requirements/cpu.txt\n'
+    )
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    for path in metadata_files:
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "from pathlib import Path\n"
+            "def test_metadata_lane():\n"
+            "    Path(__file__).with_suffix('.ran').touch()\n"
+        )
+    (source / "tests/conftest.py").write_text("raise AssertionError('parent conftest loaded')\n")
+    result = subprocess.run(
+        ["bash", "tools/packaging/run_wheel_smoke_test.sh", "--python", sys.executable],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "cpu wheel has wrong numpy requirement" in result.stderr, result.stdout + result.stderr
+    assert not any(path.with_suffix(".ran").exists() for path in metadata_files)
 
 
 def test_tagged_editable_install_runtime_verify(

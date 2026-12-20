@@ -1194,3 +1194,15 @@ def test_mixed_legacy_beam_data_rejected_before_dispatch(native: SimpleNamespace
     finally:
         execution.close()
         wrapper.close()
+
+
+def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing-binding probe must not see an installed or cached binding."""
+    import sys
+
+    from vllm_gr.platforms.npu.ops import xllm
+
+    monkeypatch.setitem(sys.modules, "custom_ops_lib", None)
+    monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)
+    assert xllm.custom_ops() is None
+    assert xllm.has_op("rec_constrained_topk") is False
