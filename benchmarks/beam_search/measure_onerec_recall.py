@@ -96,6 +96,8 @@ def recall_gr_config(
         )
     else:
         config.update(prefill_token_buckets=buckets, prefill_kv_bound=RECALL_PREFILL_KV_BOUND)
+        if calibration_path := os.getenv("V1_RECALL_PREFIX_CALIBRATION_PATH"):
+            config["prefix_calibration_path"] = calibration_path
     return config
 
 

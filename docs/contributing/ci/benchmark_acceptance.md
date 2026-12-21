@@ -414,6 +414,41 @@ residuals, not separately measured component costs. Updating the calibration
 does not shorten this already successful single run; confirmation would add
 two more complete runs only after a below-floor result.
 
+#### Two-GPU CUDA Recall experiment
+
+The Ready job stays serial. To try concurrent groups on two assigned GPUs
+of the same calibrated model, replace `5,2` with their allocated indices.
+Use a fresh output directory for each trial. The first GPU runs the four
+SID-to-PID tasks and the second runs product. Each group starts with its own
+empty prefix calibration cache and reuses it across repeats, including
+confirmation runs. Both groups must finish before comparison or another
+repeat. The five-task workload, replay checks and confirmation policy stay
+in effect. Ascend ignores the flag.
+
+```bash
+(
+  set -e
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=5,2
+  CI_CUDA_MAPPING_FILE=$(mktemp)
+  export CI_CUDA_MAPPING_FILE
+  trap 'rm -f -- "$CI_CUDA_MAPPING_FILE"' EXIT
+  python tools/ci/check_cuda_device_mapping.py --output "$CI_CUDA_MAPPING_FILE"
+  export PYTHONPATH="$PWD/tools/ci${PYTHONPATH:+:$PYTHONPATH}"
+  export V1_RECALL_GPU_MEMORY_UTILIZATION=0.7
+  export V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"
+  V1_RECALL_PARALLEL_GROUPS=1 V1_RECALL_OUTPUT_DIR=v1_recall_parallel \
+    python -m pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_search_recall_gpu.py
+)
+```
+
+Compare against a serial run on one assigned GPU with the same revision,
+inputs, runtime settings and cache conditions. Each CUDA repeat writes
+`runs/run-*/group_timing.json`. The sum of the two group durations in minutes
+estimates active device-minutes. The allocated estimate charges the full
+repeat wall time for one GPU in serial mode or two in parallel mode,
+including idle time within the repeat. Measure queue and input setup
+separately. Record differences in compilation cache warmth when comparing runs.
+
 ### Ascend five-task Recall
 
 The [NPU Ready job](../../../.buildkite/test-npu-ready.yml) runs an L4

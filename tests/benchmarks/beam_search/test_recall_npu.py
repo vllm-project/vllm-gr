@@ -36,7 +36,8 @@ from tests.helpers.result import write_json
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_ascend_recall_config(tmp_path: Path) -> None:
+def test_ascend_recall_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("V1_RECALL_PREFIX_CALIBRATION_PATH", str(tmp_path / "cuda.yaml"))
     config = recall_gr_config(
         beam_width=128,
         batch_sizes=[1, 2, 4],
@@ -53,6 +54,7 @@ def test_ascend_recall_config(tmp_path: Path) -> None:
     assert config["decode_graph_widths"] == [128]
     assert config["prefill_graph_enabled"] is False
     assert "prefill_token_buckets" not in config
+    assert "prefix_calibration_path" not in config
     assert config["beam_width"] == config["candidate_width"] == [128] * 3
 
 
@@ -179,6 +181,8 @@ def test_ascend_recall_gate(
         / ("beam_v1_recall.json" if device == "cuda" else "beam_v1_recall_npu.json"),
     )
     monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(output))
+    # A CUDA experiment requested in the parent environment must not split Ascend.
+    monkeypatch.setenv("V1_RECALL_PARALLEL_GROUPS", "1")
     monkeypatch.setenv("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", "12288 16384 22808")
