@@ -156,6 +156,8 @@ CANN = "CANN"
 arange_np = "arange_np"
 cann = "cann"
 fx_arange = "fx_arange"
+# BuildKit SolveStatus JSON field emitted by buildx --progress=rawjson.
+vertexes = "vertexes"
 
 [tool.typos.default.extend-words]
 # Vendor prefix in the Torch-MLU distribution alias.

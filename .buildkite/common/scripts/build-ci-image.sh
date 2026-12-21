@@ -36,13 +36,23 @@ if [[ "$repository" == public.ecr.aws/* ]]; then
     | docker login --username AWS --password-stdin public.ecr.aws
 fi
 
+docker buildx inspect "$builder" >/dev/null 2>&1 \
+  || docker buildx create --name "$builder" --driver docker-container
+
+if [[ "$dockerfile" == docker/Dockerfile.ci.candidate ]]; then
+  if [[ -n "${VLLM_GR_CUDA_CACHE_REPOSITORY:-}" ]]; then
+    exec python3 .buildkite/common/scripts/cuda_cache.py "$builder" "$image" "${@:2}"
+  fi
+  # Never fall back to the writable image repository for the canary cache.
+  exec docker buildx build --builder "$builder" --push --progress=plain \
+    --file "$dockerfile" --tag "$image" .
+fi
+
 cache_key="$(sha256sum "$dockerfile" "${dockerfile}.dockerignore" pyproject.toml setup.py \
   tools/packaging/git_version.py requirements/*.txt "${npu_build_files[@]}" | sha256sum | cut -c1-16)"
 cache_ref="${repository}:vllm-gr-deps-cache-${cache_key}"
 echo "Building ${image} with cache ${cache_ref}"
 
-docker buildx inspect "$builder" >/dev/null 2>&1 \
-  || docker buildx create --name "$builder" --driver docker-container
 if [[ "${1:-cuda}" == npu ]]; then
   exec docker buildx bake --builder "$builder" --file docker/npu-ci.hcl --push \
     --progress=plain --set "npu.tags=$image" \

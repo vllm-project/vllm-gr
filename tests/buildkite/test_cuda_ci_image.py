@@ -35,6 +35,7 @@ def test_canary_and_baseline_push_and_pull_distinct_images(
     repository = "registry.invalid/ci"
     monkeypatch.setenv("BUILDKITE_COMMIT", commit)
     monkeypatch.setenv("VLLM_GR_CI_IMAGE_REPOSITORY", repository)
+    monkeypatch.delenv("VLLM_GR_CUDA_CACHE_REPOSITORY", raising=False)
     directory = REPO_ROOT / ".buildkite"
     scripts = directory / "common/scripts"
     uploader = runpy.run_path(str(scripts / "upload_pipeline.py"))
@@ -50,6 +51,7 @@ def test_canary_and_baseline_push_and_pull_distinct_images(
         assert pushed == f"{repository}:vllm-gr-{commit}{suffix}"
         expected_file = "docker/Dockerfile.ci" + (".candidate" if suffix else "")
         assert args[args.index("--file") + 1] == expected_file
+        assert ("--cache-from" in args) == ("--cache-to" in args) == (not suffix)
 
         steps = yaml.safe_load((directory / "l1-parity.yml").read_text())["steps"]
         steps.append({"mirror_hardwares": "a2b3_npu_1", "command": "pytest"})
@@ -71,7 +73,10 @@ def test_layered_recipe_keeps_source_out_of_dependency_stage() -> None:
     candidate = (docker / "Dockerfile.ci.candidate").read_text()
     deps, app = candidate.split("FROM cuda-deps AS cuda-ci")
     for line in original.splitlines():
-        if line.startswith(("FROM ", "ARG VLLM_WHEEL=")):
+        if line.startswith("FROM "):
+            assert line.replace("FROM ", "ARG CUDA_BASE=") in deps
+            assert "FROM ${CUDA_BASE} AS cuda-deps" in deps
+        elif line.startswith("ARG VLLM_WHEEL="):
             assert line in deps
     for source in ("vllm_gr/", "benchmarks/open_one_rec/"):
         assert f"COPY {source}" not in deps

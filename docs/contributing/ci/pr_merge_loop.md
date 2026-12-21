@@ -56,14 +56,46 @@ Set `VLLM_GR_CUDA_CI_LAYERED=1` at the Buildkite build level to try
 [the layered CUDA recipe](../../../docker/Dockerfile.ci.candidate).
 The image builder, L4 jobs and CPU parity job use `vllm-gr-<commit>-layered`
 for the trial. Leave the flag unset for the original `vllm-gr-<commit>` image.
-Both builds can use the same repository, including on retries. The recipes
-have separate cache keys. NPU builds ignore the flag.
+Both builds can use the same image repository, including on retries. NPU
+builds ignore the flag.
 
 On a fresh builder, check that both recipes install the same runtime and
 provide the same FlashInfer kernels. With a warm cache, edit a GR source file
 and check that the `cuda-deps` install stays cached while the wheel rebuilds.
 A change to a CUDA requirement must invalidate the install. Compare selected
 test IDs, skips, outcomes and benchmark evidence before promotion.
+
+#### Shared BuildKit cache
+
+The layered build starts without a remote cache. To try sharing one, provision
+a separate registry repository and set `VLLM_GR_CUDA_CACHE_REPOSITORY` to its
+untagged path at build level, for example `registry.example.org/gr/cuda-cache`.
+Keep `VLLM_GR_CUDA_CI_LAYERED=1` for producers and consumers.
+
+1. Enforce the boundary at the registry before enabling the trial. Give PR
+   agents pull access to the cache and push access to the test image repository.
+   Grant cache writes only to the protected `main` image job through a trusted
+   agent identity. Keep that identity out of PR jobs, including forks. Verify
+   that a PR identity cannot push a cache tag even with a modified build script.
+2. On a push to `main`, the uploader resolves the CUDA base and serializes
+   publishers with the same dependency key. The key covers the target platform,
+   base digest, recipe (including Python and the wheel hash), ignore file,
+   requirements and project metadata. The worker checks the key again. PRs,
+   rebuilds and comment jobs can only import. Every build pushes its own
+   commit-tagged image.
+3. Check the `CUDA cache` JSON line in the image job. Compare the digest used
+   for import with the publisher's export digest. Check `import_status`
+   separately from `stages` because local hits can mask a failed registry
+   import. For a cached step, `phases` spans the earliest start through the
+   final completion, including download and extraction. Compare timestamps on
+   a shared timeline because cache export and image push can overlap.
+   Missing byte counters or export metadata appear as `null`. Use registry
+   transfer logs when BuildKit omits byte counts.
+
+If lookup fails the job builds from the checkout. A late cache blob read
+failure triggers one cold retry. Cache export is best effort. To stop sharing,
+unset `VLLM_GR_CUDA_CACHE_REPOSITORY`. Unset the layered flag to restore the
+original CUDA build and cache namespace.
 
 ### Additional Ready tests for runtime changes
 

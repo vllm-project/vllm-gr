@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
@@ -404,6 +405,9 @@ def main() -> int:
         pipeline = yaml.safe_load(args.pipeline.read_text(encoding="utf-8"))
         if platforms:
             add_ready_e2e(pipeline["steps"], platforms)
+        if args.upload and args.pipeline.resolve() == CI_STEPS_PATH:
+            cache = runpy.run_path(str(Path(__file__).with_name("cuda_cache.py")))
+            cache["configure_publisher"](pipeline["steps"])
         expand_steps(pipeline["steps"], presets)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
