@@ -13,7 +13,13 @@ dockerfile="docker/Dockerfile.ci"
 builder="vllm-gr-builder"
 npu_build_files=()
 case "${1:-cuda}" in
-  cuda) ;;
+  cuda)
+    # Keep the production recipe and cache key unchanged during the canary.
+    if [[ "${VLLM_GR_CUDA_CI_LAYERED:-0}" == 1 ]]; then
+      dockerfile="docker/Dockerfile.ci.candidate"
+      image="${image}-layered"
+    fi
+    ;;
   npu)
     image="${repository}:vllm-gr-npu-${BUILDKITE_COMMIT}-a2"
     dockerfile="docker/Dockerfile.npu.ci"

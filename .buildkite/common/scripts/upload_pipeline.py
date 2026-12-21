@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 import urllib.request
+from copy import deepcopy
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -349,6 +350,14 @@ def _diagnose_command(step: dict[str, Any]) -> None:
     step[field] = "python3 tools/ci/job_diagnostics.py --shell " + shlex.quote(command)
 
 
+def _select_cuda_image(step: dict[str, Any]) -> None:
+    """Match the canary tag in build-ci-image.sh without changing the shared preset."""
+    if os.environ.get("VLLM_GR_CUDA_CI_LAYERED") == "1":
+        step["plugins"] = deepcopy(step["plugins"])
+        container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
+        container["image"] += "-layered"
+
+
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
@@ -356,6 +365,9 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if "group" in step:
             expand_steps(step["steps"], presets)
         if "mirror_hardwares" not in step:
+            # The CPU parity job uses the CUDA image directly without an L4 preset.
+            if step.get("key") == "l1-parity-cpu":
+                _select_cuda_image(step)
             continue
         name = step.pop("mirror_hardwares")
         if not isinstance(name, str) or name not in presets:
@@ -365,6 +377,8 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
+        if name == "l4_1":
+            _select_cuda_image(step)
         _monitor_cpu(step)
         _diagnose_command(step)
         if _preset_uses_scoped_hf_token(preset):

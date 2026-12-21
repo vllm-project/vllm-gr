@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS cuda-deps
+
+ARG VLLM_WHEEL=https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl#sha256=743da6043c5500f4833b239bca3b1dbed42ed4617b69c72778b6880d2eabde78
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates git python3-dev python3-venv libnuma1 libgomp1 libsndfile1 ffmpeg curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/vllm-gr-runtime
+
+ENV VIRTUAL_ENV=/opt/vllm-gr-runtime
+ENV PATH="/opt/vllm-gr-runtime/bin:${PATH}"
+
+WORKDIR /opt/vllm-gr
+# Keep GR source and benchmark files out of every dependency layer.
+COPY requirements/ requirements/
+COPY pyproject.toml ./
+RUN python3 -I - <<'PY'
+import tomllib
+from pathlib import Path
+
+extras = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]["optional-dependencies"]
+with Path("/tmp/gr-ci-extras.txt").open("w", encoding="utf-8") as out:
+    for group in ("dev", "grpc"):
+        for requirement in extras[group]:
+            print(requirement, file=out)
+PY
+# pip follows -r common.txt relative to cuda.txt. Resolve all constraints together.
+RUN python3 -m pip install --no-cache-dir "$VLLM_WHEEL" \
+        -r requirements/cuda.txt -r /tmp/gr-ci-extras.txt \
+    && flashinfer download-kernels
+
+# Keep plotting dependencies, including NumPy, outside the inference environment.
+# Use the distro interpreter matching python3-venv, independent of inference PATH.
+RUN /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
+    && /opt/vllm-gr-cpu-monitor/bin/python -I -m pip install --no-cache-dir \
+       -r requirements/ci-cpu-monitor.txt \
+    && /opt/vllm-gr-cpu-monitor/bin/python -I -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot"
+
+FROM cuda-deps AS cuda-ci
+COPY LICENSE NOTICE README.md MANIFEST.in setup.py ./
+COPY tools/packaging/git_version.py tools/packaging/git_version.py
+COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
+COPY vllm_gr/ vllm_gr/
+COPY tools/packaging/check_cuda_ci.py tools/packaging/check_cuda_ci.py
+RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir --no-deps . \
+    && cd /tmp \
+    && python3 -I -m pip check \
+    && python3 -I /opt/vllm-gr/tools/packaging/check_cuda_ci.py
+
+ENTRYPOINT []

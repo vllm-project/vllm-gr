@@ -50,6 +50,21 @@ graph replay. Broader OneRec coverage runs in L3 Merge.
 
 See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
+### CUDA image canary
+
+Set `VLLM_GR_CUDA_CI_LAYERED=1` at the Buildkite build level to try
+[the layered CUDA recipe](../../../docker/Dockerfile.ci.candidate).
+The image builder, L4 jobs and CPU parity job use `vllm-gr-<commit>-layered`
+for the trial. Leave the flag unset for the original `vllm-gr-<commit>` image.
+Both builds can use the same repository, including on retries. The recipes
+have separate cache keys. NPU builds ignore the flag.
+
+On a fresh builder, check that both recipes install the same runtime and
+provide the same FlashInfer kernels. With a warm cache, edit a GR source file
+and check that the `cuda-deps` install stays cached while the wheel rebuilds.
+A change to a CUDA requirement must invalidate the install. Compare selected
+test IDs, skips, outcomes and benchmark evidence before promotion.
+
 ### Additional Ready tests for runtime changes
 
 On a non-draft PR targeting `main` with the `ready` label, the
