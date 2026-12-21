@@ -59,6 +59,34 @@ def test_buildkite_nightly_targets_exist() -> None:
                         assert (REPO_ROOT / target).exists(), f"{job['key']}: {target}"
 
 
+def _assert_single_pytest_target(args: list[str], name: str) -> None:
+    collected = subprocess.run(
+        [sys.executable, *args[1:], "--collect-only", "-q"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    assert f"<Function {name}>" in collected.stdout
+    assert collected.stdout.count("<Function ") == 1
+
+
+def test_npu_nightly_offline_benchmark_matrix() -> None:
+    nightly = yaml.safe_load((REPO_ROOT / ".buildkite/test-npu-nightly.yml").read_text())
+    (job,) = [step for step in nightly["steps"] if step.get("key") == "npu-e2e-benchmark"]
+    assert job["depends_on"] == "upload-npu-nightly-pipeline"
+    assert job["mirror_hardwares"] == "a2b3_npu_1"
+    assert job["env"]["VLLM_GR_TARGET_DEVICE"] == "npu"
+    assert job["env"]["VLLM_PLUGINS"] == "vllm_gr,vllm_gr_ascend"
+    assert "generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json" in job["artifact_paths"]
+    args = shlex.split(job["command"])
+    assert args[args.index("-m", args.index("pytest")) + 1] == "l4 and npu_test"
+    assert "--run-slow" in args and "--strict-test-levels" in args
+    assert args[-1] == "tests/e2e/test_npu_offline_benchmark.py"
+    _assert_single_pytest_target(args, "test_npu_offline_benchmark_matrix")
+
+
 def test_buildkite_npu_decode_benchmark() -> None:
     ready = yaml.safe_load((REPO_ROOT / ".buildkite/test-npu-ready.yml").read_text())
     (job,) = [step for step in ready["steps"] if step.get("key") == "npu-decode-benchmark"]
@@ -101,16 +129,7 @@ def test_npu_ready_beam_search_performance() -> None:
     assert document.get("schema_version") == 2
     assert isinstance(document.get("hardware_baselines"), dict)
     assert "V1_PERF_NPU_CALIBRATE" not in job["env"]
-    collected = subprocess.run(
-        [sys.executable, *args[1:], "--collect-only", "-q"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert collected.returncode == 0, collected.stdout + collected.stderr
-    assert "<Function test_beam_search_performance_npu>" in collected.stdout
-    assert collected.stdout.count("<Function ") == 1
+    _assert_single_pytest_target(args, "test_beam_search_performance_npu")
     assert set(job["artifact_paths"]) >= {
         f"{root}/result_*.json",
         f"{root}/{baseline.name}",

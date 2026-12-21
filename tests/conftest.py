@@ -30,6 +30,7 @@ _NATIVE_NPU_FILES = {
     "e2e/test_beam_search_recall_npu.py",
     "e2e/test_dynamic_beam_npu.py",
     "e2e/test_engine_entrypoint_startup_npu.py",
+    "e2e/test_npu_offline_benchmark.py",
     "e2e/test_onerec_public_api_npu.py",
     "e2e/test_onerec_sessions_npu.py",
     "e2e/test_run_offline_benchmark_npu.py",
