@@ -75,6 +75,20 @@ but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests
 already covers the NPU Merge tests. Ready still adds the CUDA scheduler job
 for CUDA or shared changes because CUDA Nightly omits it.
 
+### Ready coverage experiment
+
+Set `VLLM_GR_READY_SHADOW=1` to add an advisory Buildkite annotation for
+webhook PR builds with only the `ready` label. The selector lists proposed
+skips and their reasons. It always uploads the original steps, including
+CPU L1 on the CUDA image and any additional L3 jobs. An annotation failure
+does not block the upload.
+
+Both sides of a rename and every other changed path must match the same
+explicit `SHADOW_PATHS` allowlist. Unresolved diffs and unlisted paths
+produce no proposed skips. Drafts, rebuilds, retries, combined labels and
+nightly builds are outside the experiment. Compare the proposed job keys
+with actual failures on the same revision before considering a routing change.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and

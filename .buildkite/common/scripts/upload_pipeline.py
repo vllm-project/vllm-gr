@@ -157,6 +157,100 @@ def _ready_e2e_platforms(paths: list[bytes]) -> set[str]:
     return platforms
 
 
+# Keep this trial narrower than the L3 selector. In particular, a shared
+# fixture, unknown path or the other side of a move must veto a proposal.
+SHADOW_PATHS = {
+    "cuda": {
+        b"vllm_gr/ops/cuda/gr_prefill_inputs.py",
+        b"tests/kernels/test_gr_prefill_inputs_gpu.py",
+        b"tests/kernels/test_beam_radix_topk_gpu.py",
+        b"tests/kernels/test_rec_constrained_topk_gpu.py",
+    },
+    "npu": {
+        b"vllm_gr/ops/npu/_xattention_out.py",
+        b"tests/ascend/test_npu_xattention.py",
+        b"tests/ascend/test_npu_attention.py",
+        b"tests/ascend/test_qkv_fusion.py",
+    },
+}
+
+
+def _ready_shadow_report(paths: list[bytes], extra: set[str]) -> str:
+    heading = "### Ready coverage experiment (shadow only)\n\nAll scheduled jobs still run. "
+    changed = set(paths)
+    for platform, allowed in SHADOW_PATHS.items():
+        if changed and changed <= allowed and extra <= {platform}:
+            break
+    else:
+        return heading + "No proposed skips. The diff is unavailable or outside one allowlist."
+
+    other = "npu" if platform == "cuda" else "cuda"
+    source = CI_STEPS_PATH.with_name(f"test-{other}-ready.yml")
+    jobs = yaml.safe_load(source.read_text(encoding="utf-8"))["steps"]
+    # Propose only reviewed platform-specific jobs. Unknown jobs retain their image.
+    reviewed = {
+        "npu": {
+            "npu-beam-search-performance",
+            "npu-decode-benchmark",
+            "l2-npu-contract",
+            "l2-npu-onerec-parity",
+        },
+        "cuda": {
+            "beam-v1-performance",
+            "decode-benchmark",
+            "l2-gpu-kernels",
+            "l2-gpu-inproc",
+            "l2-gpu-constraints",
+            "l2-gpu-engine",
+            "l2-gpu-ops",
+            "l2-gpu-v1-attention",
+            "l2-gpu-v1-beam",
+            "l2-gpu-sidecar",
+            "l2-gpu-system",
+        },
+    }
+    skipped = [job["key"] for job in jobs if job.get("key") in reviewed[other]]
+    if other == "npu" and jobs and len(skipped) == len(jobs):
+        skipped.append("npu-image-build")
+    reason = f"all changed paths are on the {platform.upper()} allowlist"
+    lines = [heading + "Keep CPU L1, its CUDA image and all selected L3 jobs.", ""]
+    lines.extend(f"- Would skip `{key}` because {reason}." for key in skipped)
+    return "\n".join(lines)
+
+
+def _annotate_ready_shadow(paths: list[bytes], extra: set[str]) -> None:
+    env = os.environ
+    if (
+        env.get("VLLM_GR_READY_SHADOW") != "1"
+        or env.get("BUILDKITE_STEP_KEY") != "select-ci-steps"
+        or env.get("BUILDKITE_SOURCE") != "webhook"
+        or env.get("BUILDKITE_PULL_REQUEST_DRAFT") == "true"
+        or env.get("BUILDKITE_PULL_REQUEST_LABELS") != "ready"
+        or env.get("BUILDKITE_REBUILT_FROM_BUILD_ID")
+        or env.get("BUILDKITE_RETRY_COUNT", "") not in ("", "0")
+        or env.get("NIGHTLY") == "1"
+    ):
+        return
+    try:
+        report = _ready_shadow_report(paths, extra)
+        print(report, file=sys.stderr)
+        subprocess.run(
+            ["buildkite-agent", "annotate", report, "--style", "info", "--context", "ready-shadow"],
+            check=True,
+            timeout=10,
+        )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        yaml.YAMLError,
+    ) as error:
+        print(f"Ready shadow report unavailable: {error}", file=sys.stderr)
+
+
 def select_ci_steps() -> set[str] | None:
     """Return extra Ready platforms, or None to skip a verified docs-only build."""
     pr = os.environ.get("BUILDKITE_PULL_REQUEST", "")
@@ -179,10 +273,14 @@ def select_ci_steps() -> set[str] | None:
         if len(bases) != 1:
             raise ValueError("no unique PR merge base")
         paths = _changed_paths(bases[0].decode("ascii"), head)
-        return None if _docs_only(paths) else _ready_e2e_platforms(paths)
+        if _docs_only(paths):
+            return None
+        platforms = _ready_e2e_platforms(paths)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         print(f"Cannot classify PR diff, keeping both Ready E2E jobs: {error}", file=sys.stderr)
-        return set(READY_E2E)
+        paths, platforms = [], set(READY_E2E)
+    _annotate_ready_shadow(paths, platforms)
+    return platforms
 
 
 def _changed_paths(base: str, head: str) -> list[bytes]:
