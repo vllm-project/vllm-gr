@@ -72,7 +72,7 @@
     "tests/ci/test_ci_runtime.py::TestRuntimeResolution::test_verify_checks_real_import_origins_and_platform": "l1",
     "tests/ci/test_ci_runtime.py::TestRuntimeResolution::test_verify_rejects_wrong_runtime_before_import": "l1",
     "tests/ci/test_level_policy.py::test_canonical_nodeid_keeps_class_and_removes_parameter_suffix": "l1",
-    "tests/ci/test_level_policy.py::test_cascade_gpu_specification_partitions_full_parameter_matrix": "l1",
+    "tests/ci/test_level_policy.py::test_cascade_gpu_specification_partitions_case_table": "l1",
     "tests/ci/test_level_policy.py::test_cpu_npu_and_gpu_parameters_have_exclusive_levels": "l1",
     "tests/ci/test_level_policy.py::test_hook_assigns_markers_before_pytest_m_filter": "l1",
     "tests/ci/test_level_policy.py::test_npu_case_specification_partitions_full_parameter_matrix": "l1",

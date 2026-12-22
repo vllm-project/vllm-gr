@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 
 from tests.helpers.paths import TESTS_DIR
+from tests.kernels.attention.cascade_beam_attn_cases import (
+    GPU_CASCADE_CASES,
+    GPU_PARAM_NAMES,
+)
 from tests.level_policy import (
     ClassificationError,
     canonical_nodeid,
@@ -52,37 +56,16 @@ def test_unknown_nodes_and_explicit_errors() -> None:
         resolve_level(policy, "t.py::test_x", {}, {})
 
 
-def test_cascade_gpu_specification_partitions_full_parameter_matrix() -> None:
+def test_cascade_gpu_specification_partitions_case_table() -> None:
     key = "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_beam_cascade"
-    values = product(
-        [1, 4],
-        [16, 32],
-        [(1, 8, 8), (1, 32, 8), (1, 64, 4), (1, 16, 4), (1, 16, 7), (1, 128, 1), (1, 32, 7)],
-        [(4, 4), (8, 2), (16, 2)],
-        [128, 256],
-        ["float16", "bfloat16"],
-        [16, 32],
-        [None, 50],
-        [2, 3],
-    )
-    names = (
-        "batch_size",
-        "beam_width",
-        "seq_lens_and_common_prefix",
-        "num_heads",
-        "head_size",
-        "dtype",
-        "block_size",
-        "soft_cap",
-        "fa_version",
-    )
+    names = GPU_PARAM_NAMES
     levels = [
-        resolve_level(INVENTORY, key, dict(zip(names, values_row, strict=True)), {})
-        for values_row in values
+        resolve_level(INVENTORY, key, dict(zip(names, case, strict=True)), {})
+        for case in GPU_CASCADE_CASES
     ]
-    assert len(levels) == 2688
+    assert len(levels) == 186
     assert levels.count("l2") == 24
-    assert levels.count("l4") == 2664
+    assert levels.count("l4") == 162
     baseline = dict(
         zip(names, (1, 16, (1, 32, 8), (4, 4), 128, "float16", 16, None, 2), strict=True)
     )
