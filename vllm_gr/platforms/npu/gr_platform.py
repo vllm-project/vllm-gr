@@ -94,6 +94,21 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
+        self.configure_ranking_model(config)
+
+    def configure_ranking_model(self, config) -> None:
+        """Apply the dense ranking constraints this backend can serve.
+
+        The paged layout is indexed per rank, so ranking is limited to TP=1.
+        Async scheduling stays enabled; the NPU runner defers its output to
+        sample_tokens instead of disabling it here.
+        """
+        from vllm_gr.models.registry import ranking_gr_model
+
+        if not ranking_gr_model(config):
+            return
+        if config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError("Dense ranking on Ascend currently requires TP=1")
 
     def validate_user_kv_startup(self, config) -> None:
         from .user_kv import validate_ascend_user_kv_startup

@@ -52,9 +52,9 @@ def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str,
     if require_npu_platform:
         from vllm.platforms import current_platform
 
-        from .. import ascend_platform_plugin
+        from .. import npu_platform_plugin
 
-        if ascend_platform_plugin() is None:
+        if npu_platform_plugin() is None:
             raise RuntimeError(
                 f"Ascend environment check requires the vLLM NPU platform, got {current_platform}"
             )
