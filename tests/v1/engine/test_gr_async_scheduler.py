@@ -1375,7 +1375,9 @@ def test_gr_admission_applies_queued_hot_user_policy() -> None:
     scheduler._gr_user_kv_cache = cache
     scheduler.kv_cache_manager = manager
     with gr_admission(scheduler):
-        assert history.ref_cnt == 0
+        assert not cache.is_hot_user("a")
+        assert history.ref_cnt == 1
+    assert not cache.has_pending_policy
 
 
 @pytest.mark.l1

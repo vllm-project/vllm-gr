@@ -12,7 +12,6 @@ import pytest
 
 from vllm_gr.entrypoints.llm import GRLLM
 from vllm_gr.v1.engine.hot_update import (
-    install_core_hot_update_hooks,
     set_user_kv_hot_users,
     update_user_kv_hot_users,
 )
@@ -95,18 +94,13 @@ def test_hot_user_updates_report_missing_directory_and_invalid_input() -> None:
     assert invalid_update["error_type"] == "invalid"
 
 
-def test_install_core_hot_update_hooks_keeps_the_utility_identity() -> None:
-    class Core:
-        pass
+def test_core_classes_expose_hot_user_utility_methods() -> None:
+    from vllm_gr.v1.engine.core import GREngineCore
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
-    install_core_hot_update_hooks(Core)
-    first_set = getattr(Core, "set_user_kv_hot_users")
-    first_update = getattr(Core, "update_user_kv_hot_users")
-    install_core_hot_update_hooks(Core)
-    assert getattr(Core, "set_user_kv_hot_users") is first_set
-    assert getattr(Core, "update_user_kv_hot_users") is first_update
-    assert first_set is set_user_kv_hot_users
-    assert first_update is update_user_kv_hot_users
+    for core_class in (GREngineCore, GREngineCoreProc):
+        assert core_class.set_user_kv_hot_users is set_user_kv_hot_users
+        assert core_class.update_user_kv_hot_users is update_user_kv_hot_users
 
 
 def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:

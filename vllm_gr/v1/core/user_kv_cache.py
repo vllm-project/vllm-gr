@@ -72,7 +72,6 @@ class UserKVCache:
         initial_hot_users = None if config.hot_users is None else frozenset(config.hot_users)
         self._applied_hot_users = initial_hot_users
         self._requested_hot_users = initial_hot_users
-        self._pending_evictions: set[_UserKey] = set()
         self.epoch = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
@@ -97,7 +96,7 @@ class UserKVCache:
 
     @property
     def has_pending_policy(self) -> bool:
-        return self._requested_hot_users != self._applied_hot_users or bool(self._pending_evictions)
+        return self._requested_hot_users != self._applied_hot_users
 
     def is_hot_user(self, uid: str) -> bool:
         return self._applied_hot_users is not None and uid in self._applied_hot_users
@@ -123,20 +122,12 @@ class UserKVCache:
     def request_hot_users(self, hot_users: object) -> None:
         """Queue a hot-user priority change for the next scheduling safe point.
 
-        ``None`` disables hot priority without immediately evicting resident histories.
-        A list (including an empty list) enables it. Previously hot UIDs that are no
-        longer listed become eligible for asynchronous idle reclamation when this
-        request is applied.
+        ``None`` disables hot priority; a list (including an empty list) enables it.
+        Removed UIDs become cold for local eviction. Priority changes never reclaim
+        existing histories; normal capacity and allocator pressure do.
         """
         users = normalize_user_kv_hot_users(hot_users)
-        requested = None if users is None else frozenset(users)
-        self._requested_hot_users = requested
-        if requested is None:
-            self._pending_evictions.clear()
-        else:
-            self._pending_evictions = {
-                key for key in self._pending_evictions if key[2] not in requested
-            }
+        self._requested_hot_users = None if users is None else frozenset(users)
 
     def request_hot_user_update(self, *, add: object = (), remove: object = ()) -> None:
         """Queue promotions and demotions relative to the requested hot-user set."""
@@ -157,42 +148,9 @@ class UserKVCache:
         target.difference_update(removed)
         self.request_hot_users(tuple(sorted(target)))
 
-    def apply_residency_policy(self) -> int:
-        """Apply a queued priority change at a scheduler-safe point.
-
-        Returns the number of idle HBM histories reclaimed from demoted users.
-        """
-        target = self._requested_hot_users
-        previous = self._applied_hot_users
-        if target is None:
-            self._applied_hot_users = None
-            self._pending_evictions.clear()
-            return 0
-        if previous is not None:
-            demoted = previous - target
-            if demoted:
-                for key in self._entries:
-                    if key[2] in demoted:
-                        self._pending_evictions.add(key)
-        self._pending_evictions = {key for key in self._pending_evictions if key[2] not in target}
-        self._applied_hot_users = target
-        return self._reclaim_demoted()
-
-    def _reclaim_demoted(self) -> int:
-        reclaimed = 0
-        for key in tuple(self._pending_evictions):
-            history = self._entries.get(key)
-            if history is None:
-                self._pending_evictions.discard(key)
-                continue
-            if self.is_hot_user(key[2]):
-                self._pending_evictions.discard(key)
-                continue
-            if self._idle(history):
-                self._remove(key)
-                self._pending_evictions.discard(key)
-                reclaimed += 1
-        return reclaimed
+    def apply_residency_policy(self) -> None:
+        """Apply a queued priority change at a scheduler-safe point."""
+        self._applied_hot_users = self._requested_hot_users
 
     def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
         ref = UserKVRef.from_wire(data)
@@ -378,7 +336,6 @@ class UserKVCache:
         if succeeded:
             self._entries.clear()
             self._resident_blocks = 0
-            self._pending_evictions.clear()
             self.epoch += 1
         return succeeded
 

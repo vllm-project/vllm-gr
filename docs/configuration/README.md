@@ -417,13 +417,15 @@ gr:
 Change the priority at runtime with `GRLLM.set_user_kv_hot_users(uids)`,
 `promote_user_kv_hot_users(uids)`, or `demote_user_kv_hot_users(uids)`. The
 setter replaces the requested hot list; pass `None` to disable hot priority.
-Promote adds UIDs to the requested list and demote removes them. Updates are
-queued and applied at the next scheduling safe point, so they do not block
-active requests. Idle HBM histories of demoted UIDs are reclaimed; active
-histories are reclaimed at a later safe point after their last request releases
-them. Promotion cancels a pending reclamation for the UID before it runs.
-Re-promoting a UID whose HBM history has already been reclaimed does not load it
-back; a later request can restore it from the configured external store or
+An empty list enables it with no hot UIDs. Promote adds UIDs to the requested
+list and demote removes them. Updates are queued and applied at the next
+scheduling safe point, so they do not block active requests. Priority changes
+do not remove resident histories: a demoted UID's histories remain in the
+directory as cold entries and become candidates for normal cold-first eviction
+only when capacity or allocator pressure needs their space. Re-promotion
+restores priority for any history that is still resident; it does not preload
+or restore one that was already evicted. A later request can restore an evicted
+history from the configured external store or
 recompute it.
 
 A successful reuse request for a hot UID can also publish complete history pages
@@ -433,8 +435,9 @@ priority and this retention change only local HBM residency. Directory identity
 still requires the same namespace, cache salt, UID, version, length, and digest.
 An external user-history snapshot store remains available to every managed
 request, and this feature neither creates nor deletes its snapshots. Without an
-external store, the feature still manages local HBM priority and reclamation,
-but a reclaimed or evicted history must be recomputed by its next request.
+external store, the feature still manages local HBM priority and normal
+cold-first eviction, but an evicted history must be recomputed by its next
+request.
 
 ## Constraint table
 

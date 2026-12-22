@@ -242,10 +242,10 @@ def test_user_kv_evict_idle_prefers_non_hot_and_falls_back_to_hot() -> None:
     assert not cache.evict_idle()
 
 
-def test_user_kv_hot_policy_changes_apply_asynchronously_and_reclaim_idle_history() -> None:
+def test_user_kv_hot_policy_changes_apply_asynchronously_without_reclaiming_idle_history() -> None:
     cache, manager = _make_directory(("a",))
     pool = manager.block_pool
-    history, replacement = pool.get_new_blocks(2)
+    (history,) = pool.get_new_blocks(1)
     request = make_batch_request().items[0].request
     digest = history_token_digest([1, 2])
     populate = UserKVRef("a", "v1", 2, digest, "populate")
@@ -261,52 +261,55 @@ def test_user_kv_hot_policy_changes_apply_asynchronously_and_reclaim_idle_histor
     assert cache.has_pending_policy
     assert history.ref_cnt == 1
 
-    assert cache.apply_residency_policy() == 1
+    cache.apply_residency_policy()
     assert cache.hot_user_count == 0
     assert cache.requested_hot_user_count == 0
-    assert history.ref_cnt == 0
+    assert history.ref_cnt == 1
     assert not cache.has_pending_policy
 
-    state = _stage_history(cache, manager, request, populate, [replacement])
-    pool.free_blocks((replacement,))
-    assert cache.publish(state)
+    reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+    query = cache.admit(request, reuse.to_wire(), 4)
+    cache.plan_prefill(query, 3)
+    assert query.source is not None
+    cache.release(query)
+
     cache.request_hot_users(None)
     assert cache.requested_hot_users is None
-    assert cache.apply_residency_policy() == 0
+    assert cache.has_pending_policy
+    cache.apply_residency_policy()
     assert cache.hot_users is None
     assert cache.hot_user_count is None
-    assert replacement.ref_cnt == 1
+    assert history.ref_cnt == 1
 
 
-def test_user_kv_promotion_cancels_pending_demotion_and_active_history_waits() -> None:
-    cache, manager = _make_directory(("a",))
+def test_user_kv_runtime_demotion_and_repromotion_update_eviction_priority() -> None:
+    cache, manager = _make_directory(("a", "b"), max_users=2, max_blocks=2)
     pool = manager.block_pool
-    (history,) = pool.get_new_blocks(1)
+    a_history, b_history = pool.get_new_blocks(2)
     request = make_batch_request().items[0].request
     digest = history_token_digest([1, 2])
-    populate = UserKVRef("a", "v1", 2, digest, "populate")
-    state = _stage_history(cache, manager, request, populate, [history])
-    pool.free_blocks((history,))
-    assert cache.publish(state)
-    pool.touch((history,))  # A native request or store transfer holds the history.
+    for uid, block in (("a", a_history), ("b", b_history)):
+        ref = UserKVRef(uid, "v1", 2, digest, "populate")
+        state = _stage_history(cache, manager, request, ref, [block])
+        pool.free_blocks((block,))
+        assert cache.publish(state)
 
-    cache.request_hot_users([])
-    assert cache.apply_residency_policy() == 0
+    cache.request_hot_users(["b"])
+    cache.apply_residency_policy()
     assert not cache.is_hot_user("a")
-    assert history.ref_cnt == 2
-    assert cache.has_pending_policy
+    assert cache.is_hot_user("b")
+    assert (a_history.ref_cnt, b_history.ref_cnt) == (1, 1)
 
     cache.request_hot_user_update(add=["a"], remove=[])
     cache.apply_residency_policy()
     assert cache.is_hot_user("a")
-    assert history.ref_cnt == 2
+    assert (a_history.ref_cnt, b_history.ref_cnt) == (1, 1)
 
-    cache.request_hot_users([])
-    assert cache.apply_residency_policy() == 0
-    assert history.ref_cnt == 2
-    pool.free_blocks((history,))
-    assert cache.apply_residency_policy() == 1
-    assert history.ref_cnt == 0
+    cache.request_hot_users(["b"])
+    cache.apply_residency_policy()
+    assert not cache.is_hot_user("a")
+    assert cache.evict_idle()
+    assert (a_history.ref_cnt, b_history.ref_cnt) == (0, 1)
 
 
 def test_user_kv_hot_user_updates_validate_and_queue_relative_changes() -> None:

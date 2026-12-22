@@ -256,7 +256,7 @@ class GRLLM(LLM):
         self._call_user_kv_utility("update_user_kv_hot_users", list(users), [])
 
     def demote_user_kv_hot_users(self, uids: Sequence[str]) -> None:
-        """Queue removal of hot-user priority and idle HBM reclamation."""
+        """Queue removal of hot-user priority for the requested hot list."""
         from vllm_gr.user_kv import normalize_user_kv_hot_users
 
         users = normalize_user_kv_hot_users(uids, name="uids")
