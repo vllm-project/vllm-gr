@@ -18,6 +18,14 @@ def test_beam_search_params_enforces_global_width_limit() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("penalty", [float("inf"), float("-inf"), float("nan")])  # type: ignore[misc]
+def test_beam_search_params_rejects_non_finite_length_penalty(penalty: float) -> None:
+    """GR must reject non-finite penalties at construction, before batch validation."""
+    with pytest.raises(VLLMValidationError, match="length_penalty must be finite"):
+        BeamSearchParams(beam_width=2, max_tokens=1, length_penalty=penalty)
+
+
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("strategy", ["fill", "null"])  # type: ignore[misc]
 def test_beam_search_params_accepts_catalog_strategies(strategy: str) -> None:
     params = BeamSearchParams(beam_width=2, max_tokens=1, catalog_strategy=strategy)

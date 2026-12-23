@@ -58,6 +58,7 @@ def make_repeated_results(
                 "prompt_workload_digest": "sha256:" + "b" * 64,
                 "interactive_tailcut_count": 0,
                 "model_revision": "test-revision",
+                "commit": "test-commit",
                 "engine_config": {
                     "max_model_len": 8192,
                     "max_num_batched_tokens": 10000,
@@ -84,6 +85,7 @@ def make_repeated_results(
                     "dispatches": {"replay:4": 250},
                     "expected_b4_replays": 250,
                 },
+                "effective_ir_enable_torch_wrap": False,
                 "runtime_provenance": {
                     "accelerator": accelerator,
                     "cuda": "test",
@@ -96,6 +98,7 @@ def make_repeated_results(
                 "v1_startup_capture_batch_size": "4",
             }
             if native_v2:
+                metrics["batch_counts"] = {"4": 250}
                 metrics["graph_runtime"]["stats_api"] = "native_v2"
                 metrics["effective_max_num_batched_tokens"] = metrics["engine_config"][
                     "max_num_batched_tokens"

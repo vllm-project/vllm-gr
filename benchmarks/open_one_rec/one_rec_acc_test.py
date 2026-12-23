@@ -259,7 +259,8 @@ def main() -> int:
     parser.add_argument(
         "--enforce-eager",
         action="store_true",
-        help="Disable offline engine graphs; for online testing set this on the server",
+        help="Set the native eager flag. For Ascend Beam also disable both "
+        "gr.beam_graph_enabled and gr.prefill_graph_enabled. Configure online runs on the server.",
     )
     parser.add_argument(
         "--chat-template-kwargs",
@@ -331,7 +332,7 @@ def main() -> int:
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         parser.error("--max-concurrency must be positive")
     if args.enforce_eager and args.endpoint:
-        parser.error("Online Eager mode requires --enforce-eager on the server")
+        parser.error("Configure eager execution on the server for online tests")
     if args.endpoint and args.endpoint != "/v1/completions":
         parser.error("Online accuracy requires --endpoint /v1/completions")
     if args.chat_template_kwargs is not None:
@@ -421,6 +422,13 @@ def main() -> int:
             "max_logprobs": width,
             "gpu_memory_utilization": 0.7,
         }
+
+        # A supplied deployment YAML owns its native compilation settings.
+        if not args.config:
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda():
+                engine_kwargs["compilation_config"] = {"ir_enable_torch_wrap": False}
 
     # 3. Prepare Data
     logger.info(f"Loading real data from {args.dataset_path}...")

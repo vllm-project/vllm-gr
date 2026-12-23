@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
 
+from vllm_gr.platforms.attention import collect_attention_by_kind
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.executor.abstract import Executor
 
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
@@ -46,16 +49,36 @@ class GRPlatform(Platform):
     vendor_distribution: str | None = None
     beam_attention_backend_cls: str | None = None
     canonical_constraint_backend = "platform"
+    enable_sliced_logits_patch = True
     default_use_v2_model_runner: bool | None = None
     default_worker_decision = False
+    requires_beam_only = False
+    requires_custom_beam_attention = False
+    worker_shutdown_timeout: int | None = None
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
+    supports_online_trie_reload = False
+
+    collect_attention_by_kind = staticmethod(collect_attention_by_kind)
+
+    @staticmethod
+    def requested_decode_mode(gr: GRConfig) -> str | None:
+        """Return a mode only if the platform requires an exact worker selection."""
+        return None
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
+
+    def get_gr_scheduler_cls(self, native_scheduler_cls: type) -> type | None:
+        """Return the platform's static GR composition for a nonstandard scheduler.
+
+        Accept both the native class and the resulting composition on recheck.
+        Return None for unsupported classes. The caller owns config updates.
+        """
+        return None
 
     def check_environment(self) -> dict[str, str]:
         from .compat import check_vllm_runtime
@@ -68,6 +91,15 @@ class GRPlatform(Platform):
 
     def prepare_gr_engine(self) -> int:
         return 0
+
+    def prepare_gr_engine_child(self) -> None:
+        """Prepare native hooks before the spawned EngineCore captures its delegate."""
+
+    def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
+        """Release idle frontend allocator cache after native shutdown and GC."""
+        from vllm_gr.utils.accelerator import release_accelerator_memory
+
+        release_accelerator_memory()
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""

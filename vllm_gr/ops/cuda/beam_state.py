@@ -212,6 +212,7 @@ def _validate_step_kernel(
     CAPACITY: tl.constexpr,
     KV_CAPACITY: tl.constexpr,
     PREFILL: tl.constexpr,
+    FINAL_DECODE: tl.constexpr = False,
 ):
     row = tl.arange(0, BLOCK)
     counts = tl.load(row_counts + row, mask=row < ROWS, other=0)
@@ -238,6 +239,9 @@ def _validate_step_kernel(
         capacity_bad = capacity_bad | (step < 1) | (step >= tl.load(max_tokens))
         capacity_bad = capacity_bad | (tl.load(decode_steps) != step - 1)
         capacity_bad = capacity_bad | (tl.load(decode_steps) >= KV_CAPACITY)
+        if FINAL_DECODE:
+            # A host dispatch hint must never discard live device candidates.
+            capacity_bad = capacity_bad | (step + 1 != tl.load(max_tokens))
     code = tl.where((code == 0) & capacity_bad, _ERROR_CAPACITY, code)
     code = tl.where((code == 0) & bad, _ERROR_INVALID_CANDIDATE, code)
     code = tl.where((code == 0) & (valid_count == 0) & (previous == 0), _ERROR_NO_CANDIDATES, code)
@@ -344,18 +348,28 @@ def _commit_beams_kernel(
     NEXT_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
     PREFILL: tl.constexpr,
+    FINAL_DECODE: tl.constexpr = False,
 ):
     child = tl.program_id(0)
     column = tl.arange(0, BLOCK)
     run = tl.load(execute)
-    live = tl.load(selected_flat + child) >= 0
-    parent = tl.where(live, tl.load(selected_parents + child), 0)
-    token = tl.where(live, tl.load(selected_tokens + child), 0)
-    score = tl.where(live, tl.load(selected_scores + child), -float("inf"))
     step = 0 if PREFILL else tl.load(generated)
-    value = tl.load(
-        next_sequence + child * NEXT_STRIDE + column, mask=column < SEQUENCE_STRIDE, other=0
-    )
+    if FINAL_DECODE:
+        # All valid candidates were appended to completed paths. Preserve the
+        # empty live-beam state without reading selection scratch from a prior step.
+        live = tl.full((), False, tl.int1)
+        parent = 0
+        token = 0
+        score = -float("inf")
+        value = tl.full((BLOCK,), 0, tl.int32)
+    else:
+        live = tl.load(selected_flat + child) >= 0
+        parent = tl.where(live, tl.load(selected_parents + child), 0)
+        token = tl.where(live, tl.load(selected_tokens + child), 0)
+        score = tl.where(live, tl.load(selected_scores + child), -float("inf"))
+        value = tl.load(
+            next_sequence + child * NEXT_STRIDE + column, mask=column < SEQUENCE_STRIDE, other=0
+        )
     tl.store(
         sequence + child * SEQUENCE_STRIDE + column, value, mask=run & (column < SEQUENCE_STRIDE)
     )
@@ -413,6 +427,7 @@ def _pack_final_beams_kernel(
     RESULT_WIDTH: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
     ROW_BLOCK: tl.constexpr,
+    FIXED_COLUMNS: tl.constexpr = False,
 ):
     """Materialize selected completed paths directly into the final wire buffer."""
 
@@ -420,15 +435,27 @@ def _pack_final_beams_kernel(
     count = tl.load(completed_count)
     candidate = tl.load(selected_indices + rank)
     valid = (rank < RESULT_WIDTH) & (candidate >= 0) & (candidate < count)
-    length = tl.load(completed_lengths + candidate, mask=valid, other=0)
     token = tl.load(completed_tokens + candidate, mask=valid, other=0)
     parent = tl.load(completed_parents + candidate, mask=valid, other=0)
     score = tl.load(completed_scores + candidate, mask=valid, other=-float("inf"))
+    tl.store(output, tl.minimum(count, RESULT_WIDTH), mask=rank == 0)
+    if FIXED_COLUMNS:
+        # All paths have STEPS tokens. Follow parent links on device, but
+        # transfer only the requested token matrix and contiguous score vector.
+        tl.store(output + 1 + RESULT_WIDTH * STEPS + rank, score.to(tl.int32, bitcast=True))
+        for offset in range(STEPS):
+            position = STEPS - 1 - offset
+            tl.store(output + 1 + rank * STEPS + position, token)
+            history_offset = (position - 1) * WIDTH + parent
+            previous = valid & (position > 0)
+            token = tl.load(history_tokens + history_offset, mask=previous, other=0)
+            parent = tl.load(history_parents + history_offset, mask=previous, other=0)
+        return
+
+    length = tl.load(completed_lengths + candidate, mask=valid, other=0)
     reason = tl.load(completed_reasons + candidate, mask=valid, other=0)
     final_token = token
     row = 1 + rank * ROW_STRIDE
-
-    tl.store(output, tl.minimum(count, RESULT_WIDTH), mask=rank == 0)
     tl.store(output + row + 2 * STEPS, score.to(tl.int32, bitcast=True))
     tl.store(output + row + 2 * STEPS + 1, length)
     tl.store(output + row + 2 * STEPS + 2, reason)

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
-  - label: "Beam V1 Performance Test"
+  - label: "Beam Search Performance Test"
     key: beam-v1-performance
     depends_on: upload-ready-pipeline
     timeout_in_minutes: 180
@@ -11,7 +11,9 @@ steps:
       V1_PERF_OUTPUT_DIR: v1_performance_results
     command: >-
       pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance_gpu.py
-    artifact_paths: "v1_performance_results/result_*.json"
+    artifact_paths:
+      - "v1_performance_results/result_*.json"
+      - "v1_performance_results/beam_v1_performance.json"
 
   - label: "Decode benchmark"
     key: decode-benchmark
@@ -20,16 +22,12 @@ steps:
     mirror_hardwares: l4_1
     env:
       V1_RECALL_OUTPUT_DIR: v1_recall_results
-      # vLLM 0.34 sizes CUDA-graph memory inside this budget, so 0.6 behaved
-      # like 0.43 and left only ~4.9 GiB (46k tokens) of KV cache. 0.7 lifts
-      # that to ~7.2 GiB while keeping headroom on the 22 GiB L4 (the startup
-      # log's equivalent-size suggestion for 0.6 is 0.7697; 0.7 is a
-      # conservative step that still leaves ~6.6 GiB outside the budget).
+      # Reserve enough of the L4 memory budget for both CUDA graphs and KV cache.
       V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
       V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
     command: >-
       pytest --run-slow --strict-test-levels -sv
-      tests/e2e/test_beam_v1_recall_gpu.py
+      tests/e2e/test_beam_search_recall_gpu.py
     artifact_paths:
       - "v1_recall_results/**/*.json"
       - "v1_recall_results/**/*.log"
@@ -46,7 +44,7 @@ steps:
     command: >-
       pytest
       -n 4 --durations=10 -sv
-      -m '(l1) and (cpu_test and not gpu_test and not npu_test)' tests
+      -m '(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)' tests
 
   - label: "Kernels Test"
     key: l2-gpu-kernels

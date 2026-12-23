@@ -19,6 +19,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    validate_gr_batch_routing,
     validate_terminal_beam_batch_result,
 )
 
@@ -91,6 +92,10 @@ def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
 
 
 def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> SyncGRSessionHandle:
+    validate_gr_batch_routing(
+        request,
+        parallel_config=getattr(getattr(engine, "vllm_config", None), "parallel_config", None),
+    )
     native_request = request.items[0].request
     engine.output_processor.add_request(native_request, None)
     try:
@@ -151,6 +156,10 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
         remove_beam_queue_usage,
     )
 
+    validate_gr_batch_routing(
+        request,
+        parallel_config=getattr(getattr(engine, "vllm_config", None), "parallel_config", None),
+    )
     native_request = request.items[0].request
     scheduler = engine.scheduler_config
     count = len(request.items)
@@ -229,21 +238,23 @@ _FRONTEND_NATIVE: dict[str, Callable[..., Any]] = {}
 
 
 def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
-    """Roll back frontend registration when EngineCore is dead.
+    """Roll back frontend registration on a failed hand-off to EngineCore.
 
     Native ``LLMEngine.add_request`` registers each request (and, with n > 1,
     each child and its parent) with the output processor before handing it to
     EngineCore. A dead engine rejects the hand-off with EngineDeadError, which
-    would leave the registration behind on every retry. Only the entries added
-    by this call are removed; other errors keep native behavior.
+    would leave the registration behind on every retry. In-process admission
+    rejections are synchronous and need the same cleanup.
     """
     from vllm.v1.engine.exceptions import EngineDeadError
+
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 
     processor = self.output_processor
     states, parents = len(processor.request_states), len(processor.parent_requests)
     try:
         return _FRONTEND_NATIVE["llm_engine_add_request"](self, *args, **kwargs)
-    except EngineDeadError:
+    except (EngineDeadError, GRAdmissionError):
         # Dicts keep insertion order, so this call's entries are the tail.
         added = list(processor.request_states)[states:]
         added += list(processor.parent_requests)[parents:]

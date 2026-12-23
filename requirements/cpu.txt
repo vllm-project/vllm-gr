@@ -4,3 +4,4 @@
 # numpy behaviour to reason about.
 numpy==2.2.6
 opencv-python-headless>=4.13.0
+pandas>=3.0.0

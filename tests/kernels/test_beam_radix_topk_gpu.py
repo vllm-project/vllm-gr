@@ -426,7 +426,9 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
     flat = torch.arange(2 * width * candidates, device="cuda", dtype=torch.int32)
     flat = flat.view(2 * width, candidates)
     graph_scores = workspace.topk_scores.view(2 * width, candidates)
-    for step in range(2):
+    graph = workspace.radix_graphs[0].graph
+    # Row 0 replays and row 1 runs eagerly. The final step needs no live beams.
+    for step, expected_calls in enumerate((1, 0)):
         decode = replace(
             prefill, kind="decode", stage_index=step + 1, dispatch_id=step + 1, decode_step=step
         )
@@ -438,13 +440,19 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
             for runner in batch.runners:
                 _write_kv(runner)
         baseline.advance(BeamCandidateBatch(decode, tokens, scores, valid))
-        with patch.object(
-            beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
-        ) as eager_radix:
+        with (
+            patch.object(graph, "replay", wraps=graph.replay) as replay,
+            patch.object(
+                beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
+            ) as eager_radix,
+        ):
             radix.advance(BeamCandidateBatch(decode, tokens, graph_scores, valid))
-        assert eager_radix.call_count == 1
+        assert replay.call_count == expected_calls
+        assert eager_radix.call_count == expected_calls
         _assert_same_state(baseline.state, radix.state)
         assert not torch.any(radix.state.error_code)
 
+    assert torch.all(radix.state.is_finished)
+    assert torch.all(radix.state.num_completed > 0)
     radix.end_session()
     baseline.end_session()

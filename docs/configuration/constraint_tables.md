@@ -63,6 +63,9 @@ including the `sha256:` prefix.
 ```yaml
 attention-config:
   backend: CUSTOM
+# CUDA OneRec only. Omit this block on Ascend.
+compilation-config:
+  ir_enable_torch_wrap: false
 gr:
   worker_decision: true
   beam_width: [128, 128, 128]

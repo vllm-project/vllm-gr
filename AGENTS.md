@@ -6,8 +6,8 @@ imports this file so supported tools share the same project rules.
 ## Find the relevant guidance
 
 vLLM-GR extends an installed vLLM with generative-recommendation inference.
-Sibling vLLM, vLLM-Ascend, and vLLM-GR checkouts are references unless the task
-explicitly targets them; they are not necessarily the imported runtime.
+Treat sibling checkouts as references unless the task explicitly targets them.
+Verify the imported runtime before relying on a checkout.
 
 - For setup and PR workflow, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - For PR review or re-review, use the [GR review skill](.agents/skills/vllm-gr-pr-review/SKILL.md).
@@ -17,8 +17,10 @@ explicitly targets them; they are not necessarily the imported runtime.
   [configuration change skill](.agents/skills/vllm-gr-config-change/SKILL.md).
 - For performance tuning, benchmark runs, comparisons or result analysis, use the
   [benchmark skill](.agents/skills/vllm-gr-benchmark/SKILL.md).
-- Before selecting tests, read [validation levels](docs/contributing/ci/test_levels.md#validation-levels)
-  and the affected tests' fixtures and device requirements.
+- To select or run regression tests for a change, use the
+  [GR test skill](.agents/skills/vllm-gr-test/SKILL.md). Check the
+  [validation levels](docs/contributing/ci/test_levels.md#validation-levels)
+  and the affected tests' fixtures and device requirements before selection.
 - For documentation-only changes, use the
   [documentation checks](docs/contributing/pre_commit_setup.md#documentation-checks).
 - When changing agent guidance or tool integration, read
@@ -36,8 +38,8 @@ The deprecated `[gpu]`/`[npu]` extras do not provision those runtimes.
 Dependency and Python constraints belong to `pyproject.toml`, `setup.py`,
 and `requirements/`. Built-in runtime version pins live in
 `vllm_gr/platforms/compat.py`. Preserve these constraints unless compatibility
-is part of the task. In particular, the NPU requirements depend on a prepared
-vendor runtime. Confirm the interpreter and import origin before runtime work:
+is part of the task. The NPU requirements depend on a prepared
+Ascend runtime. Confirm the interpreter and import origin before runtime work:
 
 ```bash
 python --version
@@ -65,7 +67,11 @@ python -c 'import vllm_gr; print(vllm_gr.__file__)'
 `pre-commit run run-tests --hook-stage manual --all-files`. The hook passes
 `--run-slow`. Set `VLLM_GR_TEST_LEVEL` to limit test selection.
 Check the [local runner prerequisites](docs/contributing/ci/local_runner.md)
-before using `tools/run_test.sh` to select an accelerator or build NPU operators.
+before running `tools/run_test.sh`.
+
+Every new or moved pytest case declares exactly one L1-L5 level and at least
+one platform marker; `--strict-test-levels` rejects unclassified cases. See
+[validation levels](docs/contributing/ci/test_levels.md#validation-levels).
 
 Host-oriented tests can still require Torch and vLLM through
 `tests/conftest.py`. A CPU wheel or reference implementation does not establish

@@ -17,17 +17,32 @@ jobs:
   lint:
     name: Static checks
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    # setup-python publishes a Python 3.9 build for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # Keep 3.11 last so it remains the default for pre-commit.
+          python-version: |
+            3.9
+            3.11
+      - name: Render the Buildkite bootstrap pipeline on Python 3.9
+        run: |
+          python3.9 -m pip install --only-binary=:all: PyYAML==6.0.3
+          python3.9 .buildkite/common/scripts/upload_pipeline.py .buildkite/ci-steps.yml > "$RUNNER_TEMP/ci-steps.yml"
+          test -s "$RUNNER_TEMP/ci-steps.yml"
       - name: Install pre-commit
         run: python -m pip install pre-commit==4.6.2
       - name: Run pre-commit
         env:
           SKIP: run-tests
         run: pre-commit run --show-diff-on-failure --color=always --all-files
+      - name: Check changed test markers
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python tools/ci/check_test_markers.py --base "$PR_BASE_SHA"

@@ -39,13 +39,14 @@ The values below apply to that configuration. Library defaults can differ.
 | Parameter | Example value | Server YAML and client CLI |
 | --- | --- | --- |
 | `gr.beam_graph_enabled` | `true` | Set in YAML to enable Beam graphs. |
+| `gr.beam_batch_sizes` | `[1, 2, 4]` | The server must list the client's exact `--batch-size` for `GenerateBatch`. Include 1 for `Generate`. |
 | `gr.worker_decision` | `true` | Set in YAML to enable Beam selection on the Worker. |
 | `gr.beam_width` | `[128, 128, 128]` | Pass the maximum width with the client flag `--width 128`. |
 | `gr.max_decode_steps` | `3` | Set the effective token capacity in YAML. Use `--max-new-tokens 3` for the three-layer Constraint Table. The client handles the boundary markers separately. |
 
 ### Start the server
 
-CUDA on vLLM 0.34.0 uses ModelRunner V2.
+CUDA on vLLM 0.36.0rc0 uses ModelRunner V2.
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec

@@ -4,11 +4,33 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
+
+
+def test_triton_torch_launcher_cold_build(tmp_path: Path) -> None:
+    """Exercise the installed overlay with a fresh driver cache and default compiler."""
+    cache = tmp_path / "triton"
+    env = dict(os.environ, TRITON_CACHE_DIR=str(cache))
+    env.pop("CC", None)
+    env.pop("CXX", None)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import torch_npu; from triton.backends.ascend.driver import NPUUtils; "
+            "NPUUtils().get_so_path()",
+        ],
+        env=env,
+        check=True,
+    )
+    assert any(path.stat().st_size for path in cache.rglob("npu_utils.so"))
 
 
 def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -83,7 +105,17 @@ def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         assert torch.distributed.get_world_size() == 1
         assert is_workspace_manager_initialized()
         assert worker.requested_memory > 0
+        with pytest.raises(RuntimeError, match="already initialized"):
+            worker.init_device()
+        worker.load_model()
+        layers = worker.get_kv_cache_layer_configs()
+        assert len(layers) == 1
+        layer = next(iter(layers.values()))
+        assert layer.spec.block_size == 128
+        assert layer.spec.page_size_bytes == 2 * 128 * 2 * 128 * 2
     finally:
         worker.shutdown()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        worker.get_kv_cache_layer_configs()
     assert not torch.distributed.is_initialized()
     assert not is_workspace_manager_initialized()

@@ -39,10 +39,13 @@ implements `dynamic_beam_widths`, `per_parent_beam_widths`, `input_width`,
 bank across stages. The device-resident `BeamState` stores active sequences,
 cumulative scores, request-local parent history and validity masks in
 request-major order, with no host token readback. The standard path uses
-`advance_beams` and gathers parent KV before the next Decode. On eligible
-fixed-width xLLM Decode steps, `advance_beams_xllm` groups intermediate
-survivors by parent and reorders suffix KV in place. Read score-ranked paths
-from the terminal state; an intermediate xLLM state is ordered by parent.
+`advance_beams` and gathers parent KV before the next Decode.
+
+On non-terminal fixed-width xLLM Decode steps, `select_xllm_beams` groups
+survivors by parent and returns their parent indices and group prefix sums
+in a `BeamDecision`. The runner passes those values to `reorder_xllm_suffix`
+to reorder the suffix KV bank in place. The terminal step returns paths in
+score order and skips KV reordering.
 The terminal output includes parent Beam indices when requested.
 
 ## Stage ordering and completion
@@ -112,7 +115,7 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [CUDA runner tests](../../../tests/kernels/test_beam_search_runner_gpu.py) | Device state updates, ordering, error handling and retirement events. |
 | [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion and resource retirement. |
 | [Workspace tests](../../../tests/v1/worker/test_postprocess_workspace_gpu.py) | Workspace prewarming, bucket reuse and memory accounting. |
-| [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the vendor Ascend ModelRunner V2. |
+| [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the native Ascend ModelRunner. |
 
 ## Source map
 
@@ -123,5 +126,6 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [Session facade](../../../vllm_gr/v1/beam/session.py) | Per-request view of the worker context. |
 | [Execution batch](../../../vllm_gr/v1/beam/execution_batch.py) | Fixed and dynamic width schedules and cross-stage validation. |
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
-| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Stage execution, candidate selection, terminal output and retirement. |
-| [Ascend Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | Request-major Beam state with ranked terminal results; suffix KV reorder. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Selects the xLLM or standard Beam decision path. |
+| [Ascend Beam state](../../../vllm_gr/platforms/npu/beam_state.py) | `advance_beams` tracks token paths and their parents. |
+| [Ascend xLLM operators](../../../vllm_gr/platforms/npu/ops/xllm_beam.py) | Selects ranked terminal results, groups intermediate beams and reorders suffix KV. |

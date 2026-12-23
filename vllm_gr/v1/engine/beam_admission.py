@@ -8,15 +8,17 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import (
-    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
-    runtime_constraint_table,
-)
 from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
+    validate_gr_batch_size,
     validate_gr_device_config,
+    validate_gr_generation_budget,
 )
-from vllm_gr.v1.beam.batch_contracts import BeamBatchParams, BeamBatchRequest
+from vllm_gr.v1.beam.batch_contracts import (
+    BeamBatchParams,
+    BeamBatchRequest,
+    validate_gr_batch_routing,
+)
 from vllm_gr.v1.beam.dispatch import validate_dispatch_request
 
 
@@ -55,33 +57,22 @@ def _reject_candidate_width_below_dynamic_schedule(
             )
 
 
-def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
-    """Fix constrained SID length to table depth; otherwise bound it by capacity."""
-    table = runtime_constraint_table(gr_config)
-    if table is not None and table.enabled and max_tokens != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
-        raise ValueError(
-            f"effective generation length {max_tokens} must equal {table.format} depth "
-            f"({CONSTRAINT_TABLE_MAX_DECODE_STEPS})"
-        )
-    if max_tokens > gr_config.beam_max_decode_steps:
-        raise ValueError(
-            f"Decode steps {max_tokens} exceed runtime limit {gr_config.beam_max_decode_steps}"
-        )
-
-
 def validate_gr_request(
     request: BeamBatchRequest, *, config: Any = None, trie_count: int | None = None
 ) -> None:
-    """Validate shared V1 semantics before native ADD or Worker allocation."""
+    """Enforce the same deployment limits at the frontend and on direct Core submissions."""
     validate_dispatch_request(request, trie_count=trie_count)
+    validate_gr_batch_routing(request, parallel_config=getattr(config, "parallel_config", None))
     if config is not None:
         gr_config = GRConfig.from_vllm_config(config)
+        validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
         validate_decode_token_budget(request, config)
 
 
 __all__ = [
+    "validate_gr_batch_size",
     "validate_gr_device_config",
     "validate_gr_generation_budget",
     "validate_gr_request",

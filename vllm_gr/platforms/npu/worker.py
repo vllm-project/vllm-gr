@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import logging
+from collections.abc import Iterable
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
@@ -27,16 +28,19 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
+
+from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory
 from .model_runner import AscendModelRunner
-from .platform import require_single_rank, require_v2_model_runner
+from .platform import require_single_rank
 from .runtime import check_device, check_runtime, install_npu_allocator_compat
 
 if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import VllmConfig
     from vllm.tasks import SupportedTask
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.worker.worker_base import CompilationTimes
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,9 @@ logger = logging.getLogger(__name__)
 
 class AscendWorker(WorkerBase):
     device: torch.device | None
+    # rc0 includes the PP transport in startup fingerprints. Native NPU is single-rank.
+    _pp_transport: None = None
+    get_gr_worker_readiness = worker_backend_readiness
 
     def __init__(
         self,
@@ -55,8 +62,18 @@ class AscendWorker(WorkerBase):
     ) -> None:
         super().__init__(vllm_config, local_rank, rank, distributed_init_method, is_driver_worker)
         require_v2_model_runner(vllm_config)
+        if "vllm_gr" in (vllm_config.additional_config or {}):
+            from vllm_gr.config import GRAttentionBackend, GRConfig
+
+            gr = GRConfig.from_vllm_config(vllm_config)
+            if gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM:
+                from vllm_gr.platforms import install_gr_platform_on_worker
+
+                install_gr_platform_on_worker(vllm_config)
         self.model_runner: AscendModelRunner | None = None
         self._resources = ExitStack()
+        self._kv_budget: int | None = None
+        self._save_kv_plan = False
 
     def _make_model_runner(self) -> AscendModelRunner:
         assert self.device is not None
@@ -147,6 +164,22 @@ class AscendWorker(WorkerBase):
 
             fence_attention_selection_cache()
 
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        runner = self._require_runner()
+        with set_current_vllm_config(self.vllm_config):
+            runner.reload_weights(weights_iterator, weights_path, is_checkpoint_format)
+
+    def reload_trie(self, path: str, version: str) -> dict:
+        from vllm_gr.v1.worker.hot_update import reload_trie
+
+        self._require_runner()
+        return reload_trie(self, path, version)
+
     def get_model(self) -> Module:
         return self._require_runner().get_model()
 
@@ -158,19 +191,56 @@ class AscendWorker(WorkerBase):
         if self.device is not None:
             torch.npu.synchronize(self.device)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self._require_runner().get_kv_cache_spec()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._require_runner().get_kv_cache_layer_configs()
+
+    def _apply_kv_plan(self, runner: AscendModelRunner, suffix: int) -> None:
+        from vllm import envs
+
+        if not envs.VLLM_ENABLE_STARTUP_PLAN:
+            return
+        from vllm.v1.worker.startup_plan import maybe_apply_startup_plan
+
+        from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
+
+        graph = runner.graph_manager
+        self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = {
+            "backend": "native_ascend",
+            "requested_memory_bytes": int(self.requested_memory),
+            "suffix_bytes": suffix,
+            "workspace_bytes": runner.postprocessing_memory_bytes(),
+            "graph": graph.startup_plan_factors() if graph is not None else None,
+        }
+        maybe_apply_startup_plan(self)
+        self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None
 
     def determine_available_memory(self) -> int:
         runner = self._require_runner()
         assert self.device is not None
+        if self._kv_budget is not None:
+            return self._kv_budget
+        suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
+        original = self.cache_config.kv_cache_memory_bytes
+        try:
+            if original is None:
+                self._apply_kv_plan(runner, suffix)
+            self._kv_budget = self._measure_kv_budget(runner, suffix)
+        except BaseException:
+            self.cache_config.kv_cache_memory_bytes = original
+            self._save_kv_plan = False
+            raise
+        return self._kv_budget
+
+    def _measure_kv_budget(self, runner: AscendModelRunner, suffix: int) -> int:
+        # Explicit KV and a cache hit both give the final scheduler budget.
+        # Warm the compiler and ops without charging the graph plan twice.
         if self.cache_config.kv_cache_memory_bytes is not None:
             runner.profile_run()
             gc.collect()
             torch.npu.empty_cache()
             return self.cache_config.kv_cache_memory_bytes
         non_kv_memory = profile_non_kv_memory(self.init_snapshot, self.device, runner.profile_run)
-        available = self.requested_memory - non_kv_memory
+        available = self.requested_memory - non_kv_memory - suffix - runner.graph_reserved_bytes()
         if available <= 0:
             raise RuntimeError("Insufficient NPU memory for KV Cache after model profiling")
         return int(available)
@@ -190,19 +260,30 @@ class AscendWorker(WorkerBase):
 
         # Memory profiling has already executed and warmed the model at
         # its configured compile sizes before allocating persistent KV.
+        self._require_runner().capture_startup_graphs()
+        if self._save_kv_plan and self._kv_budget is not None:
+            from vllm.v1.worker.startup_plan import maybe_save_startup_plan
+
+            maybe_save_startup_plan(self, self._kv_budget)
+            self._save_kv_plan = False
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             encoder=0.0,
         )
 
     def execute_model(self, scheduler_output, intermediate_tensors=None):
-        raise NotImplementedError("Native Ascend GR Beam execution is not enabled")
+        return self._require_runner().execute_model(scheduler_output, intermediate_tensors)
 
     def sample_tokens(self, grammar_output=None):
-        raise NotImplementedError("Native Ascend GR Beam execution is not enabled")
+        return self._require_runner().sample_tokens(grammar_output)
+
+    def get_gr_beam_graph_runtime_stats(self):
+        return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:
         try:
             self._resources.close()
         finally:
             self.device = None
+            self._kv_budget = None
+            self._save_kv_plan = False

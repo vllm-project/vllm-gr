@@ -252,7 +252,7 @@ def validate_beam_graph_enabled(value: object) -> bool:
 
 
 def validate_beam_graph_batch_size(value: object) -> int:
-    """Validate the exact logical batch shape captured for Beam graph replay."""
+    """Validate the NPU Decode graph setting independently of Beam request admission."""
 
     batch_size = _validate_positive_int(value, "beam_graph_batch_size")
     if batch_size > 128:

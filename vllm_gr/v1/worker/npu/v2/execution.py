@@ -13,25 +13,23 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
-from vllm_gr.v1.attention.backends.ascend_v2 import (
-    AscendAttentionMetadata,
-    BeamDecodeMetadata,
-    create_causal_mask,
-)
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
-from .acl_graph import AscendGraphManager
 from .beam_runner import AscendBeamExecution
 from .beam_state import advance_beams
 from .candidates import ProjectedConstraintBackend
 from .input_batch import prepare_input_batch
-from .kv_cache import BeamKVCache
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_gr.v1.attention.backends.ascend_v2 import (
+        AscendAttentionMetadata,
+        BeamDecodeMetadata,
+    )
 
     from .beam_state import BeamState
 
@@ -58,6 +56,7 @@ class AscendBeamRuntime:
         self.device = native.device
         self.requests = {}
         self.graph_manager = None
+        self.kv_budget_source = "unknown"
         self.kv_cache = None
         self.constraint_backend = None
         self.beam_execution = None
@@ -141,6 +140,8 @@ class AscendBeamRuntime:
             )
 
         if not model.enforce_eager:
+            from .acl_graph import AscendGraphManager
+
             self.graph_manager = AscendGraphManager(self, gr, options)
 
     @torch.inference_mode()
@@ -214,7 +215,7 @@ class AscendBeamRuntime:
             raise
 
     def _can_project_stage_logits(self) -> bool:
-        from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
+        from vllm_gr.models import projection_capabilities
 
         from .stage_projection import supported_projection_parts
 
@@ -226,10 +227,12 @@ class AscendBeamRuntime:
         return (
             processor is getattr(model, "logits_processor", None)
             and not processor.logits_as_input
-            and uses_direct_qwen_logits(model)
+            and projection_capabilities(model).direct_head
         )
 
     def bind_cache(self, config, caches, physical_blocks):
+        from .kv_cache import BeamKVCache
+
         self.kv_cache = BeamKVCache(config, caches, physical_blocks)
 
     def release_cache(self):
@@ -261,6 +264,15 @@ class AscendBeamRuntime:
             + self.beam_execution.stage_memory_bytes()
             + self.beam_execution.suffix_memory_bytes(self.beam_workspace.max_batch_size)
         )
+
+    def startup_plan_factors(self, reserved_bytes: int) -> dict[str, object]:
+        assert self.beam_workspace is not None
+        graph = self.graph_manager
+        return {
+            "beam_batch_limit": self.beam_workspace.max_batch_size,
+            "reserved_bytes": reserved_bytes,
+            "graph": graph.startup_plan_factors() if graph is not None else None,
+        }
 
     def profile_graph_memory(self) -> int:
         if self.graph_manager is None:
@@ -309,12 +321,15 @@ class AscendBeamRuntime:
             cleanup.callback(self.release_cache)
             if self.beam_execution is not None:
                 cleanup.callback(self.beam_execution.close)
+        self.kv_budget_source = "unknown"
         self.requests.clear()
         self.graph_manager = self.constraint_backend = self.beam_execution = None
         self.beam_workspace = self.candidate_workspace = self._causal_mask = None
 
     def _mask(self) -> torch.Tensor:
         if self._causal_mask is None:
+            from vllm_gr.v1.attention.backends.ascend_v2 import create_causal_mask
+
             self._causal_mask = create_causal_mask(self.device)
         return self._causal_mask
 
@@ -410,12 +425,17 @@ class AscendBeamRuntime:
                         "user_kv requires a live xllm Beam Decode FULL graph"
                     )
                 # An oversized Prefill can use the compiled model with ACL Graph disabled.
-                compile_only = (
-                    graph is not None
-                    and isinstance(metadata, AscendAttentionMetadata)
-                    and bool(graph.buckets)
-                    and input_ids.numel() > graph.buckets[-1]
-                )
+                compile_only = False
+                if graph is not None:
+                    from vllm_gr.v1.attention.backends.ascend_v2 import (
+                        AscendAttentionMetadata,
+                    )
+
+                    compile_only = (
+                        isinstance(metadata, AscendAttentionMetadata)
+                        and bool(graph.buckets)
+                        and input_ids.numel() > graph.buckets[-1]
+                    )
                 hidden = self._forward_hidden(
                     input_ids, position_ids, metadata, compile_only=compile_only
                 )
@@ -476,6 +496,8 @@ class AscendBeamRuntime:
             # complete prompt pages that the following Beam Decode consumes.
             prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
         slots = self._upload_ints(batch.slot_mapping, torch.int32)
+        from vllm_gr.v1.attention.backends.ascend_v2 import AscendAttentionMetadata
+
         metadata = AscendAttentionMetadata(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )

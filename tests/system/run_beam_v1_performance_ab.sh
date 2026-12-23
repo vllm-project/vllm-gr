@@ -107,27 +107,13 @@ run_pass() (
   local repo_root="$1"
   local result_dir="$2"
   local runtime_venv="$3"
-  local driver_args=(--ab-prefill-grid)
   cd "$repo_root"
-  # Keep the legacy Prefill overrides local to this pass.
-  unset VLLM_ENABLE_PREFILL_CUDAGRAPH VLLM_GR_PREFILL_GRAPH_BUCKETS \
-    VLLM_GR_PREFILL_GRAPH_BUCKET_STEP VLLM_GR_PREFILL_GRAPH_MAX_BUCKET \
-    VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS VLLM_GR_PREFILL_GRAPH_KV_BOUND
-  if [[ ! -f "$repo_root/vllm_gr/config/default_config.yaml" ]]; then
-    driver_args+=(--ab-legacy-config)
-    export VLLM_ENABLE_PREFILL_CUDAGRAPH=1
-    export VLLM_GR_PREFILL_GRAPH_BUCKETS=1024,2048,4096
-    # V2 uses the step/max variables to opt out of its native bucket list.
-    export VLLM_GR_PREFILL_GRAPH_BUCKET_STEP=1024
-    export VLLM_GR_PREFILL_GRAPH_MAX_BUCKET=4096
-    export VLLM_GR_PREFILL_GRAPH_CAPTURE_NUM_REQS=1,2,4
-  fi
   PATH="$runtime_venv/bin:$PATH" VIRTUAL_ENV="$runtime_venv" \
     V1_PERF_REPO_ROOT="$repo_root" V1_PERF_OUTPUT_DIR="$result_dir" \
     V1_PERF_DRIVER="$candidate_root/benchmarks/beam_search/measure_latency.py" \
     V1_PERF_MEASURE_ONLY=1 V1_PERF_OFFLINE_ONLY=1 \
     V1_PERF_WARMUP_RUNS=10 V1_PERF_MEASURED_RUNS=20 \
-    bash "$candidate_root/tests/system/run_beam_v1_performance.sh" "${driver_args[@]}"
+    bash "$candidate_root/tests/system/run_beam_v1_performance.sh" --ab-prefill-grid
 )
 
 run_abba() {

@@ -3,7 +3,6 @@
 """Check the fixed latency gate using recorded measurements, without a GPU."""
 
 import copy
-import hashlib
 import json
 import subprocess
 import sys
@@ -14,18 +13,21 @@ from unittest.mock import Mock
 
 import pytest
 
+from benchmarks.beam_search.measure_latency import OFFLINE_TIMING_PROTOCOL
 from tests.benchmarks.beam_search.test_beam_v1_performance_ab import (
     BASE_SHA,
     PR_SHA,
     rewrite_artifact_identity,
     write_pass,
 )
-from tests.e2e.test_beam_v1_performance_gpu import (
+from tests.e2e.beam_performance_gate import (
+    FIXED_WORKLOAD,
     compare_performance_baseline,
     load_baseline,
     make_baseline,
     make_calibrated_baseline,
     read_measurement,
+    timing_protocol,
 )
 from tests.helpers import baseline as baseline_helpers
 from tests.helpers import result as result_helpers
@@ -64,6 +66,49 @@ def compare_recordings(
     write_json(result_file, make_baseline(measurement))
     result: dict[str, Any] = compare_performance_baseline(baseline_file, result_file)
     return result
+
+
+def prepare_benchmark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recordings: list[Path],
+    baseline: dict[str, Any],
+    *,
+    fail_on_call: int | None = None,
+) -> Mock:
+    """Run the GPU benchmark with recorded measurements and a fixed baseline."""
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    baseline_file = tmp_path / "baseline.json"
+    write_json(baseline_file, baseline)
+    output = tmp_path / "results"
+    monkeypatch.setenv("V1_PERF_OUTPUT_DIR", str(output))
+    monkeypatch.setenv("V1_PERF_BASELINE_FILE", str(baseline_file))
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "current-job")
+    monkeypatch.setenv("BUILDKITE_BUILD_URL", "https://buildkite.com/example/builds/1")
+    monkeypatch.setenv("BUILDKITE_RETRY_COUNT", "0")
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, get_device_name=lambda: "NVIDIA L4"),
+            version=SimpleNamespace(cuda="13.0"),
+            __version__="2.13.0",
+        ),
+    )
+    monkeypatch.setattr(benchmark, "version", lambda _: "0.30.0")
+    monkeypatch.setattr(benchmark, "prepare_triples", lambda _: tmp_path / "triples.json")
+
+    def measure(*args: Any, **kwargs: Any) -> None:
+        if fail_on_call is not None and run.call_count == fail_on_call:
+            raise subprocess.CalledProcessError(1, "measure")
+        directory = Path(kwargs["env"]["V1_PERF_OUTPUT_DIR"])
+        for path in recordings[run.call_count - 1].iterdir():
+            (directory / path.name).write_bytes(path.read_bytes())
+
+    run = Mock(side_effect=measure)
+    monkeypatch.setattr(subprocess, "run", run)
+    return run
 
 
 def test_json_baseline_compares_one_run_from_another_commit(tmp_path: Path) -> None:
@@ -188,7 +233,7 @@ def test_json_baseline_rejects_changed_settings_or_workload(tmp_path: Path, fiel
     root = record(tmp_path / "current", PR_SHA, [100] * 3)
     if field == "settings":
         setup = json.loads((root / "setup.json").read_text(encoding="utf-8"))
-        setup["benchmark_driver_sha256"] = "f" * 64
+        setup["max_model_len"] += 1
         write_json(root / "setup.json", setup)
     elif field == "prompt":
         (root / "prompt_token_ids.json").write_text('"different"', encoding="utf-8")
@@ -220,10 +265,39 @@ def test_driver_version_is_provenance_and_gpu_model_remains_blocking(tmp_path: P
 def test_checked_in_l4_performance_baseline_matches_measure_latency() -> None:
     path = baseline_helpers.get_baseline_path("beam_v1_performance.json")
     baseline = load_baseline(path, accelerator="NVIDIA L4")
-    driver = REPO_ROOT / "benchmarks/beam_search/measure_latency.py"
-    digest = hashlib.sha256(driver.read_bytes()).hexdigest()
-    assert baseline["reference"]["settings"]["benchmark_driver_sha256"] == digest
-    assert baseline["reference"]["runtime"]["device"] == "NVIDIA L4"
+    reference = baseline["reference"]
+    assert timing_protocol(reference) == OFFLINE_TIMING_PROTOCOL
+    assert reference["settings"] == {
+        **FIXED_WORKLOAD,
+        "max_model_len": 8192,
+        "gpu_memory_utilization": 0.7,
+        "benchmark_driver_sha256": reference["settings"]["benchmark_driver_sha256"],
+    }
+    assert reference["runtime"]["device"] == "NVIDIA L4"
+
+
+def test_driver_changes_preserve_threshold_and_calibration_integrity(tmp_path: Path) -> None:
+    reference = read_measurement(record(tmp_path / "base", BASE_SHA, [100] * 3))
+    root = record(tmp_path / "current", PR_SHA, [104] * 3)
+    setup = json.loads((root / "setup.json").read_text(encoding="utf-8"))
+    setup["benchmark_driver_sha256"] = "f" * 64
+    setup["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
+    write_json(root / "setup.json", setup)
+    candidate = read_measurement(root)
+    with pytest.raises(ValueError, match="timing protocol"):
+        compare_recordings(tmp_path, make_baseline(reference), candidate)
+    reference["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
+    report = compare_recordings(tmp_path, make_baseline(reference), candidate)
+    assert report["baseline_driver_sha256"] != report["candidate_driver_sha256"]
+    assert len(report["failures"]) == 9
+    with pytest.raises(ValueError, match="settings"):
+        make_calibrated_baseline([reference, reference, candidate])
+    candidate["timing_protocol"] = "changed"
+    with pytest.raises(ValueError, match="timing protocol"):
+        compare_recordings(tmp_path, make_baseline(reference), candidate)
+    candidate["settings"]["benchmark_driver_sha256"] = "invalid"
+    with pytest.raises(ValueError, match="SHA256"):
+        make_baseline(candidate)
 
 
 def test_json_baseline_preserves_normalized_constraint_identity_across_runtimes(
@@ -273,8 +347,11 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
 ) -> None:
     from tests.e2e import test_beam_v1_performance_gpu as benchmark
 
-    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
-    measured = read_measurement(recorded)
+    recordings = [
+        record(tmp_path / f"recorded-{value}", PR_SHA, [value] * 3)
+        for value in (100, 104, 108, 112)
+    ]
+    measured = read_measurement(recordings[0])
     default_baseline = tmp_path / "tests/baseline/beam_v1_performance.json"
     monkeypatch.setattr(baseline_helpers, "BASELINE_DIR", default_baseline.parent)
     monkeypatch.setattr(result_helpers, "time_ns", lambda: 1796285350123456789)
@@ -286,8 +363,12 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
             else measured
         )
         write_json(baseline, make_baseline(reference))
+    accepted = baseline.read_bytes() if baseline.exists() else None
     output = tmp_path / "results"
     monkeypatch.setenv("V1_PERF_OUTPUT_DIR", str(output))
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "current-job")
+    monkeypatch.setenv("BUILDKITE_BUILD_URL", "https://buildkite.com/example/builds/1")
+    monkeypatch.setenv("BUILDKITE_RETRY_COUNT", "2")
     monkeypatch.setenv("VLLM_GR_TEST_MODEL", "/local/path")
     monkeypatch.setenv("V1_PERF_MODEL_REVISION", "not-the-pin")
     monkeypatch.setenv("V1_PERF_BATCH_SIZES", "8")
@@ -312,11 +393,12 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
         ),
     )
     monkeypatch.setattr(benchmark, "version", lambda _: "0.30.0")
-    monkeypatch.setattr(benchmark, "_prepare_triples", lambda _: tmp_path / "triples.json")
+    monkeypatch.setattr(benchmark, "prepare_triples", lambda _: tmp_path / "triples.json")
 
     def measure(*args: Any, **kwargs: Any) -> None:
-        for path in recorded.iterdir():
-            (output / path.name).write_bytes(path.read_bytes())
+        directory = Path(kwargs["env"]["V1_PERF_OUTPUT_DIR"])
+        for path in recordings[run.call_count - 1].iterdir():
+            (directory / path.name).write_bytes(path.read_bytes())
 
     run = Mock(side_effect=measure)
     monkeypatch.setattr(subprocess, "run", run)
@@ -328,7 +410,7 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
     else:
         with pytest.raises(AssertionError, match="offline B=1 mean"):
             benchmark.test_beam_v1_performance(tmp_path)
-    assert run.call_count == 1
+    assert run.call_count == 4
     env = run.call_args.kwargs["env"]
     assert env["VLLM_GR_TEST_MODEL"] == "OpenOneRec/OneRec-1.7B"
     assert env["V1_PERF_MODEL_REVISION"] == "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
@@ -352,6 +434,269 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
     if outcome == "missing":
         assert not baseline.exists()
         assert str(baseline) in report["failures"][0]
+    else:
+        assert baseline.read_bytes() == accepted
+
+    candidate = output / "beam_v1_performance.json"
+    document = load_baseline(candidate, accelerator="NVIDIA L4")
+    assert set(document) == {"schema_version", "reference", "calibration", "source"}
+    assert document["schema_version"] == 2
+    assert document["calibration"]["measurements"] == [read_measurement(p) for p in recordings]
+    assert document["reference"]["cases"]["1"]["mean"] == 106
+    sources = document["source"]["calibration_runs"]
+    assert len(sources) == 4
+    assert all(s["commit"] == PR_SHA and s["job_id"] == "current-job" for s in sources)
+    resolved_candidate = candidate.resolve()
+    expected_artifact_path = (
+        resolved_candidate.relative_to(REPO_ROOT).as_posix()
+        if resolved_candidate.is_relative_to(REPO_ROOT)
+        else str(candidate)
+    )
+    assert all(s["artifact_path"] == expected_artifact_path for s in sources)
+    assert all(
+        s["build_url"] == "https://buildkite.com/example/builds/1"
+        and s["attempt"] == 3
+        and s["artifact_id"] is None
+        and s["artifact_url"] is None
+        and s["artifact_sha256"] is None
+        for s in sources
+    )
+    assert load_baseline(result_file)["candidate"] == {
+        "complete": True,
+        "runs": 4,
+        "failures": [],
+    }
+    assert not compare_performance_baseline(candidate, result_file)["failures"]
+
+
+def test_failed_measurement_cannot_publish_a_stale_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    candidate = tmp_path / "beam_v1_performance.json"
+    write_json(candidate, {"stale": True})
+    monkeypatch.setenv("V1_PERF_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.delenv("V1_PERF_BASELINE_FILE", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    )
+    with pytest.raises(AssertionError, match="visible CUDA device"):
+        benchmark.test_beam_v1_performance(tmp_path)
+    assert not candidate.exists()
+
+
+@pytest.mark.parametrize("failed_call", [2, 3, 4])  # type: ignore[misc]
+def test_candidate_failure_keeps_a_passing_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_call: int
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    baseline = make_baseline(read_measurement(record(tmp_path / "reference", BASE_SHA, [100] * 3)))
+    run = prepare_benchmark(
+        tmp_path, monkeypatch, [recorded] * 4, baseline, fail_on_call=failed_call
+    )
+
+    benchmark.test_beam_v1_performance(tmp_path)
+
+    assert run.call_count == failed_call
+    output = tmp_path / "results"
+    result = load_baseline(next(output.glob("result_*.json")))
+    assert result["comparison"]["complete"] and not result["comparison"]["failures"]
+    assert result["candidate"]["complete"] is False
+    assert result["candidate"]["runs"] == failed_call - 1
+    assert result["candidate"]["failures"]
+    assert not (output / "beam_v1_performance.json").exists()
+
+
+@pytest.mark.parametrize("failed_call", [2, 3, 4])  # type: ignore[misc]
+def test_candidate_failure_does_not_mask_a_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_call: int
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    baseline = make_baseline(read_measurement(record(tmp_path / "reference", BASE_SHA, [90] * 3)))
+    prepare_benchmark(tmp_path, monkeypatch, [recorded] * 4, baseline, fail_on_call=failed_call)
+
+    with pytest.raises(AssertionError, match="offline B=1 mean"):
+        benchmark.test_beam_v1_performance(tmp_path)
+
+    output = tmp_path / "results"
+    result = load_baseline(next(output.glob("result_*.json")))
+    assert result["comparison"]["complete"] and result["comparison"]["failures"]
+    assert result["candidate"]["complete"] is False
+    assert result["candidate"]["runs"] == failed_call - 1
+    assert not (output / "beam_v1_performance.json").exists()
+
+
+def test_candidate_commit_mismatch_prevents_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    first = record(tmp_path / "recorded-1", PR_SHA, [100] * 3)
+    second = record(tmp_path / "recorded-2", BASE_SHA, [100] * 3)
+    baseline = make_baseline(read_measurement(record(tmp_path / "reference", BASE_SHA, [100] * 3)))
+    run = prepare_benchmark(tmp_path, monkeypatch, [first, second], baseline)
+
+    benchmark.test_beam_v1_performance(tmp_path)
+
+    assert run.call_count == 2
+    output = tmp_path / "results"
+    result = load_baseline(next(output.glob("result_*.json")))
+    assert result["candidate"]["complete"] is False
+    assert "same commit" in result["candidate"]["failures"][0]
+    assert not (output / "beam_v1_performance.json").exists()
+
+
+@pytest.mark.parametrize("corruption", ["setup-list", "null-case", "missing-mean"])  # type: ignore[misc]
+def test_candidate_malformed_measurement_keeps_a_passing_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: str
+) -> None:
+    from benchmarks.beam_search.compare_latency_ab import CROSS_RUNTIME_SETUP_KEYS
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    corrupted = record(tmp_path / "corrupted", PR_SHA, [100] * 3)
+    if corruption == "setup-list":
+        # Membership checks pass, then setup[key] raises TypeError.
+        write_json(corrupted / "setup.json", list(CROSS_RUNTIME_SETUP_KEYS))
+    else:
+        data = json.loads((corrupted / "offline.json").read_text(encoding="utf-8"))
+        if corruption == "null-case":
+            data["cases"][0] = None
+        else:
+            del data["cases"][0]["group_latency_ms"]
+        write_json(corrupted / "offline.json", data)
+    baseline = make_baseline(read_measurement(record(tmp_path / "reference", BASE_SHA, [100] * 3)))
+    run = prepare_benchmark(tmp_path, monkeypatch, [recorded, corrupted], baseline)
+
+    benchmark.test_beam_v1_performance(tmp_path)
+
+    assert run.call_count == 2
+    output = tmp_path / "results"
+    result = load_baseline(next(output.glob("result_*.json")))
+    assert result["comparison"]["complete"] and not result["comparison"]["failures"]
+    assert result["candidate"]["complete"] is False
+    assert result["candidate"]["failures"]
+    assert not (output / "beam_v1_performance.json").exists()
+
+
+def test_candidate_null_case_does_not_mask_a_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    corrupted = record(tmp_path / "corrupted", PR_SHA, [100] * 3)
+    data = json.loads((corrupted / "offline.json").read_text(encoding="utf-8"))
+    data["cases"][0] = None
+    write_json(corrupted / "offline.json", data)
+    baseline = make_baseline(read_measurement(record(tmp_path / "reference", BASE_SHA, [90] * 3)))
+    prepare_benchmark(tmp_path, monkeypatch, [recorded, corrupted], baseline)
+
+    with pytest.raises(AssertionError, match="offline B=1 mean"):
+        benchmark.test_beam_v1_performance(tmp_path)
+
+    output = tmp_path / "results"
+    result = load_baseline(next(output.glob("result_*.json")))
+    assert result["comparison"]["complete"] and result["comparison"]["failures"]
+    assert result["candidate"]["complete"] is False
+    assert not (output / "beam_v1_performance.json").exists()
+
+
+def test_artifact_path_is_relative_only_inside_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    repository = (tmp_path / "repo").resolve()
+    monkeypatch.setattr("tests.e2e.test_beam_v1_performance_gpu.REPO_ROOT", repository)
+    inside = repository / "v1_performance_results/beam_v1_performance.json"
+    outside = tmp_path / "external/beam_v1_performance.json"
+    assert benchmark._artifact_path(inside) == "v1_performance_results/beam_v1_performance.json"
+    assert benchmark._artifact_path(outside) == str(outside)
+
+
+@pytest.mark.parametrize("outcome", ["passed", "regression"])  # type: ignore[misc]
+def test_failed_diagnostic_update_keeps_the_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    reference = 100 if outcome == "passed" else 90
+    baseline = make_baseline(
+        read_measurement(record(tmp_path / "reference", BASE_SHA, [reference] * 3))
+    )
+    prepare_benchmark(tmp_path, monkeypatch, [recorded] * 4, baseline)
+    # Fail the second atomic result update, which records the candidate.
+    updates = {"count": 0}
+
+    def write_json_that_fails(path: Path, value: dict[str, Any]) -> None:
+        if path.name.startswith("result_") and path.name.endswith(".tmp"):
+            updates["count"] += 1
+            if updates["count"] == 2:
+                raise OSError(28, "No space left on device")
+        write_json(path, value)
+
+    monkeypatch.setattr("tests.e2e.test_beam_v1_performance_gpu.write_json", write_json_that_fails)
+
+    if outcome == "passed":
+        benchmark.test_beam_v1_performance(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="offline B=1 mean"):
+            benchmark.test_beam_v1_performance(tmp_path)
+
+    stored = load_baseline(next((tmp_path / "results").glob("result_*.json")))
+    assert stored["comparison"]["complete"] is True
+    assert bool(stored["comparison"]["failures"]) is (outcome == "regression")
+    assert "candidate" not in stored
+
+
+@pytest.mark.parametrize("outcome", ["passed", "regression"])  # type: ignore[misc]
+def test_missing_saved_comparison_fails_the_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
+    reference = 100 if outcome == "passed" else 90
+    baseline = make_baseline(
+        read_measurement(record(tmp_path / "reference", BASE_SHA, [reference] * 3))
+    )
+    prepare_benchmark(tmp_path, monkeypatch, [recorded] * 4, baseline)
+
+    def write_json_that_fails(path: Path, value: dict[str, Any]) -> None:
+        if path.name.startswith("result_") and path.name.endswith(".tmp"):
+            raise OSError(28, "No space left on device")
+        write_json(path, value)
+
+    monkeypatch.setattr("tests.e2e.test_beam_v1_performance_gpu.write_json", write_json_that_fails)
+    if outcome == "passed":
+        with pytest.raises(AssertionError, match="does not contain the completed comparison"):
+            benchmark.test_beam_v1_performance(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="offline B=1 mean"):
+            benchmark.test_beam_v1_performance(tmp_path)
+
+    stored = json.loads(next((tmp_path / "results").glob("result_*.json")).read_text())
+    assert stored["comparison"]["complete"] is False
+
+
+def test_candidate_cannot_replace_the_checked_in_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
+
+    checked_in = tmp_path / "checked/tests/baseline"
+    monkeypatch.setattr(baseline_helpers, "BASELINE_DIR", checked_in)
+    monkeypatch.setenv("V1_PERF_OUTPUT_DIR", str(checked_in))
+    monkeypatch.setenv("V1_PERF_BASELINE_FILE", str(tmp_path / "custom-baseline.json"))
+    with pytest.raises(pytest.fail.Exception, match="must not replace the checked-in baseline"):
+        benchmark.test_beam_v1_performance(tmp_path)
 
 
 def test_performance_case_cannot_overwrite_accepted_baseline(

@@ -7,15 +7,17 @@ from typing import Any
 
 from vllm.v1.engine import EngineCoreRequestType
 
-from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, validate_gr_batch_routing
 
 
 async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
     """Submit the whole GR session once; Decode stages stay inside EngineCore."""
-    requests = tuple(item.request for item in batch_request.items)
-    if not requests:
-        raise ValueError("GR batch session must not be empty")
-    for request in requests:
+    validate_gr_batch_routing(
+        batch_request,
+        parallel_config=getattr(getattr(self, "vllm_config", None), "parallel_config", None),
+    )
+    for item in batch_request.items:
+        request = item.request
         request.client_index = self.client_index
         if hasattr(self, "current_wave"):
             request.current_wave = self.current_wave
@@ -24,8 +26,10 @@ async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None
         ensure_stats_task()
     engine = None
     if hasattr(self, "get_core_engine_for_request"):
-        engine = self.get_core_engine_for_request(requests[0])
+        engine = self.get_core_engine_for_request(batch_request.items[0].request)
     to_await = self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request, engine)
+    # Legacy vendor clients wake DP peers here. In rc0 EngineCore publishes
+    # start_wave from add_request instead.
     if hasattr(self, "first_req_send_socket") and not self.engines_running:
         import msgspec
 
@@ -39,10 +43,12 @@ _INPROC_NATIVE: dict[str, Callable[..., Any]] = {}
 
 
 def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> None:
-    requests = tuple(item.request for item in batch_request.items)
-    if not requests:
-        raise ValueError("GR batch session must not be empty")
-    for request in requests:
+    validate_gr_batch_routing(
+        batch_request,
+        parallel_config=getattr(getattr(self, "vllm_config", None), "parallel_config", None),
+    )
+    for item in batch_request.items:
+        request = item.request
         request.client_index = getattr(self, "client_index", 0)
         if hasattr(self, "current_wave"):
             request.current_wave = self.current_wave

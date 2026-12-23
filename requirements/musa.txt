@@ -3,3 +3,4 @@
 # The prepared MUSA environment supplies vLLM, PyTorch, and vendor libraries.
 # Match the NumPy requirement of vLLM-MUSA.
 numpy<2
+pandas>=3.0.0

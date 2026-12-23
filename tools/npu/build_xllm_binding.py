@@ -12,6 +12,9 @@ spec = find_spec("torch_npu")
 if spec is None or spec.origin is None:
     raise RuntimeError("The xLLM binding needs the vendor TorchNPU package")
 npu = Path(spec.origin).parent
+sources = ["RegisterOps.cpp"]
+if Path("mega_kda_ops.cpp").is_file():
+    sources.append("mega_kda_ops.cpp")
 
 setup(
     name="custom_ops",
@@ -19,7 +22,7 @@ setup(
     ext_modules=[
         CppExtension(
             "custom_ops_lib",
-            ["RegisterOps.cpp"],
+            sources,
             include_dirs=[
                 str(npu / "include"),
                 str(npu / "include/third_party/hccl/inc"),

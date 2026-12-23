@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -132,7 +133,7 @@ def _core(config: Any) -> Any:
     # output encoder. No model, native request or Worker allocation is needed.
     core: Any = object.__new__(EngineCoreProc)
     core.vllm_config = config
-    core.batch_queue = []
+    core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
     core.input_queue = Queue()
     core.output_queue = Queue()
@@ -232,6 +233,29 @@ def test_inproc_npu_width_refusal_raises_admission_error(path: str) -> None:
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("catalog", [False, True])
+def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, catalog: bool) -> None:
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.v1.beam.admission import engine_request_validator
+
+    config = _config(catalog=catalog, capacity=8)
+    core = _core(config)
+    del core.output_queue
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
+    core._gr_validate_platform_request = engine_request_validator(config)
+    widths = (2, 4, 2)
+    # A larger table K must not enlarge the worker's four-column workspace.
+    with pytest.raises(
+        GRAdmissionError, match="candidate_width=8 exceeds Beam workspace capacity 4"
+    ):
+        _admit_gr_session(core, _request(8, widths))
+    _assert_no_allocation(core)
+
+    _admit_gr_session(core, _request(None, widths, per_parent=widths))
+    core.add_request.assert_called_once()
+
+
+@pytest.mark.l1
 @pytest.mark.parametrize("path", ["submit", "socket", "inproc"])
 @pytest.mark.parametrize("sid", [False, True])
 def test_catalog_free_per_parent_refusal_preserves_reason_and_owner(path: str, sid: bool) -> None:
@@ -291,7 +315,7 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
         assert failure.code == ADMISSION_REJECTED_CODE and failure.message == reason
     core._handle_request_preproc_error.assert_not_called()
     _assert_no_allocation(core)
-    assert core.input_queue.empty() and core.batch_queue == []
+    assert core.input_queue.empty() and not core.batch_queue
 
     # Reuse the same Core and external request ID after refusal. Equality
     # with the configured capacity is supported, including K != W at cap 8.

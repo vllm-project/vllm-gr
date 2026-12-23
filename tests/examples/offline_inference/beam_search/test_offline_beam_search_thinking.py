@@ -236,8 +236,6 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
         monkeypatch,
         tmp_path,
         "--enable-thinking",
-        "--constraint-backend",
-        "npu",
         "--batch-size",
         str(batch_size),
         "--execution",
@@ -263,6 +261,7 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
     assert len(state.engine_calls) == 1
     kwargs = state.engine_calls[0]
     config = kwargs["gr"]
+    assert kwargs["compilation_config"] == {"ir_enable_torch_wrap": False}
     assert kwargs["attention_config"] == {"backend": "CUSTOM"}
     assert config["constraint_mode"] == "none"
     assert config["beam_width"] is config["candidate_width"] is None
@@ -314,8 +313,6 @@ def test_thinking_submits_normalized_serialized_chat_without_cot_stopping(
         monkeypatch,
         tmp_path,
         "--enable-thinking",
-        "--constraint-backend",
-        "npu",
         "--batch-size",
         str(batch_size),
         "--execution",

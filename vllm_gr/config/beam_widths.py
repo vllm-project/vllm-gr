@@ -6,6 +6,28 @@ from collections.abc import Sequence
 SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS = (1, 2, 3)
 
 
+def request_width_schedules(
+    retained: tuple[int, ...] | None, expanded: tuple[int, ...] | None
+) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
+    """Only varying widths or a K below peak W need per-stage defaults."""
+    dynamic = retained if retained and len(set(retained)) > 1 else None
+    per_parent = (
+        expanded
+        if expanded and (len(set(expanded)) > 1 or retained and max(retained) > max(expanded))
+        else None
+    )
+    return dynamic, per_parent
+
+
+def stage_candidate_width(
+    output_width: int, candidate_width: int | None, per_parent: Sequence[int] | None, stage: int
+) -> int:
+    """Only a per-parent schedule is clamped to the number of survivors."""
+    if per_parent is not None:
+        return min(per_parent[stage], output_width)
+    return output_width if candidate_width is None else candidate_width
+
+
 def per_parent_width_error(
     beam_width: int,
     dynamic_beam_widths: Sequence[int] | None,

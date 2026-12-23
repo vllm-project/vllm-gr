@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-FROM vllm/vllm-openai:v0.34.0
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
+
+ARG VLLM_WHEEL=https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl#sha256=743da6043c5500f4833b239bca3b1dbed42ed4617b69c72778b6880d2eabde78
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-venv git \
-    && rm -rf /var/lib/apt/lists/*
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates git python3-dev python3-venv libnuma1 libgomp1 libsndfile1 ffmpeg curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/vllm-gr-runtime
 
-# Shell-based tests also invoke Python through the unversioned command.
-RUN if ! command -v python >/dev/null 2>&1; then \
-        ln -s "$(command -v python3)" /usr/local/bin/python; \
-    fi \
-    && python --version
+ENV VIRTUAL_ENV=/opt/vllm-gr-runtime
+ENV PATH="/opt/vllm-gr-runtime/bin:${PATH}"
 
 WORKDIR /opt/vllm-gr
 COPY LICENSE NOTICE README.md MANIFEST.in pyproject.toml setup.py ./
@@ -19,10 +20,8 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
-# The base image bundles optional connectors and telemetry packages with
-# pins that conflict with GR's gRPC tests. These CI lanes use the GR stack.
-RUN python3 -m pip uninstall -y lmcache opentelemetry-exporter-prometheus grpcio-observability grpcio-status \
-    && VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]' \
+RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir "$VLLM_WHEEL" '.[dev,grpc]' \
+    && flashinfer download-kernels \
     && python3 -m pip check
 
 # Keep plotting dependencies, including NumPy, outside the inference environment.

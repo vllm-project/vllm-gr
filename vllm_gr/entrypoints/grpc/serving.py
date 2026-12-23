@@ -25,6 +25,7 @@ from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.v1.beam.admission import (
     beam_limits,
     validate_gr_device_config,
+    validate_gr_generation_budget,
 )
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
@@ -38,10 +39,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamSequenceColumns,
     sequence_columns,
 )
-from vllm_gr.v1.engine.beam_admission import (
-    validate_gr_generation_budget,
-    validate_gr_request,
-)
+from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 from .generated import vllm_engine_pb2 as pb
 
@@ -88,6 +86,9 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         params_key = None
         members, identities = [], []
         batch_id = uuid.uuid4().hex
+        model_config = self.engine.model_config
+        tokenizer = self.engine.input_processor.tokenizer
+        vocab_size = model_config.get_vocab_size()
         for index, message in enumerate(messages):
             if not message.HasField("beam_search"):
                 raise ValueError("GenerateBatch requires explicit beam_search on every member")
@@ -155,11 +156,10 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 raise ValueError("members of one GR batch must have identical beam/output options")
             params_key = key
             tokens = self.decode_tokens(message.tokenized)
-            tokenizer = self.engine.input_processor.tokenizer
             if source.HasField("truncate_prompt_tokens"):
                 length = source.truncate_prompt_tokens
                 if length == -1:
-                    length = self.engine.model_config.max_model_len
+                    length = model_config.max_model_len
                 if length <= 0:
                     raise ValueError("truncate_prompt_tokens must be positive or -1")
                 if tokenizer is not None and tokenizer.truncation_side == "left":
@@ -168,13 +168,9 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                     tokens = tokens[:length]
             if not tokens.size or tokens.min() < 0:
                 raise ValueError("token IDs must be nonempty and nonnegative")
-            # Match the native renderer's bound, including tokenizer-only IDs.
-            max_token_id = self.engine.model_config.get_vocab_size() - 1
-            if tokenizer is not None:
-                max_token_id = max(tokenizer.max_token_id, max_token_id)
-            if tokens.max() > max_token_id:
+            if tokens.max() >= vocab_size:
                 raise ValueError("token IDs are out of vocabulary")
-            if len(tokens) + source.max_tokens > self.engine.model_config.max_model_len:
+            if len(tokens) + source.max_tokens > model_config.max_model_len:
                 raise ValueError("prompt plus generation exceeds model length")
             # Beam fanout belongs to BeamBatchParams, not native sampling n.
             native_params = SamplingParams(

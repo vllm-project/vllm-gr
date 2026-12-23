@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import torch
-from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
@@ -26,6 +25,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
 from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
 from .beam_state import PackedSuffixKV, advance_beams, advance_beams_xllm
@@ -41,12 +41,6 @@ def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
     """Prepare compact data and projection only for the selected plan."""
     if stage_lm_head:
         backend.refresh_stage_projection(runner.get_model())
-
-
-def _logical_output(ids=(), *, rejected=False):
-    return ModelRunnerOutput(
-        req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
-    )
 
 
 class AscendBeamExecution:
@@ -379,7 +373,7 @@ class AscendBeamExecution:
             failed_dispatch, failure = self._rejected_stage
             self.previous = metadata
             return attach_stage_receipt(
-                _logical_output(view.request_ids, rejected=True),
+                GRModelRunnerOutput.logical(view.request_ids, rejected=True),
                 metadata,
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
@@ -420,7 +414,7 @@ class AscendBeamExecution:
 
         self.beams = self._advance(metadata, view, candidates)
         self.previous = metadata
-        output = _logical_output(view.request_ids)
+        output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
         return attach_stage_receipt(output, metadata)
@@ -635,7 +629,7 @@ class AscendBeamExecution:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
             self.last_retirement = metadata
-        output = _logical_output()
+        output = GRModelRunnerOutput.logical()
         setattr(
             output,
             GR_RETIRE_RESULT_ATTR,

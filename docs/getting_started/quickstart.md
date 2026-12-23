@@ -66,10 +66,11 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 
 ### Run OneRec on Ascend NPU
 
-The example uses the vendor [ModelRunner V2](../configuration/README.md#modelrunner-selection)
+The example uses the native Ascend [ModelRunner V2](../configuration/README.md#modelrunner-selection)
 and runs in eager mode.
 
 ```bash
+export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
 python examples/offline_inference/beam_search/quickstart.py \
   --model "$ONEREC_MODEL" --constraint-backend npu --execution eager
 ```

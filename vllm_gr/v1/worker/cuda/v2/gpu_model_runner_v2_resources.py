@@ -129,8 +129,16 @@ def _require_released_v2_runtime(runner: Any) -> None:
         raise RuntimeError("V2 runtime cleanup requires released Beam context and workspace")
 
 
+def close_v2_model_runtime(runner: Any) -> None:
+    """Release model bindings only on reload, failed model load or shutdown."""
+    close_v2_runtime(runner)
+    for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
+        processor._gr_vocab_slice = None
+    setattr(runner, "_gr_vocab_slice_processors", ())
+
+
 def close_v2_runtime(runner: Any) -> None:
-    """Invalidate a drained generation before full model load or shutdown.
+    """Retire a drained graph generation while keeping model-owned projection bindings.
 
     Startup profiling and the serialized lifecycle caller must stop dispatches
     and consume receipts first. This does not drain, cancel or add a GPU fence;

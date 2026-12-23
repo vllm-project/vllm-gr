@@ -9,7 +9,11 @@ with the [common benchmark setup](README.md#setup) before running either workloa
 Follow the [common setup](README.md#prerequisites) through
 [writing the YAML](../../examples/online_serving/catalog/README.md#write-the-server-configuration).
 Use the same tokenizer for the compiled table and evaluation. The generated
-`gr.constraint_table.backend` must match the device (`cuda` or `npu`).
+`gr.constraint_table.backend` is `cuda` on CUDA and `platform` on native Ascend.
+On CUDA, regenerate older YAML files or add `ir_enable_torch_wrap: false`
+under the top-level `compilation-config`. The OneRec CUDA Recall runner
+sets this alongside `cudagraph_mode: FULL`. For online evaluation, apply
+the option when starting the server.
 The command follows the shared
 [ModelRunner selection](../configuration/README.md#modelrunner-selection).
 

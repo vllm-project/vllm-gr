@@ -196,7 +196,9 @@ def test_e2e_includes_lazy_text_and_uses_only_v1(monkeypatch: Any) -> None:
 
     monkeypatch.setattr("benchmarks.open_one_rec.offline_ab.time.perf_counter_ns", clock)
     result = measure_e2e(
-        SimpleNamespace(beam_search=run), [1, 2], SimpleNamespace(beam_width=2, max_tokens=5)
+        SimpleNamespace(beam_search=run, beam_search_v1=object()),
+        [1, 2],
+        SimpleNamespace(beam_width=2, max_tokens=5),
     )
     assert events == ["clock", "v1", "decode", "decode", "clock"]
     assert result == {
@@ -231,6 +233,7 @@ def test_benchmark_keeps_artifact_until_engine_shutdown(monkeypatch: Any) -> Non
             assert config["max_decode_steps"] == 3
             assert config["constraint_table"]["digests"]["artifact"] == "artifact-digest"
             assert kwargs["async_scheduling"] is True
+            assert kwargs["compilation_config"] == {"ir_enable_torch_wrap": False}
             assert "enable_chunked_prefill" not in kwargs
             assert "enable_prefix_caching" not in kwargs
             assert artifacts[-1].exists()
@@ -282,6 +285,7 @@ def test_onerec_benchmark_closes_engine_before_deleting_artifact(
 
     class Engine:
         def __init__(self, **kwargs: Any) -> None:
+            assert kwargs["compilation_config"] == {"ir_enable_torch_wrap": False}
             path = Path(kwargs["gr"]["constraint_table"]["path"])
             assert path == artifacts[0] and path.is_file()
 
@@ -338,92 +342,6 @@ def test_onerec_benchmark_closes_engine_before_deleting_artifact(
         assert events == [*expected, "shutdown"]
     assert len(artifacts) == 1
     assert not artifacts[0].parent.exists()
-
-
-def test_benchmark_resolves_beam_api_across_rename() -> None:
-    import benchmarks.beam_search.measure_latency as performance
-    import benchmarks.open_one_rec.offline_ab as offline
-    import benchmarks.open_one_rec.one_rec_v1_benchmark as onerec
-
-    calls: list[str] = []
-
-    def retired(*args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError("retired")
-
-    def v1(*args: Any, **kwargs: Any) -> str:
-        calls.append("v1")
-        return "v1"
-
-    def renamed(*args: Any, **kwargs: Any) -> str:
-        calls.append("renamed")
-        return "renamed"
-
-    # The pre-rename base exposes both names and must prefer beam_search_v1.
-    base = SimpleNamespace(beam_search_v1=v1, beam_search=retired)
-    head = SimpleNamespace(beam_search=renamed)
-    for resolve in (
-        offline.resolve_beam_search,
-        performance.resolve_beam_search,
-        onerec._resolve_beam_search,
-    ):
-        assert resolve(base)("prompt", "params") == "v1"
-        assert resolve(head)("prompt", "params") == "renamed"
-    assert calls == ["v1", "renamed"] * 3
-
-
-def test_benchmark_loads_the_artifact_builder_present_in_checkout() -> None:
-    import benchmarks.open_one_rec.one_rec_v1_benchmark as onerec
-    from vllm_gr.constraints.artifact_builder import build_single_trie_artifact
-
-    assert onerec._load_build_artifact() is build_single_trie_artifact
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("legacy_v1", [False, True])  # type: ignore[misc]
-def test_benchmark_falls_back_to_the_legacy_builder(
-    monkeypatch: pytest.MonkeyPatch, legacy_v1: bool
-) -> None:
-    import benchmarks.open_one_rec.one_rec_v1_benchmark as onerec
-
-    shared = "vllm_gr.constraints.artifact_builder"
-    legacy = "examples.offline_inference.beam_search.offline_beam_search"
-    builder = object()
-    selected = f"{legacy}_v1" if legacy_v1 else legacy
-    attempts: list[str] = []
-
-    def load(module_name: str) -> SimpleNamespace:
-        attempts.append(module_name)
-        if module_name == shared:
-            raise ModuleNotFoundError(name="vllm_gr.constraints" if legacy_v1 else shared)
-        if module_name == legacy and legacy_v1:
-            raise ModuleNotFoundError(name=legacy)
-        assert module_name == selected
-        return SimpleNamespace(build_artifact=builder)
-
-    monkeypatch.setattr(onerec, "import_module", load)
-    assert onerec._load_build_artifact() is builder
-    assert attempts == ([shared, legacy, selected] if legacy_v1 else [shared, selected])
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("legacy", [False, True])  # type: ignore[misc]
-def test_benchmark_propagates_missing_builder_dependency(
-    monkeypatch: pytest.MonkeyPatch, legacy: bool
-) -> None:
-    import benchmarks.open_one_rec.one_rec_v1_benchmark as onerec
-
-    shared = "vllm_gr.constraints.artifact_builder"
-    failure = ModuleNotFoundError(name="vllm_gr.constraints.compiler")
-
-    def load(module_name: str) -> SimpleNamespace:
-        if legacy and module_name == shared:
-            raise ModuleNotFoundError(name=shared)
-        raise failure
-
-    monkeypatch.setattr(onerec, "import_module", load)
-    with pytest.raises(ModuleNotFoundError) as caught:
-        onerec._load_build_artifact()
-    assert caught.value is failure
 
 
 pytestmark = pytest.mark.cpu_test

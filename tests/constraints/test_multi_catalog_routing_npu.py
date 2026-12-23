@@ -183,18 +183,13 @@ def test_catalog_free_prefill_accepts_only_trie_zero() -> None:
 def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
     count: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
     from vllm_gr.v1.engine.engine_core_patch import make_patched_engine_init
 
     # Readiness is covered through native RPCs in test_worker_readiness.
-    readiness_gate = Mock()
+    readiness_gate = Mock(return_value=count)
     monkeypatch.setattr(
         "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
     )
-    backend = SimpleNamespace(
-        info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=count))
-    )
-    worker = SimpleNamespace(model_runner=SimpleNamespace(constraint_backend=backend))
     engine = SimpleNamespace()
 
     def initialize(owner: Any) -> None:
@@ -205,14 +200,12 @@ def test_npu_startup_publishes_the_loaded_backend_count_not_a_config_guess(
             },
         )
         owner.scheduler = SimpleNamespace()
-        owner.model_executor = SimpleNamespace(
-            collective_rpc=Mock(side_effect=lambda function: [function(worker)])
-        )
+        owner.model_executor = SimpleNamespace(collective_rpc=Mock())
 
     make_patched_engine_init(initialize)(engine)
     readiness_gate.assert_called_once_with(engine)
     assert engine._gr_trie_count == engine.scheduler._gr_trie_count == count
-    engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
+    engine.model_executor.collective_rpc.assert_not_called()
 
 
 @pytest.mark.parametrize("count", [1, 2])

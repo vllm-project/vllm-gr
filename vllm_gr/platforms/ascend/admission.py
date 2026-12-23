@@ -15,15 +15,11 @@ from vllm_gr.config.models import (
     runtime_constraint_table,
 )
 from vllm_gr.platforms.errors import GRDeviceRequestError
+from vllm_gr.platforms.npu.admission import validate_unconstrained_steps
 
 if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
-
-
-# Full-vocabulary Beam has its own validated horizon. SID projection and
-# Constraint Table generation retain their independent three-stage contract.
-NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 
 
 def local_kv_geometry(config: Any) -> tuple[int | None, int | None]:
@@ -52,16 +48,7 @@ def validate_npu_device_config(
     ):
         raise ValueError("independent per-step candidate_width schedules require CUDA")
     if unconstrained:
-        # Keep admission bounded to the validated decision/KV/graph horizon;
-        # this does not admit CUDA's arbitrary generation horizons.
-        if gr_config.beam_max_decode_steps > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS or (
-            request is not None
-            and request.beam_params.max_tokens > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS
-        ):
-            raise ValueError(
-                "NPU unconstrained beam_search supports "
-                f"1..{NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS} generated tokens"
-            )
+        validate_unconstrained_steps(gr_config, request.beam_params.max_tokens if request else 0)
         # Public matching schedules describe K == W at each stage. Their
         # maximum is workspace capacity, not a fixed K for dynamic requests.
         # Keep the fixed-width check for internal scalar configurations and

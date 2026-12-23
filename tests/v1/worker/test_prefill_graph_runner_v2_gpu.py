@@ -44,6 +44,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         adjust_cudagraph_sizes_for_spec_decode=lambda *args: None,
     )
     config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=2048, enforce_eager=False),
         additional_config={"vllm_gr": {"gr": {"prefill_token_buckets": None}}},
         parallel_config=parallel,
         compilation_config=compilation,
@@ -68,7 +69,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         cudagraph_manager=manager,
         vllm_config=config,
         scheduler_config=config.scheduler_config,
-        model_config=SimpleNamespace(max_model_len=2048, enforce_eager=False),
+        model_config=config.model_config,
         parallel_config=parallel,
         lora_config=None,
         speculator=None,

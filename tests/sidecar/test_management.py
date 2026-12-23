@@ -26,6 +26,15 @@ from vllm_gr.v1.engine.hot_update import (
 )
 
 
+@pytest.fixture
+def reload_platform(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    platform = SimpleNamespace(
+        supports_online_trie_reload=True, canonical_constraint_backend="cuda"
+    )
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
+    return platform
+
+
 class Core:
     def __init__(self) -> None:
         self.vllm_config = SimpleNamespace(model_config=SimpleNamespace(model="/models/v1"))
@@ -120,8 +129,13 @@ def test_failed_native_load_does_not_record_success() -> None:
 
 
 @pytest.mark.l1
-def test_trie_has_only_one_worker_reload_operation() -> None:
+@pytest.mark.parametrize("backend", ["cuda", "platform"])
+def test_trie_has_only_one_worker_reload_operation(
+    reload_platform: SimpleNamespace, backend: str
+) -> None:
     core = Core()
+    reload_platform.canonical_constraint_backend = backend
+    core.vllm_config._vllm_gr_parsed_config.constraint.table.backend.value = backend
     result = reload_trie(core, "/trie/v2", "v2")
     assert result["ok"], result
     assert core.calls == [("reload_trie", ("/trie/v2", "v2"))]
@@ -130,7 +144,9 @@ def test_trie_has_only_one_worker_reload_operation() -> None:
 
 
 @pytest.mark.l1
-def test_trie_worker_failure_does_not_report_a_new_version() -> None:
+def test_trie_worker_failure_does_not_report_a_new_version(
+    reload_platform: SimpleNamespace,
+) -> None:
     core = Core()
     core.worker_failure = "worker"
     assert not reload_trie(core, "/trie/v2", "v2")["ok"]
@@ -356,12 +372,16 @@ def test_pause_returns_upstream_drain_future_without_custom_polling() -> None:
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("unsupported", ["disabled", "npu", "sync"])
-def test_trie_rejects_unsupported_execution_before_worker_rpc(unsupported: str) -> None:
+@pytest.mark.parametrize("unsupported", ["disabled", "npu", "sync", "unsupported"])
+def test_trie_rejects_unsupported_execution_before_worker_rpc(
+    unsupported: str, reload_platform: SimpleNamespace
+) -> None:
     core = Core()
     config = core.vllm_config._vllm_gr_parsed_config
     if unsupported == "disabled":
         config.constraint = None
+    elif unsupported == "unsupported":
+        reload_platform.supports_online_trie_reload = False
     elif unsupported == "npu":
         config.constraint.table.backend.value = "npu"
     else:
@@ -645,6 +665,7 @@ def test_partial_native_reload_remains_invalid_after_sidecar_restart_and_withdra
                 load_config=SimpleNamespace(device=None),
                 device_config=SimpleNamespace(device=torch.device("cpu")),
                 lora_config=None,
+                speculative_config=None,
             ),
         )
         core = Core()

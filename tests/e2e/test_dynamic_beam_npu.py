@@ -32,7 +32,7 @@ from tests.helpers.paths import REPO_ROOT
 require_npu(allow_module_level=True)
 
 from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace  # noqa: E402
-from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
+from vllm_gr.platforms.npu.ops import xattention  # noqa: E402
 
 assert xattention.is_available(), "NPU XAttention operators are required"
 
@@ -43,61 +43,22 @@ _SCHEDULES = (None, (32, 32, 32), (32, 16, 8), (8, 16, 32))
 
 
 class DynamicBeamTestWorkerExtension:
-    """Observe the private GR replay and the official ordinary replay independently."""
+    """Observe native Beam replay and per-shape storage across width changes."""
 
     model_runner: Any
 
-    def dynamic_beam_trace_start(self, kind: str = "beam") -> None:
-        self._dynamic_beam_trace = None
-        self._dynamic_beam_events: list[dict[str, Any]] = []
-        self._dynamic_native_replay = None
-        if kind == "beam":
-            self._dynamic_beam_trace = NPUV2BeamTrace(self.model_runner)
-            return
-
-        manager = self.model_runner.cudagraph_manager
-        if manager is None:
-            return
-        run_fullgraph = manager.run_fullgraph
-        self._dynamic_native_replay = (manager, vars(manager).get("run_fullgraph"))
-
-        def observe(descriptor: Any) -> Any:
-            result = run_fullgraph(descriptor)
-            self._dynamic_beam_events.append(
-                {"mode": descriptor.cg_mode.name, "tokens": descriptor.num_tokens}
-            )
-            return result
-
-        manager.run_fullgraph = observe
+    def dynamic_beam_trace_start(self) -> None:
+        self._dynamic_beam_trace = NPUV2BeamTrace(self.model_runner)
 
     def dynamic_beam_trace_stop(self) -> list[dict[str, Any]]:
-        if self._dynamic_beam_trace is not None:
-            return self._dynamic_beam_trace.finish()
-        if self._dynamic_native_replay is not None:
-            manager, previous = self._dynamic_native_replay
-            if previous is None:
-                del manager.run_fullgraph
-            else:
-                manager.run_fullgraph = previous
-        return self._dynamic_beam_events
+        events: list[dict[str, Any]] = self._dynamic_beam_trace.finish()
+        return events
 
-    def dynamic_beam_graph_signature(self) -> dict[str, Any]:
-        runner = self.model_runner
-        beam = runner._gr_ascend_beam.graph_manager
-        return {
-            "beam": sorted(
-                (batch * width, True, id(entry.graph))
-                for (batch, width), entry in beam.decode.items()
-            ),
-            "ordinary": sorted(
-                (desc.num_tokens, desc.uniform_token_count is not None, id(graph))
-                for desc, graph in runner.cudagraph_manager.graphs.items()
-            ),
-            "banks": sorted(
-                (batch, width, entry.suffix_bank.storage.data_ptr())
-                for (batch, width), entry in beam.decode.items()
-            ),
-        }
+    def dynamic_beam_graph_signature(self) -> list[tuple[int, int, int, int]]:
+        return sorted(
+            (batch, width, id(entry.graph), entry.suffix_bank.storage.data_ptr())
+            for (batch, width), entry in self.model_runner.graph_manager.decode.items()
+        )
 
 
 def _run_case(
@@ -185,39 +146,6 @@ def _run_case(
     return outputs
 
 
-def _run_ordinary(llm: Any, prompt_token: int, *, graph: bool) -> list[list[int]]:
-    """Use 64 ordinary Decode rows, colliding with B=2/W=32 Beam's descriptor."""
-    from vllm.inputs import tokens_input
-    from vllm.sampling_params import SamplingParams
-
-    llm.collective_rpc("dynamic_beam_trace_start", args=("ordinary",))
-    try:
-        outputs = llm.generate(
-            [tokens_input([prompt_token], cache_salt=f"ordinary-{row}") for row in range(64)],
-            SamplingParams(temperature=0.0, max_tokens=3, ignore_eos=True),
-            use_tqdm=False,
-        )
-    finally:
-        events = llm.collective_rpc("dynamic_beam_trace_stop")[0]
-    if graph:
-        assert any(event["mode"] == "FULL" and event["tokens"] == 64 for event in events), events
-    assert len(outputs) == 64
-    tokens = [list(output.outputs[0].token_ids) for output in outputs]
-    assert all(len(row) == 3 for row in tokens)
-    assert not llm.llm_engine.has_unfinished_requests()
-    assert llm.reset_prefix_cache()
-    print(f"Ordinary graph collision control: graph={graph}, trace={events}", flush=True)
-    return tokens
-
-
-def _assert_graph_isolation(signature: dict[str, Any]) -> None:
-    beam = {(tokens, uniform): handle for tokens, uniform, handle in signature["beam"]}
-    ordinary = {(tokens, uniform): handle for tokens, uniform, handle in signature["ordinary"]}
-    assert (64, True) in beam and (64, True) in ordinary, signature
-    assert beam[(64, True)] != ordinary[(64, True)], signature
-    assert set(beam.values()).isdisjoint(ordinary.values()), signature
-
-
 def _run_regression(work_dir: Path) -> None:
     from tests.helpers.gr_config import npu_dynamic_engine_args
     from vllm_gr.entrypoints.gr import GRLLM
@@ -230,7 +158,6 @@ def _run_regression(work_dir: Path) -> None:
     prompts = [_prompt_tokens(tokenizer, 127), _prompt_tokens(tokenizer, 159)[:127]]
     assert prompts[0] != prompts[1], "multi-request regression needs distinct prompts"
     reference: list[list[Any]] = []
-    ordinary_reference: list[list[int]] = []
     single_reference: list[Any] = []
     # Vary both pruning and widening, then return to a previous schedule so
     # stale histories/KV banks cannot pass as single-request happy-path coverage.
@@ -246,22 +173,18 @@ def _run_regression(work_dir: Path) -> None:
                 graph=graph,
                 explicit_widths=explicit_widths,
             ),
-            compilation_config={
-                "cudagraph_mode": "FULL_DECODE_ONLY" if graph else "NONE",
-                "cudagraph_capture_sizes": [64] if graph else [],
-            },
+            compilation_config={"mode": "NONE", "cudagraph_mode": "NONE"},
         ) as llm:
             if graph:
                 stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
-                expected_shapes = {(2, 8), (2, 16), (2, 32)} if explicit_widths else {(2, 32)}
+                widths = (8, 16, 32) if explicit_widths else (32,)
+                expected_shapes = {(b, w) for b in (1, 2, 4) for w in widths}
                 assert expected_shapes == {tuple(shape) for shape in stats["captured_shapes"]}, (
                     stats
                 )
                 signature = llm.collective_rpc("dynamic_beam_graph_signature")[0]
-                _assert_graph_isolation(signature)
-            ordinary_before = _run_ordinary(llm, prompts[0][0], graph=graph)
-            if graph:
-                assert llm.collective_rpc("dynamic_beam_graph_signature")[0] == signature
+                assert len({s[2] for s in signature}) == len(expected_shapes)
+                assert len({s[3] for s in signature}) == len(expected_shapes)
             active_cases = cases if explicit_widths else cases[:3]
             actual = [
                 _run_case(
@@ -300,7 +223,7 @@ def _run_regression(work_dir: Path) -> None:
             else:
                 reference = actual
             # B=1/W=32 has the same token count as captured B=2/W=16. It
-            # must miss the exact shape gate even though that descriptor exists.
+            # must replay its own graph and use its own suffix storage.
             single = _run_case(
                 llm,
                 tokenizer,
@@ -309,21 +232,13 @@ def _run_regression(work_dir: Path) -> None:
                 None,
                 None,
                 graph=graph,
-                full_stages=(),
             )
             if graph:
-                _assert_batch_equal(
-                    single_reference, single, "same-token different-B shape fallback"
-                )
+                _assert_batch_equal(single_reference, single, "same-token different-B replay")
             else:
                 single_reference = single
-            ordinary_after = _run_ordinary(llm, prompts[0][0], graph=graph)
-            assert ordinary_before == ordinary_after
             if graph:
-                assert ordinary_reference == ordinary_after
                 assert llm.collective_rpc("dynamic_beam_graph_signature")[0] == signature
-            else:
-                ordinary_reference = ordinary_after
 
 
 @pytest.mark.npu_test

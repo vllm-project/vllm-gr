@@ -6,9 +6,9 @@
 from importlib import import_module
 
 from ..compat import (
+    SUPPORTED_EXTERNAL_ASCEND_VLLM_VERSION,
     SUPPORTED_TRITON_ASCEND_VERSION,
     SUPPORTED_VLLM_ASCEND_VERSION,
-    check_vllm_runtime,
     installed_version,
     require_runtime_version,
 )
@@ -22,7 +22,8 @@ def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str,
     and can overwrite its files. Import the Ascend backend as the authoritative
     check of the module that Python will actually use.
     """
-    report = check_vllm_runtime()
+    # This provider still uses FullAttentionSpec and the pre-0.36 worker API.
+    report = {"vllm": require_runtime_version("vllm", SUPPORTED_EXTERNAL_ASCEND_VLLM_VERSION)}
     report["vllm-ascend"] = require_runtime_version("vllm-ascend", SUPPORTED_VLLM_ASCEND_VERSION)
 
     report["triton-ascend"] = require_runtime_version(

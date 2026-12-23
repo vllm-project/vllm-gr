@@ -16,6 +16,7 @@ import pytest
 
 from tests.helpers.gr_config import (
     OpaqueAdditionalConfig,
+    SchedulerConfigStub,
     config_host,
     engine_args_from_file,
     fixed_beam_mapping,
@@ -24,6 +25,7 @@ from tests.helpers.gr_config import (
 )
 from vllm_gr.config import (
     ConstraintMode,
+    GRAttentionBackend,
     GRConfig,
     gr_config_from_mapping,
     gr_config_to_mapping,
@@ -139,7 +141,7 @@ def test_npu_beam_without_catalog_stays_unconstrained(tmp_path: Path) -> None:
     """A catalog-free NPU deployment uses full-vocabulary generation."""
     from vllm_gr.engine.arg_utils_gr import create_engine_config
 
-    vllm_config = config_host()
+    vllm_config = config_host(device="npu")
     vllm_config.device_config = SimpleNamespace(device="npu")
     with (
         mock.patch(
@@ -184,7 +186,58 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
     assert config.beam_worker_decision is True
 
 
-@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu"])  # type: ignore[misc]
+def test_ascend_implicit_custom_rejects_native_attention(tmp_path: Path) -> None:
+    from vllm_gr.engine import arg_utils
+
+    args = engine_args_from_file(
+        tmp_path, {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
+    )
+    args.attention_backend = "FLASH_ATTN"
+    args.enforce_eager = True
+    with (
+        mock.patch.object(arg_utils, "origin_create_engine_config") as create,
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("npu")),
+        pytest.raises(ValueError, match="CUSTOM.*FLASH_ATTN"),
+    ):
+        arg_utils.create_engine_config(args)
+    create.assert_not_called()
+    assert args.enforce_eager is True
+
+
+@pytest.mark.parametrize("platform", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("native_eager", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "settings",
+    [
+        {},
+        {"beam_graph_enabled": False},
+        {"prefill_graph_enabled": False},
+        {"beam_graph_enabled": False, "prefill_graph_enabled": False},
+    ],
+)
+def test_beam_graph_flags_preserve_native_eager(
+    tmp_path: Path, platform: str, native_eager: bool, settings: dict[str, bool]
+) -> None:
+    from vllm_gr.engine import arg_utils
+
+    args = prepared_engine_args(model=str(tmp_path), gr=settings, enforce_eager=native_eager)
+    with (
+        mock.patch.object(
+            arg_utils, "origin_create_engine_config", return_value=config_host(device=platform)
+        ) as create,
+        mock.patch.object(
+            arg_utils, "get_current_gr_platform", return_value=test_platform(platform)
+        ),
+    ):
+        config = parse_gr_config(arg_utils.create_engine_config(args))
+
+    assert args.enforce_eager is native_eager
+    assert create.call_args.args[0].enforce_eager is native_eager
+    assert config.beam_graph_enabled is settings.get("beam_graph_enabled", True)
+    assert config.deployment.prefill_graph_enabled is settings.get("prefill_graph_enabled", True)
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "external"])  # type: ignore[misc]
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
 def test_engine_config_preserves_explicit_decision_controls(
     tmp_path: Path,
@@ -197,21 +250,30 @@ def test_engine_config_preserves_explicit_decision_controls(
         beam_max_width=32,
         beam_worker_decision=worker_decision,
     )
-    vllm_config = config_host()
+    vllm_config = config_host(device=platform)
     vllm_config.device_config = SimpleNamespace(device=platform)
     engine_args = engine_args_from_file(tmp_path, gr_config_to_mapping(initial))
+    engine_args.enforce_eager = True
+    service = test_platform(platform)
+    # An external platform can require Beam-only without selecting Ascend policies.
+    if platform == "external":
+        service.requires_beam_only = True
+        service.backend_id = "external"
     with (
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.origin_create_engine_config", return_value=vllm_config
-        ),
+        ) as create,
         mock.patch(
             "vllm_gr.engine.arg_utils_gr.get_current_gr_platform",
-            return_value=test_platform(platform),
+            return_value=service,
         ),
     ):
         result = GRConfig.from_vllm_config(create_engine_config(engine_args))
+    assert create.call_args.args[0].enforce_eager is True
+    assert result.deployment.beam_only is (platform in ("npu", "external"))
+    assert (result.attention_backend is GRAttentionBackend.CUSTOM) is (platform == "npu")
     expected_worker = worker_decision
-    if platform != "cpu" and expected_worker is None:
+    if platform in ("cuda", "npu") and expected_worker is None:
         expected_worker = True
     assert result.beam_worker_decision is expected_worker
 
@@ -224,7 +286,7 @@ def test_default_capture_sizes_preserve_smaller_engine_capacity(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SchedulerConfigStub(max_num_seqs=max_num_seqs, async_scheduling=True),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
@@ -241,7 +303,7 @@ def test_engine_creation_preserves_beam_batch_sizes(
 
     host = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, async_scheduling=True),
+        scheduler_config=SchedulerConfigStub(max_num_seqs=max_num_seqs, async_scheduling=True),
     )
     args = engine_args_from_file(tmp_path, {"gr": {"beam_batch_sizes": [1, 3, 7]}})
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: host)
@@ -290,7 +352,7 @@ def test_canonical_inputs_produce_identical_worker_configuration(
     for from_file in (False, True):
         host = SimpleNamespace(
             additional_config={"unrelated": 1},
-            scheduler_config=SimpleNamespace(async_scheduling=True),
+            scheduler_config=SchedulerConfigStub(async_scheduling=True),
             use_v2_model_runner=use_v2,
         )
         monkeypatch.setattr(
@@ -341,7 +403,7 @@ def test_engine_creation_writes_enabled_canonical_config(
 def test_canonical_input_paths_share_serialization_and_compile_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_defaults: bool
 ) -> None:
-    from vllm.config import VllmConfig
+    from vllm.config import SchedulerConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
 
     from vllm_gr.engine import arg_utils_gr
@@ -363,8 +425,17 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
         raw = gr_config_to_mapping(expected)
     original_raw = deepcopy(raw)
     unrelated = {"enabled": True}
-    offline = VllmConfig(additional_config={"other_plugin": unrelated})
-    online = VllmConfig(additional_config={"other_plugin": unrelated})
+
+    def host_config() -> VllmConfig:
+        return VllmConfig(
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=8192, enable_chunked_prefill=False
+            ),
+            additional_config={"other_plugin": unrelated},
+        )
+
+    offline = host_config()
+    online = host_config()
     # Isolate configuration normalization from accelerator startup policy.
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
     for host, engine_args in (
@@ -384,7 +455,6 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
             arg_utils_gr, "origin_create_engine_config", mock.Mock(return_value=host)
         )
         host.scheduler_config.async_scheduling = True
-        host.scheduler_config.enable_chunked_prefill = False
         assert arg_utils_gr.create_engine_config(engine_args) is host
         assert GRConfig.from_vllm_config(host) == expected
         assert isinstance(host.additional_config, dict)
@@ -417,7 +487,7 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     from vllm_gr.entrypoints.cli.serve_config import GRArgumentParser
 
     table = fixed_beam_mapping(str(tmp_path / "table.safetensors"))["gr"]["constraint_table"]
-    table["backend"] = device
+    table["backend"] = "platform" if device == "npu" else device
     overrides = {
         "constraint_table": table,
         "beam_width": [128] * 3,
@@ -451,13 +521,18 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     config = SimpleNamespace(
         additional_config={},
         attention_config=engine_args.attention_config,
-        scheduler_config=SimpleNamespace(
+        scheduler_config=SchedulerConfigStub(
             async_scheduling=args.async_scheduling,
             enable_chunked_prefill=args.enable_chunked_prefill,
             max_num_batched_tokens=8192,
         ),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
-        model_config=SimpleNamespace(is_hybrid=False, dtype=torch.float16, enforce_eager=False),
+        model_config=SimpleNamespace(
+            is_hybrid=False,
+            dtype=torch.float16,
+            enforce_eager=False,
+            hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+        ),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
     )
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: config)
@@ -469,7 +544,10 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     # Suffix fusion must leave hardware-dependent prefix selection automatic.
     assert result.attention_config.flash_attn_version is None
     assert result.additional_config[GR_CONFIG_KEY].get("attention_backend") is None
-    assert result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]["backend"] == device
+    assert (
+        result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]["backend"]
+        == table["backend"]
+    )
 
 
 def test_engine_creation_serializes_cuda_decision_defaults(tmp_path: Path) -> None:
@@ -567,6 +645,18 @@ def test_native_yaml_types_match_cli_and_python(
     from_cli = _serve_engine_args(monkeypatch, cli)
     assert from_cli.max_model_len == expected
     assert from_cli.model == str(tmp_path)
+
+
+@pytest.mark.parametrize("selector", ["flash_wide", "flash_sliced"])  # type: ignore[misc]
+def test_topk_selection_reaches_cli_and_python_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    settings = {"constraint_mode": "none", "topk_select": selector}
+    cli = _parser().parse_args(["serve", str(tmp_path), "--gr-config", json.dumps(settings)])
+    cli_args = _serve_engine_args(monkeypatch, cli)
+    python_args = prepared_engine_args(model=str(tmp_path), gr=settings)
+    for args in (cli_args, python_args):
+        assert GRConfig.from_vllm_config(args).deployment.topk_select == selector
 
 
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:
@@ -759,3 +849,14 @@ def test_driver_rejects_inline_settings(extra: Any) -> None:
 
     with pytest.raises(ValueError, match="--config"):
         prepare_engine_settings(None, {"additional_config": extra}, {})
+
+
+def test_gr_runtime_rejects_multimodal_models() -> None:
+    from vllm_gr.config.execution import validate_gr_execution_runtime
+
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        model_config=SimpleNamespace(is_multimodal_model=True),
+    )
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_runtime(config)

@@ -3,10 +3,8 @@
 # mypy: disable-error-code="misc"
 """Exercise the process bootstrap and session transport through public entry points on Ascend.
 
-The checks are shared with the CUDA variant: a tiny random Llama served with an
-unconstrained Beam configuration through the offline, HTTP and gRPC entry
-points. Only the device selection, the worker environment and the memory
-reservation differ.
+Serve a tiny random Qwen3 with unconstrained Beam through the offline, HTTP
+and gRPC entry points. The request checks are shared with the CUDA variant.
 """
 
 from __future__ import annotations
@@ -56,16 +54,36 @@ def _memory_utilization() -> float:
 @pytest.mark.timeout(420)
 @pytest.mark.parametrize("entrypoint", ["offline", "http", "grpc"])
 def test_engine_entrypoint_startup_npu(tmp_path: Path, entrypoint: str) -> None:
-    from examples.online_serving.grpc.prepare_model import prepare_model
+    import torch
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from examples.online_serving.grpc.prepare_model import prepare_beam_inputs
 
     if entrypoint == "grpc":
         pytest.importorskip("smg_grpc_servicer", reason="install vllm-gr[grpc]")
 
-    model, config = prepare_model(tmp_path)
+    model, config = prepare_beam_inputs(tmp_path)
+    torch.manual_seed(7)
+    Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=128,
+            max_position_embeddings=128,
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+        )
+    ).eval().save_pretrained(model)
     utilization = _memory_utilization()
     env = dict(
         os.environ,
         USE_TF="0",
+        VLLM_PLUGINS="vllm_gr,vllm_gr_ascend",
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         HF_HUB_OFFLINE="1",

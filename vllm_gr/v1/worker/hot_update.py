@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -56,6 +57,7 @@ def versioned_constraint_table(
     *,
     prepare_backend: Callable[[Any, Any], None] | None = None,
     load_backend: Callable[..., Any] | None = None,
+    before_publish: Callable[[Any, Any], None] | None = None,
 ) -> VersionedConstraintTable:
     """Finish runner-specific preparation before initial or replacement publication."""
     from vllm_gr.constraints.loader import load_constraint_backend
@@ -77,31 +79,12 @@ def versioned_constraint_table(
         return candidate
 
     settings = deployment_for(getattr(runner, "vllm_config", None))
-    before_publish: Callable[[Any], None] | None = None
-    device = getattr(runner, "device", None)
-    if device is not None and torch.device(device).type == "cuda":
-        from vllm_gr.config import GRConfig, resolve_candidate_width
-        from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
-            prewarm_streaming_constrained_head,
-        )
-
-        def prepare_streaming(candidate: Any) -> None:
-            config = GRConfig.from_vllm_config(runner.vllm_config)
-            if config.beam_max_width is not None:
-                prewarm_streaming_constrained_head(
-                    runner, candidate, resolve_candidate_width(config)
-                )
-
-        # Prewarm is a publication requirement, not a best-effort probe.
-        # On failure the manager closes the candidate and keeps the old table.
-        before_publish = prepare_streaming
-
     return VersionedConstraintTable(
         backend,
         loader=load,
         retention_seconds=settings.trie_retention_seconds,
         before_release=lambda: _sync(runner),
-        before_publish=before_publish,
+        before_publish=partial(before_publish, runner) if before_publish is not None else None,
     )
 
 

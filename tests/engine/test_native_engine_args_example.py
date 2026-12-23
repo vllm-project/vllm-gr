@@ -73,7 +73,7 @@ def test_native_engine_args_example(
     platform = get_current_gr_platform()
     expected_worker = {
         "cuda": "vllm_gr.v1.worker.cuda.worker.CudaGRWorker",
-        "npu": "vllm_gr.v1.worker.npu.worker.AscendGRWorker",
+        "npu": "vllm_gr.platforms.npu.worker.AscendWorker",
     }[current_platform.device_type]
     assert platform.get_gr_worker_cls() == expected_worker
     assert config.parallel_config.worker_cls == expected_worker
@@ -105,10 +105,8 @@ def test_grllm_passes_native_plugin_config_to_engine(
 
     from vllm_gr.entrypoints.llm import GRLLM
 
-    # vLLM-Ascend reads additional_config as a mapping, so the native contract
-    # that an arbitrary plugin config object passes through only holds on CUDA.
     if current_platform.device_type != "cuda":
-        pytest.skip("vLLM-Ascend requires additional_config to be a mapping")
+        pytest.skip("This native EngineArgs contract test uses the CUDA runtime")
 
     class PluginConfig:
         def compile_factors(self) -> dict[str, object]:

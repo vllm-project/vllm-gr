@@ -45,14 +45,10 @@ core = _core_fixture
 scheduler = _scheduler_fixture
 
 
-@pytest.fixture(autouse=True)
-def npu_runner_policy(monkeypatch):
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-
-
 def _config(*, device="npu", budget=512, width=128, constrained=True):
     canonical = _canonical_gr_config(enabled=constrained, backend=device)
     gr = canonical["gr"]
+    gr["beam_batch_sizes"] = [1, 2, 4, 8]
     gr["beam_width"] = [width] * 3
     gr["candidate_width"] = [width] * 3
     if constrained:
@@ -90,6 +86,28 @@ def _request(*, size=8, width=128, steps=3, widths=None, prompt_len=16):
             num_return_sequences=width if widths is None else widths[-1],
         ),
     )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("graphs", [False, True])
+def test_batch_allowlist_is_independent_of_capacity_and_graphs(device, graphs):
+    from tests.helpers.gr_config import publish_test_limits
+
+    canonical = _canonical_gr_config(enabled=False, backend=device)
+    canonical["gr"]["beam_graph_enabled"] = graphs
+    request = _request(size=5, width=2, prompt_len=1)
+
+    def configured_engine():
+        config = _make_engine(additional_config={"vllm_gr": canonical}).vllm_config
+        config.scheduler_config.max_num_seqs = 8
+        publish_test_limits(config, device)
+        return config
+
+    with pytest.raises(ValueError, match="Beam batch size 5 is not in gr.beam_batch_sizes"):
+        validate_gr_request(request, config=configured_engine())
+    canonical["gr"]["beam_batch_sizes"] = [1, 2, 4, 5]
+    validate_gr_request(request, config=configured_engine())
 
 
 # These expected results follow the actual Decode input schedule, independently

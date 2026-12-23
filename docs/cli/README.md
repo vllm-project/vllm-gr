@@ -21,9 +21,17 @@ surface only.
 
 ### Enable GR dispatch
 
-Apply the [CLI dispatch patch](patches/vllm-0.34.0-gr-cli.patch) to the
+Apply the [CLI dispatch patch](patches/vllm-0.36.0rc0-gr-cli.patch) to the
 [supported vLLM installation](../getting_started/installation.md#runtime-compatibility).
-Activate the target environment and set `gr_checkout` to the absolute path of
+From the GR checkout, activate the target environment and run the installer.
+It selects the patch by the public vLLM version and accepts local build
+suffixes. Repeating the command leaves an already patched install unchanged.
+
+```bash
+python tools/packaging/apply_gr_cli_patch.py
+```
+
+For manual installation, set `gr_checkout` to the absolute path of
 your vLLM-GR checkout. Use `python -m pip show vllm` to locate the installed
 package.
 
@@ -39,7 +47,7 @@ shown as the editable project location. With the target set, check and apply
 the patch.
 
 ```bash
-gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.34.0-gr-cli.patch"
+gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch"
 patch --dry-run --forward -d "$patch_target" -p1 < "$gr_cli_patch" &&
   patch --forward -d "$patch_target" -p1 < "$gr_cli_patch"
 ```

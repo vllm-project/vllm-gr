@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -35,6 +35,7 @@ class TestLevelRunner(unittest.TestCase):
         fake_python = self.directory / "python3"
         fake_python.write_text(
             "#!/usr/bin/env bash\n"
+            'printf \'cwd=%s\\nmodel=%s\\npath=%s\\n\' "$PWD" "${ONEREC_MODEL-}" "${PYTHONPATH%%:*}" >> "$CALL_LOG"\n'
             'printf \'multiproc=%s\\n\' "${VLLM_ENABLE_V1_MULTIPROCESSING-unset}" >> "$CALL_LOG"\n'
             'printf \'selection=%s\\n\' "${VLLM_GR_INPROC_TEST_SELECTION-unset}" >> "$CALL_LOG"\n'
             'printf \'arg=%s\\n\' "$@" >> "$CALL_LOG"\n'
@@ -54,6 +55,7 @@ class TestLevelRunner(unittest.TestCase):
         inproc: int = 0,
         device: str | None = None,
         exclude_migrated_gpu: bool = False,
+        checkpoint: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         bash = os.environ.get("TEST_BASH") or shutil.which("bash")
         self.assertIsNotNone(bash)
@@ -62,6 +64,7 @@ class TestLevelRunner(unittest.TestCase):
         env = {
             **os.environ,
             "PATH": f"{self.directory}{os.pathsep}{os.environ['PATH']}",
+            "TMPDIR": str(self.directory),
             "CALL_LOG": str(log),
             "MAIN_EXIT": str(main),
             "INPROC_EXIT": str(inproc),
@@ -69,6 +72,9 @@ class TestLevelRunner(unittest.TestCase):
         env.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
         env.pop("VLLM_GR_TARGET_DEVICE", None)
         env.pop("VLLM_GR_EXCLUDE_MIGRATED_GPU_TESTS", None)
+        env.pop("ONEREC_MODEL", None)
+        if checkpoint is not None:
+            env["ONEREC_MODEL"] = checkpoint
         if exclude_migrated_gpu:
             env["VLLM_GR_EXCLUDE_MIGRATED_GPU_TESTS"] = "1"
         if device is not None:
@@ -109,6 +115,36 @@ class TestLevelRunner(unittest.TestCase):
         self.assertIn("multiproc=unset", calls[0])
         self.assertIn("arg=l1 or l2", calls[0])
 
+    def test_npu_l4_uses_root_system_tests(self) -> None:
+        result, calls = self.run_level("l4", smoke=False, device="npu")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = calls
+        self.assertNotIn("tests/ascend", call)
+        self.assertIn("arg=--run-slow", call)
+        self.assertIn("arg=-k\narg=chosen", call)
+        for name in (
+            "test_beam_search_recall_npu",
+            "test_onerec_video_benchmark",
+            "test_onerec_public_api_npu",
+            "test_dynamic_beam_npu",
+        ):
+            self.assertIn(f"arg=tests/e2e/{name}.py", call)
+
+    def test_npu_l3_isolates_installed_tests_and_preserves_checkpoint(self) -> None:
+        result, calls = self.run_level("l3", smoke=False, device="npu", checkpoint="./tests/ascend")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source, build, install, wheel = calls
+        self.assertIn("arg=--ignore=tests/ascend/test_installed_gr_runtime.py", source)
+        self.assertIn("arg=pip\narg=wheel", build)
+        self.assertIn("arg=pip\narg=install", install)
+        workdir = Path(wheel.splitlines()[0].removeprefix("cwd="))
+        self.assertNotEqual(workdir, ROOT)
+        self.assertIn(f"model={ROOT / 'tests/ascend'}\n", wheel)
+        self.assertIn(f"path={workdir / 'site'}\n", wheel)
+        self.assertIn("arg=-o\narg=pythonpath=\n", wheel)
+        self.assertIn(f"arg={ROOT / 'tests/ascend/test_installed_gr_runtime.py'}", wheel)
+        self.assertIn("arg=-k\narg=chosen", wheel)
+
     def test_platform_selection_combines_levels_and_device_markers(self) -> None:
         sample = self.directory / "test_matrix.py"
         sample.write_text(
@@ -116,11 +152,14 @@ class TestLevelRunner(unittest.TestCase):
             "@pytest.mark.l1\n@pytest.mark.cpu_test\ndef test_cpu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.gpu_test\ndef test_gpu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.npu_test\ndef test_npu(): pass\n"
+            "@pytest.mark.l1\n@pytest.mark.mlu_test\ndef test_mlu(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.gpu_test\n@pytest.mark.npu_test\ndef test_both(): pass\n"
             "@pytest.mark.l1\n@pytest.mark.cpu_test\n@pytest.mark.gpu_test\ndef test_cpu_gpu(): pass\n"
+            "@pytest.mark.l1\n@pytest.mark.cpu_test\n@pytest.mark.mlu_test\ndef test_cpu_mlu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.cpu_test\ndef test_l2_cpu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.gpu_test\ndef test_l2_gpu(): pass\n"
             "@pytest.mark.l2\n@pytest.mark.npu_test\ndef test_l2_npu(): pass\n"
+            "@pytest.mark.l2\n@pytest.mark.mlu_test\ndef test_l2_mlu(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.cpu_test\ndef test_l3(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.gpu_test\ndef test_l3_gpu(): pass\n"
             "@pytest.mark.l3\n@pytest.mark.gpu_test\n@pytest.mark.npu_test\ndef test_l3_both(): pass\n"
@@ -131,7 +170,9 @@ class TestLevelRunner(unittest.TestCase):
             ("l1", "cpu", False): {"test_cpu"},
             ("l1", "cuda", False): {"test_cpu", "test_gpu", "test_both", "test_cpu_gpu"},
             ("l1", "npu", False): {"test_cpu", "test_npu", "test_both"},
+            ("l1", "mlu", False): {"test_cpu", "test_mlu", "test_cpu_mlu"},
             ("pr-device", "cpu", False): {"test_l2_cpu"},
+            ("pr-device", "mlu", False): {"test_mlu", "test_cpu_mlu", "test_l2_cpu", "test_l2_mlu"},
             ("pr-device", "cuda", False): {
                 "test_gpu",
                 "test_both",
@@ -154,6 +195,10 @@ class TestLevelRunner(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = calls[0].splitlines()
+                if device == "npu":
+                    self.assertIn("arg=tests/ascend", args)
+                    self.assertIn("arg=tests/ascend/pytest.ini", args)
+                    self.assertNotIn("arg=tests", args)
                 marker_index = max(i for i, arg in enumerate(args) if arg == "arg=-m")
                 expression = args[marker_index + 1].removeprefix("arg=")
                 env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
@@ -187,6 +232,19 @@ class TestLevelRunner(unittest.TestCase):
         result, calls = self.run_level("l1", smoke=False, device="unknown")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(calls, [])
+
+    def test_explicit_mlu_marker_does_not_pick_up_the_cuda_default(self) -> None:
+        from tests.e2e import conftest as e2e
+        from tests.kernels import conftest as kernels
+
+        for conftest in (e2e, kernels):
+            assert conftest.__file__ is not None
+            path = Path(conftest.__file__).with_name("test_example.py")
+            explicit = SimpleNamespace(path=path, keywords={"mlu_test": True}, add_marker=Mock())
+            implicit = SimpleNamespace(path=path, keywords={}, add_marker=Mock())
+            conftest.pytest_collection_modifyitems([explicit, implicit])
+            explicit.add_marker.assert_not_called()
+            implicit.add_marker.assert_called_once_with(pytest.mark.gpu_test)
 
     def test_failure_and_empty_selection_handling(self) -> None:
         for main, isolated, expected, call_count in [

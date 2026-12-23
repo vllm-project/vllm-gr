@@ -27,12 +27,12 @@ def test_environment_checks_only_vllm_on_non_npu() -> None:
     with (
         mock.patch("vllm.platforms.current_platform", platform),
         mock.patch(
-            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.34.0"}
+            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.36.0rc0"}
         ) as check_versions,
         mock.patch("vllm_gr.platforms.ascend.environment.check_ascend_environment") as check_ascend,
     ):
         assert get_current_gr_platform().check_environment() == {
-            "vllm": "0.34.0",
+            "vllm": "0.36.0rc0",
             "platform": "cuda",
         }
         assert isinstance(get_current_gr_platform(), CudaGRPlatform)
@@ -85,7 +85,7 @@ def test_environment_rejects_unknown_platform_without_cuda_fallback() -> None:
             lambda: require_runtime_version("vllm-ascend", "0.34.0rc1"),
             "0.34.0rc1+npu",
         ),
-        ({"vllm": "0.34.0+cu130"}, check_vllm_runtime, {"vllm": "0.34.0+cu130"}),
+        ({"vllm": "0.36.0rc0+cu130"}, check_vllm_runtime, {"vllm": "0.36.0rc0+cu130"}),
     ],
     ids=["vendor-local-suffix", "core-local-suffix"],
 )
@@ -101,12 +101,14 @@ def test_supported_runtime_version_keeps_the_local_suffix(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "installed", ["0.30.0", "0.34.0rc4", "0.34+vendor"], ids=["older", "rc", "shortened"]
+    "installed",
+    ["0.34.0", "0.36.0rc1", "0.36+vendor", "0.36.0"],
+    ids=["older", "rc", "shortened", "ga"],
 )
 def test_rejects_unsupported_vllm_versions(installed: str) -> None:
     with (
         mock.patch("vllm_gr.platforms.compat.metadata.version", return_value=installed),
-        pytest.raises(RuntimeError, match=r"required 0\.34\.0"),
+        pytest.raises(RuntimeError, match=r"required 0\.36\.0rc0"),
     ):
         check_vllm_runtime()
 
@@ -222,7 +224,7 @@ def test_require_npu_accepts_external_platform_on_native_ascend() -> None:
 
     external = ExternalPlatform()
     with (
-        mock.patch("vllm.platforms.current_platform", _FakeAscendPlatform()),
+        mock.patch("vllm.platforms.current_platform", native_platform("OOT", "npu")),
         mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=external),
     ):
         CheckEnvSubcommand.cmd(Namespace(npu=True))
@@ -238,10 +240,11 @@ def test_check_env_cli_uses_shared_runtime_checks(
 ) -> None:
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
 
-    versions = {"vllm": "0.34.0+local"}
+    versions = {"vllm": "0.36.0rc0+local"}
     if family is not None:
         versions.update(
             {
+                "vllm": "0.34.0+local",
                 "vllm-ascend": "0.34.0rc1+npu",
                 "triton-ascend": "3.6.0.post2",
                 f"flash-linear-attention-npu-{family.lower()}": "26.11.0.dev20261126+7b0b1b7",
@@ -347,3 +350,12 @@ def test_check_env_cli_rejects_unsupported_native_identity(
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_external_ascend_rejects_native_runtime() -> None:
+    with (
+        mock.patch("vllm_gr.platforms.compat.metadata.version", return_value="0.36.0rc0"),
+        pytest.raises(RuntimeError, match=r"required 0\.34\.0"),
+    ):
+        check_ascend_environment()

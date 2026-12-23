@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 from typing import Any, get_args, get_type_hints
+from unittest.mock import Mock
 
 import msgspec
 import numpy as np
 import pytest
+import torch
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.serial_utils import MsgpackEncoder
 
@@ -27,12 +29,50 @@ def _frames(payload: Any) -> list[Any]:
     return list(MsgpackEncoder().encode(payload))
 
 
-def test_decoders_share_oob_tensor_provider() -> None:
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "enabled, uni, shared",
+    [(False, False, True), (False, True, True), (True, False, True), (True, True, False)],
+)
+def test_native_add_memory_policy_preserves_gr_and_oob(
+    enabled: bool, uni: bool, shared: bool
+) -> None:
     provider = object()
-    decoders = build_engine_core_decoders(provider)
+    decoders = build_engine_core_decoders(provider, enable_prompt_embeds=enabled, uni_executor=uni)
+    assert decoders.add_request.share_mem is shared
+    assert decoders.submit_gr_session.share_mem
+    assert decoders.generic.share_mem
     assert decoders.add_request.oob_tensor_provider is provider
     assert decoders.submit_gr_session.oob_tensor_provider is provider
     assert decoders.generic.oob_tensor_provider is provider
+
+    request = make_batch_request().items[0].request
+    embeds = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    request.prompt_embeds = embeds
+    frames = MsgpackEncoder(size_threshold=0).encode(request)
+    decoded = decode_engine_core_payload(decoders, EngineCoreRequestType.ADD, frames)
+    torch.testing.assert_close(decoded.prompt_embeds, embeds)
+    assert (decoded.prompt_embeds.data_ptr() == embeds.data_ptr()) is shared
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("grouped", [False, True])  # type: ignore[misc]
+def test_oob_prompt_embeds_use_provider_even_for_uni(grouped: bool) -> None:
+    batch = make_batch_request()
+    request = batch.items[0].request
+    embeds = torch.ones((2, 4))
+    request.prompt_embeds = embeds
+    consumer = Mock(return_value={"slot": 7})
+    provider = Mock(return_value=embeds)
+    frames = MsgpackEncoder(size_threshold=0, oob_tensor_consumer=consumer).encode(
+        batch if grouped else request
+    )
+    decoders = build_engine_core_decoders(provider, enable_prompt_embeds=True, uni_executor=True)
+    kind = EngineCoreRequestType.SUBMIT_GR_SESSION if grouped else EngineCoreRequestType.ADD
+    decoded = decode_engine_core_payload(decoders, kind, frames)
+    item = decoded.items[0].request if grouped else decoded
+    assert item.prompt_embeds is embeds
+    provider.assert_called_once_with("float32", [2, 4], {"slot": 7})
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4])  # type: ignore[misc]
