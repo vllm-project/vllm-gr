@@ -123,6 +123,8 @@ platform. Device names do not select capabilities or default to CUDA.
 
 For opt-in User KV, EngineArgs validates platform support, graph mode, and
 rank count before starting Workers.
+For `UserStoreConnector`, it also rejects generic `kv_offloading_size`
+before native configuration can select a different Connector.
 
 Risk: `high`; process roles: `main`, `api_server`
 
@@ -183,7 +185,10 @@ performed it. If selection fails during KV initialization, native EngineCore
 shuts down the executor and propagates the original error.
 
 With `gr.user_kv.enabled`, the constructor also checks static requirements
-before native startup, including for direct EngineCore callers. After Worker
+before native startup, including for direct EngineCore callers. Explicit
+`UserStoreConnector` selection uses the same gate. The native Ascend Worker
+owns its transfer group. The runner registers bound KV views and returns
+V1 receipts for transfer-only steps via `no_forward`. After Worker
 readiness, `vllm_gr/v1/engine/user_kv_init.py` checks native KV storage and
 binds the directory with the Ascend V2 policy for exact TND Prefill and xllm
 Beam Decode FULL captures at B=1. The policy reads bounds and shapes from live
@@ -250,9 +255,16 @@ the MLU selection and the Beam integration test exercises the live instance.
 
 Risk: `critical`; process roles: `engine_core`
 
-A successful populate holds the owner until its save receipt arrives,
+With `UserStoreConnector`, the engine's scheduler runs transfer-only steps
+before retirement. It validates the operation, generation, request and page
+order before native accounting. Native output processing advances the
+physical step counter. For a rejected nonempty GR frame, the mixin settles
+the original dispatch once in FIFO order and drains deferred frees and loads.
+
+Native `request_finished` clears restore state independently of the save
+lease. A successful populate holds the owner until its save receipt arrives,
 even if the native request has already finished. An abort still cancels
-that owner.
+that owner. See [completion and cancellation](feature/async_scheduling.md#completion-and-cancellation).
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree

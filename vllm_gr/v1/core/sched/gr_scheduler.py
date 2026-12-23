@@ -316,12 +316,23 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     _close_gr_session(scheduler, session)
 
 
+def _settle_rejected_gr_step(scheduler, fence: int | None) -> None:
+    # The physical Future completed even though its GR payload is unusable.
+    # Native update_from_output normally advances this fence before token work.
+    if fence is not None:
+        scheduler.processed_step_seq = fence
+        scheduler._drain_deferred_frees()
+        scheduler._drain_deferred_loads()
+
+
 class GRSchedulerMixin(_SchedulerBase):
     """Own GR admission and completion without mutating native scheduler classes."""
 
     vllm_config: VllmConfig
     requests: dict[str, Request]
     _gr_pending_enqueues: list[Request] | None = None
+    # Only engines with deferred release and UserStore allocate this per-instance map.
+    _gr_store_steps: dict[int, tuple[SchedulerOutput, int]] | None = None
 
     add_gr_session = gr_sessions.add_gr_session
     can_issue_gr_stage = gr_sessions.can_issue_gr_stage
@@ -459,6 +470,20 @@ class GRSchedulerMixin(_SchedulerBase):
                 if metadata is not None:
                     gr_stages[session_id] = metadata
             setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
+            if get_user_store_scheduler(self) is not None:
+                if not output.total_num_scheduled_tokens:
+                    from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+                        has_user_store_step_work,
+                    )
+
+                    if has_user_store_step_work(output):
+                        # A retirement frame would bypass the connector's no-forward path.
+                        return output
+                elif gr_stages and getattr(self, "defer_block_free", False):
+                    # EngineCore retains this exact output alongside the physical Future.
+                    if self._gr_store_steps is None:
+                        self._gr_store_steps = {}
+                    self._gr_store_steps[id(output)] = (output, self.sched_step_seq)
             gr_sessions.attach_gr_retirement(self, output)
             return output
         finally:
@@ -476,12 +501,34 @@ class GRSchedulerMixin(_SchedulerBase):
     def update_from_output(
         self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
     ) -> dict[int, EngineCoreOutputs]:
-        from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-        from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
-
-        retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
         store = get_user_store_scheduler(self)
+        fence = None
+        if (
+            store is not None
+            and gr_stages
+            and getattr(self, "defer_block_free", False)
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
+            steps = self._gr_store_steps
+            if not steps:
+                return {}
+            step = steps.get(id(scheduler_output))
+            if step is None or step[0] is not scheduler_output:
+                return {}  # Duplicate or unissued frame.
+            fence = step[1]
+            if fence != self.processed_step_seq + 1 or fence > self.sched_step_seq:
+                raise RuntimeError("Out-of-order GR deferred KV release fence")
+            del steps[id(scheduler_output)]
+
+        kv_output = getattr(model_runner_output, "kv_connector_output", None)
+        if store is not None and kv_output is not None:
+            # Native scheduling applies load failures before the connector
+            # callback. Sanitize stale success and error fields here.
+            model_runner_output.kv_connector_output = store.filter_output(kv_output, self.requests)
+        retired_session = gr_sessions.consume_gr_retirement(
+            self, scheduler_output, model_runner_output
+        )
         sessions = getattr(self, "_gr_v1_sessions", {})
         dispatched_sessions = {
             sid: sessions[sid]
@@ -493,6 +540,7 @@ class GRSchedulerMixin(_SchedulerBase):
         # GR dispatches never mix with ordinary requests. Stale results must
         # not reach native token accounting, even if a new owner reuses the ID.
         if gr_stages and not dispatched_sessions:
+            _settle_rejected_gr_step(self, fence)
             return {}
         completions = [
             self.update_gr_from_output(session, scheduler_output, model_runner_output)
@@ -518,6 +566,7 @@ class GRSchedulerMixin(_SchedulerBase):
                     request = self.requests.get(request_id)
                     if request is not None:
                         request.num_in_flight_tokens -= num_tokens
+                _settle_rejected_gr_step(self, fence)
                 result = {}
             else:
                 result = super().update_from_output(scheduler_output, model_runner_output)

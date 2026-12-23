@@ -115,11 +115,21 @@ success and releases the owner before admitting the next batch. See
 
 ### UserStore completion
 
+The optional `UserStoreConnector` uses zero-token steps to load, save or
+discard snapshots. These steps take precedence over Beam retirement and
+do not advance the physical forward counter. A receipt must match the
+in-flight operation before it can affect native request state.
+
 A populate can finish sampling before its save completes. The scheduler
 holds the batch result and owner until it receives the matching receipt.
 An early receipt can release the transfer's source pages. Publication also
 requires successful Beam retirement and a valid version. A failed save
 prevents publication but can still leave a valid Beam result.
+
+On native completion, `request_finished` clears the request's restore
+state. An aborted receive retains its target pages until the load drains.
+The scheduler discards its result and keeps the published history available
+for other eligible requests.
 
 ## Configuration
 

@@ -56,10 +56,13 @@ def make_patched_engine_init(original):
     @wraps(original)
     def initialize(self, *args, **kwargs):
         from vllm_gr.config import GRConfig
+        from vllm_gr.config.execution import is_user_store_connector
 
         # Direct EngineCore callers can pass a config without going through EngineArgs.
         runtime = args[0] if args else kwargs.get("vllm_config")
-        if runtime is not None and GRConfig.from_vllm_config(runtime).user_kv.enabled:
+        if runtime is not None and (
+            GRConfig.from_vllm_config(runtime).user_kv.enabled or is_user_store_connector(runtime)
+        ):
             from vllm_gr.config.execution import validate_user_kv_startup
             from vllm_gr.platforms import get_current_gr_platform
 

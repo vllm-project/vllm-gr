@@ -446,6 +446,41 @@ def make_worker(native: SimpleNamespace, rank: int = 0) -> Any:
     return native.worker(native.config, 0, rank, "tcp://127.0.0.1:10001", True)
 
 
+@pytest.mark.parametrize("failure", [None, "init", "bind", "close", "existing"])  # type: ignore[misc]
+def test_user_store_group_lifetime(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    worker = make_worker(native)
+    worker.init_device()
+    worker.vllm_config.kv_transfer_config = {"kv_connector": "UserStoreConnector"}
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.utils", Mock())
+    group = native.distributed.kv_transfer = Mock()
+    group.has_kv_transfer_group.side_effect = [failure == "existing", True]
+    bind = worker.model_runner.initialize_kv_cache = Mock()
+    close = group.ensure_kv_transfer_shutdown
+    close.side_effect = lambda: native.events.append("transfer")
+    config = Mock(kv_cache_layout=None)
+    target = {"init": group.ensure_kv_transfer_initialized, "bind": bind, "close": close}
+    if failure is not None and failure in target:
+        target[failure].side_effect = RuntimeError(failure)
+    if failure in ("init", "bind", "existing"):
+        with pytest.raises(RuntimeError, match=failure):
+            worker.initialize_from_config(config)
+    else:
+        worker.initialize_from_config(config)
+        group.ensure_kv_transfer_initialized.assert_called_once_with(worker.vllm_config, config)
+        bind.assert_called_once_with(config)
+    if failure == "close":
+        with pytest.raises(RuntimeError, match="close"):
+            worker.shutdown()
+    worker.shutdown()
+    worker.shutdown()
+    assert close.call_count == int(failure != "existing")
+    if failure in (None, "init", "bind"):
+        assert native.events.index("transfer") < native.events.index("destroy_model_parallel")
+    assert not native.state.distributed
+
+
 def test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent(
     native: SimpleNamespace,
 ) -> None:

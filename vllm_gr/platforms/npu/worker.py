@@ -28,6 +28,7 @@ from vllm.v1.worker.workspace import (
     reset_workspace_manager,
 )
 
+from vllm_gr.config.execution import is_user_store_connector
 from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 from . import require_v2_model_runner
@@ -253,7 +254,27 @@ class AscendWorker(WorkerBase):
             record_kv_cache_layout(self.cache_config, config.kv_cache_layout)
         self.cache_config.hash_block_size = config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = config.cache_hit_alignment_tokens
-        self._require_runner().initialize_kv_cache(config)
+        runner = self._require_runner()
+        if not is_user_store_connector(self.vllm_config):
+            return runner.initialize_kv_cache(config)
+
+        from vllm.distributed import kv_transfer
+
+        if kv_transfer.has_kv_transfer_group():
+            raise RuntimeError("An existing KV transfer group cannot be reused")
+        try:
+            self._resources.callback(kv_transfer.ensure_kv_transfer_shutdown)
+            kv_transfer.ensure_kv_transfer_initialized(self.vllm_config, config)
+            if not kv_transfer.has_kv_transfer_group():
+                raise RuntimeError("UserStoreConnector failed to initialize")
+            runner.initialize_kv_cache(config)
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def get_kv_connector_handshake_metadata(self) -> None:
+        # UserStore has no peer-to-peer transport to negotiate.
+        return None
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         from vllm.v1.worker.worker_base import CompilationTimes

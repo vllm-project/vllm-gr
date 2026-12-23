@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -115,6 +116,34 @@ def test_session_inputs_share_one_buffer(
     for tensor in (prefix_lens, *execution._decode_positions):
         assert tensor.is_contiguous()
         assert tensor.untyped_storage().data_ptr() == temperature.untyped_storage().data_ptr()
+
+
+def test_user_store_zero_token_receipt(native: SimpleNamespace) -> None:
+    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+    from vllm_gr.v1.distributed.kv_transfer.user_store import scheduler as store
+
+    runner = native.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    runner._weights_valid = runner._gr_ready = True
+    ops = Mock()
+    runner.beam_execution = runner.kv_cache = runner._user_store_connector = ops
+    frame = native.SchedulerOutput.make_empty()
+    frame.new_block_ids_to_zero = [2]
+    discard = store.UserStoreDiscardPlan("g", "op", 1)
+    frame.kv_connector_metadata = store.UserStoreMetadata(discards=(discard,))
+    receipt = store.UserStoreDiscardReceipt("g", "op", True)
+    meta = store.UserStoreWorkerMetadata((), (receipt,))
+    ops.no_forward.return_value = ModelRunnerOutput.with_kv_conn_output_only(
+        KVConnectorOutput(kv_connector_worker_meta=meta)
+    )
+    result = runner.execute_model(frame)
+    assert result.kv_connector_output.kv_connector_worker_meta == meta
+    updates = [call.cancel_finished(set()), call.apply_scheduler_updates(frame)]
+    assert ops.method_calls == [*updates, call.no_forward(frame)]
+    ops.reset_mock()
+    frame.kv_connector_metadata = store.UserStoreMetadata()
+    assert runner.execute_model(frame).kv_connector_output is None
+    assert ops.method_calls == updates
 
 
 def test_native_gr_worker_platform_uses_upstream_attention_seam(
@@ -261,7 +290,7 @@ def test_platform_limits_and_eager_stage_receipts(
         caches={"layer": cache},
         block_size=128,
         num_blocks=10,
-        apply_scheduler_updates=lambda frame: None,
+        apply_scheduler_updates=Mock(),
     )
     runner._mask = lambda: None
     impl = v.AscendAttentionImpl(2, 128, 128**-0.5, 1)
@@ -376,6 +405,7 @@ def test_platform_limits_and_eager_stage_receipts(
         )
         frame.gr_stage_metadata = {ids[0]: metadata}
         assert runner.execute_model(frame) is None
+        assert runner.kv_cache.apply_scheduler_updates.call_count == index + 1
         temperatures.append(runner.beam_execution._temperatures)
         from vllm.v1.outputs import AsyncModelRunnerOutput
 
@@ -422,8 +452,11 @@ def test_platform_limits_and_eager_stage_receipts(
 
     retire = v.SchedulerOutput.make_empty()
     retire.gr_retire_metadata = v.GRRetireMetadata(ids[0], 1, 5)
+    runner._user_store_connector = Mock()
+    runner.kv_cache.apply_scheduler_updates.reset_mock()
     assert runner.execute_model(retire).gr_retire_result.released
     assert runner.execute_model(retire).gr_retire_result.released
+    runner.kv_cache.apply_scheduler_updates.assert_called_once_with(retire)
 
 
 class _LeaseTestBackend:

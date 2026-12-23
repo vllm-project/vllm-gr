@@ -82,6 +82,7 @@ patches:
     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
     local admission before publication asks the selected platform and never infers capabilities from device names.
     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
+    UserStoreConnector rejects generic kv_offloading_size before native configuration selects its Connector.
   validator_or_test:
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
@@ -142,7 +143,7 @@ patches:
     vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches and
     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
   activation: the shared EngineCore plan detects incomplete request
-    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+    dispatch or Trie-capacity initialization. The constructor checks opt-in User KV and UserStoreConnector settings before native startup.
     When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
     before the native scheduler lookup. Native EngineCore owns executor cleanup on initialization failure.
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
@@ -162,6 +163,8 @@ patches:
   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
   - tests/platforms/test_worker_readiness.py::test_live_batch_queue_gate_precedes_worker_rpc
   - tests/patch/test_patch_initialization.py::test_engine_core_child_preserves_outer_plugin_wrapper
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
+  - tests/ascend/test_weight_reload.py::test_user_store_rejects_reload_before_graph_teardown
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/v1/engine/test_gr_pause_resume.py
   - tests/v1/engine/test_async_scheduling_scheduler.py
@@ -190,8 +193,11 @@ patches:
     vllm_gr/v1/core/sched/user_store_hooks.py
   installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
   activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
+    For UserStoreConnector, transfer-only steps precede retirement frames. GRSchedulerMixin.update_from_output
+    filters stale receipts before native accounting and settles rejected nonempty GR steps once in FIFO order.
     Every successful populate with pending I/O retains its owner until a matching save receipt arrives.
-    An abort can still cancel the owner through GRSchedulerMixin.finish_requests after the native request leaves.
+    Native request_finished drops restore state without cancelling a pending save. An abort can still cancel
+    the owner through GRSchedulerMixin.finish_requests after the native request leaves. Discard retries are bounded.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
@@ -201,6 +207,10 @@ patches:
   validator_or_test:
   - tests/config/test_scheduler_selection.py
   - tests/v1/core/test_gr_waiting_queues.py
+  - tests/contract/test_user_store_fence.py
+  - tests/contract/test_user_store_background.py
+  - tests/contract/test_user_store_background.py::test_native_finish_releases_restore_state
+  - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_engine_patch_plan_keeps_native_scheduler_classes_unchanged
   - tests/mlu/scheduler/test_mlu_scheduler.py
