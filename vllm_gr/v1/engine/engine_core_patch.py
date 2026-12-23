@@ -9,10 +9,10 @@ import time
 from functools import wraps
 from importlib import import_module
 from importlib.util import find_spec
+from inspect import unwrap
 
 from vllm.logger import init_logger
 
-from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 logger = init_logger(__name__)
@@ -25,6 +25,27 @@ _PAUSE_PATCH_MARKER = "_vllm_gr_pause_cache_guard"
 # Upstream EngineCoreProc.process_input_sockets captured before the adapter
 # is installed.  Parity tests inspect this object against the pinned vLLM.
 UPSTREAM_PROCESS_INPUT_SOCKETS = None
+
+
+def _wrap_kv_init_for_scheduler(original):
+    """Cover a first direct Core that loads GR inside native __init__."""
+    if getattr(original, "_gr_scheduler_selection", False):
+        return original
+
+    @wraps(original)
+    def initialize(self, vllm_config):
+        # The running constructor predates our __init__ wrapper. This method
+        # is looked up after plugin loading and before get_scheduler_cls().
+        if not getattr(self, "_gr_scheduler_checked", False):
+            # EngineCore owns executor cleanup on any KV initialization failure.
+            from vllm_gr.config.scheduler import select_gr_scheduler
+
+            select_gr_scheduler(vllm_config)
+            self._gr_scheduler_checked = True
+        return original(self, vllm_config)
+
+    setattr(initialize, "_gr_scheduler_selection", True)
+    return initialize
 
 
 def make_patched_engine_init(original):
@@ -44,11 +65,16 @@ def make_patched_engine_init(original):
 
             validate_user_kv_startup(runtime, get_current_gr_platform(required=False))
 
+        if runtime is not None:
+            from vllm_gr.config.scheduler import select_gr_scheduler
+
+            select_gr_scheduler(runtime)
+            self._gr_scheduler_checked = True
+
         original(self, *args, **kwargs)
-        from vllm_gr.v1.engine.core import loaded_constraint_trie_count
         from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
 
-        verify_engine_backend_readiness(self)
+        trie_count = verify_engine_backend_readiness(self)
 
         config = GRConfig.from_vllm_config(self.vllm_config)
         if config.user_kv.enabled:
@@ -64,10 +90,8 @@ def make_patched_engine_init(original):
                 raise
         if config.beam_max_width is None:
             return
-        counts = self.model_executor.collective_rpc(loaded_constraint_trie_count)
-        if not counts or any(type(n) is not int or n < 1 or n != counts[0] for n in counts):
-            raise RuntimeError("Workers disagree on the loaded constraint table Trie count")
-        self._gr_trie_count = self.scheduler._gr_trie_count = counts[0]
+        assert trie_count is not None
+        self._gr_trie_count = self.scheduler._gr_trie_count = trie_count
 
     setattr(initialize, "_gr_trie_capacity_patch", True)
     return initialize
@@ -78,7 +102,9 @@ def make_patched_pause_scheduler(original):
         return original
 
     @wraps(original)
-    def pause_scheduler(self, mode="abort", clear_cache=True, reset_connector=True):
+    def pause_scheduler(
+        self, mode="abort", clear_cache=True, reset_connector=True, reset_mm_cache=True
+    ):
         from vllm_gr.v1.core.sched.beam_async_scheduler import has_active_gr_sessions
 
         if mode == "keep" and clear_cache and has_active_gr_sessions(self.scheduler):
@@ -86,7 +112,13 @@ def make_patched_pause_scheduler(original):
                 "Cannot clear the KV cache while keeping active GR Beam sessions. "
                 "Use clear_cache=False to keep them, or mode='wait' where supported to drain them."
             )
-        return original(self, mode=mode, clear_cache=clear_cache, reset_connector=reset_connector)
+        return original(
+            self,
+            mode=mode,
+            clear_cache=clear_cache,
+            reset_connector=reset_connector,
+            reset_mm_cache=reset_mm_cache,
+        )
 
     setattr(pause_scheduler, _PAUSE_PATCH_MARKER, True)
     return pause_scheduler
@@ -216,6 +248,7 @@ def apply_engine_core_request_patches() -> None:
     register_engine_core_request_types()
 
     EngineCore.__init__ = make_patched_engine_init(EngineCore.__init__)
+    EngineCore._initialize_kv_caches = _wrap_kv_init_for_scheduler(EngineCore._initialize_kv_caches)
     for core in (EngineCore, EngineCoreProc):
         core.pause_scheduler = make_patched_pause_scheduler(core.pause_scheduler)
 
@@ -259,30 +292,28 @@ def apply_engine_core_child_patches() -> None:
     """
 
     apply_engine_core_request_patches()
-    apply_scheduler_patch()
 
 
 # Re-entry guard to detect recursive calls
 _run_engine_core_active = False
 
 
+def _has_gr_entrypoint(entrypoint: object) -> bool:
+    return (
+        callable(entrypoint)
+        and unwrap(entrypoint, stop=lambda entry: entry is run_engine_core) is run_engine_core
+    )
+
+
 def patch_engine_core_process_entrypoint() -> None:
     """Wrap the EngineCore process entrypoint for spawn-based runtimes."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    # Save the original so the wrapper can delegate without recursion
-    # even if run_patch() is called again in a spawned child process.
+    # Keep a later plugin wrapped around GR and preserve the native delegate.
     current_run_engine_core = EngineCoreProc.run_engine_core
-    if current_run_engine_core is run_engine_core:
+    if _has_gr_entrypoint(current_run_engine_core):
         return
-    original_run_engine_core = getattr(
-        run_engine_core,
-        "_original_run_engine_core",
-        current_run_engine_core,
-    )
-    if original_run_engine_core is run_engine_core:
-        original_run_engine_core = current_run_engine_core
-    setattr(run_engine_core, "_original_run_engine_core", original_run_engine_core)
+    setattr(run_engine_core, "_original_run_engine_core", current_run_engine_core)
     EngineCoreProc.run_engine_core = run_engine_core
 
 
@@ -297,8 +328,8 @@ def run_engine_core(
     multiprocessing 'spawn' can pickle it by qualified name.
 
     In the spawned child process, all modules are freshly imported, so
-    EngineCoreProc.run_engine_core is the original unpatched version.
-    We apply our patches first, then delegate to the original.
+    platform preparation resolves the native entry point before GR installs
+    its EngineCore hooks and delegates to it.
     """
     global _run_engine_core_active
 
@@ -312,41 +343,38 @@ def run_engine_core(
 
     from vllm.v1.engine.core import EngineCoreProc
 
-    # Guard against recursion: if vllm_gr/init.py was auto-imported in
-    # the child process, run_patch() will have replaced
-    # EngineCoreProc.run_engine_core with *this* function again.
-    # Use the original saved by patch_engine_core_process_entrypoint() if
-    # available; otherwise fall back to the current class attribute
-    # (which is the unpatched original in a fresh child interpreter).
-    original_run = getattr(run_engine_core, "_original_run_engine_core", None)
+    from vllm_gr.platforms import get_current_gr_platform
 
-    # Validate the saved original
-    if original_run is not None and original_run is not run_engine_core:
-        # We have a saved original that isn't ourselves - validate it
-        if not callable(original_run):
-            raise RuntimeError(
-                f"run_engine_core._original_run_engine_core is not callable: "
-                f"type={type(original_run)}"
-            )
+    current_entry = EngineCoreProc.run_engine_core
+    wrapper_installed = _has_gr_entrypoint(current_entry)
+    if wrapper_installed:
+        original_run = getattr(run_engine_core, "_original_run_engine_core", None)
     else:
-        # No saved original (or it points to ourselves, which is invalid)
-        # Fall back to the current class attribute (should be the original in a fresh process)
-        if original_run is run_engine_core:
-            logger.warning(
-                "run_engine_core._original_run_engine_core points to itself. "
-                "This may indicate corrupted patch state from a previous run. "
-                "Falling back to EngineCoreProc.run_engine_core."
-            )
-        original_run = EngineCoreProc.run_engine_core
+        original_run = current_entry
+    if not callable(original_run) or _has_gr_entrypoint(original_run):
+        raise RuntimeError("EngineCore process entrypoint has no callable native delegate")
 
-    # Final validation: ensure we didn't end up with ourselves
-    if original_run is run_engine_core:
-        raise RuntimeError(
-            "run_engine_core recursion detected: EngineCoreProc.run_engine_core "
-            "points to this wrapper. This indicates that patching was applied "
-            "but the original was not saved, or the child process imported "
-            "vllm_gr before starting."
-        )
+    integration = get_current_gr_platform(required=False)
+    if integration is not None:
+        # A plugin can import GR before vendor child hooks are installed. Expose
+        # the saved native entry while those hooks capture their own delegate.
+        if wrapper_installed:
+            EngineCoreProc.run_engine_core = staticmethod(original_run)
+        try:
+            integration.prepare_gr_engine_child()
+            prepared_entry = EngineCoreProc.run_engine_core
+            original_run = (
+                getattr(run_engine_core, "_original_run_engine_core", None)
+                if _has_gr_entrypoint(prepared_entry)
+                else prepared_entry
+            )
+            if not callable(original_run) or _has_gr_entrypoint(original_run):
+                raise RuntimeError("EngineCore child preparation left no callable native delegate")
+            if wrapper_installed:
+                setattr(run_engine_core, "_original_run_engine_core", original_run)
+        finally:
+            if wrapper_installed:
+                EngineCoreProc.run_engine_core = staticmethod(current_entry)
 
     # Validate that original_run looks like a real function from vllm
     # (Skip validation for test mocks)
@@ -384,7 +412,7 @@ def run_engine_core(
 def validate_engine_core_entrypoint_patch() -> str | None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    if EngineCoreProc.run_engine_core is not run_engine_core:
+    if not _has_gr_entrypoint(EngineCoreProc.run_engine_core):
         return "EngineCore process entrypoint wrapper is not installed"
     return None
 
@@ -401,6 +429,7 @@ def validate_engine_core_request_patch() -> str | None:
     valid = (
         getattr(EngineCore, "_handle_submit_gr_session", None) is _handle_submit_gr_session
         and getattr(EngineCore.__init__, "_gr_trie_capacity_patch", False)
+        and getattr(EngineCore._initialize_kv_caches, "_gr_scheduler_selection", False)
         and getattr(EngineCoreProc, "_handle_submit_gr_session", None) is _handle_submit_gr_session
         and getattr(EngineCore, "is_gr_session_retired", None) is is_gr_session_retired
         and getattr(EngineCoreProc._process_engine_step, _ENGINE_STEP_PATCH_MARKER, False)

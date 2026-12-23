@@ -135,7 +135,7 @@ def startup_expectations(
 
 
 def run(args: argparse.Namespace) -> None:
-    # vLLM 0.34+ selects ModelRunner V2 natively; the retired flag must stay unset.
+    # vLLM selects ModelRunner V2 natively; the retired flag must stay unset.
     os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     os.environ.update(
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
@@ -157,7 +157,10 @@ def run(args: argparse.Namespace) -> None:
         max_model_len=256,
         max_num_batched_tokens=1024,
         enforce_eager=args.mode == "eager",
-        compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8, 16, 128, 256, 512, 1024]},
+        compilation_config={
+            "ir_enable_torch_wrap": False,
+            "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 128, 256, 512, 1024],
+        },
         worker_extension_cls="tests.e2e.model_runner_policy_isolation.PolicyWorkerExtension",
         shutdown_timeout=10,
     )

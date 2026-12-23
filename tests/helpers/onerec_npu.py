@@ -37,7 +37,9 @@ def padded_prefill_requested(env: Mapping[str, str]) -> bool:
 def graph_test_settings(env: Mapping[str, str]) -> dict[str, list[int]]:
     if padded_prefill_requested(env):
         return {"prefill_token_buckets": [384]}
-    return {"prefill_token_buckets": [128, 256]}
+    # B=5 now fits the Prefill graph batch limit. Match eager's five 32-token
+    # prompts plus one SID begin token each, without padding 165 tokens to 256.
+    return {"prefill_token_buckets": [128, 165, 256]}
 
 
 def comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]]:
@@ -50,19 +52,23 @@ def comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]
     return prompts
 
 
-def assert_exact_prefill(prefill: dict[str, Any], label: str) -> None:
-    assert prefill["actual_tokens"] == prefill["padded_tokens"] == 256, label
-    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [256], label
-    assert prefill["attention"]["query_start_loc"] == [0, 128, 256], label
-    assert prefill["attention"]["seq_lens"] == [128, 128], label
+def assert_exact_prefill(prefill: dict[str, Any], label: str, *, batch_size: int) -> None:
+    total = 128 * batch_size
+    assert prefill["actual_tokens"] == prefill["padded_tokens"] == total, label
+    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [total], label
+    assert prefill["attention"]["query_start_loc"] == list(range(0, total + 1, 128)), label
+    assert prefill["attention"]["seq_lens"] == [128] * batch_size, label
     replay = prefill["gr_prefill_replay_delta"]
     if prefill["enforce_eager"]:
         assert prefill["runtime_mode"] == "NONE", label
         assert not replay, label
     else:
         assert prefill["runtime_mode"] == "FULL", label
-        assert replay == {"256": 1}, f"{label}: expected exact Prefill replay, got {replay}"
-    print(f"NPU exact Prefill: {label}; actual=256; bucket=256; replay={replay}", flush=True)
+        assert prefill["prefill_layout"] == "TND", f"{label}: expected TND Prefill replay"
+        assert replay == {str(total): 1}, f"{label}: expected exact Prefill replay, got {replay}"
+    print(
+        f"NPU exact Prefill: {label}; actual={total}; bucket={total}; replay={replay}", flush=True
+    )
 
 
 def build_constraint_artifact(

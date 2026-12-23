@@ -228,6 +228,7 @@ def main() -> None:
 
     from examples.online_serving.grpc.prepare_model import prepare_model
     from tests.e2e.run_checkpoint_reload import prepare, request, server
+    from vllm_gr.config.parser import read_settings
     from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -265,7 +266,8 @@ def main() -> None:
         "allocated_growth": after[-1]["allocated"] - after[0]["allocated"],
     }
 
-    model, config = prepare_model(root / "tries", context_length=128)
+    model, config_path = prepare_model(root / "tries", context_length=128)
+    config = read_settings(config_path)["gr"]
     paths = [root / "tries" / v / "table.safetensors" for v in ("a", "b")]
     for p in paths:
         p.parent.mkdir(exist_ok=True)

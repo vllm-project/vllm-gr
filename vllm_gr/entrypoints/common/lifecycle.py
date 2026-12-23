@@ -253,7 +253,7 @@ def schedule_frontend_gc_freeze() -> bool:
     return True
 
 
-def shutdown_sync_engine(engine: Any) -> None:
+def shutdown_sync_engine(engine: Any, *, worker_timeout: int | None = None) -> None:
     """Shut down a sync engine (vLLM LLMEngine)."""
     if engine is None:
         return
@@ -267,13 +267,9 @@ def shutdown_sync_engine(engine: Any) -> None:
     if engine_core is not None:
         core_shutdown = getattr(engine_core, "shutdown", None)
         if callable(core_shutdown):
-            # vLLM 0.30 enforces the drain deadline in the parent process
-            # manager. Omitting it silently uses the five-second cleanup
-            # default, even when EngineCore was configured to drain longer.
-            # Zero means abort requests, not eliminate the existing sync
-            # frontend's best-effort resource-cleanup window.
+            # A positive request drain deadline also bounds process cleanup.
             config = getattr(engine, "vllm_config", None)
-            timeout = getattr(config, "shutdown_timeout", 0) or None
+            timeout = getattr(config, "shutdown_timeout", None) or worker_timeout
             core_shutdown(timeout=timeout)
             return
 

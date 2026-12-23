@@ -77,7 +77,7 @@ sys.modules[logger.__name__] = logger
 hot_update = ModuleType("vllm_gr.v1.worker.hot_update")
 hot_update.reload_trie = None
 sys.modules[hot_update.__name__] = hot_update
-readiness = ModuleType("vllm_gr.v1.engine.worker_readiness")
+readiness = ModuleType("vllm_gr.v1.worker.readiness")
 readiness.worker_backend_readiness = lambda worker: worker.model_runner
 sys.modules[readiness.__name__] = readiness
 fake_runner = ModuleType("vllm_gr.v1.worker.npu.v2.runner")
@@ -115,6 +115,14 @@ with patch("vllm_gr.platforms.ascend.config_compat.install_ascend_config_filter"
            side_effect=lambda cfg: events.append("install_platform")), \\
      patch.object(worker_module.GRConfig, "from_vllm_config", return_value=beam) as config:
     worker = worker_module.AscendGRWorker()
+    worker.vllm_config.use_v2_model_runner = False
+    try:
+        worker._make_model_runner()
+    except ValueError as error:
+        assert "ModelRunner V2" in str(error)
+    else:
+        raise AssertionError("Obsolete runner reached the vendor factory")
+    worker.vllm_config.use_v2_model_runner = True
     worker.init_device()
     assert worker.get_gr_worker_readiness() is worker.model_runner
     assert type(worker).init_device is NativeWorker.init_device

@@ -51,6 +51,10 @@ def test_npu_topk_matches_independent_host_enumeration(
     torch.testing.assert_close(actual.token_ids, reference.token_ids)
     torch.testing.assert_close(actual.valid_mask, reference.valid_mask)
     torch.testing.assert_close(actual.logprobs, reference.logprobs, rtol=1e-5, atol=2e-5)
+    for output in (actual, reference):
+        assert all(
+            t.is_contiguous() for t in (output.token_ids, output.logprobs, output.valid_mask)
+        )
     ids, scores, masks = (
         actual.token_ids.cpu(),
         actual.logprobs.cpu(),

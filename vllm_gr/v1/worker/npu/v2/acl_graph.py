@@ -280,7 +280,7 @@ class AscendGraphManager:
         self.prefill_dispatches: dict[str, int] = {}
 
     def _piecewise_shape(self, config, batch_limit):
-        from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
+        from vllm_gr.models import projection_capabilities
 
         gr = self.gr
         batch, width = gr.beam_graph_batch_size, gr.beam_max_width
@@ -299,7 +299,7 @@ class AscendGraphManager:
             or batch * width not in compilation.cudagraph_capture_sizes
             or getattr(config, "lora_config", None) is not None
             or getattr(config, "speculative_config", None) is not None
-            or not uses_direct_qwen_logits(self.runner.get_model())
+            or not projection_capabilities(self.runner.get_model()).piecewise_capture
         ):
             return None
         return batch, width

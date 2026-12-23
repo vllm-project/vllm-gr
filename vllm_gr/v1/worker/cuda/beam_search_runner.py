@@ -313,10 +313,15 @@ class BeamSearchRunner:
                 workspace.radix_graphs[row] = graph
 
     def advance(
-        self, token_ids: torch.Tensor, logprobs: torch.Tensor, valid_mask: torch.Tensor
+        self,
+        token_ids: torch.Tensor,
+        logprobs: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        final_decode: bool = False,
     ) -> None:
-        """Advance one Decode round; all runtime decisions are device-side."""
-        self._advance(token_ids, logprobs, valid_mask, prefill=False)
+        """Advance one Decode round, checking the final-stage hint on device."""
+        self._advance(token_ids, logprobs, valid_mask, prefill=False, final_decode=final_decode)
 
     def reset(self) -> None:
         """Reuse this row after the caller has ordered all prior consumers.
@@ -507,6 +512,7 @@ class BeamSearchRunner:
         valid_mask: torch.Tensor,
         *,
         prefill: bool,
+        final_decode: bool = False,
     ) -> None:
         if self._closed:
             raise RuntimeError("Beam runner's session has been released")
@@ -585,6 +591,7 @@ class BeamSearchRunner:
             CAPACITY=self.state.completed_capacity,
             KV_CAPACITY=self._kv_capacity,
             PREFILL=prefill,
+            FINAL_DECODE=final_decode,
         )
         if prefill and candidate_width == width:
             bootstrap_beam_outputs_out(
@@ -602,7 +609,7 @@ class BeamSearchRunner:
                 compact_input=True,
                 reuse_ordered_candidates=True,
             )
-        else:
+        elif not final_decode:
             select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
             radix_scratch = self.workspace.radix_scratch
             if not prefill and radix_scratch is not None:
@@ -668,20 +675,21 @@ class BeamSearchRunner:
             PREFILL=prefill,
         )
         extent = self.state.sequence.shape[2]
-        ops._stage_sequence_kernel[(width,)](
-            s["sequence"],
-            self._selected_tokens,
-            self._selected_parents,
-            self._selected_flat,
-            self._next_sequence,
-            s["num_generated_tokens"],
-            w["execute"],
-            WIDTH=width,
-            SEQUENCE_STRIDE=extent,
-            OUT_STRIDE=self.workspace.max_decode_steps,
-            BLOCK=triton.next_power_of_2(extent),
-            PREFILL=prefill,
-        )
+        if not final_decode:
+            ops._stage_sequence_kernel[(width,)](
+                s["sequence"],
+                self._selected_tokens,
+                self._selected_parents,
+                self._selected_flat,
+                self._next_sequence,
+                s["num_generated_tokens"],
+                w["execute"],
+                WIDTH=width,
+                SEQUENCE_STRIDE=extent,
+                OUT_STRIDE=self.workspace.max_decode_steps,
+                BLOCK=triton.next_power_of_2(extent),
+                PREFILL=prefill,
+            )
         ops._commit_beams_kernel[(width,)](
             self._selected_tokens,
             self._selected_parents,
@@ -703,8 +711,9 @@ class BeamSearchRunner:
             NEXT_STRIDE=self.workspace.max_decode_steps,
             BLOCK=triton.next_power_of_2(extent),
             PREFILL=prefill,
+            FINAL_DECODE=final_decode,
         )
-        if not prefill:
+        if not prefill and not final_decode:
             self._reorder_kv()
         ops._commit_step_kernel[(1,)](
             s["active_mask"],
@@ -826,12 +835,14 @@ class BeamBatchSearchRunner:
         )
         self.assert_layout(candidates.layout)
         width = self.state.beam_width
+        final_decode = candidates.layout.stage_index + 1 == self.state.max_new_tokens
         for index, runner in enumerate(self.runners):
             rows = slice(index * width, (index + 1) * width)
             runner.advance(
                 candidates.token_ids[rows],
                 candidates.logprobs[rows],
                 candidates.valid_mask[rows],
+                final_decode=final_decode,
             )
 
     def end_session(self, consumer_done: torch.Event | None = None) -> None:

@@ -10,12 +10,9 @@ import yaml
 
 def prepare_model(output: Path, *, context_length: int = 128, width: int = 4) -> tuple[Path, Path]:
     import torch
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+    from transformers import LlamaConfig, LlamaForCausalLM
 
-    output.mkdir(parents=True, exist_ok=True)
-    model_path = output / "model"
+    model_path, gr_path = prepare_beam_inputs(output, width=width)
     torch.manual_seed(7)
     config = LlamaConfig(
         vocab_size=128,
@@ -31,6 +28,17 @@ def prepare_model(output: Path, *, context_length: int = 128, width: int = 4) ->
     )
     model = LlamaForCausalLM(config).eval()
     model.save_pretrained(model_path)
+    return model_path, gr_path
+
+
+def prepare_beam_inputs(output: Path, *, width: int = 4) -> tuple[Path, Path]:
+    """Save the tokenizer and Beam config shared by the tiny test models."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    model_path = output / "model"
+    model_path.mkdir(parents=True, exist_ok=True)
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(
             WordLevel(

@@ -347,6 +347,20 @@ class TestGrllmCanonicalConstruction:
         assert "vllm_gr" in llm._last_kwargs["additional_config"]
         assert not hasattr(llm, "constraint_strategy")
 
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_shutdown_uses_platform_timeout_from_construction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gr = self._import_gr(monkeypatch)
+        platform = SimpleNamespace(worker_shutdown_timeout=23, default_worker_decision=None)
+        with mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform):
+            llm = gr.GRLLM(model="model")
+        engine = llm.llm_engine
+        platform.worker_shutdown_timeout = 0
+        with mock.patch("vllm_gr.entrypoints.common.lifecycle.shutdown_sync_engine") as shutdown:
+            llm.shutdown()
+        shutdown.assert_called_once_with(engine, worker_timeout=23)
+
     @pytest.mark.parametrize(
         "kwargs",
         [  # type: ignore[misc]

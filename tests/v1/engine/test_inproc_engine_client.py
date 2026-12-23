@@ -258,7 +258,7 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         monkeypatch.setattr(OutputProcessor, method, getattr(OutputProcessor, method))
     install_beam_queue_accounting()
     stats = Mock()
-    processor = OutputProcessor(None, log_stats=False, admission_stats=stats)
+    processor = OutputProcessor(None, collect_stats=False, admission_stats=stats)
     scheduler = SimpleNamespace(max_num_queued_reqs=3, max_num_queued_tokens=4)
     send = AsyncMock()
     engine = SimpleNamespace(
@@ -280,6 +280,25 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
     leader.external_req_id = batch.batch_id
 
     async def run() -> None:
+        from vllm_gr.v1.engine.beam_admission import validate_gr_request
+
+        parallel = engine.vllm_config.parallel_config
+        parallel.data_parallel_size = 1
+        parallel.data_parallel_size_local = 1
+        for first, second in ((None, 0), (0, False), (0, 0.0), (-1, -1), (1, 1), (2, 2)):
+            parallel.local_engines_only = first == 2
+            parallel.data_parallel_size = 4 if parallel.local_engines_only else 1
+            leader.data_parallel_rank = first
+            batch.items[1].request.data_parallel_rank = second
+            with pytest.raises(ValueError, match="data_parallel_rank"):
+                await submit_gr_session_async(engine, batch)
+            with pytest.raises(ValueError, match="data_parallel_rank"):
+                validate_gr_request(batch, config=engine.vllm_config)
+            send.assert_not_awaited()
+            assert not processor.request_states
+            assert processor.get_num_unfinished_requests() == processor.get_num_queued_tokens() == 0
+
+        leader.data_parallel_rank = batch.items[1].request.data_parallel_rank = 0
         # Native admission permits a whole batch when the queue is empty.
         await submit_gr_session_async(engine, batch)
         assert processor.get_num_unfinished_requests() == 2
@@ -350,13 +369,14 @@ def _input_processor() -> Any:
     processor = object.__new__(InputProcessor)
     processor.vllm_config = object.__new__(VllmConfig)
     processor.vllm_config.watermark_config = None
+    processor.vllm_config.lora_config = None
     return processor
 
 
 def _output_processor() -> Any:
     from vllm.v1.engine.output_processor import OutputProcessor
 
-    return OutputProcessor(None, log_stats=False)
+    return OutputProcessor(None, collect_stats=False)
 
 
 def _frontend_state(processor: Any) -> tuple[int, int, int]:
@@ -390,6 +410,7 @@ def test_ordinary_requests_to_a_dead_engine_leave_no_frontend_state(make_core: A
     engine = object.__new__(LLMEngine)
     engine.output_processor = _output_processor()
     engine.input_processor = _input_processor()
+    engine.vllm_config = engine.input_processor.vllm_config
     engine.engine_core = make_core()
 
     for _ in range(3):
@@ -426,24 +447,29 @@ def test_ordinary_async_requests_to_a_dead_engine_leave_no_frontend_state() -> N
     asyncio.run(run())
 
 
-def test_frontend_rollback_keeps_a_live_registration_on_other_errors() -> None:
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("admission", [True, False])  # type: ignore[misc]
+def test_frontend_rollback_on_admission_error(admission: bool) -> None:
     from vllm.v1.engine.llm_engine import LLMEngine
 
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
     from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
 
     def reject(request: Any) -> None:
-        raise ValueError("not a dead engine")
+        if admission:
+            raise GRAdmissionError("beam only")
+        raise ValueError("other error")
 
     apply_async_llm_patches()
     engine = object.__new__(LLMEngine)
     engine.output_processor = _output_processor()
     engine.input_processor = _input_processor()
+    engine.vllm_config = engine.input_processor.vllm_config
     engine.engine_core = SimpleNamespace(add_request=reject)
     request = _ordinary_request()
-    with pytest.raises(ValueError, match="not a dead engine"):
+    with pytest.raises(ValueError, match="beam only" if admission else "other error"):
         engine.add_request(request.request_id, request, request.sampling_params)
-    # Native behavior: only a dead engine triggers the rollback.
-    assert _frontend_state(engine.output_processor) == (1, 1, 0)
+    assert _frontend_state(engine.output_processor) == ((0, 0, 0) if admission else (1, 1, 0))
 
 
 pytestmark = pytest.mark.cpu_test

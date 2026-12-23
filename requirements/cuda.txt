@@ -4,5 +4,6 @@
 # per platform instead of in the shared list.
 numpy==2.2.6
 opencv-python-headless>=4.13.0
+pandas>=3.0.0
 
-vllm==0.34.0
+vllm==0.36.0rc0

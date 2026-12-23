@@ -30,12 +30,31 @@ def test_exact_prefill_inputs_and_opt_in_padding() -> None:
     assert prompts == [tokens[-127:], tokens[1:128]]
     legacy = comparison_prompts(tokenizer, exact_prefill=False)
     assert legacy == [tokens[-128:], tokens]
-    assert graph_test_settings({}) == {"prefill_token_buckets": [128, 256]}
+    assert graph_test_settings({}) == {"prefill_token_buckets": [128, 5 * (32 + 1), 256]}
     assert graph_test_settings({"VLLM_GR_TEST_PADDED_PREFILL": "1"}) == {
         "prefill_token_buckets": [384],
     }
 
 
+def _exact_prefill_event(batch_size: int, total: int) -> dict[str, Any]:
+    return dict(
+        actual_tokens=total,
+        padded_tokens=total,
+        input_ids_shape=[total],
+        positions_shape=[total],
+        attention=dict(
+            query_start_loc=[0, 128] if batch_size == 1 else [0, 128, 256],
+            seq_lens=[128] * batch_size,
+        ),
+        enforce_eager=False,
+        runtime_mode="FULL",
+        prefill_layout="TND",
+        gr_prefill_replay_delta={str(total): 1},
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -46,26 +65,45 @@ def test_exact_prefill_inputs_and_opt_in_padding() -> None:
         {"runtime_mode": "NONE"},
     ],
 )
-def test_exact_prefill_requires_real_replay(mutation: dict[str, Any] | None) -> None:
-    prefill = dict(
-        actual_tokens=256,
-        padded_tokens=256,
-        input_ids_shape=[256],
-        positions_shape=[256],
-        attention=dict(query_start_loc=[0, 128, 256], seq_lens=[128, 128]),
-        enforce_eager=False,
-        runtime_mode="FULL",
-        gr_prefill_replay_delta={"256": 1},
-    )
+@pytest.mark.parametrize(("batch_size", "total"), [(1, 128), (2, 256)])
+def test_exact_prefill_requires_real_replay(
+    mutation: dict[str, Any] | None,
+    batch_size: int,
+    total: int,
+) -> None:
+    prefill = _exact_prefill_event(batch_size, total)
     if mutation:
         with pytest.raises(AssertionError):
-            assert_exact_prefill(dict(prefill, **mutation), "invalid control")
+            assert_exact_prefill(
+                dict(prefill, **mutation), "invalid control", batch_size=batch_size
+            )
     else:
-        assert_exact_prefill(prefill, "compiled exact bucket")
+        assert_exact_prefill(prefill, "compiled exact bucket", batch_size=batch_size)
         assert_exact_prefill(
-            dict(prefill, enforce_eager=True, runtime_mode="NONE", gr_prefill_replay_delta={}),
+            dict(
+                prefill,
+                enforce_eager=True,
+                runtime_mode="NONE",
+                prefill_layout=None,
+                gr_prefill_replay_delta={},
+            ),
             "eager exact input",
+            batch_size=batch_size,
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "mutation",
+    [{"positions_shape": [129]}, {"prefill_layout": "BSND"}],
+    ids=["trailing-position", "bsnd-at-same-capacity"],
+)
+def test_exact_prefill_rejects_mismatched_metadata(mutation: dict[str, Any]) -> None:
+    prefill = _exact_prefill_event(1, 128)
+    prefill.update(mutation)
+    with pytest.raises(AssertionError):
+        assert_exact_prefill(prefill, "invalid metadata", batch_size=1)
 
 
 @pytest.mark.parametrize(
@@ -108,6 +146,9 @@ def test_forward_probe_observes_real_arguments_and_restores(
     tokens = tuple(range(10, 10 + 2 * batch_size))
     positions = (0, 1) * batch_size
     attention = SimpleNamespace(query_start_loc=offsets, seq_lens=lengths)
+    if batch_size == 1:
+        # The probe must report a trailing position independently of input_ids.
+        positions += (99,)
     batch = SimpleNamespace(req_ids=ids)
     runtime = SimpleNamespace(
         _forward=forward, graph_manager=graph, prepare_inputs=lambda: ({}, batch)
@@ -119,10 +160,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
 
     owner = SimpleNamespace(execute=execute)
     runtime.beam_execution = owner
-    runner = SimpleNamespace(
-        _gr_ascend_beam=runtime, model_config=SimpleNamespace(enforce_eager=False)
-    )
-    probe = NPUV2BeamTrace(runner, capture_prefill_inputs=True)
+    runtime.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+    probe = NPUV2BeamTrace(runtime, capture_prefill_inputs=True)
     metadata = SimpleNamespace(
         session_init=None,
         session_id="batch",
@@ -145,6 +184,9 @@ def test_forward_probe_observes_real_arguments_and_restores(
     if not fails:
         assert event["input_ids"] == list(tokens)
         assert event["positions"] == list(positions)
+        assert event["positions_shape"] == [len(positions)]
+        expected_layout = graph.last_prefill_replay[0] if mode == "FULL" else None
+        assert event["prefill_layout"] == expected_layout
         assert event["attention"] == {"query_start_loc": list(offsets), "seq_lens": list(lengths)}
         assert event["runtime_mode"] == mode
         assert event["padded_tokens"] == (8 if mode == "FULL" else len(tokens))

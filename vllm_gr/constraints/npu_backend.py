@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm_gr.constraints import npu_routing
 from vllm_gr.constraints.backend import (
     BackendState,
     ConstraintBackendInfo,
@@ -268,7 +269,7 @@ class NPUConstraintBackend:
         """Select prevalidated Worker rows without reading device root IDs.
 
         There is one Host Trie ID per physical logits row, including when a
-        Worker chunk splits a request. Adjacent equal roots use one native call.
+        Worker chunk splits a request.
         """
         if self._state is not _BackendState.READY:
             raise RuntimeError("NPU constraint backend is not ready or is closed")
@@ -290,7 +291,9 @@ class NPUConstraintBackend:
             info,
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
-        return self._select_rows(logits, unrooted, trie_ids)
+        if stage_vocab is None:
+            return self._select_rows(logits, unrooted, trie_ids)
+        return npu_routing.select_compact_rows(logits, unrooted, trie_ids, self._select_rows)
 
     def select_for_readiness(
         self,

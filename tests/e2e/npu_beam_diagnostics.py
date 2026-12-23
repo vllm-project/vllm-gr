@@ -21,7 +21,7 @@ class NPUV2BeamTrace:
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
-        self.runtime = runner._gr_ascend_beam
+        self.runtime = runner
         self.execution = self.runtime.beam_execution
         self.events: list[dict[str, Any]] = []
         capture_inputs = capture_prefill_inputs or capture_user_kv
@@ -55,7 +55,7 @@ class NPUV2BeamTrace:
                         width != params.beam_width for width in (params.dynamic_beam_widths or ())
                     )
                 ),
-                enforce_eager=runner.model_config.enforce_eager,
+                enforce_eager=runner.vllm_config.model_config.enforce_eager,
             )
             if request := metadata.session_init:
                 event["session_items"] = tuple(item.request.request_id for item in request.items)
@@ -112,14 +112,14 @@ class NPUV2BeamTrace:
                     input_ids=list(input_ids),
                     positions=list(positions),
                     input_ids_shape=[num_tokens],
-                    positions_shape=[num_tokens],
+                    positions_shape=[len(positions)],
+                    prefill_layout=prefill_layout,
                 )
                 event.setdefault("attention", {}).update(
                     query_start_loc=list(metadata.query_start_loc),
                     seq_lens=list(metadata.seq_lens),
                 )
             if capture_user_kv:
-                event["prefill_layout"] = prefill_layout
                 event["beam_acl_replays"] = after.get("decode", 0) - before.get("decode", 0)
             return result
 

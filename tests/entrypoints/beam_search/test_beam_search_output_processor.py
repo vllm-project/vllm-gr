@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, fields, make_dataclass, replace
+from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -37,6 +38,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamOutputOptions,
     BeamOutputSequence,
     BeamRequestOutput,
+    BeamSequenceColumns,
+    materialize_beam_result,
 )
 
 
@@ -45,6 +48,35 @@ def test_old_beam_sequence_class_path_resolves_for_unpickling() -> None:
     from vllm_gr.entrypoints.beam_search import lazy_output
 
     assert legacy._LazyMaterializedBeamSequence is lazy_output._LazyMaterializedBeamSequence
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_full_output_without_upstream_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from importlib import import_module
+
+    from vllm.entrypoints.generate.beam_search import utils
+
+    from vllm_gr.entrypoints import beam_search
+
+    # Re-import the module so descriptor binding is exercised at class creation.
+    legacy = make_dataclass(
+        "BeamSearchSequence", [field.name for field in fields(BeamSearchSequence)]
+    )
+    monkeypatch.setattr(utils, "BeamSearchSequence", legacy)
+    monkeypatch.delitem(sys.modules, "vllm_gr.entrypoints.beam_search.lazy_output")
+    monkeypatch.delattr(beam_search, "lazy_output")
+    lazy = import_module("vllm_gr.entrypoints.beam_search.lazy_output")
+    assert lazy._LazyMaterializedBeamSequence is legacy
+    processor, call, request, result, tokenizer = _case()
+    beams = processor.process_outputs(call, request, result)[0].sequences
+    assert tokenizer.decode_calls == 2
+    assert all(type(beam) is legacy for beam in beams)
+    assert [beam.tokens for beam in beams] == [[1, 2, 10, 3, 4, 20], [1, 2, 10, 5, 20]]
+    assert [beam.text for beam in beams] == ["1|2|10|3|4|20", "1|2|10|5|20"]
+    assert [beam.cum_logprob for beam in beams] == [-1.25, -2.5]
+    assert [beam.stop_reason for beam in beams] == [None, 20]
+    assert all(beam.logprobs == [] for beam in beams)
 
 
 class _Tokenizer:
@@ -147,6 +179,20 @@ def test_output_boundaries_and_lazy_materialization(
     assert request.items[0].request.prompt_token_ids.tolist() == prefix
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("protocol", [4, 5])  # type: ignore[misc]
+@pytest.mark.parametrize("read_first", [False, True])  # type: ignore[misc]
+def test_full_output_pickle_round_trip(protocol: int, read_first: bool) -> None:
+    processor, call, request, result, _tokenizer = _case()
+    outputs = processor.process_outputs(call, request, result)
+    if read_first:
+        for beam in outputs[0].sequences:
+            _ = beam.tokens
+    restored = ForkingPickler.loads(ForkingPickler.dumps(outputs, protocol=protocol))
+    assert all(type(beam) is BeamSearchSequence for beam in restored[0].sequences)
+    assert asdict(restored[0]) == asdict(outputs[0])
+
+
 @pytest.mark.parametrize("operation", [copy.copy, replace, asdict])  # type: ignore[misc]
 def test_public_dataclass_contract(operation: Any) -> None:
     processor, call, request, result, _ = _case()
@@ -162,13 +208,41 @@ def test_public_dataclass_contract(operation: Any) -> None:
         stop_reason=None,
     )
     # Catch new upstream dataclass fields/defaults or initialization side effects.
-    public_state = {key: value for key, value in vars(beam).items() if not key.startswith("_")}
-    assert public_state == vars(reference)
-    assert {field.name for field in fields(BeamSearchSequence)} <= public_state.keys()
+    assert not hasattr(beam, "__dict__")
+    assert fields(beam) == fields(reference)
+    for field in fields(reference):
+        if field.name not in {"tokens", "logprobs", "text"}:
+            assert getattr(beam, field.name) == getattr(reference, field.name)
+    assert type(beam) is _LazyMaterializedBeamSequence
     reference.tokens = [1, 2, 10, 3, 4, 20]
     reference.text = "1|2|10|3|4|20"
     value = operation(beam)
     assert (value if isinstance(value, dict) else asdict(value)) == asdict(reference)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("field", "value"),
+    [
+        pytest.param("text", "custom"),
+        pytest.param("text", None),
+        pytest.param("tokens", [99]),
+        pytest.param("logprobs", [{}]),
+    ],
+)
+def test_write_before_first_read_preserves_other_fields(field: str, value: Any) -> None:
+    processor, call, request, result, tokenizer = _case()
+    beam, sibling = processor.process_outputs(call, request, result)[0].sequences
+    assert tokenizer.decode_calls == 0
+
+    setattr(beam, field, value)
+
+    assert type(beam) is BeamSearchSequence
+    assert beam.tokens == (value if field == "tokens" else [1, 2, 10, 3, 4, 20])
+    assert beam.text == (value if field == "text" else "1|2|10|3|4|20")
+    assert beam.logprobs == (value if field == "logprobs" else [])
+    assert tokenizer.decode_calls == 1
+    assert type(sibling) is _LazyMaterializedBeamSequence
 
 
 def test_retained_outputs_survive_new_request_and_mutation() -> None:
@@ -268,6 +342,31 @@ def test_compact_matches_full_tail_scores_and_stop_metadata(
     # Compact values are owned, immutable CPU data, independent of accepted input mutation.
     request.items[0].request.prompt_token_ids[0] = 999
     assert compact.prompt_token_ids == (1, 2)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("boundary", [False, True])  # type: ignore[misc]
+def test_compact_columns_match_materialized_sequences(boundary: bool) -> None:
+    processor, call, request, _, tokenizer = _case(
+        "begin" if boundary else None, "end" if boundary else None
+    )
+    call = replace(call, output_mode="compact")
+    columns = BeamSequenceColumns(
+        2,
+        3,
+        np.asarray([[3, 4, 5], [6, 7, 8]], dtype="<i4").tobytes(),
+        np.asarray([-1.25, -2.5], dtype="<f4").tobytes(),
+        None,
+    )
+    result = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        "request-1",
+        BeamBatchOutput((BeamRequestOutput(0, "request-1", columns),)),
+        None,
+    )
+    expected = processor.process_outputs(call, request, materialize_beam_result(result))
+    assert processor.process_outputs(call, request, result) == expected
+    assert tokenizer.decode_calls == 0
 
 
 def test_compact_does_not_copy_prompt_or_decode_text_per_beam() -> None:
@@ -372,3 +471,29 @@ def test_default_output_is_compact_without_prompt_materialization() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_shared_decode_requires_verified_tokenizer_and_ascii_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import transformers
+    from tokenizers.decoders import ByteLevel
+
+    from vllm_gr.models.tokenizer import can_share_prompt_decode
+
+    class Verified(_Tokenizer):
+        backend_tokenizer = SimpleNamespace(decoder=ByteLevel())
+        clean_up_tokenization_spaces = False
+
+        def convert_ids_to_tokens(self, token: int) -> str:
+            return "end" if token == 1 else chr(233)
+
+    monkeypatch.setattr(transformers, "Qwen2TokenizerFast", Verified, raising=False)
+    tokenizer = Verified()
+    assert can_share_prompt_decode(tokenizer, [1])
+    assert not can_share_prompt_decode(tokenizer, [1, 2])
+    assert not can_share_prompt_decode(tokenizer, [])
+    assert not can_share_prompt_decode(_Tokenizer(), [1])
+    tokenizer.clean_up_tokenization_spaces = True
+    assert not can_share_prompt_decode(tokenizer, [1])

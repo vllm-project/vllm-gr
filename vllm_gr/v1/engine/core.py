@@ -20,7 +20,6 @@ from vllm.v1.engine import (
     FinishReason,
 )
 
-from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -34,10 +33,19 @@ from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 logger = init_logger(__name__)
 
 
-def loaded_constraint_trie_count(worker: Any) -> int:
-    """Read the validated, live table once through the executor startup RPC."""
-    backend = current_backend(getattr(worker.model_runner, "constraint_backend", None))
-    return backend.info.table_metadata.trie_count if backend is not None else 1
+def validate_gr_batch_queue(engine: Any) -> None:
+    """Check the native queue and its configured limit before dispatching Beam work."""
+    queue = getattr(engine, "batch_queue", None)
+    size = getattr(engine, "batch_queue_size", 0)
+    if queue is None or size < 2:
+        raise RuntimeError(
+            "beam_search requires a non-blocking EngineCore batch queue with at least two slots"
+        )
+    capacity = getattr(queue, "maxlen", None)
+    if capacity is not None and capacity < size:
+        raise RuntimeError(
+            f"EngineCore batch queue capacity {capacity} is smaller than batch_queue_size {size}"
+        )
 
 
 def is_gr_session_retired(self: Any, session_id: str) -> bool:
@@ -124,10 +132,8 @@ def _admit_gr_session(self, batch_request) -> None:
     try:
         from vllm_gr.config.execution import validate_gr_execution_config
         from vllm_gr.platforms.errors import GRDeviceRequestError
-        from vllm_gr.v1.engine.beam_admission import (
-            validate_gr_device_config,
-            validate_gr_request,
-        )
+        from vllm_gr.v1.beam.admission import validate_gr_device_config
+        from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
         validate_gr_request(
             batch_request,
@@ -153,8 +159,7 @@ def _admit_gr_session(self, batch_request) -> None:
         validate_platform_request = getattr(self, "_gr_validate_platform_request", None)
         if validate_platform_request is not None:
             validate_platform_request(batch_request)
-        if self.batch_queue is None or self.batch_queue_size < 2:
-            raise RuntimeError("beam_search requires a non-blocking EngineCore batch queue")
+        validate_gr_batch_queue(self)
         preprocessed_batch = []
         for engine_request in engine_requests:
             tokens = engine_request.prompt_token_ids

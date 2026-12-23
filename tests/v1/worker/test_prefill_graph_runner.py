@@ -174,12 +174,9 @@ def test_is_prefill_graph_enabled() -> None:
     assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
 
 
-def test_npu_gates_allow_prefill_graph(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_prefill_phase_uses_batch_metadata() -> None:
     from types import SimpleNamespace
 
-    monkeypatch.setattr(prefill_graph_common, "is_npu_platform", lambda: True)
     from vllm_gr.v1.worker.prefill_graph_runner import (
         is_prefill_graph_enabled,
         is_prefill_phase_batch,
@@ -188,7 +185,6 @@ def test_npu_gates_allow_prefill_graph(
     assert is_prefill_graph_enabled(MockModelRunner())
     assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
 
-    # Prefill-phase batches classify as prefill-phase on NPU.
     import numpy as np
 
     input_batch = SimpleNamespace(
@@ -345,6 +341,79 @@ def test_base_runner_explicit_buckets_clamp_to_max_model_len() -> None:
         config, deployment=DeploymentOptions(prefill_token_buckets=(4, 8, 12, 24))
     ).write_to_vllm_config(runner.vllm_config)
     assert StubPrefillRunner(runner, buckets=[4, 8, 12, 24]).buckets == [4, 8]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(("max_model_len", "expected"), [(32, 2), (33, 3)])  # type: ignore[misc]
+def test_v1_prefill_stages_unaligned_block_count(max_model_len: int, expected: int) -> None:
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
+    )
+    table = StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf
+    assert table is not None
+    assert table.shape[1] == expected
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(("max_model_len", "expected"), [(128, 8), (129, 16)])  # type: ignore[misc]
+def test_cuda_v2_block_table_width_includes_token_alignment(
+    max_model_len: int, expected: int
+) -> None:
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+    config: Any = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
+    width = group.block_table_width(config, max_model_len)
+    assert width == expected
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_v1_prefill_defers_block_table_allocation_without_cache_groups() -> None:
+    runner = SimpleNamespace(
+        device=torch.device("cpu"), model_config=SimpleNamespace(max_model_len=33)
+    )
+    assert StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf is None
+
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    assert StubPrefillRunner(runner, buckets=[16]).buffers[16].block_table_buf is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("sizes", [(16, 32), (32, 16)])  # type: ignore[misc]
+def test_v1_prefill_rejects_multiple_groups(sizes: tuple[int, int]) -> None:
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_model_len=129),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(block_size=size) for size in sizes]
+        ),
+    )
+    with pytest.raises(ValueError, match="exactly one KV cache group"):
+        StubPrefillRunner(runner, buckets=[16])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_prefill_rejects_malformed_cache_group() -> None:
+    group = SimpleNamespace()
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_model_len=33),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
+    )
+    with pytest.raises(AttributeError, match="block_size"):
+        StubPrefillRunner(runner, buckets=[16])
+    group.block_size = 0
+    with pytest.raises(ValueError, match="block size"):
+        StubPrefillRunner(runner, buckets=[16])
 
 
 def test_get_max_context_len() -> None:

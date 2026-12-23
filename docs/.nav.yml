@@ -32,7 +32,10 @@ nav:
       - Test Levels and Platform Markers: contributing/ci/test_levels.md
       - contributing/ci/local_runner.md
       - Benchmark Acceptance and Gates: contributing/ci/benchmark_acceptance.md
+      - contributing/ci/gpu_offline_matrix.md
+      - contributing/ci/l1_parity.md
       - contributing/ci/pr_merge_loop.md
+      - contributing/ci/comment_jobs.md
     - Design Documents:
       - design/index.md
       - design/architecture_overview.md
@@ -40,6 +43,7 @@ nav:
         - Requests and Scheduling:
           - design/feature/beam_batch_execution.md
           - design/feature/async_scheduling.md
+          - design/feature/ascend_kv_startup_plan.md
         - Prefill Execution:
           - design/feature/cuda_prefill_graph.md
           - design/feature/npu_prefill_bsnd.md

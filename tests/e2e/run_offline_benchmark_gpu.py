@@ -996,7 +996,10 @@ def configure_prefill_graph(
                 ((batch_size * input_length + 127) // 128) * 128,
             }
         )
-        engine_kwargs["compilation_config"] = {"cudagraph_capture_sizes": buckets}
+        engine_kwargs["compilation_config"] = {
+            "ir_enable_torch_wrap": False,
+            "cudagraph_capture_sizes": buckets,
+        }
         step = None
     else:
         # The daily shell widens this grid for batches above the usual 8192.

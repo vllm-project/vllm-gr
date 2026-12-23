@@ -45,11 +45,6 @@ def verify_workload(repo_root: Path, base_sha: str, candidate_sha: str) -> None:
     git = ["git", "-C", str(repo_root)]
     validator = "benchmarks/beam_search/sid_validation.py"
     base_validator = f"{base_sha}:{validator}"
-    if subprocess.run(
-        [*git, "cat-file", "-e", base_validator], stderr=subprocess.DEVNULL
-    ).returncode:
-        # The base checkout may predate the benchmark file rename.
-        base_validator = f"{base_sha}:benchmarks/beam_search/v1_sid_validation.py"
     validator_diff = subprocess.run(
         [
             *git,
@@ -142,6 +137,8 @@ def measured_cases(
         raise ValueError(f"wrong {mode} case count in {root}")
     by_count = {}
     for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError(f"unexpected {mode} case type in {root}")
         count = case.get("batch_size" if mode == "offline" else "concurrency")
         if case.get("mode") != mode or count not in COUNTS or count in by_count:
             raise ValueError(f"unexpected or duplicate {mode} B/C={count} in {root}")
@@ -187,7 +184,10 @@ def compare(base_root: Path, pr_root: Path, base_sha: str, pr_sha: str) -> tuple
     base_setup = setups[base_roots[0]]
     for root, _ in runs[1:]:
         setup = setups[root]
-        if any(base_setup.get(key) != setup.get(key) for key in CROSS_RUNTIME_SETUP_KEYS):
+        if any(
+            base_setup.get(key) != setup.get(key)
+            for key in (*CROSS_RUNTIME_SETUP_KEYS, "timing_protocol")
+        ):
             raise ValueError(f"benchmark settings differ in {root}")
     for side_roots in (base_roots, pr_roots):
         first_setup = setups[side_roots[0]]

@@ -32,6 +32,7 @@ def beam_search_dispatch(
     trace_headers: Mapping[str, str] | None = None,
     session_id: str | None = None,
     priority: int = 0,
+    data_parallel_rank: int | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
@@ -60,6 +61,7 @@ def beam_search_dispatch(
         trace_headers=trace_headers,
         session_id=session_id,
         priority=priority,
+        data_parallel_rank=data_parallel_rank,
         **trie_kwargs,
     )
 
@@ -101,7 +103,7 @@ def patch_beam_render_admission() -> None:
             return render
 
         @wraps(render)
-        async def render_with_beam_count(self, request):
+        async def render_with_beam_count(self, request, *args, **kwargs):
             active = (
                 request.use_beam_search
                 and GRConfig.from_vllm_config(self.engine_client.vllm_config).beam_max_width
@@ -110,7 +112,7 @@ def patch_beam_render_admission() -> None:
             # Keep the original request, including changes made by the renderer.
             token = _BEAM_PREFLIGHT_COUNT.set(count_prompts(request) if active else None)
             try:
-                return await render(self, request)
+                return await render(self, request, *args, **kwargs)
             finally:
                 _BEAM_PREFLIGHT_COUNT.reset(token)
 

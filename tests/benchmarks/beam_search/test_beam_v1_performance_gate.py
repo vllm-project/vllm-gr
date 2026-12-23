@@ -23,9 +23,8 @@ SID_PIECES = ["<|sid_begin|>", "<s_a_1>", "<s_b_2>", "<s_c_3>", "<|sid_end|>"]
 SID_TEXT = "".join(SID_PIECES)
 
 
-@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 def test_offline_releases_consumed_outputs_before_next_call(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compact: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import torch
 
@@ -37,16 +36,6 @@ def test_offline_releases_consumed_outputs_before_next_call(
 
     class Tokens(list[int]):
         pass
-
-    @dataclass
-    class Sequence:
-        tokens: Tokens
-        cum_logprob: float = -1.0
-
-        @property
-        def text(self) -> str:
-            events.append("text")
-            return SID_TEXT
 
     @dataclass
     class CompactSequence:
@@ -81,8 +70,15 @@ def test_offline_releases_consumed_outputs_before_next_call(
             return SID_PIECES
 
     class LLM:
+        def beam_search_v1(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("use the public beam_search method")
+
         def __init__(self, **kwargs: Any) -> None:
             self.width = kwargs["max_logprobs"]
+            compilation = SimpleNamespace(ir_enable_torch_wrap=False)
+            self.llm_engine = SimpleNamespace(
+                vllm_config=SimpleNamespace(compilation_config=compilation)
+            )
 
         def __enter__(self) -> "LLM":
             return self
@@ -103,14 +99,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
             assert all(ref() is None for ref in previous)
             outputs = [
                 Output(
-                    [
-                        (
-                            CompactSequence(Tokens(SID_IDS))
-                            if compact
-                            else Sequence(Tokens(prompt["prompt_token_ids"] + SID_IDS))
-                        )
-                        for _ in range(self.width)
-                    ],
+                    [CompactSequence(Tokens(SID_IDS)) for _ in range(self.width)],
                     tuple(prompt["prompt_token_ids"]),
                 )
                 for prompt in prompts
@@ -121,10 +110,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
                 for value in (
                     output,
                     *output.sequences,
-                    *(
-                        sequence.token_ids if compact else sequence.tokens
-                        for sequence in output.sequences
-                    ),
+                    *(sequence.token_ids for sequence in output.sequences),
                 )
             ]
             return outputs
@@ -151,12 +137,12 @@ def test_offline_releases_consumed_outputs_before_next_call(
         batch_sizes=[1, 2],
         warmup_runs=2,
         measured_runs=3,
-        ab_legacy_config=False,
     )
     result: dict[str, Any] = {"cases": []}
     gc_policy = gc.isenabled(), gc.get_threshold()
     gate.run_offline(args, "prompt", result)
 
+    assert result["ir_enable_torch_wrap"] is False
     assert (gc.isenabled(), gc.get_threshold()) == gc_policy
     assert [case["group_samples_ms"] for case in result["cases"]] == [[1.0] * 3] * 2
     assert events == [
@@ -165,7 +151,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
         for _ in range(args.warmup_runs + args.measured_runs)
         for event in (
             ["start", "infer"]
-            + (["decode"] if compact else ["text", "decode"]) * (count * args.beam_width)
+            + ["decode"] * (count * args.beam_width)
             + ["sync", "stop"]
             + ["validate"] * (count * args.beam_width)
         )
@@ -222,9 +208,8 @@ def test_offline_rejects_import_from_another_checkout(
         gate.run_offline(argparse.Namespace(), "prompt", {"cases": []})
 
 
-@pytest.mark.parametrize("legacy_base", [True, False])  # type: ignore[misc]
 def test_shared_driver_imports_each_selected_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_base: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = TESTS_DIR / "system/run_beam_v1_performance.sh"
     # A git hook exports repository-local variables to pytest. They must not
@@ -238,8 +223,7 @@ def test_shared_driver_imports_each_selected_runtime(
     triples = tmp_path / "triples.json"
     triples.write_text("{}", encoding="utf-8")
     for root in roots:
-        name = "v1_sid_validation.py" if root == roots[0] and legacy_base else "sid_validation.py"
-        validator = root / "benchmarks/beam_search" / name
+        validator = root / "benchmarks/beam_search/sid_validation.py"
         validator.parent.mkdir(parents=True)
         # A regular base package prevents namespace merging with the candidate.
         (root / "benchmarks/__init__.py").write_text("", encoding="utf-8")
@@ -250,11 +234,9 @@ def test_shared_driver_imports_each_selected_runtime(
         tools = root / "tools"
         tools.mkdir()
         (tools / "__init__.py").touch()
-        builder_dir = tools
-        if root == roots[1]:
-            builder_dir = tools / "constraints"
-            builder_dir.mkdir()
-            (builder_dir / "__init__.py").touch()
+        builder_dir = tools / "constraints"
+        builder_dir.mkdir()
+        (builder_dir / "__init__.py").touch()
         (builder_dir / "build_constraint_table.py").write_text(
             "def build_constraint_table(**kwargs):\n    return __file__, 'tokenizer', 1\n",
             encoding="utf-8",
@@ -331,13 +313,14 @@ def test_shared_driver_imports_each_selected_runtime(
         )
         assert result.returncode == 0, result.stdout + result.stderr
         setup = json.loads((output / "setup.json").read_text())
-        expected_tools = root / "tools" if root == roots[0] else root / "tools/constraints"
+        expected_tools = root / "tools/constraints"
         assert Path(setup["artifact_digest"]) == expected_tools / "build_constraint_table.py"
         data = json.loads((output / "offline.json").read_text())
         assert data["source"] == root.name
         assert Path(data["validator"]) == validators[root]
         assert Path(data["metrics"]) == candidate_metrics.resolve()
         assert data["p95"] == 95.5
+        assert setup["timing_protocol"] == "beam-compact-decode-sync-v1"
         assert setup["benchmark_driver_sha256"] == data["driver"]
         driver_digests.add(data["driver"])
     assert len(driver_digests) == 1
@@ -359,10 +342,25 @@ def test_prepare_propagates_missing_builder_dependency(monkeypatch: pytest.Monke
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("legacy_config", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("version", "cuda", "disable_wrap"),
+    [
+        ("0.36.0rc0+cu130", True, True),
+        ("0.36.0", True, True),
+        ("0.37.0", True, True),
+        ("0.36.0rc0", False, False),
+    ],
+)
 def test_ab_driver_prepares_equivalent_startup_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_config: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    cuda: bool,
+    disable_wrap: bool,
 ) -> None:
+    import vllm
+    from vllm.platforms import current_platform
+
     from vllm_gr.config.parser import load_gr_config
     from vllm_gr.entrypoints import gr
 
@@ -375,6 +373,8 @@ def test_ab_driver_prepares_equivalent_startup_settings(
         engine_args.update(kwargs)
         raise EngineReached
 
+    monkeypatch.setattr(vllm, "__version__", version)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
     monkeypatch.setattr(gr, "GRLLM", record_engine_args)
     monkeypatch.delenv("V1_PERF_REPO_ROOT", raising=False)
 
@@ -405,7 +405,6 @@ def test_ab_driver_prepares_equivalent_startup_settings(
         gpu_memory_utilization=0.9,
         request_timeout=60,
         ab_prefill_grid=True,
-        ab_legacy_config=legacy_config,
     )
     gate.prepare(args)
     setup = json.loads((tmp_path / "setup.json").read_text())
@@ -421,27 +420,10 @@ def test_ab_driver_prepares_equivalent_startup_settings(
     assert worker.constraint.table.path == settings["constraint_table"]["path"]
     with pytest.raises(EngineReached):
         gate.run_offline(args, "prompt", {"cases": []})
-    if legacy_config:
-        assert "gr" not in engine_args
-        assert "attention_config" not in engine_args
-        config = engine_args["vllm_gr_config"]
-        assert config["schema_version"] == 1
-        assert config["attention_backend"] == "CUSTOM"
-        assert config["beam"] == {
-            "execution_mode": "v1",
-            "graph_enabled": True,
-            "worker_decision": True,
-            "max_width": 128,
-            "max_decode_steps": 3,
-            "online_batch_sizes": [1, 2, 4],
-        }
-        table = config["constraint_table"]
-        assert table["enabled"]
-        assert table["candidate_width"] == table["max_top_k"] == 128
-        assert table["path"] == worker.constraint.table.path
-        assert table["artifact_digest"] == worker.constraint.table.artifact_digest
-        assert table["tokenizer_digest"] == worker.constraint.table.tokenizer_digest
+    if disable_wrap:
+        assert engine_args["compilation_config"] == {"ir_enable_torch_wrap": False}
     else:
-        assert "vllm_gr_config" not in engine_args
-        assert engine_args["gr"] == settings
-        assert engine_args["attention_config"] == {"backend": "CUSTOM"}
+        assert "compilation_config" not in engine_args
+    assert "vllm_gr_config" not in engine_args
+    assert engine_args["gr"] == settings
+    assert engine_args["attention_config"] == {"backend": "CUSTOM"}

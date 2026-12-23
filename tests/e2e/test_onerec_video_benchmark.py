@@ -91,7 +91,7 @@ def build_gr_overrides(model: Path, triples: Path, artifact: Path, backend: str)
         "beam_graph_enabled": backend == "cuda",
         "worker_decision": True,
         "constraint_table": {
-            "backend": backend,
+            "backend": "platform" if backend == "npu" else backend,
             "max_top_k": BEAM_WIDTH,
             "path": str(artifact.resolve()),
             "digests": {"artifact": digest, "tokenizer": tokenizer_digest},
@@ -117,6 +117,11 @@ def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[
         model,
         "--attention-config",
         '{"backend":"CUSTOM"}',
+        *(
+            ["--compilation-config", '{"ir_enable_torch_wrap":false}']
+            if gr_overrides["constraint_table"]["backend"] == "cuda"
+            else []
+        ),
         "--gr-config",
         json.dumps(gr_overrides),
         "--async-scheduling",

@@ -10,10 +10,10 @@ from vllm_ascend.worker.worker import NPUWorker
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
 from vllm_gr.logger import init_logger
-from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
 from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
 from vllm_gr.v1.worker.hot_update import reload_trie
+from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
 logger = init_logger(__name__)
 _STARTUP_FAILURE_MESSAGE = (
@@ -42,6 +42,9 @@ class AscendGRWorker(NPUWorker):
         self._gr_budget_snapshot: dict[str, object] | None = None
 
     def _make_model_runner(self):
+        from vllm_gr.platforms.npu import require_v2_model_runner
+
+        require_v2_model_runner(self.vllm_config)
         gr = GRConfig.from_vllm_config(self.vllm_config)
         runner = super()._make_model_runner()
         if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:

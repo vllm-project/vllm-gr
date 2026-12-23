@@ -70,8 +70,12 @@ def bare_core(scheduler, cls):
     core = object.__new__(cls)
     core.scheduler = scheduler
     core.vllm_config = scheduler.vllm_config
-    core.batch_queue = deque()
+    core.batch_queue = deque(maxlen=2)
     core.batch_queue_size = 2
+    core.deferred_step = None
+    core.num_executed_steps = 0
+    core.prefill_schedule_interval = 1
+    core._pp_admission = False
     core.mm_receiver_cache = None
     core.prefix_hash_config = None
     core.is_mm_encoder_only = False
@@ -311,49 +315,55 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     complete(core, "valid-after-negative")
 
 
-@pytest.mark.parametrize("counts", [[1], [2, 2], [1, 2], [], [0]])
+@pytest.mark.parametrize("counts", [[1], [2, 2], [1, 2], [], [0], [-1], [True], [1.5], [None]])
 def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
+    from tests.helpers.worker_readiness import config, worker_with_attention
+    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.beam import admission
+    from vllm_gr.v1.engine.worker_readiness import worker_backend_readiness
 
-    # This test isolates table-capacity publication after the startup gate.
-    readiness_gate = Mock()
-    monkeypatch.setattr(
-        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
-    )
+    monkeypatch.setattr(admission, "engine_request_validator", Mock())
+    value = config()
+    value.parallel_config.world_size = max(1, len(counts))
+    report = worker_backend_readiness(worker_with_attention(value, BeamAttentionBackend))
+    reports = [report | {"trie_count": n} for n in counts]
     engine = SimpleNamespace()
 
     def original(self):
-        self.vllm_config = SimpleNamespace(
-            additional_config={
-                "vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
-            }
-        )
+        self.vllm_config = value
         self.scheduler = SimpleNamespace()
-        self.model_executor = SimpleNamespace(collective_rpc=Mock(return_value=counts))
+        self.batch_queue = deque(maxlen=2)
+        self.batch_queue_size = 2
+        self.model_executor = SimpleNamespace(
+            collective_rpc=Mock(return_value=reports), shutdown=Mock()
+        )
 
     initialize = make_patched_engine_init(original)
     assert make_patched_engine_init(initialize) is initialize
-    if not counts or len(set(counts)) != 1 or counts[0] < 1:
-        with pytest.raises(RuntimeError, match="Trie count"):
+    if not counts or type(counts[0]) is not int or counts[0] < 1 or len(set(counts)) != 1:
+        with pytest.raises(RuntimeError, match="Trie count|worker reports"):
             initialize(engine)
+        engine.model_executor.shutdown.assert_called_once_with()
         assert not hasattr(engine, "_gr_trie_count")
+        assert not hasattr(engine.scheduler, "_gr_trie_count")
     else:
         initialize(engine)
         assert engine._gr_trie_count == engine.scheduler._gr_trie_count == counts[0]
-        engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
-    readiness_gate.assert_called_once_with(engine)
+        engine.model_executor.shutdown.assert_not_called()
+    engine.model_executor.collective_rpc.assert_called_once_with(worker_backend_readiness)
 
 
-def test_worker_reports_loaded_table_not_configuration():
-    from vllm_gr.v1.engine.core import loaded_constraint_trie_count
+def test_worker_reports_loaded_table_not_configuration() -> None:
+    from tests.helpers.worker_readiness import config, worker_with_attention
+    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.engine import worker_readiness as readiness
 
-    runner = SimpleNamespace(constraint_backend=None)
-    worker = SimpleNamespace(model_runner=runner)
-    assert loaded_constraint_trie_count(worker) == 1
-    runner.constraint_backend = SimpleNamespace(
+    instance = worker_with_attention(config(), BeamAttentionBackend)
+    assert readiness.worker_backend_readiness(instance)["trie_count"] == 1
+    instance.model_runner.constraint_backend = SimpleNamespace(
         info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=3))
     )
-    assert loaded_constraint_trie_count(worker) == 3
+    assert readiness.worker_backend_readiness(instance)["trie_count"] == 3
 
 
 def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:

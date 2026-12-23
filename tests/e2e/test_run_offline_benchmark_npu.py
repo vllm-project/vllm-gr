@@ -27,8 +27,33 @@ from tests.e2e.npu_offline_scenarios import (
     parse_scenario_spec,
     scenario_slug,
 )
+from tests.helpers.paths import REPO_ROOT
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
+
+def test_script_runs_directly_and_as_a_module(tmp_path: Path) -> None:
+    """Keep both supported invocations working without an installed package."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    direct = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tests/e2e/run_offline_benchmark_npu.py"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct.returncode == 0, direct.stderr
+    module = subprocess.run(
+        [sys.executable, "-m", "tests.e2e.run_offline_benchmark_npu", "--help"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert module.returncode == 0, module.stderr
 
 
 @pytest.mark.parametrize(
@@ -200,7 +225,7 @@ def test_constraint_artifact_reuse_and_identity(
     catalog, artifact = tmp_path / "triples.json", tmp_path / "table.safetensors"
     catalog.write_text('{"triples": [{"a": "a", "b": "b", "c": "c"}]}')
 
-    def build() -> tuple[dict[str, Any], dict[str, str]]:
+    def build(execution: str = "graph") -> tuple[dict[str, Any], dict[str, str]]:
         return driver.build_v1_constraint_config(
             catalog=catalog,
             tokenizer=None,
@@ -220,7 +245,7 @@ def test_constraint_artifact_reuse_and_identity(
             ),
             max_decode_steps=3,
             batch_size=1,
-            execution="graph",
+            execution=execution,
             reuse_artifact=True,
         )
 
@@ -234,6 +259,9 @@ def test_constraint_artifact_reuse_and_identity(
     assert build() == first
     assert compiler.call_count == save.call_count == load.call_count == 1
     assert load.call_args.kwargs["expected_tokenizer_digest"] == "sha256:tokenizer"
+    assert config["beam_graph_enabled"] and config["prefill_graph_enabled"]
+    eager, _ = build("eager")
+    assert not eager["beam_graph_enabled"] and not eager["prefill_graph_enabled"]
     catalog.write_text('{"triples": []}')
     with pytest.raises(ValueError, match="catalog digest mismatch"):
         build()
@@ -306,7 +334,7 @@ def test_v2_diagnostic_and_drain(generated_steps: int, monkeypatch: pytest.Monke
 
     for module, member, value in [
         ("vllm_gr.entrypoints.beam_search.client", "BeamSearchClient", Client),
-        ("vllm_gr.v1.worker.npu.v2.beam_runner", "AscendBeamExecution", Runner),
+        ("vllm_gr.platforms.npu.beam_runner", "AscendBeamExecution", Runner),
     ]:
         monkeypatch.setitem(sys.modules, module, SimpleNamespace(**{member: value}))
     state: list[str] = []
@@ -600,13 +628,20 @@ def test_matrix_rejects_obsolete_runner_before_download(
 
 def test_verified_runner_uses_native_ascend_v2() -> None:
     vendor = type("NPUModelRunner", (), {"__module__": "vllm_ascend.worker.v2.model_runner"})
-    gr = type("AscendGRModelRunner", (vendor,), {"__module__": "vllm_gr.v1.worker.npu.v2.runner"})
+    gr = type("AscendModelRunner", (), {"__module__": "vllm_gr.platforms.npu.model_runner"})
     info = driver.runner_identity(
         SimpleNamespace(worker=SimpleNamespace(model_runner=gr(), device="npu:0"))
     )
     llm = SimpleNamespace(collective_rpc=Mock(return_value=[info]))
-    assert driver.verify_npu_runner(llm) == ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"]
-    legacy = driver.runner_identity(SimpleNamespace(model_runner=object(), device="npu:0"))
+    assert driver.verify_npu_runner(llm) == ["vllm_gr.platforms.npu.model_runner.AscendModelRunner"]
+    assert driver.verify_npu_workers(llm) == [
+        {
+            "runner": "vllm_gr.platforms.npu.model_runner.AscendModelRunner",
+            "device": "npu:0",
+            "native_v2": True,
+        }
+    ]
+    legacy = driver.runner_identity(SimpleNamespace(model_runner=vendor(), device="npu:0"))
     llm.collective_rpc.return_value = [legacy]
     with pytest.raises(RuntimeError, match="Ascend ModelRunner V2"):
         driver.verify_npu_runner(llm)
@@ -665,6 +700,35 @@ def test_graph_execution_requires_worker_counters(after: list[dict[str, Any]]) -
         driver.verify_graph_execution(before, after, 4, schedule, 128, measured_calls=2)
 
 
+def test_prefill_replay_summary_uses_per_layout_deltas() -> None:
+    before = {"replays": {"TND": 5, "BSND": 3}}
+    after = {"replays": {"TND": 7, "BSND": 4}}
+    assert driver.summarize_prefill_graph(before, after, measured_calls=4) == {
+        "calls": 4,
+        "TND": 2,
+        "BSND": 1,
+        "non_replays": 1,
+        "replay_rate": 0.75,
+    }
+
+
+def test_prefill_warmup_replays_do_not_count_as_measured() -> None:
+    warm = {"replays": {"TND": 2, "BSND": 0}}
+    result = driver.summarize_prefill_graph(warm, warm, measured_calls=2)
+    assert result == {"calls": 2, "TND": 0, "BSND": 0, "non_replays": 2, "replay_rate": 0.0}
+
+
+@pytest.mark.parametrize(
+    "counters",
+    [None, {"TND": 3}, {"TND": True, "BSND": 2}, {"TND": 1, "BSND": 2}, {"TND": 4, "BSND": 3}],
+)
+def test_invalid_prefill_counters_are_unavailable(counters: Any) -> None:
+    before = {"replays": {"TND": 2, "BSND": 2}}
+    result = driver.summarize_prefill_graph(before, {"replays": counters}, measured_calls=2)
+    assert "unavailable" in result
+    assert "replay_rate" not in result
+
+
 def test_graph_execution_checks_dynamic_widths() -> None:
     schedule = driver.build_beam_schedule(
         beam_width=512,
@@ -708,7 +772,17 @@ def test_graph_stats_preserve_measured_window(
             raise TimeoutError("stats RPC timed out")
         if phase == "refresh" and failure == "empty-refresh":
             return []
-        return [{"captured_shapes": [[4, 128]], "full_dispatches": replays, "fallbacks": 0}]
+        # Two Prefills did not replay during measurement. Later diagnostics
+        # replay again, so the final cumulative count alone would hide this.
+        tnd = replays // 2 - (0 if phase == "before" else 2)
+        return [
+            {
+                "captured_shapes": [[4, 128]],
+                "full_dispatches": replays,
+                "fallbacks": 0,
+                "replays": {"TND": tnd, "BSND": 0},
+            }
+        ]
 
     llm = Mock()
     llm.collective_rpc.side_effect = read_stats
@@ -782,6 +856,11 @@ def test_graph_stats_preserve_measured_window(
     expected = snapshots[1] if failure else snapshots[2]
     assert raw["npu_beam_graph"]["full_dispatches"] == expected
     assert engine["graph_execution"] == [raw["npu_beam_graph"]]
+    assert engine["prefill_graph_policy"] == raw["prefill_graph_policy"]
+    assert not engine["prefill_graph_policy"]["cold_exceeds_capture_ceiling"]
+    assert engine["measured_prefill_graph"] == [
+        {"calls": 50, "TND": 48, "BSND": 0, "non_replays": 2, "replay_rate": 0.96}
+    ]
     if failure == "refresh":
         assert "stats RPC timed out" in engine["graph_execution_refresh_error"]
     elif failure == "empty-refresh":

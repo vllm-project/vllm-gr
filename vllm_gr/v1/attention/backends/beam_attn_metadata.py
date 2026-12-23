@@ -230,34 +230,18 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
         req_ids = beam_info["req_ids"] if beam_info else []
 
         q_starts = common_attn_metadata.query_start_loc_cpu.tolist()
-        # Preserve V1's exact CPU mirror. Native V2 supplies an upper bound
-        # instead, which is exact without speculative decoding (including
-        # cached/chunked Prefill). Legacy Beam rows retain their own lengths.
-        seq_lens_cpu = getattr(common_attn_metadata, "_seq_lens_cpu", None)
-        if seq_lens_cpu is None or seq_lens_cpu.numel() < num_reqs:
-            upper_bound = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
-            if (
-                upper_bound is not None
-                and self.vllm_config.speculative_config is None
-                and not any(m and m.get("is_beam_decode", False) for m in beam_data.values())
-            ):
-                seq_lens_cpu = upper_bound
-        if seq_lens_cpu is not None and seq_lens_cpu.numel() >= num_reqs:
-            seq_lens_cpu_list = seq_lens_cpu[:num_reqs].tolist()
-        else:
-            seq_lens_cpu_list = common_attn_metadata.seq_lens.cpu().tolist()
 
         # Get beam_session early so _segment_requests can use it for slot lookup
         beam_session = beam_info.get("beam_session") if beam_info else None
 
         # Validate scheduled beam requests before either metadata construction or
         # a geometry-cache hit. Old suffix-recompute metadata is not supported.
-        is_incremental = False
+        beam_rows = 0
         for index, req_id in enumerate(req_ids[:num_reqs]):
             mdata = beam_data.get(req_id)
             if not mdata or not mdata.get("is_beam_decode", False):
                 continue
-            is_incremental = True
+            beam_rows += 1
             if beam_session is None or not beam_session.is_active:
                 raise RuntimeError("Beam decode requires an active beam session and KV pool")
             step = mdata.get("decode_step")
@@ -275,6 +259,7 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             ):
                 raise ValueError("Beam decode requires exactly one query token per beam")
 
+        is_incremental = beam_rows > 0
         geom_key = _geom_cache_key(
             num_reqs,
             req_ids,
@@ -355,6 +340,25 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             std_req_idxs = []
             std_cu_seqlens_q_cpu = None
         else:
+            # Legacy Beam derives its own lengths. Only ordinary rows need a read.
+            seq_lens_cpu_list: list[int] = []
+            if beam_rows < num_reqs:
+                # Prefill bounds are exact, but asynchronous speculative decode
+                # can overestimate lengths. Use the bound conservatively.
+                bound = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+                if (
+                    not is_incremental
+                    and self.vllm_config.speculative_config is None
+                    and bound is not None
+                    and bound.numel() >= num_reqs
+                ):
+                    seq_lens_cpu_list = bound[:num_reqs].tolist()
+                else:
+                    lengths = common_attn_metadata.seq_lens
+                    if lengths.numel() > num_reqs:
+                        lengths = lengths[:num_reqs]
+                    seq_lens_cpu_list = lengths.cpu().tolist()
+
             (
                 std_reqs,
                 beam_req_idxs,

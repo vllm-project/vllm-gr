@@ -93,9 +93,12 @@ class GRLLM(LLM):
         # EngineArgs.  The vLLM general-plugin loader normally does this at
         # process start, but offline GRLLM construction can precede that;
         # calling it explicitly is idempotent and self-contained.
+        from vllm_gr.platforms import get_current_gr_platform
         from vllm_gr.plugin import initialize_runtime
 
         initialize_runtime()
+        platform = get_current_gr_platform(required=False)
+        self._worker_shutdown_timeout = platform.worker_shutdown_timeout
         self._shutdown_complete = False
         self._frontend_gc_registered = False
 
@@ -220,16 +223,34 @@ class GRLLM(LLM):
         return BeamSearchClient(self)
 
     def shutdown(self) -> None:
+        """Attempt native teardown once, releasing the device cache only on success.
+
+        A native shutdown error is propagated and the engine reference is
+        retained. Do not retry teardown on a partially closed native engine.
+        """
         if self._shutdown_complete:
             return
         self._shutdown_complete = True
 
         from vllm_gr.entrypoints.common.lifecycle import shutdown_sync_engine
 
+        engine = getattr(self, "llm_engine", None)
+        device_type = getattr(
+            getattr(getattr(engine, "vllm_config", None), "device_config", None),
+            "device_type",
+            None,
+        )
+        in_process = False
         try:
-            if hasattr(self, "llm_engine") and self.llm_engine is not None:
-                shutdown_sync_engine(self.llm_engine)
+            if engine is not None:
+                if device_type is not None:
+                    from vllm.v1.engine.core_client import InprocClient
+
+                    in_process = isinstance(getattr(engine, "engine_core", None), InprocClient)
+                shutdown_sync_engine(engine, worker_timeout=self._worker_shutdown_timeout)
                 self.llm_engine = None
+                # A strong reference here would keep device buffers alive through GC.
+                del engine
         finally:
             if getattr(self, "_frontend_gc_registered", False):
                 from vllm_gr.entrypoints.common.lifecycle import (
@@ -240,7 +261,13 @@ class GRLLM(LLM):
                 release_frontend_startup_heap()
 
         gc.collect()
-        release_accelerator_memory()
+        if device_type is None:
+            release_accelerator_memory()
+        else:
+            from vllm_gr.platforms import get_current_gr_platform
+
+            platform = get_current_gr_platform(required=False)
+            platform.release_frontend_accelerator_memory(in_process=in_process)
         logger.info("GRLLM shutdown complete")
 
     def __enter__(self):

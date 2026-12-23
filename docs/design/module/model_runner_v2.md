@@ -43,6 +43,17 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
+When CUDA Beam Decode has startup batches, V2 initializes prefix calibration
+before native graph capture. Destroying a temporary calibration graph can
+release a cuBLAS workspace on its capture stream. A Prefill graph captured
+earlier on that stream could then replay with a stale address. Decode startup
+reuses the worker's calibration result, including when calibration is disabled.
+
+CUDA and ROCm leave KV cache selection to vLLM for multi-request FULL graphs.
+Fixed KV can run a temporary graph memory profile before serving capture.
+Extensible KV skips that pass, and Fixed KV can skip it too. Both paths use
+the same calibration order regardless of profiling or a cached YAML file.
+
 V2 Decode replay checks the captured model, context and input storage.
 Reload and shutdown require dispatch and output-consumer drain
 before they invalidate the Prefill and Decode bindings; a live borrower is

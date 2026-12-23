@@ -26,8 +26,8 @@ RUNTIMES = {
 TARGET_RELEASE_VERSIONS = {"torch": "2.14.0"}
 TARGET_BUILD_VERSIONS = {
     "torch_mlu": "1.35.1+torch2.14.0",
-    "vllm": "0.33.0+mlu0.18.0.pt214",
-    "vllm_mlu": "0.18.0+vllm0.33.0.pt214",
+    "vllm": "0.34.0+mlu0.18.1.pt214",
+    "vllm_mlu": "0.18.1+vllm0.34.0.pt214",
 }
 TARGET_VENDOR_DEPENDENCIES = {
     "torch-mlu-ops": "1.15.1+torch2.14.0",
