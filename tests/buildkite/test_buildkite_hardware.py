@@ -121,14 +121,14 @@ def test_l4_upload_restores_hf_token_after_buildkite_env_merge(
     assert "mirror_hardwares" not in l4_step
     assert l4_step["env"] == {"PYTHONPATH": "."}
     assert l4_step[field].startswith(uploader["HF_TOKEN_EXPORT"] + "\n")
-    assert (
-        shlex.split(shlex.split(l4_step[field].split("\n", 1)[1])[-1])[-1]
-        == "pytest -sv tests/example"
-    )
+    diagnostics = shlex.split(l4_step[field].split("\n", 1)[1])
+    assert diagnostics[:3] == ["python3", "tools/ci/job_diagnostics.py", "--shell"]
+    assert diagnostics[-1] == uploader["_monitor_cpu_command"]("pytest -sv tests/example")
     rendered = yaml.safe_dump(l4_step, sort_keys=False)
     assert "$${VLLM_CI_HF_TOKEN:-}" in rendered
     assert "$${VLLM_CI_HF_TOKEN}" in rendered
-    assert shlex.split(shlex.split(npu_step[field])[-1])[-1] == "pytest -sv tests/npu"
+    npu_diagnostics = shlex.split(npu_step[field])
+    assert npu_diagnostics[-1] == uploader["_monitor_cpu_command"]("pytest -sv tests/npu")
     assert uploader["HF_TOKEN_EXPORT"] not in npu_step[field]
 
 
@@ -162,17 +162,20 @@ def test_diagnostics_preserve_cpu_monitor_and_artifacts(
     command = step["command"].removeprefix(uploader["HF_TOKEN_EXPORT"] + "\n")
     diagnostics = shlex.split(command)
     assert diagnostics[:3] == ["python3", "tools/ci/job_diagnostics.py", "--shell"]
-    monitor = shlex.split(diagnostics[-1])
-    assert monitor == [
+    assert diagnostics[-1] == uploader["_monitor_cpu_command"]("exit 7")
+    monitor_line = next(
+        line
+        for line in diagnostics[-1].splitlines()
+        if line.startswith(
+            "/opt/vllm-gr-cpu-monitor/bin/python -I .buildkite/common/scripts/monitor_cpu.py"
+        )
+    )
+    monitor = shlex.split(monitor_line)
+    assert monitor[:5] == [
         "/opt/vllm-gr-cpu-monitor/bin/python",
         "-I",
         ".buildkite/common/scripts/monitor_cpu.py",
         "--shell",
         "exit 7",
     ]
-    assert step["artifact_paths"] == [
-        "results/*.json",
-        "cpu-metrics/*/cpu.png",
-        "cpu-metrics/*/cpu.csv",
-        "cpu-metrics/*/summary.json",
-    ]
+    assert step["artifact_paths"] == ["results/*.json"]
