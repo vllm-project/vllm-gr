@@ -97,6 +97,16 @@ def detect_target_device() -> str:
         _cached_device = "cpu"
         return _cached_device
 
+    # An invalid non-empty value already produced a more specific warning in
+    # configured_target_device(); only warn about host probing when the
+    # variable is genuinely unset.
+    if not os.environ.get("VLLM_GR_TARGET_DEVICE"):
+        logger.warning(
+            "VLLM_GR_TARGET_DEVICE is not set; auto-detecting the target device "
+            "from the ambient torch install. Set it explicitly for reproducible "
+            "wheels."
+        )
+
     try:
         import torch
 

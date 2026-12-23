@@ -15,7 +15,8 @@ import venv
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Protocol, cast
+from types import ModuleType, SimpleNamespace
+from typing import Any, Protocol, cast
 
 import pytest
 from packaging.requirements import Requirement
@@ -768,3 +769,53 @@ def test_warn_deprecated_extra_install_emits_warning() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+# ---------------------------------------------------------------------------
+# Unset VLLM_GR_TARGET_DEVICE: detection contract and build isolation parity.
+# ---------------------------------------------------------------------------
+
+
+def _detect_with_torch_stub(gr_setup: Any, monkeypatch: pytest.MonkeyPatch, stub: Any) -> str:
+    monkeypatch.setattr(gr_setup, "_cached_device", None)
+    monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
+    monkeypatch.delenv("READTHEDOCS", raising=False)
+    monkeypatch.setattr(gr_setup, "_sdist_version", lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", stub)
+    return str(gr_setup.detect_target_device())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_warns_and_defaults_to_cuda_without_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PEP 517 build isolation has no torch: unset targets select cuda."""
+    gr_setup = _load_setup_module()
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, None) == "cuda"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_reports_cpu_for_cpu_only_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A CPU-only host torch silently downgrades to a CPU wheel: warn + cpu."""
+    gr_setup = _load_setup_module()
+    cpu_only_torch = ModuleType("torch")
+    setattr(cpu_only_torch, "version", SimpleNamespace(cuda=None))
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, cpu_only_torch) == "cpu"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_reports_cuda_for_cuda_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    gr_setup = _load_setup_module()
+    cuda_torch = ModuleType("torch")
+    setattr(cuda_torch, "version", SimpleNamespace(cuda="12.4"))
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, cuda_torch) == "cuda"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)
