@@ -24,7 +24,13 @@ SCRIPT = REPO_ROOT / ".buildkite/common/scripts/monitor_cpu.py"
 
 @pytest.fixture  # type: ignore[misc]
 def monitor() -> dict[str, Any]:
-    return runpy.run_path(str(SCRIPT))
+    scope = runpy.run_path(str(SCRIPT))
+
+    def unavailable() -> NoReturn:
+        raise OSError("Memory accounting disabled for isolated CPU regression")
+
+    scope["main"].__globals__["MemoryAccounting"] = unavailable
+    return scope
 
 
 @pytest.mark.parametrize("private", [True, False])  # type: ignore[misc]
@@ -37,8 +43,9 @@ def test_v2_membership_and_microsecond_counters(
     leaf = mount if private else mount / "test"
     leaf.mkdir(parents=True)
     (proc / "self/cgroup").write_text("0::/\n" if private else "0::/pods/test\n")
+    mount_root = "/" if private else "/pods"
     (proc / "self/mountinfo").write_text(
-        f"1 0 0:1 /pods {mount.as_posix()} rw - cgroup2 cgroup rw\n"
+        f"1 0 0:1 {mount_root} {mount.as_posix()} rw - cgroup2 cgroup rw\n"
     )
     (leaf / "cpu.stat").write_text(
         "usage_usec 3500000\nuser_usec 3000000\nsystem_usec 500000\nthrottled_usec 100000\n"
@@ -82,15 +89,21 @@ def test_wrapper_preserves_shell_and_artifacts(
     original = ['export VALUE="a b"', 'printf "%s" "$${VALUE}"', "false"]
     step: dict[str, Any] = {field: original, "artifact_paths": artifact}
     uploader["_monitor_cpu"](step)
-    wrapped = shlex.split(step[field])
+    monitor = (
+        "/opt/vllm-gr-cpu-monitor/bin/python -I "
+        ".buildkite/common/scripts/monitor_cpu.py --shell " + shlex.quote("\n".join(original))
+    )
+    wrapped = shlex.split(monitor)
     assert wrapped[-2] == "--shell"
     assert wrapped[0] == "/opt/vllm-gr-cpu-monitor/bin/python"
     assert wrapped[-1] == "\n".join(original)
-    assert step["artifact_paths"] == (["existing/*.json"] if artifact else []) + [
-        "cpu-metrics/*/cpu.png",
-        "cpu-metrics/*/cpu.csv",
-        "cpu-metrics/*/summary.json",
-    ]
+    lines = step[field].splitlines()
+    assert lines[:2] == ["status=0", "legacy_monitor=0"]
+    assert f"trap ':' TERM INT\n{monitor} || status=$$?\n" in step[field]
+    assert step[field].endswith("exit $$status\n")
+    # Ignored dispositions would be inherited by the monitor and its command.
+    assert "trap ''" not in step[field]
+    assert step["artifact_paths"] == (["existing/*.json"] if artifact else [])
 
 
 @pytest.mark.parametrize("status", [0, 7])  # type: ignore[misc]
@@ -127,12 +140,12 @@ def test_sampling_and_rendering_preserve_failed_command(
 
     monitor["main"].__globals__["Accounting"] = Counters
     monitor["main"].__globals__["publish"] = lambda *_: None
-    monitor["main"].__globals__["render"] = monitor["summarize"]
+    monitor["main"].__globals__["render"] = lambda output, **kwargs: False
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
     monkeypatch.setattr(sys, "argv", ["monitor", "--", sys.executable, "-c", "raise SystemExit(9)"])
     assert monitor["main"]() == 9
-    output = tmp_path / "cpu-metrics/local"
+    output = next((tmp_path / "cpu-metrics/local").iterdir())
     assert (output / "cpu.csv").read_text().count("\n") >= 2
     assert (output / "summary.json").is_file()
 
@@ -362,12 +375,12 @@ def test_first_interval_uses_initial_counter_timestamp(
     end: float,
 ) -> None:
     counters = iter([(0, 0, 0, 0), (4, 3, 1, 0)])
-    clock = iter([10.0, end])
+    clock = iter([10.0, end, end])
     scope = monitor["main"].__globals__
     scope["Accounting"] = lambda: SimpleNamespace(read=lambda: next(counters))
     scope["time"] = SimpleNamespace(monotonic=lambda: next(clock), time=time.time)
-    scope["render"] = monitor["summarize"]
-    scope["publish"] = lambda *_: None
+    scope["render"] = lambda output, **kwargs: False
+    scope["publish"] = lambda *args, **kwargs: None
 
     class Thread:
         def __init__(self, target: Any, **kwargs: Any) -> None:
@@ -389,7 +402,7 @@ def test_first_interval_uses_initial_counter_timestamp(
     monkeypatch.setenv("BUILDKITE_JOB_ID", "")
     monkeypatch.setattr(sys, "argv", ["monitor", "--", "unused"])
     assert monitor["main"]() == 7
-    output = tmp_path / "cpu-metrics/local"
+    output = next((tmp_path / "cpu-metrics/local").iterdir())
     if end > 10:
         summary = json.loads((output / "summary.json").read_text())
         assert summary["duration_seconds"] == 2

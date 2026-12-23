@@ -322,10 +322,7 @@ def _monitor_cpu(step: dict[str, Any]) -> None:
         command = "\n".join(command)
     if not isinstance(command, str):
         raise TypeError("CPU monitored commands must be strings or lists")
-    step[field] = (
-        "/opt/vllm-gr-cpu-monitor/bin/python -I "
-        ".buildkite/common/scripts/monitor_cpu.py --shell " + shlex.quote(command)
-    )
+    step[field] = _monitor_cpu_command(command)
     paths = step.get("artifact_paths")
     if paths is None:
         paths = []
@@ -333,10 +330,87 @@ def _monitor_cpu(step: dict[str, Any]) -> None:
         paths = [paths]
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         raise TypeError("artifact_paths must be a string, list of strings, or null")
-    step["artifact_paths"] = [
-        *paths,
-        *(f"cpu-metrics/*/{name}" for name in ("cpu.png", "cpu.csv", "summary.json")),
-    ]
+    # The wrapper uploads exact invocation-scoped monitor results itself.
+    # Wildcards here could select earlier attempts or unrelated files.
+    step["artifact_paths"] = paths
+
+
+MONITOR_PYTHON = "/opt/vllm-gr-cpu-monitor/bin/python"
+MONITOR_SCRIPT = ".buildkite/common/scripts/monitor_cpu.py"
+# Monitors containing this exact line upload their own invocation-scoped results.
+MONITOR_SCOPED_UPLOAD_MARKER = "INVOCATION_SCOPED_UPLOADS = True"
+# Shared budget for all legacy fixed-name uploads of one invocation.
+LEGACY_UPLOAD_BUDGET_SECONDS = 30
+_LEGACY_UPLOAD = """\
+import os, subprocess, sys, time
+job = os.environ.get("BUILDKITE_JOB_ID")
+deadline = time.monotonic() + BUDGET
+for name in ("cpu.csv", "cpu.png", "summary.json"):
+    path = os.path.join("cpu-metrics", job or "", name)
+    if not job or not os.path.isfile(path):
+        continue
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        print("Resource monitoring: legacy upload budget exhausted", file=sys.stderr)
+        break
+    try:
+        subprocess.run(
+            ["buildkite-agent", "artifact", "upload", path], check=False, timeout=remaining
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print("Resource monitoring: " + str(error), file=sys.stderr)
+"""
+
+
+def _monitor_cpu_command(
+    command: str, legacy_upload_budget: float = LEGACY_UPLOAD_BUDGET_SECONDS
+) -> str:
+    """Wrap a command and keep older monitors' fixed-name CPU artifacts uploadable.
+
+    Comment builds load the selector from trusted ``main`` but run the monitor
+    from the PR checkout.  A branch created before the per-invocation output
+    directory still writes ``cpu.csv``, ``cpu.png`` and ``summary.json`` under
+    ``cpu-metrics/<job>/`` without uploading them itself.  Only when the
+    checkout's monitor lacks ``MONITOR_SCOPED_UPLOAD_MARKER``, the shell tail
+    uploads those exact legacy files for this job, under one shared timeout so
+    a stalled agent cannot hold the job open.  A current monitor uploads its
+    own results, so stale fixed-name files from earlier runs are not selected.
+    Buildkite interpolates pipeline values at upload time, so the ``$$``
+    prefixes keep the references for the job shell to expand at runtime.
+    """
+    monitor = f"{MONITOR_PYTHON} -I {MONITOR_SCRIPT} --shell {shlex.quote(command)}"
+    legacy_upload = _LEGACY_UPLOAD.replace("BUDGET", repr(float(legacy_upload_budget)))
+    return (
+        "status=0\n"
+        "legacy_monitor=0\n"
+        + f"if [ -f {MONITOR_SCRIPT} ]; then\n"
+        + "  grep_status=0\n"
+        + f"  grep -qxF {shlex.quote(MONITOR_SCOPED_UPLOAD_MARKER)} {MONITOR_SCRIPT}"
+        + " 2>/dev/null || grep_status=$$?\n"
+        + '  if [ "$$grep_status" = 1 ]; then\n'
+        + "    legacy_monitor=1\n"
+        + '  elif [ "$$grep_status" -gt 128 ]; then\n'
+        + '    exit "$$grep_status"\n'
+        + '  elif [ "$$grep_status" != 0 ]; then\n'
+        + '    echo "Resource monitoring: could not inspect '
+        + MONITOR_SCRIPT
+        + ' (grep exit $$grep_status); skipping legacy upload fallback" >&2\n'
+        + "  fi\n"
+        + "fi\n"
+        # Keep this shell alive while the monitor forwards a signal and waits
+        # for its command.  Installed only after the marker check so signals
+        # during the check still cancel the job before the monitor starts.  A
+        # trap with a command, unlike an ignored signal, is reset to the
+        # default action in the monitor, so cancellation before the monitor
+        # installs its handlers still stops it before the command starts.
+        + "trap ':' TERM INT\n"
+        + monitor
+        + " || status=$$?\n"
+        + 'if [ "$$legacy_monitor" = 1 ]; then\n'
+        + f"  {MONITOR_PYTHON} -I -c {shlex.quote(legacy_upload)} || true\n"
+        + "fi\n"
+        + "exit $$status\n"
+    )
 
 
 def _diagnose_command(step: dict[str, Any]) -> None:
