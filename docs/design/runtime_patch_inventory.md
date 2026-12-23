@@ -353,3 +353,5 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 | `GR-PATCH-018` | `penalties_triton_warmup` | Native Ascend serves Beam requests and owns its postprocessing warmup |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
 | `GR-PATCH-023` | Ascend request ordering | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |
+| `GR-PATCH-001` | `vllm.v1.attention.selector._cached_get_attn_backend` | Native platform inheritance publishes the Beam backend through `GRPlatform.get_attn_backend_cls`; the Worker no longer patches the native selector cache |
+| `GR-PATCH-013` | `AttentionBackendEnum.CUSTOM` Beam registration | Beam attention resolves through the native platform attention seam instead of the shared CUSTOM slot of the native registry |
