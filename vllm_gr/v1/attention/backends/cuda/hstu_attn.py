@@ -38,6 +38,7 @@ def hstu_attn_forward(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
+    scaling_seqlen: int,
     alpha: float,
     num_contexts: torch.Tensor | None,
     num_targets: torch.Tensor | None,
@@ -52,7 +53,7 @@ def hstu_attn_forward(
         seqused_k=None,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
-        scaling_seqlen=max_seqlen_q,
+        scaling_seqlen=scaling_seqlen,
         num_contexts=num_contexts,
         num_targets=num_targets,
         target_group_size=1,
@@ -72,11 +73,12 @@ def _hstu_attn_forward_fake(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
+    scaling_seqlen: int,
     alpha: float,
     num_contexts: torch.Tensor | None,
     num_targets: torch.Tensor | None,
 ) -> torch.Tensor:
-    del k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k
+    del k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scaling_seqlen
     del alpha, num_contexts, num_targets
     return torch.empty_like(q)
 
@@ -93,6 +95,19 @@ class CudaHSTUAttentionMetadataBuilder(
 
 
 class CudaHSTUAttentionImpl(HSTUAttentionImpl):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if not CudaHSTUAttentionBackend.supports_head_size(self.head_size):
+            raise ValueError(
+                f"CUDA HSTU requires head_size in {_CUDA_HSTU_SUPPORTED_HEAD_SIZES}, "
+                f"got {self.head_size}"
+            )
+        if self.num_heads != self.num_kv_heads:
+            raise ValueError(
+                "CUDA HSTU requires equal query and KV head counts, "
+                f"got {self.num_heads} and {self.num_kv_heads}"
+            )
+
     def _forward_hstu_attention(
         self,
         query: torch.Tensor,
@@ -108,6 +123,7 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
             state.cu_seqlens_q,
             state.max_seq_len,
             state.max_seq_len,
+            state.scaling_seqlen,
             self.scale,
             None,
             state.num_targets,

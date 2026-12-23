@@ -28,38 +28,61 @@ class HSTUAttentionMetadata:
     query_start_loc: torch.Tensor
     cu_seqlens_q: torch.Tensor
     max_seq_len: int
+    scaling_seqlen: int
+    packed_tokens: int
     num_targets: torch.Tensor
     max_num_targets: int
 
 
 def build_hstu_attention_metadata(
-    query_start_loc: torch.Tensor,
+    lengths: Sequence[int],
     target_counts: Sequence[int],
     *,
     context_len: int,
     device: torch.device,
 ) -> HSTUAttentionMetadata:
-    target_count = len(target_counts)
-    if target_count <= 0:
+    """Build folded HSTU metadata from host-side request lengths.
+
+    ``lengths`` holds the folded history-plus-candidate length of every
+    request before the context tokens; ``target_counts`` holds its candidate
+    count. The caller computes both on the host once, so this builder never
+    reads a device tensor back to the CPU.
+    """
+    if len(lengths) != len(target_counts) or not lengths:
         raise ValueError("HSTU attention requires one target count per request")
-    query_start_loc = query_start_loc[: target_count + 1].to(device=device, dtype=torch.int32)
-    raw_starts = tuple(int(value) for value in query_start_loc.tolist())
-    folded = []
-    for start, end, target in zip(raw_starts[:-1], raw_starts[1:], target_counts, strict=True):
-        history_tokens = end - start - int(target)
-        if history_tokens < 0 or history_tokens % 2:
-            raise ValueError("HSTU history must be [item, action] pairs")
-        folded.append(history_tokens // 2 + int(target) + context_len)
+    if context_len < 0:
+        raise ValueError(f"context_len must be non-negative, got {context_len}")
+    histories: list[int] = []
+    folded: list[int] = []
+    raw_offsets = [0]
+    for index, (length, target) in enumerate(zip(lengths, target_counts, strict=True)):
+        length = int(length)
+        target = int(target)
+        if length < 0 or target < 0:
+            raise ValueError(f"HSTU request {index} has a negative length or target count")
+        history = length - target
+        if history < 0:
+            raise ValueError(f"HSTU request {index} length is smaller than its target count")
+        histories.append(history)
+        folded.append(length + context_len)
+        raw_offsets.append(raw_offsets[-1] + 2 * history + target)
     offsets = [0]
     for length in folded:
         offsets.append(offsets[-1] + length)
+    max_targets = max(int(count) for count in target_counts)
+    max_history = max(histories)
+    scaling_seqlen = max_history + max_targets + context_len
+    query_start_loc = torch.tensor(raw_offsets, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
     target_counts_tensor = torch.tensor(target_counts, dtype=torch.int32, device=device)
     return HSTUAttentionMetadata(
         query_start_loc=query_start_loc,
-        cu_seqlens_q=torch.tensor(offsets, dtype=torch.int32, device=device),
+        cu_seqlens_q=cu_seqlens_q,
         max_seq_len=max(folded),
+        scaling_seqlen=scaling_seqlen,
+        packed_tokens=offsets[-1],
         num_targets=target_counts_tensor,
-        max_num_targets=max(int(count) for count in target_counts),
+        max_num_targets=max_targets,
     )
 
 
@@ -225,40 +248,21 @@ class HSTUAttentionImpl(AttentionImpl):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("HSTU attention does not support fused output quantization")
         if attn_metadata is None:
-            return output.fill_(0)
+            raise RuntimeError("HSTU attention requires attention metadata")
         state = get_hstu_attention_metadata(attn_metadata)
         if state is None:
             state = find_hstu_attention_metadata(attn_metadata)
         if state is None:
-            state = self._warmup_metadata(attn_metadata)
-        if state is None:
-            return output.fill_(0)
+            raise RuntimeError("HSTU attention metadata is missing for a real forward")
+        if query.shape[0] != state.packed_tokens:
+            raise ValueError(
+                f"HSTU packed query rows {query.shape[0]} do not match metadata "
+                f"packed_tokens {state.packed_tokens}"
+            )
 
         result = self._forward_hstu_attention(query, key, value, state)
         output[: result.shape[0]].copy_(result.view_as(output[: result.shape[0]]))
         return output
-
-    @staticmethod
-    def _warmup_metadata(attn_metadata) -> HSTUAttentionMetadata | None:
-        qsl = getattr(attn_metadata, "query_start_loc", None)
-        if not isinstance(qsl, torch.Tensor):
-            return None
-        query_lens = qsl[1:] - qsl[:-1]
-        num_reqs = int(torch.count_nonzero(query_lens).item())
-        if num_reqs <= 0:
-            return None
-        qsl = qsl[: num_reqs + 1]
-        query_lens_cpu = qsl[1:] - qsl[:-1]
-        max_query_len = getattr(attn_metadata, "max_query_len", None)
-        if max_query_len is None:
-            max_query_len = query_lens_cpu.max().item()
-        return HSTUAttentionMetadata(
-            query_start_loc=qsl,
-            cu_seqlens_q=qsl,
-            max_seq_len=int(max_query_len),
-            num_targets=torch.zeros(num_reqs, dtype=torch.int32, device=qsl.device),
-            max_num_targets=0,
-        )
 
     def _forward_hstu_attention(
         self,
