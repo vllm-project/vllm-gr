@@ -104,6 +104,14 @@ class GRPlatform(Platform):
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""
 
+    def beam_quantization_backend(self, name: str) -> str:
+        """Map a Beam format to its native loader without changing other backends."""
+        return name
+
+    def validate_beam_quantization(self, config: VllmConfig) -> None:
+        """Reject quantized Beam execution unless the platform validates it."""
+        raise ValueError("Asynchronous scheduling does not support quantization")
+
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         from vllm_gr.v1.beam.admission import BeamLimits
 

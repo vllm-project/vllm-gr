@@ -54,6 +54,15 @@ class AscendGRModelRunner(NPUModelRunner):
         try:
             super().load_model(*args, **kwargs)
             with set_current_vllm_config(self.vllm_config):
+                if (
+                    beam.gr.beam_max_width is not None
+                    and self.model_config.quantization is not None
+                ):
+                    from vllm_gr.platforms.ascend.quantization import (
+                        prepare_quantized_model,
+                    )
+
+                    prepare_quantized_model(self.get_model(), self.vllm_config)
                 beam.initialize()
                 initialize_gr_attention(self)
         except BaseException:
@@ -82,9 +91,9 @@ class AscendGRModelRunner(NPUModelRunner):
             graph.require_startup_kv()
         captured = super().capture_model(profile_only=profile_only)
         if not profile_only and graph is not None:
-            before = torch.npu.mem_get_info(self.device)[0]
+            before = torch.npu.mem_get_info(self.device)[0]  # type: ignore[attr-defined]
             graph.capture_startup()
-            captured += max(0, before - torch.npu.mem_get_info(self.device)[0])
+            captured += max(0, before - torch.npu.mem_get_info(self.device)[0])  # type: ignore[attr-defined]
         if not profile_only:
             gr_gc.freeze_gc_after_graph_capture(self)
         return captured

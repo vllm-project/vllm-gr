@@ -30,6 +30,11 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument(
+        "--quantization",
+        choices=("mxfp4", "mxfp8"),
+        help="Select the required Ascend Beam quantization format.",
+    )
+    parser.add_argument(
         "--catalog",
         type=Path,
         help="Constraint triples JSON (default: full-vocabulary Beam Search; required with --cot)",
@@ -145,6 +150,8 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
         help="Complete batches to profile; print only the last result (requires --profile-dir)",
     )
     args = parser.parse_args()
+    if args.quantization and (args.constraint_backend != "npu" or args.enable_thinking):
+        parser.error("--quantization requires the NPU Beam example without --enable-thinking")
     if args.cot and args.enable_thinking:
         parser.error("--cot and --enable-thinking are separate modes; choose one")
     if args.constraint_backend == "npu" and (args.enable_thinking or args.cot):
@@ -812,6 +819,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         trust_remote_code=True,
         gr=beam_config,
         attention_config={"backend": "CUSTOM"},
+        quantization=getattr(args, "quantization", None),
         async_scheduling=True,
         enable_prefix_caching=True,
         enable_chunked_prefill=False,

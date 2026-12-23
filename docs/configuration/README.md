@@ -308,6 +308,50 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Ascend MXFP Beam inference
+
+For dense Qwen3 Beam on Ascend 950, select the format explicitly in
+`GRLLM` or the offline example. GR maps the selected format to the native
+Ascend loader and checks every projection against the requested format.
+A missing or mismatched format fails validation. The loader name
+`ascend` alone does not select a format.
+
+| Offline argument | Python argument | ModelSlim projection type |
+| --- | --- | --- |
+| `--quantization mxfp4` | `quantization="mxfp4"` | `W4A4_MXFP4` |
+| `--quantization mxfp8` | `quantization="mxfp8"` | `W8A8_MXFP8` |
+
+Use a pre-quantized ModelSlim checkpoint. Set
+`dtype="bfloat16"` and keep `kv_cache_dtype` at `auto` or `bfloat16`.
+The checkpoint must declare `group_size=32` and one format for all layers,
+either `W8A8_MXFP8` or `W4A4_MXFP4`. Use the same format for every
+Q/K/V, output, gate, up and down projection. Keep all other weights in
+BF16, including the embeddings and LM head. The Ascend backend owns
+weight loading, activation scaling and matrix multiplication. GR checks
+the descriptor and the fused Linear bindings before Beam capture.
+
+For compatible single-rank layers with activation scale algorithm 0, GR
+uses native Ascend RMSNorm, residual RMSNorm and SwiGLU operations with
+fused MX quantization. They pass values and scales directly to the QKV,
+gate/up and down projections. MXFP4 uses packed E2M1 pairs with `round`
+and preserves the BF16 output dtype. MXFP8 uses E4M3 with `rint`. Norm layers with bias retain the
+native unfused path. The attention output projection keeps dynamic input
+quantization.
+
+Run the OneRec example with a compatible checkpoint and tokenizer:
+
+```bash
+python examples/offline_inference/beam_search/quickstart.py \
+    --model "$MXFP4_MODEL" --quantization mxfp4 \
+    --constraint-backend npu --execution graph
+```
+
+For MXFP8, pass the matching checkpoint and `--quantization mxfp8`.
+Use `--execution eager` for an eager run. Add `--catalog` with a
+[constraint triples file](constraint_tables.md) for constrained decoding.
+The example does not convert BF16 checkpoints. For a BF16 checkpoint,
+omit `--quantization`. Other quantization schemes remain unsupported for Beam.
+
 ### xLLM fixed-width Beam decision
 
 On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to

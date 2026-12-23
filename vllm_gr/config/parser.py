@@ -119,7 +119,10 @@ def _read_settings(path: Path, parents: tuple[Path, ...]) -> dict:
 
 GR_CONFIG_KEY: Final = "vllm_gr"
 ASCEND_KV_PLAN_KEY: Final = "vllm_gr_ascend_kv_plan"
-BACKEND_TRANSPORT_KEYS: Final = frozenset({"vllm_gr_limits", ASCEND_KV_PLAN_KEY})
+BEAM_QUANTIZATION_KEY: Final = "vllm_gr_beam_quantization"
+BACKEND_TRANSPORT_KEYS: Final = frozenset(
+    {"vllm_gr_limits", ASCEND_KV_PLAN_KEY, BEAM_QUANTIZATION_KEY}
+)
 GRConfigInput: TypeAlias = str | Path
 CAPACITY_FIELDS = ("beam_max_width", "beam_candidate_width")
 CONFIG_ATTRIBUTES = {

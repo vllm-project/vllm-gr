@@ -64,4 +64,6 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")
     if getattr(model, "quantization", None) is not None:
-        raise ValueError("Asynchronous scheduling does not support quantization")
+        from vllm_gr.platforms import get_current_gr_platform
+
+        get_current_gr_platform(required=False).validate_beam_quantization(config)
