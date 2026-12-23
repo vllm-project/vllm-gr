@@ -160,8 +160,7 @@ integration is eager BF16, with one request, a single Trie, three generated
 tokens, and width four. Leave `gr.result_width` unset: this configuration
 returns up to four sequences and does not support a separate result width.
 Set `gr.worker_decision: true`, `gr.prefill_graph_enabled: false`, and
-`gr.head_slice: 0`. Leave `gr.npu_decode_execution` unset; Cascade and xllm
-are Ascend options, not MLU Beam execution modes. The MLU build uses the prepared
+`gr.head_slice: 0`. The MLU build uses the prepared
 [vendor runtime](../../getting_started/installation.md#mlu-runtime).
 
 [MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
