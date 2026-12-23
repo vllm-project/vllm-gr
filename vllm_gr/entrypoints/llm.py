@@ -222,6 +222,34 @@ class GRLLM(LLM):
 
         return BeamSearchClient(self)
 
+    def invalidate_user_kv_snapshot(
+        self, uid: str, history_version: str, *, cache_salt: str | None = None
+    ) -> bool:
+        """Revoke one external snapshot in this engine's user KV namespace.
+
+        Return whether a published snapshot was revoked. An invalidation also
+        fences writes already queued for that version. Local HBM residency and
+        already adopted restores keep their existing lifetimes.
+        Invalid identifiers or a disabled connector raise ValueError before dispatch.
+        """
+        from vllm_gr.config.execution import is_user_store_connector
+        from vllm_gr.v1.distributed.kv_transfer.user_store.protocol import (
+            SnapshotVersionKey,
+        )
+
+        config = getattr(self.llm_engine, "vllm_config", None)
+        if not is_user_store_connector(config):
+            raise ValueError("External user KV invalidation requires UserStoreConnector")
+        user_kv = GRConfig.from_vllm_config(config).user_kv
+        if not user_kv.enabled or user_kv.namespace is None:
+            raise ValueError("External user KV invalidation requires enabled user KV")
+        key = SnapshotVersionKey(user_kv.namespace, cache_salt, uid, history_version)
+        core: Any = self.llm_engine.engine_core
+        args = (key.uid, key.history_version, key.cache_salt)
+        if hasattr(core, "engine_core"):
+            return cast(bool, core.engine_core.invalidate_user_kv_snapshot(*args))
+        return cast(bool, core.call_utility("invalidate_user_kv_snapshot", *args))
+
     def shutdown(self) -> None:
         """Attempt native teardown once, releasing the device cache only on success.
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import GRConfig
@@ -12,6 +13,16 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_gr.platforms.interface import GRPlatform
+
+
+def is_user_store_connector(config: Any) -> bool:
+    transfer = getattr(config, "kv_transfer_config", None)
+    name = (
+        transfer.get("kv_connector")
+        if isinstance(transfer, Mapping)
+        else getattr(transfer, "kv_connector", None)
+    )
+    return name == "UserStoreConnector"
 
 
 def require_beam_config(config: object) -> None:

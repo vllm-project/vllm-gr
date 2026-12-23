@@ -51,6 +51,58 @@ def _manifest(generation: str) -> SnapshotManifest:
     return SnapshotManifest(key, generation, 4, 2, "layout", (7,), (digest,))
 
 
+def test_catalog_unknown_invalidation_does_not_allocate_fences() -> None:
+    catalog = SnapshotCatalog()
+    version = _manifest("first").key.version_key
+    for index in range(32):
+        unknown = replace(version, history_version=f"unknown-{index}")
+        assert catalog.invalidate(unknown) is None
+    assert not catalog._epochs
+
+
+def test_catalog_invalidation_rejects_unpublished_generation() -> None:
+    catalog = SnapshotCatalog()
+    first = _manifest("first")
+    version = first.key.version_key
+    initial_epoch = catalog.epoch(version)
+    assert catalog.invalidate(version, fence_pending_save=True) is None
+    assert not catalog.commit(first, initial_epoch)
+    assert catalog.lookup(first.key) is None
+
+    second = replace(first, generation="second")
+    assert catalog.commit(second, catalog.epoch(version))
+    assert catalog.lookup(second.key) is second
+    assert not catalog.commit(first, initial_epoch)
+    assert catalog.invalidate(version) is second
+    assert catalog.lookup(second.key) is None
+
+
+def test_catalog_revokes_one_version_and_keeps_its_history_binding() -> None:
+    catalog = SnapshotCatalog()
+    first = _manifest("first")
+    version = first.key.version_key
+    second = replace(first, key=replace(first.key, history_version="v2"), generation="second")
+    other_salt = replace(first, key=replace(first.key, cache_salt="other"), generation="salted")
+    conflicting = replace(
+        first,
+        key=replace(first.key, history_digest=sha256(b"different").hexdigest()),
+        generation="conflict",
+    )
+    for manifest in (first, second, other_salt):
+        assert catalog.commit(manifest, catalog.epoch(manifest.key.version_key))
+    assert conflicting.key.version_key == version
+    assert not catalog.matches_history(conflicting.key)
+    assert not catalog.commit(conflicting, catalog.epoch(version))
+    assert catalog.lookup(conflicting.key) is None
+
+    assert catalog.invalidate(version) is first
+    assert catalog.lookup(first.key) is None
+    assert catalog.lookup(second.key) is second
+    assert catalog.lookup(other_salt.key) is other_salt
+    assert not catalog.commit(conflicting, catalog.epoch(version))
+    assert catalog.commit(replace(first, generation="refilled"), catalog.epoch(version))
+
+
 def test_catalog_reset_clears_fences_and_preserves_history_binding() -> None:
     catalog = SnapshotCatalog(max_history_bindings=1)
     published = _manifest("published")

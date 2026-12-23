@@ -155,6 +155,7 @@ patches:
     MLU uses this hook to prepare vendor startup; the default hook does nothing.
     Beam readiness requires a live BatchQueue with at least two configured slots.
     Any finite capacity must be at least the configured queue size.
+    The offline UserStore invalidation utility revokes one external version on the Core thread.
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
@@ -168,13 +169,14 @@ patches:
   - tests/ascend/test_eager_execution.py
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/ascend/test_candidates.py
+  - tests/contract/test_user_store_invalidation_api.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
   process_roles:
   - engine_core
   target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and request handlers,
-    EngineCore.__init__/_initialize_kv_caches/service_status/pause/resume/reload_trie,
+    EngineCore.__init__/_initialize_kv_caches/service_status/pause/resume/reload_trie/invalidate_user_kv_snapshot,
     and pause_scheduler on EngineCore and EngineCoreProc
   risk: critical
   contract: engine-core-signatures
@@ -184,13 +186,18 @@ patches:
   scope: core
   backend_id: null
   owner: vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py
-  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
+  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py,
+    vllm_gr/v1/core/sched/user_store_hooks.py
   installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
   activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
+    Every successful populate with pending I/O retains its owner until a matching save receipt arrives.
+    An abort can still cancel the owner through GRSchedulerMixin.finish_requests after the native request leaves.
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
+    UserStore restore planning drops unused proposals unless native scheduling has allocated pages
+    and deferred binding. Prefill adopts acknowledged coverage or budgets a managed cold retry.
   validator_or_test:
   - tests/config/test_scheduler_selection.py
   - tests/v1/core/test_gr_waiting_queues.py
@@ -204,6 +211,7 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
+  - tests/contract/test_user_store_scheduler.py
   process_roles:
   - engine_core
   target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks

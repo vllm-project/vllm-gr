@@ -113,6 +113,14 @@ scheduler stops issuing stages, drains outstanding work, discards a late
 success and releases the owner before admitting the next batch. See
 [Beam state lifetime](../module/beam_state.md#streams-graphs-and-retirement).
 
+### UserStore completion
+
+A populate can finish sampling before its save completes. The scheduler
+holds the batch result and owner until it receives the matching receipt.
+An early receipt can release the transfer's source pages. Publication also
+requires successful Beam retirement and a valid version. A failed save
+prevents publication but can still leave a valid Beam result.
+
 ## Configuration
 
 Use the [asynchronous scheduling settings and token budgets](../../configuration/README.md#asynchronous-scheduling).
