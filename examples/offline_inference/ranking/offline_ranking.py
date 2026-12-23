@@ -277,10 +277,11 @@ def load_example_request(
     """Build the reference interleaved [item, action] history plus candidates.
 
     Rows are grouped by ``user_id`` and exactly one user builds the request:
-    ``uid`` when given, otherwise the first ``user_id`` in file order.  Rows
-    of the other users are skipped, so one user's history is never scored
-    against another user's candidates, and the user that was used stays
-    visible in the returned parameters.
+    ``uid`` when given, otherwise the first ``user_id`` in file order.  Once
+    that user is selected every row of the other users is skipped, so one
+    user's history is never scored against another user's candidates even
+    when no ``uid`` was passed.  The selected user stays visible in the
+    returned parameters.
     ``action_weights`` is aligned per row: a list is cropped to that row's
     item count or padded with zero, so a short list never borrows the next
     row's actions.  Item ids must fall inside the model item table
@@ -288,8 +289,7 @@ def load_example_request(
     wrapping into another item.
     """
 
-    wanted = [uid] if uid is not None else []
-    selected = wanted[0] if wanted else None
+    selected = uid
     seen: set[int] = set()
     items: list[int] = []
     actions: list[int] = []
@@ -305,7 +305,7 @@ def load_example_request(
             seen.add(row_uid)
             if selected is None:
                 selected = row_uid
-            if wanted and row_uid not in wanted:
+            if row_uid != selected:
                 continue
             row_items = [int(value) for value in _json_list(row["video_id"])]
             for item_id in row_items:
@@ -459,6 +459,17 @@ def _candidate_ranking_values(output: Any, candidate_length: int) -> list[float]
     return ranking_values
 
 
+def _validated_ranking_values(output: Any, candidate_length: int) -> list[float]:
+    """Ranking values of one request, rejecting an incomplete result."""
+    ranking_values = _candidate_ranking_values(output, candidate_length)
+    if len(ranking_values) != candidate_length:
+        raise RuntimeError(
+            f"{output.request_id}: expected {candidate_length} ranking values, "
+            f"got {len(ranking_values)}"
+        )
+    return ranking_values
+
+
 def print_results(outputs: list[Any], candidate_length: int, top_k: int) -> None:
     """Print the highest-scoring candidates for every request.
 
@@ -467,12 +478,7 @@ def print_results(outputs: list[Any], candidate_length: int, top_k: int) -> None
     """
     top_k = min(top_k, candidate_length)
     for output in outputs:
-        ranking_values = _candidate_ranking_values(output, candidate_length)
-        if len(ranking_values) != candidate_length:
-            raise RuntimeError(
-                f"{output.request_id}: expected {candidate_length} ranking values, "
-                f"got {len(ranking_values)}"
-            )
+        ranking_values = _validated_ranking_values(output, candidate_length)
         ranked = sorted(
             (
                 {
@@ -518,6 +524,7 @@ def benchmark_report(
     *,
     prompt_tokens: int,
     user_ids: list[int],
+    requests_per_run: int,
     max_model_len: int,
     latencies_ms: list[float],
     returned_candidates: list[int],
@@ -549,7 +556,7 @@ def benchmark_report(
             "max": ordered[-1],
         },
         "total_timed_seconds": total_seconds,
-        "requests_per_second": args.batch_size * len(latencies_ms) / total_seconds,
+        "requests_per_second": requests_per_run * len(latencies_ms) / total_seconds,
         "candidates_per_second": sum(returned_candidates) / total_seconds,
         "run_details": [
             {
@@ -642,7 +649,7 @@ def main() -> None:
             if len(outputs) != expected_outputs:
                 raise RuntimeError(f"expected {expected_outputs} outputs, got {len(outputs)}")
             returned = sum(
-                len(_candidate_ranking_values(output, args.candidate_length)) for output in outputs
+                len(_validated_ranking_values(output, args.candidate_length)) for output in outputs
             )
             timings.append(latency_ms)
             returned_candidates.append(returned)
@@ -661,6 +668,7 @@ def main() -> None:
         args,
         prompt_tokens=len(prompt_token_ids),
         user_ids=request_uids,
+        requests_per_run=len(prompts),
         max_model_len=max_model_len,
         latencies_ms=timings,
         returned_candidates=returned_candidates,
