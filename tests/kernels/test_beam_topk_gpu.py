@@ -9,6 +9,7 @@ oracle bit for bit, and a vocabulary-sliced scan must match the single-shot one.
 import pytest
 import torch
 
+from tests.helpers.topk_reference import stable_beam_topk_reference
 from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
@@ -643,15 +644,21 @@ def _merge_reference(
     selection_width: int,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     batch = cumulative.numel() // beam_width
-    expected = []
-    for request in range(batch):
-        rows = slice(request * beam_width, (request + 1) * beam_width)
-        scores = cumulative[rows][:, None] + top_logprobs[rows]
-        flat_valid = valid[rows].reshape(-1)
-        flat_scores = scores.reshape(-1).masked_fill(~flat_valid, -float("inf"))
-        order = torch.argsort(flat_scores, descending=True, stable=True)[:selection_width]
-        expected.append((flat_scores[order], order.to(torch.int32)))
-    return expected
+    scores, indices = stable_beam_topk_reference(
+        cumulative,
+        top_logprobs,
+        valid,
+        batch,
+        beam_width,
+        candidate_width,
+        selection_width,
+        mask_invalid_indices=True,
+    )
+    device = cumulative.device
+    return [
+        (scores[request].to(device=device), indices[request].to(device=device))
+        for request in range(batch)
+    ]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -736,6 +743,53 @@ def test_hierarchical_top1_ties_and_invalid_candidates(mask_invalid_indices: boo
 
     assert flat[:, 0].tolist() == [1, -1 if mask_invalid_indices else 0, 383, 0]
     assert scores[:, 0].tolist() == [0.0, -float("inf"), 0.0, -float("inf")]
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_hierarchical_topk_masks_unfilled_slots_with_fewer_valid_candidates() -> None:
+    """Fewer valid candidates than selection_width must leave (-inf, -1) in trailing slots."""
+
+    batch, beam_width, candidate_width, selection_width = 2, 128, 3, 4
+    cumulative = torch.zeros(batch * beam_width, device="cuda")
+    logprobs = torch.zeros((batch, beam_width * candidate_width), device="cuda")
+    valid = torch.zeros_like(logprobs, dtype=torch.bool)
+    # Request 0 has 2 valid candidates across tiles (< selection_width); request 1 has none.
+    logprobs[0, 5] = 1.5
+    valid[0, 5] = True
+    logprobs[0, 300] = 2.5
+    valid[0, 300] = True
+    logprobs_2d = logprobs.reshape(-1, candidate_width)
+    valid_2d = valid.reshape(-1, candidate_width)
+
+    scratch = allocate_beam_selection_scratch(
+        batch, beam_width, candidate_width, selection_width, cumulative.device
+    )
+    scores, flat, stride = _hierarchical_topk_out(
+        cumulative,
+        logprobs_2d,
+        valid_2d,
+        batch,
+        beam_width,
+        candidate_width,
+        selection_width,
+        scratch,
+        mask_invalid_indices=True,
+    )
+    expected = _merge_reference(
+        cumulative, logprobs_2d, valid_2d, beam_width, candidate_width, selection_width
+    )
+    for request, (want_scores, want_flat) in enumerate(expected):
+        got_scores = scores[request, :selection_width]
+        got_flat = flat[request, :selection_width]
+        assert torch.equal(got_flat, want_flat), f"request {request}: flat indices diverged"
+        assert torch.equal(got_scores, want_scores), f"request {request}: scores diverged"
+        assert stride >= selection_width
+
+    assert flat[0, :selection_width].tolist() == [300, 5, -1, -1]
+    assert scores[0, :2].tolist() == [2.5, 1.5]
+    assert torch.isneginf(scores[0, 2:selection_width]).all().item()
+    assert flat[1, :selection_width].tolist() == [-1, -1, -1, -1]
+    assert torch.isneginf(scores[1, :selection_width]).all().item()
 
 
 def _flash_supported() -> bool:
