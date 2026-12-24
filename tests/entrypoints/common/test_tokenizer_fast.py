@@ -103,8 +103,8 @@ def test_cleanup_change_after_cached_probe_preserves_decode_parity() -> None:
             )
 
 
-@pytest.mark.l1
-@pytest.mark.parametrize("skip_special_tokens", [False, True])
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("skip_special_tokens", [False, True])  # type: ignore[misc]
 def test_special_tokens_use_verified_backend_with_explicit_flags(
     monkeypatch: pytest.MonkeyPatch, skip_special_tokens: bool
 ) -> None:
@@ -127,7 +127,7 @@ def test_special_tokens_use_verified_backend_with_explicit_flags(
     assert [fast_decode(tokenizer, seq, skip_special_tokens) for seq in sequences] == expected
 
 
-@pytest.mark.l1
+@pytest.mark.l1  # type: ignore[misc]
 def test_matching_flags_do_not_bypass_wrapper_specific_behavior(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -136,13 +136,15 @@ def test_matching_flags_do_not_bypass_wrapper_specific_behavior(
     original = tokenizer.decode
 
     def custom_decode(ids: list[int], **kwargs: object) -> str:
-        return original(ids, **kwargs) + " wrapper-specific"
+        text = original(ids, **kwargs)
+        assert isinstance(text, str)
+        return text + " wrapper-specific"
 
     monkeypatch.setattr(tokenizer, "decode", custom_decode)
     assert _rust_decode_verified(tokenizer, _rust_backend(tokenizer)) is False
 
 
-@pytest.mark.l1
+@pytest.mark.l1  # type: ignore[misc]
 def test_multi_token_wrapper_behavior_disables_raw_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -154,7 +156,9 @@ def test_multi_token_wrapper_behavior_disables_raw_path(
     original_decode = tokenizer._decode
 
     def custom_decode(*args: object, **kwargs: object) -> str:
-        return original_decode(*args, **kwargs).replace(" <sid>", "<sid>")
+        text = original_decode(*args, **kwargs)
+        assert isinstance(text, str)
+        return text.replace(" <sid>", "<sid>")
 
     monkeypatch.setattr(tokenizer, "_decode", custom_decode)
     mixed = [0, special]  # "hello" next to "<sid>"
@@ -169,6 +173,35 @@ def test_multi_token_wrapper_behavior_disables_raw_path(
         assert fast_batch_decode(tokenizer, [mixed], skip_special_tokens) == tokenizer.batch_decode(
             [mixed], skip_special_tokens=skip_special_tokens
         )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("skip_special_tokens", [False, True])  # type: ignore[misc]
+def test_adjacent_special_markers_disable_raw_path(
+    monkeypatch: pytest.MonkeyPatch, skip_special_tokens: bool
+) -> None:
+    tokenizer = _make_tokenizer(False)
+    markers = ["<|sid_begin|>", "<s_a_1>", "<s_b_2>", "<s_c_3>", "<|sid_end|>"]
+    tokenizer.add_special_tokens({"additional_special_tokens": markers})
+    token_ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
+    backend = _rust_backend(tokenizer)
+    assert backend is not None
+    original_decode = tokenizer._decode
+
+    def custom_decode(*args: object, **kwargs: object) -> str:
+        text = original_decode(*args, **kwargs)
+        assert isinstance(text, str)
+        return text.replace("> <", "><")
+
+    monkeypatch.setattr(tokenizer, "_decode", custom_decode)
+    sequence = list(token_ids)
+    expected = tokenizer.decode(sequence, skip_special_tokens=skip_special_tokens)
+    expected_batch = tokenizer.batch_decode([sequence], skip_special_tokens=skip_special_tokens)
+    if not skip_special_tokens:
+        assert backend.decode(sequence, skip_special_tokens=False) != expected
+    assert _rust_decode_verified(tokenizer, backend) is False
+    assert fast_decode(tokenizer, sequence, skip_special_tokens) == expected
+    assert fast_batch_decode(tokenizer, [sequence], skip_special_tokens) == expected_batch
 
 
 pytestmark = pytest.mark.cpu_test

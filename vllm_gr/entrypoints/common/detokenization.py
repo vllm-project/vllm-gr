@@ -26,9 +26,9 @@ backend, while using the default on the fast path can drop ChatML markers from
 the prompt prefix and silently corrupt downstream text slicing (evaluators
 slice ``text[len(prompt):]``).  Wrapper-specific added-token behavior can still
 differ under matching flags.  ``_rust_decode_verified`` therefore probes every
-*special* added token (alone and next to a regular id), plus a small sample of
-regular ones, once per tokenizer and enables the Rust path only when both
-decoders agree.  ``skip_special_tokens``
+*special* added token (alone, next to a regular id, and adjacent to every
+special id), plus a small sample of regular ones, once per tokenizer and
+enables the Rust path only when both decoders agree.  ``skip_special_tokens``
 defaults to ``False``, matching the no-kwarg call sites (and transformers v5's
 default), so ChatML markers in the prompt prefix are preserved and the prefix
 round-trips exactly.
@@ -58,11 +58,11 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
     """True iff the raw Rust backend decodes added tokens like the HF wrapper.
 
     Probed once per tokenizer instance (cached weakly).  Every *special*
-    added token is compared alone and next to a regular token (the wrapper can
-    diverge only in a multi-token context), plus a small sample of regular
-    added tokens, under both ``skip_special_tokens`` values.  Wrapper cleanup
-    can change multi-token sequences, so it must be disabled before using the
-    raw backend.
+    added token is compared alone, next to a regular token, and in every
+    adjacent special-token pair (the wrapper can diverge only in a multi-token
+    context), plus a small sample of regular added tokens, under both
+    ``skip_special_tokens`` values.  Wrapper cleanup can change multi-token
+    sequences, so it must be disabled before using the raw backend.
     """
     # Check before the cached probe: this setting can change at runtime.
     if getattr(tokenizer, "clean_up_tokenization_spaces", False):
@@ -106,6 +106,11 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
                 for token_id in special_ids:
                     probe_sequences.append([neighbor, token_id])
                     probe_sequences.append([token_id, neighbor])
+            # Wrapper cleanup can also rewrite spacing between adjacent special
+            # markers, so probe every ordered special-token pair.
+            for left in special_ids:
+                for right in special_ids:
+                    probe_sequences.append([left, right])
         ok = True
         for ids in probe_sequences:
             for skip_special_tokens in (False, True):
