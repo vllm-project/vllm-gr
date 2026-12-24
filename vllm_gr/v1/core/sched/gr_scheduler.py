@@ -14,6 +14,10 @@ from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
+from vllm_gr.v1.core.sched.user_store_hooks import (
+    get_user_store_scheduler,
+    release_user_store_save_pins,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -87,6 +91,38 @@ def _sync_gr_sessions_after_native_finish(scheduler, finished_requests, finished
         from vllm_gr.v1.core.sched.beam_async_scheduler import _drain_resources
 
         _drain_resources(scheduler, session)
+
+
+def _has_pending_populate_save(scheduler, session) -> bool:
+    """Check whether this successful terminal result is still waiting on save I/O."""
+    store = get_user_store_scheduler(scheduler)
+    if store is None or session.user_kv is None:
+        return False
+    result = session._pending_terminal_result
+    return (
+        session.user_kv.ref.operation == "populate"
+        and result is not None
+        and result.failure is None
+        and store.has_pending_save(session.request_ids[0])
+    )
+
+
+def _abort_gr_owner_waiting_for_save(scheduler, request_ids) -> None:
+    """Cancel a held terminal result even if native has already finished its Request."""
+    from vllm_gr.v1.core.sched.beam_async_scheduler import (
+        _gr_session_ready_to_finalize,
+        finish_gr_session,
+    )
+    from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
+
+    owner = getattr(scheduler, "_gr_v1_sessions", {}).get(getattr(scheduler, "_gr_owner", None))
+    if (
+        owner is not None
+        and (request_ids is None or any(req_id in request_ids for req_id in owner.request_ids))
+        and _gr_session_ready_to_finalize(owner)
+        and _has_pending_populate_save(scheduler, owner)
+    ):
+        finish_gr_session(scheduler, owner, GRSessionStatus.ABORTED)
 
 
 def _find_gr_output(result, request_id):
@@ -207,10 +243,11 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
     request_id = session.session_id
     target_outputs, target_output = _find_gr_output(result, request_id)
 
-    if not _gr_session_ready_to_finalize(session):
+    if not _gr_session_ready_to_finalize(session) or _has_pending_populate_save(scheduler, session):
         # Native stop detection can race ahead of a queued GR successor. Keep
-        # the request open at the frontend until the GR session has drained;
-        # the finalizer will synthesize the one authoritative terminal frame.
+        # the request open at the frontend until dispatches and the pending
+        # save receipt have drained. This also retains the owner so a save
+        # with no forward work can run before the next GR session.
         if session.status == GRSessionStatus.FINISHING and session.terminal_result_pending:
             for member_id in session.request_ids:
                 _, member_output = _find_gr_output(result, member_id)
@@ -370,6 +407,8 @@ class GRSchedulerMixin(_SchedulerBase):
         request_ids = _expand_gr_abort_request_ids(self, request_ids, finished_status)
         result = super().finish_requests(request_ids, finished_status)
         _sync_gr_sessions_after_native_finish(self, result, finished_status)
+        if getattr(finished_status, "name", "") == "FINISHED_ABORTED":
+            _abort_gr_owner_waiting_for_save(self, request_ids)
         return result
 
     def reset_prefix_cache(
@@ -442,6 +481,7 @@ class GRSchedulerMixin(_SchedulerBase):
 
         retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
+        store = get_user_store_scheduler(self)
         sessions = getattr(self, "_gr_v1_sessions", {})
         dispatched_sessions = {
             sid: sessions[sid]
@@ -485,6 +525,8 @@ class GRSchedulerMixin(_SchedulerBase):
             native_update_ids.difference_update(added_update_ids)
             if not native_update_ids:
                 delattr(self, _GR_NATIVE_UPDATE_IDS_ATTR)
+            if store is not None:
+                release_user_store_save_pins(self)
 
         for session in dispatched_sessions.values():
             _suppress_batch_member_outputs(result, session)
@@ -497,7 +539,17 @@ class GRSchedulerMixin(_SchedulerBase):
         if retired_session is not None and retired_session.terminal_result_pending:
             updated_sessions.append(retired_session)
         owner = sessions.get(getattr(self, "_gr_owner", None))
-        if owner is not None and owner.terminal_result_pending and not owner.issued_stages:
+        if (
+            owner is not None
+            and owner.terminal_result_pending
+            and (
+                not owner.issued_stages
+                or (store is not None and scheduler_output.total_num_scheduled_tokens == 0)
+            )
+            and all(session is not owner for session in updated_sessions)
+        ):
+            # A save receipt in a transfer-only step has no Beam dispatch or
+            # retirement metadata to trigger the finalizer by itself.
             updated_sessions.append(owner)
         for outputs in result.values():
             for output in outputs.outputs:
