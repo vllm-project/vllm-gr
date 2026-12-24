@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import torch
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
@@ -20,19 +21,24 @@ from vllm_gr.v1.attention.backends.hstu_attn import (
 )
 
 _HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
+_CUDA_HSTU_SUPPORTED_MAJORS = (8, 9, 10, 12)
 _CUDA_HSTU_SUPPORTED_HEAD_SIZES = (32, 64, 128, 256)
-_SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
+_SM100_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
+# FBGEMM d6249db routes FP16/BF16 on SM120 to hstu_varlen_fwd_80.
+_SM100_MAJOR = 10
 
 
-def _is_sm100_or_newer(device: torch.device | None = None) -> bool:
+def _cuda_major(device: torch.device | None = None) -> int | None:
     if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability(device)[0] >= 10
+        return None
+    return torch.cuda.get_device_capability(device)[0]
 
 
-def _supported_head_sizes() -> tuple[int, ...]:
-    if _is_sm100_or_newer():
-        return _SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES
+def _supported_head_sizes(major: int | None) -> tuple[int, ...]:
+    if major is not None and major not in _CUDA_HSTU_SUPPORTED_MAJORS:
+        return ()
+    if major == _SM100_MAJOR:
+        return _SM100_HSTU_SUPPORTED_HEAD_SIZES
     return _CUDA_HSTU_SUPPORTED_HEAD_SIZES
 
 
@@ -110,7 +116,13 @@ class CudaHSTUAttentionMetadataBuilder(
 class CudaHSTUAttentionImpl(HSTUAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        supported_head_sizes = _supported_head_sizes()
+        self._capability_major = _cuda_major()
+        supported_head_sizes = _supported_head_sizes(self._capability_major)
+        if not supported_head_sizes:
+            raise ValueError(
+                "CUDA HSTU requires compute capability major in "
+                f"{_CUDA_HSTU_SUPPORTED_MAJORS}, got {self._capability_major}"
+            )
         if self.head_size not in supported_head_sizes:
             raise ValueError(
                 f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
@@ -128,9 +140,9 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         value: torch.Tensor,
         state: HSTUAttentionMetadata,
     ) -> torch.Tensor:
-        if state.scaling_seqlen != state.max_seq_len and _is_sm100_or_newer(query.device):
+        if state.scaling_seqlen != state.max_seq_len and self._capability_major == _SM100_MAJOR:
             raise NotImplementedError(
-                "SM100+ HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
+                "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
                 "this batch requires a separate normalization divisor"
             )
         return hstu_attn_forward(
@@ -150,8 +162,12 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
 
 class CudaHSTUAttentionBackend(HSTUAttentionBackend):
     @classmethod
+    def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
+        return capability is not None and capability.major in _CUDA_HSTU_SUPPORTED_MAJORS
+
+    @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
-        return head_size in _supported_head_sizes()
+        return head_size in _supported_head_sizes(_cuda_major())
 
     @staticmethod
     def get_name() -> str:
