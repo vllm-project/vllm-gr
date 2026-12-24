@@ -12,6 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.v1.outputs import AsyncModelRunnerOutput
+
+from vllm_gr.models.registry import ranking_gr_model
+from vllm_gr.v1.worker import ranking_v2
 
 from .input_batch import (
     BULK_UPLOAD_MIN_ELEMENTS,
@@ -35,6 +39,31 @@ if TYPE_CHECKING:
     from .beam_runner import AscendBeamExecution
     from .ops.beam_kernel import BeamAdvanceWorkspace
     from .ops.candidate_topk import CandidateWorkspace
+
+
+class _AscendAsyncRankingOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
+    """Fence candidate-score D2H before the native output consumer runs."""
+
+    def __init__(self, runner, output, prompt_logprobs):
+        self.model_runner_output = output
+        self.copy_event = torch.npu.Event()
+        stream = torch.npu.current_stream()
+        self.prompt_logprobs = {
+            req_id: values.to_cpu_nonblocking() for req_id, values in prompt_logprobs.items()
+        }
+        for values in prompt_logprobs.values():
+            values.logprob_token_ids.record_stream(stream)
+            values.logprobs.record_stream(stream)
+            values.selected_token_ranks.record_stream(stream)
+        self.copy_event.record(stream)
+
+    def get_kv_connector_output(self):
+        return self.model_runner_output.kv_connector_output
+
+    def get_output(self):
+        self.copy_event.synchronize()
+        self.model_runner_output.prompt_logprobs_dict = self.prompt_logprobs
+        return self.model_runner_output
 
 
 _NUMPY_INT_DTYPES = {torch.int32: np.int32, torch.int64: np.int64}
@@ -76,6 +105,12 @@ class AscendModelRunner:
         self._gr_ready = False
         self._gr_attention_layers: tuple[Any, ...] = ()
         self._gr_pending_stage_sample: bool | Exception = False
+        self._gr_last_input_batch: Any = None
+        self._ranking_model = ranking_gr_model(vllm_config)
+        self._ranking_async = self._ranking_model and bool(
+            getattr(vllm_config.scheduler_config, "async_scheduling", False)
+        )
+        self._ranking_pending_output: Any = None
 
     @property
     def model_config(self) -> ModelConfig:
@@ -83,12 +118,17 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
-        ):
+        self._qwen_model = config.hf_config.model_type in ("qwen3", "qwen3_moe")
+        ranking_model = config.hf_config.model_type == "hstu"
+        if ranking_model != self._ranking_model:
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ranking model detection disagrees with the registry: "
+                f"{ranking_model} != {self._ranking_model}"
+            )
+        if not (self._qwen_model or self._ranking_model) or config.quantization is not None:
+            raise NotImplementedError(
+                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE"
+                " models, plus dense HSTU ranking"
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
@@ -328,13 +368,18 @@ class AscendModelRunner:
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
-        return prepare_input_batch(
+        states, batch = prepare_input_batch(
             self.requests,
             scheduler_output,
             decode_token_ids,
             block_size=cache.block_size,
             num_blocks=cache.num_blocks,
         )
+        if self._ranking_model:
+            facts = ranking_v2.prepare_ranking_batch_v2(self, batch)
+            batch = replace(batch, ranking_batch=facts)
+            self._gr_last_input_batch = batch
+        return states, batch
 
     def execute_model(self, scheduler_output, intermediate_tensors=None):
         if not self._weights_valid:
@@ -342,6 +387,8 @@ class AscendModelRunner:
         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
 
         if self.beam_execution is None:
+            if self._ranking_model:
+                return self._execute_ranking(scheduler_output)
             raise NotImplementedError("Ascend GR does not implement ordinary LLM sampling")
         from vllm_gr.v1.worker.runner import require_gr_runner
 
@@ -367,6 +414,41 @@ class AscendModelRunner:
         self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
         return ModelRunnerOutput(req_ids=[])
 
+    def _execute_ranking(self, scheduler_output):
+        """Score one dense ranking frame.
+
+        Ranking schedules ordinary tokens but publishes one score per
+        candidate instead of sampled ids, so the frame is executed here and
+        turned into the scheduler ranking output straight away.
+        """
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        ranking_v2.record_ranking_requests_v2(self, scheduler_output)
+        ranking_v2.forget_ranking_requests_v2(
+            self, getattr(scheduler_output, "finished_req_ids", ())
+        )
+        result = self.execute_step(
+            scheduler_output,
+            decode_token_ids={},
+        )
+        if not result.req_ids or result.logits is None:
+            return ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
+
+        output = ranking_v2.maybe_return_ranking_output_v2(
+            self,
+            result.logits,
+            self._gr_last_input_batch,
+            async_output_factory=_AscendAsyncRankingOutput,
+        )
+        if output is None:
+            output = ModelRunnerOutput(req_ids=list(result.req_ids), sampled_token_ids=[])
+        if not self._ranking_async:
+            return output
+        # Async scheduling splits the step: execute_model returns nothing the
+        # scheduler can use yet and sample_tokens hands it the finished frame.
+        self._ranking_pending_output = output
+        return None
+
     def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
         assert self.beam_execution is not None
         return self.beam_execution.execute(scheduler_output)
@@ -387,6 +469,14 @@ class AscendModelRunner:
         return self.beam_execution.sample()
 
     def sample_tokens(self, grammar_output=None):
+        if self._ranking_async:
+            output = self._ranking_pending_output
+            if output is None:
+                raise RuntimeError("No pending HSTU ranking frame")
+            self._ranking_pending_output = None
+            if isinstance(output, AsyncModelRunnerOutput):
+                return output.get_output()
+            return output
         pending = self._gr_pending_stage_sample
         if pending is False:
             raise RuntimeError("No pending GR sampling stage")
@@ -445,7 +535,14 @@ class AscendModelRunner:
         return self._causal_mask
 
     def _forward_hidden(
-        self, input_ids, position_ids, metadata, *, piecewise=None, use_compiled=False
+        self,
+        input_ids,
+        position_ids,
+        metadata,
+        *,
+        piecewise=None,
+        use_compiled=False,
+        ranking_batch=None,
     ):
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
@@ -478,12 +575,19 @@ class AscendModelRunner:
                 slot_mapping=slot_mapping,
             ),
         ):
-            return self.get_model()(
-                input_ids=input_ids,
-                positions=position_ids,
-                intermediate_tensors=None,
-                inputs_embeds=None,
-            )
+            model_inputs = {
+                "input_ids": input_ids,
+                "positions": position_ids,
+                "intermediate_tensors": None,
+                "inputs_embeds": None,
+            }
+            # HSTU ranking requires the key even when there are no candidate
+            # facts (memory profiling runs a dummy forward and the model
+            # returns zeros); models that do not rank ignore it via **kwargs.
+            if self._ranking_model:
+                model_inputs["ranking_batch"] = ranking_batch
+            model = self.get_model()
+            return model(**model_inputs)
 
     def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
@@ -507,6 +611,7 @@ class AscendModelRunner:
         logits_projection=None,
         user_kv_prefill_tokens=None,
         require_full_decode=False,
+        ranking_batch=None,
     ) -> torch.Tensor:
         from vllm.config import set_current_vllm_config
 
@@ -553,13 +658,22 @@ class AscendModelRunner:
                     raise UserKVGraphReplayRejected(
                         "user_kv requires a live xllm Beam Decode FULL graph"
                     )
-                hidden = self._forward_hidden(input_ids, position_ids, metadata)
-            selected = hidden if indices is None else hidden.index_select(0, indices)
-            logits = (
-                self.get_model().compute_logits(selected)
-                if logits_projection is None
-                else logits_projection(selected)
-            )
+                hidden = self._forward_hidden(
+                    input_ids, position_ids, metadata, ranking_batch=ranking_batch
+                )
+            if ranking_batch is not None:
+                # Ranking scores every scheduled token position and the
+                # schedule keeps the candidates at the tail of each
+                # request, so the per-token scores are already the output.
+                # Reducing them to the sampler rows would drop candidates.
+                logits = hidden
+            else:
+                selected = hidden if indices is None else hidden.index_select(0, indices)
+                logits = (
+                    self.get_model().compute_logits(selected)
+                    if logits_projection is None
+                    else logits_projection(selected)
+                )
         if logits is None:
             raise RuntimeError("Single-rank Ascend model did not produce logits")
         return logits
@@ -642,6 +756,7 @@ class AscendModelRunner:
             metadata,
             logits_projection=logits_projection,
             user_kv_prefill_tokens=user_kv_prefill_tokens,
+            ranking_batch=getattr(batch, "ranking_batch", None),
         )
         self.requests = states
         return EagerStepOutput(req_ids, logits)

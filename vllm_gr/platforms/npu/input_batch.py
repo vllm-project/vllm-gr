@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeAlias
 
 import numpy as np
@@ -37,6 +37,8 @@ class EagerInputBatch:
     block_tables: tuple[tuple[int, ...], ...]
     slot_mapping: HostVector
     logits_indices: tuple[int, ...]
+    # Filled by the runner after the schedule is folded in.
+    ranking_batch: object = field(default=None, repr=False, compare=False)
 
 
 def _single_group(block_ids: tuple[list[int], ...]) -> tuple[int, ...]:
