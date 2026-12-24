@@ -19,13 +19,8 @@ from vllm_gr.config import (
     load_gr_config,
     write_canonical_gr_config,
 )
-from vllm_gr.config.models import (
-    resolve_constraint_backend,
-)
-from vllm_gr.config.parser import (
-    GR_CONFIG_KEY,
-    validate_additional_keys,
-)
+from vllm_gr.config.models import resolve_constraint_backend
+from vllm_gr.config.parser import GR_CONFIG_KEY, validate_additional_keys
 from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.platforms.interface import GRPlatform
 
@@ -59,6 +54,64 @@ def _beam_worker_decision_default(
         if worker_decision is None:
             return True
     return worker_decision
+
+
+def _ranking_model_requested(model_ref):
+    """Return whether the requested model is a vLLM-GR ranking model.
+
+    ``create_engine_config`` resolves the HF config later, so the registry
+    match is read from ``config.json`` while the worker class is still open.
+    """
+    from vllm_gr.models.registry import ranking_model_requested_from_config
+
+    if not isinstance(model_ref, str) or not model_ref:
+        return False
+    config_path = Path(model_ref) / "config.json"
+    try:
+        with config_path.open(encoding="utf-8") as handle:
+            model_config = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(model_config, Mapping):
+        return False
+    return ranking_model_requested_from_config(model_config)
+
+
+def _apply_ranking_model_defaults(config) -> None:
+    """Dense ranking returns one score per candidate, not text.
+
+    The whole prompt must reach the model in one pass, so chunked prefill
+    and prefix caching are both off and the runner is the plain generate one.
+    Dense ranking runs on ModelRunner V2 only.
+    """
+    from vllm_gr.models.registry import ranking_gr_model
+
+    if ranking_gr_model(config):
+        config.scheduler_config.enable_chunked_prefill = False
+        config.cache_config.enable_prefix_caching = False
+        config.model_config.runner_type = "generate"
+        # Dense ranking carries one score per candidate, so the model emits a
+        # single logit per position. vLLM caps logprob requests by this value,
+        # and the 0.34 warmup asks for the maximum, so it must stay at 1.
+        config.model_config.max_logprobs = 1
+        get_current_gr_platform(required=False).configure_ranking_model(config)
+        _validate_ranking_prefill_budget(config)
+
+
+def _validate_ranking_prefill_budget(config) -> None:
+    for owner in (config, getattr(config, "scheduler_config", None)):
+        resolver = getattr(owner, "resolve_unchunked_prefill", None)
+        if callable(resolver):
+            resolver()
+            return
+    scheduler = config.scheduler_config
+    model_len = config.model_config.max_model_len
+    if scheduler.max_num_batched_tokens < model_len:
+        raise ValueError(
+            "Dense ranking disables chunked prefill, so max_num_batched_tokens "
+            f"({scheduler.max_num_batched_tokens}) must be at least "
+            f"max_model_len ({model_len})"
+        )
 
 
 def _backend_name(value: object) -> str:
@@ -95,12 +148,26 @@ def create_engine_config(self, usage_context=None, headless=False):
     if requested_backend is None:
         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
     requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
+    ranking_requested = _ranking_model_requested(getattr(self, "model", None))
+    if ranking_requested:
+        self.enable_chunked_prefill = False
     additional = getattr(self, "additional_config", None)
     if not isinstance(additional, Mapping) or not any(
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
         for key in additional
     ):
-        return origin_create_engine_config(self, usage_context, headless)
+        if ranking_requested and getattr(self, "worker_cls", None) in (None, "auto"):
+            native_args = copy(self)
+            native_args.worker_cls = get_current_gr_platform().get_gr_worker_cls()
+            config = origin_create_engine_config(native_args, usage_context, headless)
+        else:
+            config = origin_create_engine_config(self, usage_context, headless)
+        _apply_ranking_model_defaults(config)
+        if ranking_requested:
+            from vllm_gr.config.scheduler import select_gr_scheduler
+
+            select_gr_scheduler(config)
+        return config
     # Upstream can add kernel selectors to its dictionary during construction.
     # Give each creation its own copy, including when creation raises.
     validate_additional_keys(additional)
@@ -137,10 +204,11 @@ def create_engine_config(self, usage_context=None, headless=False):
         effective_gr_config = replace(
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
-    needs_worker = beam_configured or gr_custom
+    needs_worker = beam_configured or gr_custom or ranking_requested
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
     config = origin_create_engine_config(native_args, usage_context, headless)
+    _apply_ranking_model_defaults(config)
     worker_decision = _beam_worker_decision_default(
         service,
         beam_width_configured=beam_configured,

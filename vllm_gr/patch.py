@@ -229,7 +229,24 @@ def initialize_required_beam_patches() -> BeamPatchReport:
 
 def initialize_engine_core_beam_patches() -> BeamPatchReport:
     """Install only capabilities required by an EngineCore process."""
-    return _initialize_beam_patch_plan(_engine_core_beam_patches())
+    report = _initialize_beam_patch_plan(_engine_core_beam_patches())
+    _install_ranking_v2_hooks()
+    return report
+
+
+def _install_ranking_v2_hooks() -> None:
+    """Install ranking V2 hooks inside the EngineCore process.
+
+    The general plugin runs in the frontend only, so the EngineCore process
+    installs them through the selected GR platform on its native V2 runner.
+    """
+    try:
+        from vllm_gr.platforms import get_current_gr_platform
+
+        integration = get_current_gr_platform()
+    except Exception:
+        return
+    integration.install_ranking_attention_hooks()
 
 
 def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
