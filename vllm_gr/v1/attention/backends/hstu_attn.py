@@ -254,9 +254,10 @@ class HSTUAttentionImpl(AttentionImpl):
             state = find_hstu_attention_metadata(attn_metadata)
         if state is None:
             raise RuntimeError("HSTU attention metadata is missing for a real forward")
-        if query.shape[0] != state.packed_tokens:
+        packed_rows = (query.shape[0], key.shape[0], value.shape[0])
+        if packed_rows != (state.packed_tokens,) * 3:
             raise ValueError(
-                f"HSTU packed query rows {query.shape[0]} do not match metadata "
+                f"HSTU packed q/k/v rows {packed_rows} must all equal metadata "
                 f"packed_tokens {state.packed_tokens}"
             )
 
