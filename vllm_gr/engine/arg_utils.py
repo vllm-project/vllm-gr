@@ -19,6 +19,7 @@ from vllm_gr.config import (
     load_gr_config,
     write_canonical_gr_config,
 )
+from vllm_gr.config.execution import is_user_store_connector
 from vllm_gr.config.models import (
     resolve_constraint_backend,
 )
@@ -140,6 +141,11 @@ def create_engine_config(self, usage_context=None, headless=False):
     needs_worker = beam_configured or gr_custom
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
+    if (
+        is_user_store_connector(native_args)
+        and getattr(native_args, "kv_offloading_size", None) is not None
+    ):
+        raise ValueError("UserStoreConnector cannot be combined with kv_offloading_size")
     config = origin_create_engine_config(native_args, usage_context, headless)
     worker_decision = _beam_worker_decision_default(
         service,
@@ -157,7 +163,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     # into ``attention_config.backend`` (part of vLLM's selector cache key)
     # right before building its runner.
     config.additional_config.pop("vllm_gr_limits", None)
-    if effective_gr_config.user_kv.enabled:
+    if effective_gr_config.user_kv.enabled or is_user_store_connector(config):
         from vllm_gr.config.execution import validate_user_kv_startup
 
         validate_user_kv_startup(config, service)

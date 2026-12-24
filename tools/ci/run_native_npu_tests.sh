@@ -57,6 +57,8 @@ python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
 e2e=(tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
      tests/e2e/test_onerec_sessions_npu.py
      tests/e2e/test_engine_entrypoint_startup_npu.py)
+e2e+=("tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1[disabled]"
+      "tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_store_graph_b1[local_host]")
 if [[ "$phase" == nightly ]]; then
     e2e+=(tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
           tests/e2e/test_dynamic_beam_npu.py::test_npu_dynamic_beam_full_model_eager_graph)

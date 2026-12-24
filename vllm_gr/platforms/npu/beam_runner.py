@@ -605,6 +605,8 @@ class AscendBeamExecution:
                 if self.pending is not None and not self._failed:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
+            if getattr(self.runner, "_user_store_connector", None) is not None:
+                self.runner.kv_cache.apply_scheduler_updates(frame)
             self.last_retirement = metadata
         output = GRModelRunnerOutput.logical()
         setattr(

@@ -34,6 +34,19 @@ def _runner(events: list[str], beam: bool = True) -> SimpleNamespace:
     )
 
 
+def test_user_store_rejects_reload_before_graph_teardown() -> None:
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    events: list[str] = []
+    runner = _runner(events)
+    runner.vllm_config = SimpleNamespace(kv_transfer_config={"kv_connector": "UserStoreConnector"})
+    runner.graph_manager = SimpleNamespace(close=lambda: events.append("close"))
+    cache = runner.kv_cache = object()
+    with pytest.raises(ValueError, match="requires an engine restart"):
+        AscendModelRunner.reload_weights(runner)
+    assert not events and runner._weights_valid and runner.kv_cache is cache
+
+
 @pytest.mark.parametrize("beam", [True, False])  # type: ignore[misc]
 def test_native_weight_reload_refreshes_after_success(
     monkeypatch: pytest.MonkeyPatch, beam: bool

@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from vllm_gr.config.execution import is_user_store_connector
+
 from .input_batch import (
     BULK_UPLOAD_MIN_ELEMENTS,
     HostVector,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+    from vllm.v1.worker.gpu.kv_connector import KVConnector
 
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -64,6 +67,7 @@ class AscendModelRunner:
         self.model: Module | None = None
         self.model_memory_usage = 0
         self.kv_cache: PagedKVCache | None = None
+        self._user_store_connector: KVConnector | None = None
         self.requests: dict[str, RequestState] = {}
         self._causal_mask: torch.Tensor | None = None
         self.beam_execution: AscendBeamExecution | None = None
@@ -284,6 +288,8 @@ class AscendModelRunner:
         is_checkpoint_format: bool = True,
     ) -> None:
         """Reload drained model weights and all derived stage projections."""
+        if is_user_store_connector(self.vllm_config):
+            raise ValueError("UserStoreConnector requires an engine restart to change weights")
         from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
         if not self._weights_valid:
@@ -365,6 +371,15 @@ class AscendModelRunner:
         from vllm.v1.outputs import ModelRunnerOutput
 
         self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
+        if self._user_store_connector is not None:
+            from vllm_gr.v1.distributed.kv_transfer.user_store.connector import (
+                has_user_store_step_work,
+            )
+
+            assert self.kv_cache is not None
+            self.kv_cache.apply_scheduler_updates(scheduler_output)
+            if has_user_store_step_work(scheduler_output):
+                return self._user_store_connector.no_forward(scheduler_output)
         return ModelRunnerOutput(req_ids=[])
 
     def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
@@ -436,6 +451,12 @@ class AscendModelRunner:
             cache.caches, self.vllm_config.compilation_config.static_forward_context
         )
         self.kv_cache = cache
+        if is_user_store_connector(self.vllm_config):
+            from vllm.v1.worker.gpu.kv_connector import get_kv_connector
+
+            self._user_store_connector = get_kv_connector(
+                self.vllm_config, config, cache.caches, torch.npu.Stream(device=self.device)
+            )
 
     def _mask(self) -> torch.Tensor:
         from .attention import create_causal_mask
@@ -704,6 +725,7 @@ class AscendModelRunner:
         self._registered_layers.clear()
 
     def shutdown(self) -> None:
+        self._user_store_connector = None
         self._weights_valid = False
         self._gr_ready = False
         with ExitStack() as cleanup:
