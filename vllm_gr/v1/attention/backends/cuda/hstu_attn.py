@@ -21,23 +21,18 @@ from vllm_gr.v1.attention.backends.hstu_attn import (
 
 _HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
 _CUDA_HSTU_SUPPORTED_HEAD_SIZES = (32, 64, 128, 256)
-_SM100_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
+_SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
 
 
-def _cuda_device_capability(device: torch.device | None = None) -> tuple[int, int] | None:
+def _is_sm100_or_newer(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
-        return None
-    return torch.cuda.get_device_capability(device)
+        return False
+    return torch.cuda.get_device_capability(device)[0] >= 10
 
 
-def _is_sm100(device: torch.device | None = None) -> bool:
-    capability = _cuda_device_capability(device)
-    return capability is not None and capability[0] >= 10
-
-
-def _supported_head_sizes(device: torch.device | None = None) -> tuple[int, ...]:
-    if _is_sm100(device):
-        return _SM100_HSTU_SUPPORTED_HEAD_SIZES
+def _supported_head_sizes() -> tuple[int, ...]:
+    if _is_sm100_or_newer():
+        return _SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES
     return _CUDA_HSTU_SUPPORTED_HEAD_SIZES
 
 
@@ -115,10 +110,9 @@ class CudaHSTUAttentionMetadataBuilder(
 class CudaHSTUAttentionImpl(HSTUAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        supported_head_sizes = _supported_head_sizes()
-        if self.head_size not in supported_head_sizes:
+        if not CudaHSTUAttentionBackend.supports_head_size(self.head_size):
             raise ValueError(
-                f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
+                f"CUDA HSTU requires head_size in {_supported_head_sizes()}, got {self.head_size}"
             )
         if self.num_heads != self.num_kv_heads:
             raise ValueError(
@@ -133,9 +127,9 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         value: torch.Tensor,
         state: HSTUAttentionMetadata,
     ) -> torch.Tensor:
-        if state.scaling_seqlen != state.max_seq_len and _is_sm100(query.device):
+        if state.scaling_seqlen != state.max_seq_len and _is_sm100_or_newer(query.device):
             raise NotImplementedError(
-                "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
+                "SM100+ HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
                 "this batch requires a separate normalization divisor"
             )
         return hstu_attn_forward(
