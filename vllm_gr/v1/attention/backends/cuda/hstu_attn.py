@@ -110,9 +110,10 @@ class CudaHSTUAttentionMetadataBuilder(
 class CudaHSTUAttentionImpl(HSTUAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        if not CudaHSTUAttentionBackend.supports_head_size(self.head_size):
+        supported_head_sizes = _supported_head_sizes()
+        if self.head_size not in supported_head_sizes:
             raise ValueError(
-                f"CUDA HSTU requires head_size in {_supported_head_sizes()}, got {self.head_size}"
+                f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
             )
         if self.num_heads != self.num_kv_heads:
             raise ValueError(
