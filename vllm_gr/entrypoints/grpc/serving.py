@@ -9,6 +9,7 @@ import uuid
 
 import grpc
 import numpy as np
+from msgspec.structs import replace
 from smg_grpc_servicer.vllm.servicer import VllmEngineServicer
 from vllm import SamplingParams
 from vllm.exceptions import (
@@ -20,8 +21,7 @@ from vllm.sampling_params import RequestOutputKind
 
 from vllm_gr.config import GRConfig
 from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
-from vllm_gr.entrypoints.beam_search.request_params import apply_beam_request_defaults
-from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.entrypoints.beam_search.request_params import resolve_beam_options
 from vllm_gr.v1.beam.admission import (
     beam_limits,
     validate_gr_device_config,
@@ -42,6 +42,20 @@ from vllm_gr.v1.beam.batch_contracts import (
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 from .generated import vllm_engine_pb2 as pb
+
+
+def _beam_key(beam: BeamBatchParams) -> BeamBatchParams:
+    """Compare an explicit default like an omitted schedule, only for batching."""
+    widths = beam.per_parent_beam_widths
+    if widths is None:
+        return beam
+    retained = beam.dynamic_beam_widths or (beam.beam_width,) * beam.max_tokens
+    # A scalar K stays fixed even when the request retains fewer beams.
+    if widths == retained and (
+        beam.candidate_width is None or all(w == beam.candidate_width for w in retained)
+    ):
+        return replace(beam, per_parent_beam_widths=None)
+    return beam
 
 
 class BeamVllmEngineServicer(VllmEngineServicer):
@@ -79,11 +93,13 @@ class BeamVllmEngineServicer(VllmEngineServicer):
         if not messages:
             raise ValueError("requests must not be empty")
         config = getattr(self.engine, "vllm_config", None)
-        gr_config = GRConfig.from_vllm_config(config) if config is not None else None
-        candidate_width = None
-        if gr_config is not None and not beam_limits(config).uses_retained_widths(gr_config):
-            candidate_width = gr_config.beam_candidate_width
+        gr_config = GRConfig.from_vllm_config(config)
+        limits = beam_limits(config)
+        candidate_width = (
+            None if limits.uses_retained_widths(gr_config) else gr_config.beam_candidate_width
+        )
         params_key = None
+        batch_beam = None
         members, identities = [], []
         batch_id = uuid.uuid4().hex
         model_config = self.engine.model_config
@@ -109,20 +125,20 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 raise ValueError("GR beam requires temperature=0 and ignore_eos=true")
             if not source.HasField("max_tokens") or source.max_tokens < 1:
                 raise ValueError("sampling_params.max_tokens must be explicit and positive")
-            if gr_config is not None:
+            if config is not None:
                 validate_gr_generation_budget(gr_config, source.max_tokens)
             options = message.beam_search
             width = options.beam_width or source.n or 1
             if source.n and source.n != width:
                 raise ValueError("sampling_params.n must match beam_search.beam_width")
-            params = apply_beam_request_defaults(
-                config,
-                BeamSearchParams(
-                    beam_width=width,
-                    max_tokens=source.max_tokens,
-                    dynamic_beam_widths=list(options.dynamic_beam_widths) or None,
-                    result_width=options.result_width if options.HasField("result_width") else None,
-                ),
+            params = resolve_beam_options(
+                gr_config,
+                limits=limits,
+                beam_width=width,
+                max_tokens=source.max_tokens,
+                dynamic_beam_widths=list(options.dynamic_beam_widths) or None,
+                per_parent_beam_widths=list(options.per_parent_beam_widths) or None,
+                result_width=options.result_width if options.HasField("result_width") else None,
             )
             final_width = params.dynamic_beam_widths[-1] if params.dynamic_beam_widths else width
             beam = BeamBatchParams(
@@ -151,10 +167,13 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 include_cumulative_logprob=True,
                 include_parent_beam_indices=options.include_parent_beam_indices,
             )
-            key = (beam, output)
+            key = (_beam_key(beam), output)
             if params_key is not None and key != params_key:
                 raise ValueError("members of one GR batch must have identical beam/output options")
             params_key = key
+            # Preserve explicit limits for backend validation in either member order.
+            if batch_beam is None or beam.per_parent_beam_widths is not None:
+                batch_beam = beam
             tokens = self.decode_tokens(message.tokenized)
             if source.HasField("truncate_prompt_tokens"):
                 length = source.truncate_prompt_tokens
@@ -205,12 +224,12 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             )
         if len(set(identities)) != len(identities):
             raise ValueError("request_id must be unique within a batch")
-        assert params_key is not None
+        assert params_key is not None and batch_beam is not None
         request = BeamBatchRequest(
             protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
             batch_id=batch_id,
             items=tuple(members),
-            beam_params=params_key[0],
+            beam_params=batch_beam,
             output_options=params_key[1],
         )
         validate_gr_request(request, config=config)
