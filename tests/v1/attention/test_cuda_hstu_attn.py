@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backend import AttentionCGSupport
+
+from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
+from vllm_gr.v1.attention.backends.hstu_attn import (
+    attach_hstu_attention_metadata,
+    build_hstu_attention_metadata,
+)
+
+
+def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
+    return cuda.CudaHSTUAttentionImpl(
+        num_heads=num_heads,
+        num_kv_heads=2,
+        head_size=head_size,
+        scale=head_size**-0.5,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+
+
+def _metadata(targets: list[int], device: torch.device) -> SimpleNamespace:
+    state = build_hstu_attention_metadata([9, 9], targets, context_len=1, device=device)
+    metadata = SimpleNamespace()
+    attach_hstu_attention_metadata(metadata, state)
+    return metadata
+
+
+@pytest.mark.l1
+@pytest.mark.cpu_test
+class TestCudaHSTUDispatch:
+    @pytest.fixture  # type: ignore[misc]
+    def capability(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
+        get_capability = Mock(return_value=(9, 0))
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", get_capability)
+        return get_capability
+
+    @pytest.fixture  # type: ignore[misc]
+    def load_hstu(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
+        loader = Mock()
+        monkeypatch.setattr(cuda, "_get_hstu_attn", loader)
+        return loader
+
+    @pytest.mark.parametrize(  # type: ignore[misc]
+        "major,minor,sizes",
+        [
+            (7, 0, ()),
+            (8, 0, (32, 64, 128, 256)),
+            (8, 9, (32, 64, 128, 256)),
+            (9, 0, (32, 64, 128, 256)),
+            (10, 0, (64, 128, 256)),
+            (10, 3, (64, 128, 256)),
+            (11, 0, ()),
+            (12, 0, (32, 64, 128, 256)),
+            (13, 0, ()),
+        ],
+    )
+    def test_selector_and_explicit_backend(
+        self, capability: Mock, load_hstu: Mock, major: int, minor: int, sizes: tuple[int, ...]
+    ) -> None:
+        backend = cuda.CudaHSTUAttentionBackend
+        # The selector supplies its own capability, independent of the current device.
+        assert backend.supports_compute_capability(DeviceCapability(major, minor)) is bool(sizes)
+        capability.assert_not_called()
+        capability.return_value = (major, minor)
+        for size in (32, 64, 96, 128, 256, 512):
+            assert backend.supports_head_size(size) is (size in sizes)
+            if size in sizes:
+                assert _impl(size).head_size == size
+            else:
+                message = "head_size" if sizes else "compute capability"
+                with pytest.raises(ValueError, match=message):
+                    _impl(size)
+        load_hstu.assert_not_called()
+
+    def test_cpu_only_construction(
+        self, monkeypatch: pytest.MonkeyPatch, capability: Mock, load_hstu: Mock
+    ) -> None:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        backend = cuda.CudaHSTUAttentionBackend
+        assert not backend.supports_compute_capability(None)
+        assert backend.supports_head_size(32)
+        assert _impl(32).head_size == 32
+        with pytest.raises(ValueError, match="head_size"):
+            _impl(96)
+        assert (
+            backend.get_builder_cls().get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
+        )
+        capability.assert_not_called()
+        load_hstu.assert_not_called()
+
+    def test_unequal_heads(self, capability: Mock, load_hstu: Mock) -> None:
+        with pytest.raises(ValueError, match="equal query and KV"):
+            _impl(num_heads=8)
+        load_hstu.assert_not_called()
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+    @pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
+    @pytest.mark.parametrize(  # type: ignore[misc]
+        "major,size", [(8, 64), (9, 64), (10, 64), (12, 32), (12, 64), (12, 256)]
+    )
+    def test_forward_dispatch(
+        self,
+        capability: Mock,
+        load_hstu: Mock,
+        dtype: torch.dtype,
+        targets: list[int],
+        divisor: int,
+        major: int,
+        size: int,
+    ) -> None:
+        capability.return_value = (major, 0)
+        impl = _impl(size)
+        q = torch.zeros(20, 2, size, dtype=dtype)
+        metadata = _metadata(targets, q.device)
+        output = torch.empty_like(q)
+        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
+        if major == 10 and divisor == 16:
+            with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
+                impl.forward(*args)
+            load_hstu.assert_not_called()
+            return
+
+        # Exercise the registered custom op and record the arguments at the FBGEMM boundary.
+        kernel = load_hstu.return_value
+        kernel.return_value = torch.ones_like(q)
+        assert impl.forward(*args) is output
+        torch.testing.assert_close(output, kernel.return_value)
+        kernel.assert_called_once()
+        kwargs = kernel.call_args.kwargs
+        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 10
+        assert kwargs["scaling_seqlen"] == divisor
+        assert kwargs["cu_seqlens_q"].tolist() == kwargs["cu_seqlens_k"].tolist() == [0, 10, 20]
+        assert kwargs["num_targets"].tolist() == targets
+        assert kwargs["q"].dtype == dtype
+
+    def test_invalid_packed_inputs(self, capability: Mock, load_hstu: Mock) -> None:
+        impl = _impl()
+        q = torch.zeros(20, 2, 64, dtype=torch.float16)
+        layer = torch.nn.Identity()
+        cache = torch.empty(0)
+        output = torch.empty_like(q)
+        with pytest.raises(RuntimeError, match="metadata is missing"):
+            impl.forward(layer, q, q, q, cache, SimpleNamespace(), output)
+        metadata = _metadata([1, 7], q.device)
+        with pytest.raises(ValueError, match="packed_tokens 20"):
+            impl.forward(layer, q, q[:-1], q[:-1], cache, metadata, output)
+        load_hstu.assert_not_called()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.gpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+@pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
+def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor: int) -> None:
+    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
+    impl = _impl()
+    q = torch.full((20, 2, 64), 0.5, dtype=dtype, device="cuda")
+    k = q.clone()
+    v = torch.zeros_like(q)
+    # Every query sees its first prefix token. Only that token contributes to the sum.
+    v[0] = 1
+    v[10] = 2
+    metadata = _metadata(targets, q.device)
+    output = torch.empty_like(q)
+    args = (torch.nn.Identity(), q, k, v, q.new_empty(0), metadata, output)
+    if torch.cuda.get_device_capability()[0] == 10 and divisor == 16:
+        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
+            impl.forward(*args)
+        return
+    impl.forward(*args)
+    score = (q.float() * k.float()).sum(dim=-1, keepdim=True) * impl.scale
+    prefix = v[::10].float().repeat_interleave(10, dim=0)
+    expected = torch.nn.functional.silu(score) * prefix / divisor
+    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
