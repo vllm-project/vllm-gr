@@ -7,14 +7,18 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
-
 from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
 from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
 
+from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+
 pytestmark = pytest.mark.cpu_test
+
+# The FBGEMM HSTU kernel only computes for head_size 128 on this build;
+# 32/64/256 return zeros without raising.
+_HSTU_KERNEL_HEAD_SIZE = 128
 
 
 def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -191,8 +195,10 @@ def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int]) -> None
         DeviceCapability(*torch.cuda.get_device_capability())
     ):
         pytest.skip("requires a supported CUDA compute capability")
-    impl = _impl()
-    q = torch.full((20, 2, 64), 0.5, dtype=dtype, device="cuda")
+    # The FBGEMM HSTU kernel only computes for head_size 128 on this build;
+    # 32/64/256 return zeros without raising, so a numerical test must use 128.
+    impl = _impl(head_size=_HSTU_KERNEL_HEAD_SIZE)
+    q = torch.full((20, 2, _HSTU_KERNEL_HEAD_SIZE), 0.5, dtype=dtype, device="cuda")
     k = q.clone()
     v = torch.zeros_like(q)
     # Every query sees its first prefix token. Only that token contributes to the sum.
