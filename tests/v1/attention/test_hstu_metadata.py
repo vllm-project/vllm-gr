@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.helpers.hstu_attention import make_hstu_impl
+
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
@@ -80,35 +82,42 @@ def test_bad_layout(backend, lengths, targets, context_len):
         )
 
 
+def test_attach_fanout_and_query_start_loc(backend):
+    state = backend.build_hstu_attention_metadata(
+        [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
+    )
+    first = NS()
+    second = NS(additional_metadata={"keep": 1})
+    backend.attach_hstu_attention_metadata([first, {"layer": second}], state)
+    assert backend.get_hstu_attention_metadata(first) is state
+    assert backend.get_hstu_attention_metadata(second) is state
+    assert second.additional_metadata["keep"] == 1
+    short = NS(query_start_loc=(0, 2))
+    exact = NS(query_start_loc=(0, 2, 3))
+    assert backend.get_query_start_loc([short, {"layer": exact}], 2).tolist() == [0, 2, 3]
+    with pytest.raises(RuntimeError, match="query_start_loc"):
+        backend.get_query_start_loc([NS()], 1)
+
+
 def _impl(backend, **overrides):
-    args = {
-        "num_heads": 4,
-        "head_size": 128,
-        "scale": 128**-0.5,
-        "num_kv_heads": 4,
-        "alibi_slopes": None,
-        "sliding_window": None,
-        "kv_cache_dtype": "auto",
-    }
-    return backend.HSTUAttentionImpl(**(args | overrides))
+    return make_hstu_impl(backend.HSTUAttentionImpl, **overrides)
 
 
 @pytest.mark.parametrize(
-    "options",
+    ("options", "error"),
     [
-        {"attn_type": "encoder"},
-        {"sliding_window": 1},
-        {"alibi_slopes": [1.0]},
-        {"sinks": torch.zeros(1)},
-        {"logits_soft_cap": 1.0},
-        {"kv_sharing_target_layer_name": "l"},
-        {"kv_cache_dtype": "fp8"},
-        {"num_kv_heads": 0},
-        {"num_kv_heads": 3},
+        ({"attn_type": "encoder"}, NotImplementedError),
+        ({"sliding_window": 1}, NotImplementedError),
+        ({"alibi_slopes": [1.0]}, NotImplementedError),
+        ({"sinks": torch.zeros(1)}, NotImplementedError),
+        ({"logits_soft_cap": 1.0}, NotImplementedError),
+        ({"kv_sharing_target_layer_name": "l"}, NotImplementedError),
+        ({"kv_cache_dtype": "fp8"}, NotImplementedError),
+        ({"num_kv_heads": 0}, ValueError),
+        ({"num_kv_heads": 3}, ValueError),
     ],
 )
-def test_invalid_attention_options(backend, options):
-    error = ValueError if "num_kv_heads" in options else NotImplementedError
+def test_invalid_attention_options(backend, options, error):
     with pytest.raises(error):
         _impl(backend, **options)
 

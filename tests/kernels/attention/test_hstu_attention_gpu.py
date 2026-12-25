@@ -3,10 +3,10 @@
 
 """Compare packed CUDA HSTU attention with per-request FP32 SiLU attention."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
+
+from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 
 pytestmark = [pytest.mark.l2, pytest.mark.gpu_test]
 
@@ -48,25 +48,16 @@ def _cuda_impl():
         DeviceCapability(*torch.cuda.get_device_capability())
     ):
         pytest.skip("requires a supported CUDA compute capability")
-    return CudaHSTUAttentionImpl(
+    return make_hstu_impl(
+        CudaHSTUAttentionImpl,
         num_heads=_HEADS,
-        head_size=_HEAD_DIM,
-        scale=_HEAD_DIM**-0.5,
         num_kv_heads=_HEADS,
-        alibi_slopes=None,
-        sliding_window=None,
-        kv_cache_dtype="auto",
+        head_size=_HEAD_DIM,
     )
 
 
 def _ranking_metadata(device):
-    from vllm_gr.v1.attention.backends import hstu_attn
-
-    state = hstu_attn.build_hstu_attention_metadata(
-        [4, 2], [2, 1], context_len=1, device=torch.device(device)
-    )
-    meta = SimpleNamespace()
-    hstu_attn.attach_hstu_attention_metadata(meta, state)
+    _, meta = make_attached_metadata([4, 2], [2, 1], device=device)
     return meta
 
 

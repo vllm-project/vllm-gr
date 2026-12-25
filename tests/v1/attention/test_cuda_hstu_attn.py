@@ -8,36 +8,30 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 
+from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
-from vllm_gr.v1.attention.backends.hstu_attn import (
-    attach_hstu_attention_metadata,
-    build_hstu_attention_metadata,
-)
+from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
+
+pytestmark = pytest.mark.cpu_test
 
 
 def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
-    return cuda.CudaHSTUAttentionImpl(
+    return make_hstu_impl(
+        cuda.CudaHSTUAttentionImpl,
         num_heads=num_heads,
         num_kv_heads=2,
         head_size=head_size,
-        scale=head_size**-0.5,
-        alibi_slopes=None,
-        sliding_window=None,
-        kv_cache_dtype="auto",
     )
 
 
 def _metadata(targets: list[int], device: torch.device) -> SimpleNamespace:
-    state = build_hstu_attention_metadata([9, 9], targets, context_len=1, device=device)
-    metadata = SimpleNamespace()
-    attach_hstu_attention_metadata(metadata, state)
+    _, metadata = make_attached_metadata([9, 9], targets, device=device)
     return metadata
 
 
 @pytest.mark.l1
-@pytest.mark.cpu_test
 class TestCudaHSTUDispatch:
     @pytest.fixture  # type: ignore[misc]
     def capability(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
@@ -105,8 +99,27 @@ class TestCudaHSTUDispatch:
             _impl(num_heads=8)
         load_hstu.assert_not_called()
 
+    def test_backend_contract(self) -> None:
+        backend = cuda.CudaHSTUAttentionBackend
+        assert backend.get_name() == "CUSTOM"
+        assert backend.get_impl_cls() is cuda.CudaHSTUAttentionImpl
+        assert backend.get_builder_cls() is cuda.CudaHSTUAttentionMetadataBuilder
+        assert backend.get_supported_kernel_block_sizes() == [32, 64]
+        assert backend.get_preferred_block_size(16) == 32
+        assert backend.accept_output_buffer is True
+        assert backend.supported_dtypes == [torch.float16, torch.bfloat16]
+        assert backend.supports_attn_type(AttentionType.DECODER)
+        assert not backend.supports_attn_type("encoder")
+        assert [
+            backend.supports_kv_cache_dtype(dtype)
+            for dtype in (None, "auto", "float16", "bfloat16", "fp8")
+        ] == [True, True, True, True, False]
+        builder = backend.get_builder_cls()
+        assert builder._cudagraph_support is AttentionCGSupport.NEVER
+        assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
+
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
-    @pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
+    @pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
     @pytest.mark.parametrize(  # type: ignore[misc]
         "major,size", [(8, 64), (9, 64), (10, 64), (12, 32), (12, 64), (12, 256)]
     )
@@ -116,7 +129,6 @@ class TestCudaHSTUDispatch:
         load_hstu: Mock,
         dtype: torch.dtype,
         targets: list[int],
-        divisor: int,
         major: int,
         size: int,
     ) -> None:
@@ -124,9 +136,12 @@ class TestCudaHSTUDispatch:
         impl = _impl(size)
         q = torch.zeros(20, 2, size, dtype=dtype)
         metadata = _metadata(targets, q.device)
+        state = get_hstu_attention_metadata(metadata)
+        assert state is not None
+        divisor = state.scaling_seqlen
         output = torch.empty_like(q)
         args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
-        if major == 10 and divisor == 16:
+        if major == 10 and divisor != state.max_seq_len:
             with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
                 impl.forward(*args)
             load_hstu.assert_not_called()
@@ -144,6 +159,12 @@ class TestCudaHSTUDispatch:
         assert kwargs["cu_seqlens_q"].tolist() == kwargs["cu_seqlens_k"].tolist() == [0, 10, 20]
         assert kwargs["num_targets"].tolist() == targets
         assert kwargs["q"].dtype == dtype
+        assert kwargs["alpha"] == pytest.approx(impl.scale)
+        assert kwargs["num_contexts"] is None
+        assert kwargs["target_group_size"] == 1
+        assert kwargs["window_size"] == (-1, 0)
+        assert kwargs["rab"] is None and kwargs["has_drab"] is False
+        assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
 
     def test_invalid_packed_inputs(self, capability: Mock, load_hstu: Mock) -> None:
         impl = _impl()
@@ -163,8 +184,8 @@ class TestCudaHSTUDispatch:
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.gpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
-@pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
-def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor: int) -> None:
+@pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
+def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int]) -> None:
     pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
     if not cuda.CudaHSTUAttentionBackend.supports_compute_capability(
         DeviceCapability(*torch.cuda.get_device_capability())
@@ -178,9 +199,12 @@ def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor
     v[0] = 1
     v[10] = 2
     metadata = _metadata(targets, q.device)
+    state = get_hstu_attention_metadata(metadata)
+    assert state is not None
+    divisor = state.scaling_seqlen
     output = torch.empty_like(q)
     args = (torch.nn.Identity(), q, k, v, q.new_empty(0), metadata, output)
-    if torch.cuda.get_device_capability()[0] == 10 and divisor == 16:
+    if torch.cuda.get_device_capability()[0] == 10 and divisor != state.max_seq_len:
         with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
             impl.forward(*args)
         return
