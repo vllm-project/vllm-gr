@@ -159,12 +159,17 @@ class TestCudaHSTUDispatch:
         load_hstu.assert_not_called()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.gpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 @pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
 def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor: int) -> None:
     pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
+    if not cuda.CudaHSTUAttentionBackend.supports_compute_capability(
+        DeviceCapability(*torch.cuda.get_device_capability())
+    ):
+        pytest.skip("requires a supported CUDA compute capability")
     impl = _impl()
     q = torch.full((20, 2, 64), 0.5, dtype=dtype, device="cuda")
     k = q.clone()

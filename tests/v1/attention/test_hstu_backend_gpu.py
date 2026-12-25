@@ -3,8 +3,8 @@
 
 """CUDA HSTU backend contract without running the FBGEMM kernel.
 
-The wrapper is exercised with a spy, so these cases only need the vLLM CUDA
-backend import and never touch a device.
+The wrapper is exercised with a spy and a mocked supported CUDA capability,
+so these cases only need the vLLM CUDA backend import and never touch a device.
 """
 
 from unittest.mock import Mock
@@ -19,6 +19,16 @@ def _module():
     return pytest.importorskip("vllm_gr.v1.attention.backends.cuda.hstu_attn")
 
 
+@pytest.fixture
+def supported_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *args, **kwargs: (9, 0),
+    )
+
+
 def _impl(module):
     return module.CudaHSTUAttentionImpl(
         num_heads=4,
@@ -31,7 +41,7 @@ def _impl(module):
     )
 
 
-def test_cuda_varlen_arguments(monkeypatch):
+def test_cuda_varlen_arguments(monkeypatch, supported_cuda):
     """GPU-02: the folded batch and both offsets reach the kernel once."""
     module = _module()
     hstu_attn = pytest.importorskip("vllm_gr.v1.attention.backends.hstu_attn")

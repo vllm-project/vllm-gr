@@ -37,8 +37,17 @@ def _reference(q, k, v):
 def _cuda_impl():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    from vllm_gr.v1.attention.backends.cuda.hstu_attn import CudaHSTUAttentionImpl
+    from vllm.platforms.interface import DeviceCapability
 
+    from vllm_gr.v1.attention.backends.cuda.hstu_attn import (
+        CudaHSTUAttentionBackend,
+        CudaHSTUAttentionImpl,
+    )
+
+    if not CudaHSTUAttentionBackend.supports_compute_capability(
+        DeviceCapability(*torch.cuda.get_device_capability())
+    ):
+        pytest.skip("requires a supported CUDA compute capability")
     return CudaHSTUAttentionImpl(
         num_heads=_HEADS,
         head_size=_HEAD_DIM,
