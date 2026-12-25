@@ -1,0 +1,113 @@
+{
+  "pr": 1044,
+  "base": "4346f2cf8ce6985d8e12e6d53b8349c6c1452180",
+  "head": "83c8c35481e906e018471406452816f024df4721",
+  "cutoff_utc": "2026-12-08T08:53:34Z",
+  "changed_files": 255,
+  "scope": "Upgrade vLLM from 0.30.0 to 0.34.0. Adapt Beam scheduling, KV allocation, graph replay, CUDA and Ascend ModelRunner V2, serving and packaging. All author reports below predate 83c8c354.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/48023348401/job/147329716463",
+    "conclusion": "success",
+    "tested_merge": "c81f680bce0d8b66ec51865bd988f7954531b3fc"
+  },
+  "other_ci": "Build matrix run 48023348579 was cancelled. Buildkite 228 and 230 had pending commit statuses.",
+  "artifacts": "Device job logs, OCI layers, per-sample Recall outputs and baseline files are not included.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "Test plan only, no run SHA specified",
+      "observation": "Commands include `V1_RECALL_OUTPUT_DIR=v1_recall_results V1_RECALL_GPU_MEMORY_UTILIZATION=0.6 pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_recall.py` and `vllm check-env --gr --npu`."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "674ef922",
+      "observation": "H20 jobs 22032-22035 passed Ready (10/10 lanes, 6,393 tests passed, 355 skipped), Merge (5/5), five Recall floors (5,000 inputs, 1,250 FULL replays, zero fallbacks) and Video-100 (4.31508% SID Recall@32 online/offline). Offline took 47.24 s against a 20 s advisory. ARM64 OCI manifest sha256:d416fa5162fe836f0305f7912eda77a59c2eefb6949d7cdede857d313fc986c6. The description notes privileged 910B1 Docker verification after EBUSY, five missing dependencies and two NumPy conflicts."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "889f11b9",
+      "observation": "Ascend 910B1 on vLLM-Ascend 0.34.0rc1 passed 15 integration checks including B5/B8 fallback parity and xLLM/Cascade output binding."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "9942efd7 and 1da23565",
+      "observation": "H20 job 22044 at 9942efd7 passed 460 targeted tests and 5,249 CPU L1 tests. Decode replayed twice without eager fallback, including after B4 FULL Prefill. The job exited 1 in the gRPC reload probe. Job 22046 at 1da23565 exited 0 after live Trie replacement, retention expiry and invalid artifact rejection."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "2e6eab20",
+      "observation": "H20-3e jobs 22109-22111 exited 0 across 147 tests including offline eager and graph execution and native-vocabulary parity. Ascend 910B1 recorded 53 passes and one BF16 skip across startup, V2 sessions, constraints, projection and attention isolation."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-05T09:53:42Z",
+      "revision": "02387ec9 and 0e805299",
+      "observation": "At 02387ec9 the author reports 302 Ascend Beam and scheduler passes and 87 Linux host passes. At 0e805299 five 910B1 checks passed for OneRec startup, worker readiness, FIA page boundaries and B=5/8 graph fallback parity and recovery."
+    },
+    {
+      "source": "discussion_r4802665691",
+      "updated_utc": "2026-12-04T16:33:05Z",
+      "revision": "d3ece8d0",
+      "observation": "The author reports a passing host test for a full batch after a tail, checking that neither graph counters nor beam_search were called."
+    },
+    {
+      "source": "issuecomment-7417606186",
+      "updated_utc": "2026-12-04T16:33:35Z",
+      "revision": "d3ece8d0",
+      "observation": "245 host tests passed. The author reports the same tree as 9da31811. NVIDIA L4 latency and Recall were pending."
+    },
+    {
+      "source": "issuecomment-7419208536",
+      "updated_utc": "2026-12-04T17:37:14Z",
+      "revision": "9da31811157c",
+      "observation": "H20-3e OneRec-1.7B Beam (width 128, 1,024 tokens, three steps, 10 warmups, 20 runs) averaged 37.998/69.293/130.761 ms at batches 1/2/4. Latency and Recall comparisons stopped at hardware baseline selection."
+    },
+    {
+      "source": "issuecomment-7436264851",
+      "updated_utc": "2026-12-05T10:11:28Z",
+      "revision": "Run SHA unspecified",
+      "observation": "910B1 Video-100 with automatic KV sizing, Prefill graphs and gpu_memory_utilization=0.7 completed 100/100 offline and over HTTP with 3.153968% SID Recall@32 on each path."
+    },
+    {
+      "source": "issuecomment-7450996422",
+      "updated_utc": "2026-12-06T03:47:48Z",
+      "revision": "ee018d7ab825",
+      "observation": "Strict L1-L4 rerun with slow tests enabled. H20-3e job 22827 covered L1-L3. Job 22828 recorded 2,816 L4 passes, 25 skips and two missing-baseline failures. Ascend 910B1 L4 recorded 289 passes and 37 skips. Video-100 offline/HTTP SID Recall@32 matched within each device (4.31508% H20-3e, 3.15397% 910B1)."
+    },
+    {
+      "source": "issuecomment-7469124555",
+      "updated_utc": "2026-12-07T01:42:26Z",
+      "revision": "5521169a vs ee018d7ab825",
+      "observation": "vLLM 0.30.0 with PyTorch 2.13.0 vs 0.34.0 with 2.14.0. H20-3e OneRec-1.7B cc4d0b5b, unconstrained width 32, batch 4, temperature 0. Across 130,259 paired samples (26 prompts truncated), five task SID Recall@32 deltas ranged from -0.041667 to -0.003382 percentage points."
+    },
+    {
+      "source": "issuecomment-7488330150",
+      "updated_utc": "2026-12-07T16:15:38Z",
+      "revision": "bccb81da vs CI merge 66495e49",
+      "observation": "vLLM 0.30.0 with PyTorch 2.13.0 vs 0.34.0 with 2.14.0. H20 OneRec-1.7B cc4d0b5b, offline batch 1, online concurrency 1, constrained width 128, temperature 0.6, 100 paired samples per task. SID Recall@32 changed by +0.91667 points for Ad and +0.08333 for Interactive, unchanged elsewhere. Offline and online scores agreed per sample."
+    },
+    {
+      "source": "issuecomment-7508585243",
+      "updated_utc": "2026-12-08T06:43:42Z",
+      "revision": "8ec4c02c",
+      "observation": "The author reports rerunning the applicable H20 and 910B1 L2-L4 tests."
+    },
+    {
+      "source": "issuecomment-7508585243",
+      "updated_utc": "2026-12-08T06:43:42Z",
+      "revision": "Probe SHAs unspecified",
+      "observation": "H20 Interactive B4 failed KV allocation under a 13.22 GiB simulated L4 budget. Four buckets reduced graph accounting from 33.28 to 3.84 GiB with 250 FULL replays. Physical L4 validation remained pending. With Prefill graphs off, the 910B1 cold probe measured 64 MiB for FULL Decode capture. Both cold and warm boots replayed Decode twice without fallback."
+    },
+    {
+      "source": "issuecomment-7508585243",
+      "updated_utc": "2026-12-08T06:43:42Z",
+      "revision": "Earlier PR default vs updated default, SHAs unspecified",
+      "observation": "On H20 with 130,259 samples and unconstrained Beam, all five SID Recall@32 estimates rose. All paired 95% intervals crossed zero. A separate 192-sample check found different ordered B1/B4 Beam outputs."
+    }
+  ]
+}

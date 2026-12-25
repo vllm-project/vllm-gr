@@ -1,0 +1,35 @@
+{
+  "pr": 1061,
+  "base": "8a70f200a4829381b1e75e5427d3876235a65e33",
+  "head": "af2fd4c39d8a82ef43a5a6e756f828c8063987c9",
+  "cutoff_utc": "2026-12-12T14:28:11Z",
+  "changed_files": 13,
+  "scope": "Port opt-in user-history KV caching to single-rank CUDA ModelRunner V2. Managed requests require gr.dense_prefill=off, use the smallest captured B=1 FULL Prefill bucket covering Q and pin Decode to prefix bucket zero. The author describes rejection on replay failure and unchanged behavior for disabled or unmanaged requests.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/48985584529",
+    "conclusion": "action_required",
+    "tested_merge": null
+  },
+  "other_ci": "The run required approval. No Static checks job started.",
+  "artifacts": "No raw host or L20 logs, model weights or cache traces are bundled.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-09T17:12:45Z",
+      "revision": "0e7b2c99 on 3bae7484",
+      "observation": "Linux with vLLM 0.34.0 and vllm-gr 0.34.0rc0. Changed-file English and Ruff checks passed. The author reports 66 passes, no failures or skips in 18.58 s with pytest -q tests/v1/worker/test_cuda_user_kv.py tests/v1/engine/test_user_kv_init.py tests/v1/engine/test_gr_async_scheduler.py -k 'user_kv or cuda_v2 or v2_report or v2_managed or managed_decode or rejection_receipt' --strict-test-levels."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-09T17:12:45Z",
+      "revision": "0e7b2c99 on 3bae7484",
+      "observation": "CUDA_VISIBLE_DEVICES=0 and VLLM_GR_TEST_MODEL pointing to OneRec-1.7B (bfloat16) were used with pytest -s -v --run-slow tests/e2e/test_user_kv_cuda.py on NVIDIA L20. One test passed in 127.92 s. Reusing 128 tokens on eight HBM pages changed Q from 143 to 15 and the FULL bucket from 256 to 16. Both Decode steps replayed (1, 8, 8, 0). Tokens and cum_logprob matched the native warm baseline."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-09T17:12:45Z",
+      "revision": "0e7b2c99 on 3bae7484",
+      "observation": "With max_users=1 and max_blocks=8, another user missed and then evicted the first. Both matched cold baselines after cache reset. Injected Prefill and Decode failures returned user_kv_replay_rejected, left no active requests and published no history. Subsequent populate and reuse succeeded on the same engine. The author did not run full pre-commit or Ascend device tests locally."
+    }
+  ]
+}

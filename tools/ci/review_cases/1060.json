@@ -1,0 +1,23 @@
+{
+  "pr": 1060,
+  "base": "75d494f4a0cd2104162366b34a9a4e7c3bc44ec5",
+  "head": "895c531216e04f530a2cab883c530cf02891aae6",
+  "cutoff_utc": "2026-12-06T15:05:30Z",
+  "changed_files": 1,
+  "scope": "Replace the expired developer group invitation image referenced by both README links, keeping the existing asset path.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/47663177880/job/146125127973",
+    "conclusion": "success",
+    "tested_merge": "3d899744c4e2695c1c93e80eacee2251e155034c"
+  },
+  "other_ci": "Buildkite 186 reported success on the head. The status does not specify which tests ran.",
+  "artifacts": "The git patch contains the JPEG change. The source PNG and jsQR output are not included.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-06T14:49:46Z",
+      "revision": "Test SHA unspecified",
+      "observation": "The author reports that offline jsQR decoding of the source PNG and replacement JPEG produced matching payloads. Both images measured 720 x 1088. Both README links resolved to the replacement and git diff --check passed for the single-image change. Runtime tests were skipped and joining the group was untested."
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Prepare one historical review from local Git objects without checking it out."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+CASES = Path(__file__).with_name("review_cases")
+
+
+def check_fields(record: dict[str, Any], *fields: str) -> None:
+    # Fail closed if someone adds private annotation fields to a snapshot.
+    if set(record) != set(fields):
+        raise ValueError(f"Unexpected or missing fields: {sorted(set(record) ^ set(fields))}")
+
+
+def load_case(pr: int) -> dict[str, Any]:
+    case: dict[str, Any] = json.loads((CASES / f"{pr}.json").read_text(encoding="utf-8"))
+    check_fields(
+        case,
+        "pr",
+        "base",
+        "head",
+        "cutoff_utc",
+        "changed_files",
+        "scope",
+        "static_check",
+        "other_ci",
+        "artifacts",
+        "author_evidence",
+    )
+    check_fields(case["static_check"], "url", "conclusion", "tested_merge")
+    if case["pr"] != pr:
+        raise ValueError("Case number does not match the file name")
+    for key in ("base", "head"):
+        sha = case[key]
+        if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+            raise ValueError(f"Expected a full commit SHA for {key}")
+    cutoff = datetime.strptime(case["cutoff_utc"], "%Y-%m-%dT%H:%M:%SZ")
+    for report in case["author_evidence"]:
+        check_fields(report, "source", "updated_utc", "revision", "observation")
+        if datetime.strptime(report["updated_utc"], "%Y-%m-%dT%H:%M:%SZ") > cutoff:
+            raise ValueError(f"Evidence after cutoff in {report['source']}")
+    return case
+
+
+def read_patch(repo: Path, base: str, head: str, changed_files: int) -> bytes:
+    def git(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args],
+            cwd=repo,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        )
+
+    try:
+        ancestor = git("merge-base", base, head).decode().strip()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            "Check that the clone has both commits and their history. Try\n"
+            f"git fetch --no-tags https://github.com/vllm-project/vllm-gr.git {base} {head}"
+        ) from error
+    if ancestor != base:
+        raise ValueError("The pinned base is not the merge base")
+    diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M50%")
+    span = f"{base}...{head}"
+    if git(*diff, "--name-only", "-z", span).count(b"\0") != changed_files:
+        raise ValueError("Changed file count differs from the frozen snapshot")
+    return git(*diff, "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", span)
+
+
+def prepare(pr: int, output: Path, repo: Path) -> None:
+    case = load_case(pr)
+    patch = read_patch(repo, case["base"], case["head"], case["changed_files"])
+    # Keep the live job link in the curator's record only.
+    del case["static_check"]["url"]
+    evidence = (json.dumps(case, indent=2) + "\n").encode()
+    template = (CASES / "annotation.template.md").read_text(encoding="utf-8")
+    annotation = template.format(
+        pr=pr,
+        base=case["base"],
+        head=case["head"],
+        cutoff=case["cutoff_utc"],
+        evidence=hashlib.sha256(evidence).hexdigest(),
+        patch=hashlib.sha256(patch).hexdigest(),
+    )
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    inputs = output / "input"
+    inputs.mkdir()
+    (inputs / "evidence.json").write_bytes(evidence)
+    (inputs / "change.diff").write_bytes(patch)
+    (output / "annotation.md").write_text(annotation, encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pr", type=int, choices=sorted(int(p.stem) for p in CASES.glob("*.json")))
+    parser.add_argument("--output", required=True, type=Path, help="New directory for one reviewer")
+    args = parser.parse_args()
+    try:
+        prepare(args.pr, args.output, Path.cwd())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
