@@ -1330,7 +1330,7 @@ def test_user_kv_hot_policy_keeps_non_hot_reference_managed() -> None:
         cast(Any, SimpleNamespace()),
         UserKVConfig(True, "test", 1, 1, hot_users=("hot",)),
         2,
-        AscendUserKVGraphPolicy({}, frozenset()),
+        AscendUserKVGraphPolicy({}, frozenset({4})),
     )
     scheduler = _scheduler()
     scheduler._gr_user_kv_cache = cache

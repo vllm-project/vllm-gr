@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -32,6 +32,12 @@ def _policy_cache(*, requested: frozenset[str] | None, pending: bool) -> Mock:
     cache.requested_hot_user_count = None if requested is None else len(requested)
     cache.has_pending_policy = pending
     return cache
+
+
+def _grllm_with_engine_client(engine_core: object) -> Any:
+    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=engine_core))
+    llm._call_user_kv_utility = MethodType(GRLLM._call_user_kv_utility, llm)
+    return llm
 
 
 def test_set_user_kv_hot_users_queues_the_requested_policy() -> None:
@@ -106,7 +112,7 @@ def test_core_classes_expose_hot_user_utility_methods() -> None:
 def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:
     client = Mock()
     client.call_utility.return_value = {"ok": True}
-    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=client))
+    llm = _grllm_with_engine_client(client)
     GRLLM.set_user_kv_hot_users(cast(Any, llm), ["a"])
     client.call_utility.assert_called_once_with("set_user_kv_hot_users", ["a"])
 
@@ -121,7 +127,7 @@ def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:
     core.set_user_kv_hot_users.return_value = {"ok": True}
     core.update_user_kv_hot_users.return_value = {"ok": True}
     inproc_client = SimpleNamespace(engine_core=core)
-    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=inproc_client))
+    llm = _grllm_with_engine_client(inproc_client)
     GRLLM.set_user_kv_hot_users(cast(Any, llm), None)
     core.set_user_kv_hot_users.assert_called_once_with(None)
     GRLLM.promote_user_kv_hot_users(cast(Any, llm), ["a"])
@@ -132,6 +138,6 @@ def test_grllm_routes_hot_user_updates_through_both_engine_clients() -> None:
         "error": "set_user_kv_hot_users requires gr.user_kv.enabled",
         "error_type": "invalid",
     }
-    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=client))
+    llm = _grllm_with_engine_client(client)
     with pytest.raises(ValueError, match="gr.user_kv.enabled"):
         GRLLM.set_user_kv_hot_users(cast(Any, llm), ["a"])
