@@ -552,7 +552,9 @@ def test_status_publishes_checkpoint_only_after_successful_reload(fail: bool) ->
 
 @pytest.mark.l1
 @pytest.mark.parametrize("cancel", [False, True])
-def test_reload_in_progress_rejects_resume_and_concurrent_reload(cancel: bool) -> None:
+def test_reload_in_progress_rejects_resume_and_concurrent_reload(
+    cancel: bool, reload_platform: SimpleNamespace
+) -> None:
     async def run() -> None:
         checking, checked = asyncio.Event(), asyncio.Event()
         entered, finish = asyncio.Event(), asyncio.Event()
