@@ -100,6 +100,10 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     unconstrained_head_weight,
     worker_slice_workspace,
 )
+from vllm_gr.v1.worker.cuda.sid_stage_projection import (
+    project_sid_stage,
+    restore_sid_token_ids,
+)
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
@@ -528,12 +532,17 @@ class GPUBeamStageRunner:
         rows = batch_size * beam.state.beam_width
         host = getattr(worker, "vllm_config", None)
         self.gr_settings = deployment_for(host)
+        self.sid_stage_ranges = getattr(worker, "_gr_sid_stage_ranges", None)
         self._unit_temperature = True
         self._flash_temperature_ok = True
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        if (
+            backend is None
+            and self.sid_stage_ranges is None
+            and self.hooks.supports_transposed_head
+        ):
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -558,6 +567,7 @@ class GPUBeamStageRunner:
             ),
         )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
+        self._sid_stage_index = 0
         self._head_slice_min_rows = settings.head_slice_min_rows
         self._head_slice_max_bytes = int(settings.head_slice_max_mb * 2**20)
         self._active_slice_cols = 0
@@ -807,6 +817,11 @@ class GPUBeamStageRunner:
         return int(cols) if use_slicing else 0
 
     def _decode_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        ranges = self.sid_stage_ranges
+        if ranges is not None:
+            return project_sid_stage(
+                hidden, self.worker.model.lm_head.weight, ranges[self._sid_stage_index]
+            )
         logits = self._try_transposed_head_logits(hidden)
         if logits is not None:
             return logits
@@ -912,6 +927,7 @@ class GPUBeamStageRunner:
         worker._current_beam_info = None
         for entry in execution.entries:
             m = entry.metadata
+            self._sid_stage_index = m.stage_index
             if m.kind is GRStageKind.PREFILL:
                 self.temperatures.fill_(m.beam_params.temperature)
                 self.prefixes.fill_(-1)
@@ -1032,7 +1048,9 @@ class GPUBeamStageRunner:
                         or self.unconstrained_topk_scratch.vocab_size != vocab_size
                     ):
                         selector = self.gr_settings.topk_select
-                        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
+                        if self.sid_stage_ranges is not None or (
+                            selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO
+                        ):
                             selector = "i64"
                         self.unconstrained_topk_scratch = allocate_unconstrained_topk_scratch(
                             batch_size=len(self.bindings) * self.beam.state.beam_width,
@@ -1066,6 +1084,9 @@ class GPUBeamStageRunner:
                             unit_temperature=self._unit_temperature,
                             allow_scaled_flash=self._flash_temperature_ok,
                         )
+                ranges = self.sid_stage_ranges
+                if ranges is not None:
+                    restore_sid_token_ids(candidates[0], candidates[2], ranges[m.stage_index][0])
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
                     self.dynamic.advance(layout, candidates, m.is_last_stage)

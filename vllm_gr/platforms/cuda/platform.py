@@ -26,6 +26,7 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     default_worker_decision = cuda_family.DEFAULT_WORKER_DECISION
     supports_unconstrained = cuda_family.SUPPORTS_UNCONSTRAINED
     supports_dynamic_width = cuda_family.SUPPORTS_DYNAMIC_WIDTH
+    supports_sid_stage_vocab = True
     supports_short_suffix_attention = True
 
     def get_gr_worker_cls(self) -> str:

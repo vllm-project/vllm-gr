@@ -186,6 +186,51 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
     assert config.beam_worker_decision is True
 
 
+def test_cuda_sid_stage_selects_beam_attention_by_default(tmp_path: Path) -> None:
+    from vllm.config import AttentionConfig, CompilationConfig, CompilationMode
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_gr.engine import arg_utils
+    from vllm_gr.platforms import select_gr_attention_backend
+
+    args = engine_args_from_file(
+        tmp_path, {"gr": {"sid_stage_vocab": True, "worker_decision": True}}
+    )
+    host = config_host()
+    host.attention_config = AttentionConfig()
+    host.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
+    with (
+        mock.patch.object(arg_utils, "origin_create_engine_config", return_value=host),
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("cuda")),
+    ):
+        config = arg_utils.create_engine_config(args)
+
+    assert parse_gr_config(config).attention_backend is GRAttentionBackend.CUSTOM
+    assert select_gr_attention_backend(config)
+    assert config.attention_config.backend is AttentionBackendEnum.CUSTOM
+
+
+def test_cuda_sid_stage_rejects_native_attention_before_engine_creation(tmp_path: Path) -> None:
+    from vllm.config import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_gr.engine import arg_utils
+
+    args = engine_args_from_file(
+        tmp_path, {"gr": {"sid_stage_vocab": True, "worker_decision": True}}
+    )
+    args.attention_config = AttentionConfig(backend=AttentionBackendEnum.FLASH_ATTN)
+    with (
+        mock.patch.object(
+            arg_utils, "origin_create_engine_config", return_value=config_host()
+        ) as create,
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("cuda")),
+        pytest.raises(ValueError, match="CUSTOM.*FLASH_ATTN"),
+    ):
+        arg_utils.create_engine_config(args)
+    create.assert_not_called()
+
+
 def test_ascend_implicit_custom_rejects_native_attention(tmp_path: Path) -> None:
     from vllm_gr.engine import arg_utils
 

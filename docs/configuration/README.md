@@ -146,6 +146,43 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
 
+## CUDA SID stage ranges without a catalog
+
+Set `gr.sid_stage_vocab: true` to enable catalog-free stage selection. With
+`gr.sid_stage_ranges` omitted, GR reads the tokenizer's `<s_a_N>`, `<s_b_N>`,
+and `<s_c_N>` families. CUDA requires contiguous token IDs within each family.
+For other token names or up to four explicit CUDA stages, set
+`gr.sid_stage_ranges`. The stages may use different range sizes. Bounds are
+global model token IDs, with an inclusive start and exclusive end. List
+disjoint ranges in generation order:
+
+```yaml
+attention-config:
+  backend: CUSTOM
+gr:
+  worker_decision: true
+  constraint_mode: none
+  beam_width: [32, 32, 32]
+  candidate_width: [32, 32, 32]
+  max_decode_steps: 3
+  sid_stage_vocab: true
+  sid_stage_ranges: [[100, 132], [200, 264], [300, 428]]
+```
+
+The CUDA path requires ModelRunner V2, worker-side Beam selection, and a single
+GPU with an eligible unquantized native BF16 Qwen3 head. The engine selects
+`CUSTOM` Beam Attention by default and rejects an explicit native attention
+backend during configuration. This SID path does not support
+LoRA or catalog tables. Explicit ranges take precedence over tokenizer discovery.
+Set `max_decode_steps` no higher than the number of stages. Shorter Beam
+requests use the corresponding prefix of the configured stages. Startup
+rejects model-level `masked_token_ids` that overlap any configured or inferred SID stage.
+
+Each Beam stage projects only its own range and normalizes over that range.
+This is the same scoring domain as masking out other tokens before log-softmax.
+BF16 projection shapes may yield different scores for close candidates.
+Beam outputs retain their global token IDs. Ordinary generation is unaffected.
+
 ## OneRec on CUDA
 
 For compiled BF16 OneRec on CUDA, use native RoPE with IR wrapping disabled
@@ -366,8 +403,11 @@ gr:
 Use the checkpoint's SID prompt, including its SID-begin marker when required.
 This option is disabled by default and requires the Ascend GR runner,
 worker decisions, `gr.constraint_mode: none`, and `gr.max_decode_steps <= 3`.
-The tokenizer must define
-the `<s_a_N>`, `<s_b_N>`, and `<s_c_N>` token families.
+With `gr.sid_stage_ranges` omitted, the tokenizer must define the `<s_a_N>`,
+`<s_b_N>`, and `<s_c_N>` families. Ascend supports non-contiguous IDs in these
+inferred families. Set `gr.sid_stage_ranges` to override discovery with
+one to three disjoint `[start, end)` ranges in generation order. Startup
+rejects model-level `masked_token_ids` that overlap any configured or inferred SID stage.
 
 This limits token families; it does not guarantee catalog membership. Use a
 [constraint table](constraint_tables.md) when outputs must match catalog items.
