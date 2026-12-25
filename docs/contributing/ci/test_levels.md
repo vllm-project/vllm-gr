@@ -80,6 +80,55 @@ the exceptions non-overlapping. For example, the
 checks that the small cases are L2 and the rest of the matrix is L4. Keep
 the entry in sync when moving or renaming the test.
 
+### Hardware selection
+
+Use standard pytest markers for the platform, eligible accelerator models and
+minimum card count. For example, add `@pytest.mark.gpu_test`, `@pytest.mark.H100`
+and `@pytest.mark.cards_2` to a two-card H100 test. A job can select exactly
+those declarations with `-m 'gpu_test and H100 and cards_2'`. Use separate
+`pytest.param(..., marks=[...])` entries when platforms need different counts.
+For example, mark a two-card Ascend variant with `npu_test`, `A3` and `cards_2`.
+Use just `npu_test` when any Ascend device can run the case.
+
+CUDA targets are L20, A100, H800, H100, L4 and B200. Ascend targets are A2, A3
+and A5. Lowercase `l4` selects a test level. Uppercase `L4` selects a GPU model.
+On the allocated runner, this command includes host, generic CUDA and H100
+tests at levels L1 through L3:
+
+```bash
+python -m pytest tests --test-hardware=cuda:H100 -m 'l1 or l2 or l3'
+```
+
+Use `--test-hardware=npu:A3` for an A3 runner or `--test-hardware=host` for
+host-only tests. Set device visibility to the allocated cards: during setup
+every visible device must match the explicit target. A wrong target stops
+the run with a usage error in serial pytest. Under xdist the worker reports
+a setup failure before stopping. An insufficient card count skips the case. With plain `-m`,
+unavailable model- or card-marked cases skip. Collection and cases skipped by
+pytest do not probe accelerators. A card count without a model or explicit
+target also accepts unlisted devices of the requested platform.
+
+For cases marked with both `gpu_test` and `npu_test` and a model or card
+requirement, use `--test-hardware` or set `VLLM_GR_TARGET_DEVICE=cuda` or
+`npu`. Preflight checks only the selected backend. The explicit option sets
+`VLLM_GR_TARGET_DEVICE` before shared fixtures initialize. Pytest restores the
+original environment when the invocation ends. Use this value when choosing
+the runtime in the test, or split the case by platform.
+
+The native Ascend source runners load the hardware plugin. The L3 wheel
+runner stages the selector in its temporary directory so the installed
+runtime can use the same target without importing the checkout. When
+invoking pytest directly with the standalone configuration, load the
+plugin explicitly.
+
+```bash
+python -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+  -p tests.hardware_plugin tests/ascend --test-hardware=npu:A2
+```
+
+Existing `mlu_test` cases retain their platform selection with `-m`.
+The model and count options here apply to CUDA and Ascend.
+
 ## Running by level
 
 In a prepared development environment, run these commands from the repository

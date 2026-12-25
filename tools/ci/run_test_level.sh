@@ -52,6 +52,7 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
       tests/e2e/test_onerec_public_api_npu.py tests/e2e/test_dynamic_beam_npu.py "$@"
   else
     python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+      -p tests.hardware_plugin \
       -x --strict-test-levels --durations=10 -s -m "$expression" tests/ascend \
       --ignore=tests/ascend/test_installed_gr_runtime.py "$@"
   fi
