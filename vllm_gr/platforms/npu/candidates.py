@@ -115,9 +115,17 @@ class StageVocabulary:
 
 
 def build_sid_stage_vocab(
-    tokenizer: Any, vocab_size: int, device: torch.device | str
+    tokenizer: Any,
+    vocab_size: int,
+    device: torch.device | str,
+    *,
+    full_logits_width: int | None = None,
 ) -> StageVocabulary:
-    """Build independent SA, SB, SC maps from the model tokenizer."""
+    """Validate SID IDs against the logical vocabulary, excluding any head padding."""
+    if full_logits_width is None:
+        full_logits_width = vocab_size
+    elif full_logits_width < vocab_size:
+        raise ValueError("full logits must cover the SID token ID range")
     vocabulary = tokenizer.get_vocab()
     if not isinstance(vocabulary, Mapping):
         raise TypeError("tokenizer.get_vocab() must return a mapping")
@@ -141,7 +149,9 @@ def build_sid_stage_vocab(
     maps = tuple(
         torch.tensor(sorted(stages[family]), dtype=torch.int64, device=device) for family in "abc"
     )
-    return StageVocabulary(vocab_size, max(map(len, stages.values())), (maps[0], maps[1], maps[2]))
+    return StageVocabulary(
+        full_logits_width, max(map(len, stages.values())), (maps[0], maps[1], maps[2])
+    )
 
 
 def select_sid_stage_candidates(

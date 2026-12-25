@@ -88,6 +88,25 @@ def _retire_bound(runner, frame):
     return result
 
 
+def _sid_full_logits_width(runner, vocab_size: int) -> int:
+    """A full head can retain text padding even when stage projection is unavailable."""
+    text = getattr(runner.vllm_config.model_config, "hf_text_config", None)
+    if text is None or getattr(text, "unpadded_vocab_size", None) != vocab_size:
+        return vocab_size
+
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    model = runner.get_model()
+    processor = getattr(model, "logits_processor", None)
+    if (
+        type(processor) is LogitsProcessor
+        and not processor.logits_as_input
+        and vocab_size < processor.org_vocab_size == text.vocab_size
+    ):
+        return processor.org_vocab_size
+    return vocab_size
+
+
 class AscendBeamExecution:
     def __init__(
         self,
@@ -108,8 +127,12 @@ class AscendBeamExecution:
         if gr_config.beam_sid_stage_vocab:
             if tokenizer is None:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
+            vocab_size = runner.vllm_config.model_config.get_vocab_size()
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer,
+                vocab_size,
+                runner.device,
+                full_logits_width=_sid_full_logits_width(runner, vocab_size),
             )
         if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
