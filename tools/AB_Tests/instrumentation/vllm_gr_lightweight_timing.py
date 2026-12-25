@@ -61,6 +61,9 @@ def _set_scope_depth(name: str, value: int) -> None:
 
 
 def _beam_decode_scheduler_output(value: Any) -> bool:
+    stages = getattr(value, "gr_stage_metadata", None)
+    if stages:
+        return any(stage.kind == "decode" for stage in stages.values())
     beam_data = getattr(value, "beam_data", None) or {}
     return any(bool(metadata.get("is_beam_decode")) for metadata in beam_data.values())
 
@@ -72,6 +75,9 @@ def _execute_is_beam_decode(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bo
 
 def _sample_is_beam_decode(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
     runner = args[0] if args else None
+    pending = getattr(getattr(runner, "beam_execution", None), "pending", None)
+    if pending is not None:
+        return pending[0].kind == "decode"
     state = getattr(runner, "execute_model_state", None)
     scheduler_output = state[0] if state else None
     return _beam_decode_scheduler_output(scheduler_output)
@@ -89,8 +95,7 @@ def _executor_sample_is_beam_decode(args: tuple[Any, ...], kwargs: dict[str, Any
     wrapper = getattr(executor, "driver_worker", None)
     worker = getattr(wrapper, "worker", None)
     runner = getattr(worker, "model_runner", None)
-    state = getattr(runner, "execute_model_state", None)
-    return _beam_decode_scheduler_output(state[0] if state else None)
+    return _sample_is_beam_decode((runner,), {})
 
 
 def _timed(
@@ -180,6 +185,34 @@ def flush() -> None:
     }
     target = path / f"cpu-timing-{os.getpid()}.json"
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _install_legacy_decision_probe() -> None:
+    try:
+        # A/B runs can load either checkout's module layout.
+        for module_name in (
+            "vllm_gr.v1.worker.npu.beam_decision",
+            "vllm_gr.v1.beam.decision",
+            "vllm_gr.v1.beam.beam_decision",
+        ):
+            try:
+                beam_decision = import_module(module_name)
+                break
+            except ModuleNotFoundError as exc:
+                if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
+                    raise
+        else:
+            raise ModuleNotFoundError("No Beam decision module in the runtime checkout")
+
+        original_decision = beam_decision.run_beam_decision_candidates
+        wrapped_decision = _timed("beam_worker_decision", original_decision)
+        beam_decision.run_beam_decision_candidates = wrapped_decision
+        # Older NPU runners can import the function before the probe is installed.
+        stage_module = sys.modules.get("vllm_gr.v1.worker.npu.npu_beam_stage_runner")
+        if getattr(stage_module, "run_beam_decision_candidates", None) is original_decision:
+            setattr(stage_module, "run_beam_decision_candidates", wrapped_decision)
+    except (ImportError, AttributeError):
+        pass
 
 
 def install() -> None:
@@ -279,6 +312,22 @@ def install() -> None:
     except (ImportError, AttributeError):
         pass
 
+    try:
+        from vllm_gr.platforms import npu_platform_plugin
+    except ImportError:
+        _install_legacy_decision_probe()
+    else:
+        if npu_platform_plugin():
+            from vllm_gr.platforms.npu import beam_runner
+            from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+            runner_classes.append(AscendModelRunner)
+            for name in ("select_xllm_beams", "advance_beams"):
+                decision = _timed(
+                    "beam_worker_decision", getattr(beam_runner, name), require_scope="beam_sample"
+                )
+                setattr(beam_runner, name, decision)
+
     for runner_cls in runner_classes:
         _patch_method(
             runner_cls,
@@ -354,33 +403,6 @@ def install() -> None:
             "engine_async_step",
             predicate=_scheduler_has_beam_decode,
         )
-    except (ImportError, AttributeError):
-        pass
-
-    # V1 stage decisions receive candidate tensors directly. Refresh the copied
-    # NPU alias if its stage module was imported before instrumentation.
-    try:
-        # A/B runs can load either checkout's module layout.
-        for module_name in (
-            "vllm_gr.v1.worker.npu.beam_decision",
-            "vllm_gr.v1.beam.decision",
-            "vllm_gr.v1.beam.beam_decision",
-        ):
-            try:
-                beam_decision = import_module(module_name)
-                break
-            except ModuleNotFoundError as exc:
-                if exc.name != module_name and not module_name.startswith(f"{exc.name}."):
-                    raise
-        else:
-            raise ModuleNotFoundError("No Beam decision module in the runtime checkout")
-
-        original_decision = beam_decision.run_beam_decision_candidates
-        wrapped_decision = _timed("beam_worker_decision", original_decision)
-        beam_decision.run_beam_decision_candidates = wrapped_decision
-        stage_module = sys.modules.get("vllm_gr.v1.worker.npu.npu_beam_stage_runner")
-        if stage_module is not None:
-            setattr(stage_module, "run_beam_decision_candidates", wrapped_decision)
     except (ImportError, AttributeError):
         pass
 

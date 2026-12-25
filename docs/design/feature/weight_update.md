@@ -56,7 +56,7 @@ outside it, and two sidecar processes are not coordinated.
 | Resource | Compatibility check | Rollout |
 | --- | --- | --- |
 | Checkpoint | Relative file names and sizes. | Rolling groups, one instance by default. A failed group stops later groups. |
-| Catalog (Trie) | Tensor names and counts; each worker also checks Trie count and model vocabulary projection. | Target instances update concurrently. Each worker publishes its own default table. |
+| Catalog (Trie) | Tensor names and counts. Workers check the Trie count and apply [device-specific projection rules](#online-catalog-replacement). | Target instances update concurrently. Each worker publishes its own default table. |
 
 ## Checkpoint reload
 
@@ -94,8 +94,10 @@ and reports the failure path above.
 
 ## Online catalog replacement
 
-Catalog replacement needs the CUDA asynchronous Beam path and an enabled
-constraint table. Use the `SyncUpdate` mode with `OnlineUpdateProcess`.
+Catalog replacement requires asynchronous Beam scheduling and an enabled
+table using the platform's canonical backend (`cuda` on CUDA, `platform` on
+Ascend). Use `SyncUpdate` with `OnlineUpdateProcess`. See the
+[serving prerequisites](../../user_guide/weight_update.md#serving-prerequisites).
 
 ```mermaid
 sequenceDiagram
@@ -111,7 +113,7 @@ sequenceDiagram
     end
     S->>E: Reload via management listener
     E->>W: Load candidate on each worker
-    Note over W: Check trie count and vocabulary projection
+    Note over W: Check Trie count and prepare the backend
     Note over W: Switch local default and retain old table
     W-->>E: Worker completed reload
     Note over E: Record version after workers return
@@ -119,26 +121,33 @@ sequenceDiagram
     S->>E: Verify version and running status
 ```
 
-1. **Load and validate.** Each worker loads the candidate table and checks its
-   Trie count and vocabulary projection. For an eligible streaming constrained
-   LM head, the worker also prewarms the new table's Triton kernels before
-   publication. This is required: a prewarm failure, including a temporary
-   scratch out-of-memory error, closes the candidate and leaves the old table
-   active on that Worker rather than deferring compilation to Decode.
+1. **Load and validate.** Each worker requires the same Trie count as the
+   current table. CUDA also requires an unchanged `vocab_slice` and prewarms
+   the new table's Triton kernels for an eligible streaming constrained LM
+   head. Ascend prepares the stage projection separately for each version.
+   Its width can change, and a new version can use the full LM head. If
+   preparation or prewarming fails, the worker closes the candidate and
+   keeps its current table.
 2. **Publish locally.** A worker that passes validation and preparation switches
    its own default table. A worker that fails keeps its previous default; workers
    publish independently, so one failure cannot undo another worker's switch.
 3. **Record.** EngineCore records the instance version after the worker calls
    return.
-4. **Reclaim.** Old versions remain until `gr.trie_retention_seconds` expires;
-   a later table operation collects them.
+4. **Reclaim.** A table operation can collect an old version once
+   `gr.trie_retention_seconds` has elapsed and all sessions using it have
+   released their leases.
 
-The scheduler is not paused and no request is rejected, but the reload is a
-synchronous utility call on the EngineCore event loop: the engine does not
-advance requests until every worker returns. Because each lookup resolves the
-table's current version, a later lookup by the same request can observe the
-new table even if an earlier one used the old table. The request keeps its
-Trie selector; it does not pin a table version.
+Reload leaves the scheduler enabled, but EngineCore waits for all workers
+to return before advancing requests. A request keeps its Trie selector.
+The device determines which version of that Trie it sees.
+
+- CUDA resolves the current table at lookup time. A later lookup in the
+  same request can see the new version.
+- On Ascend, the [Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py)
+  acquires the current table at Prefill and uses that version's table and
+  projection for every Decode step.
+  It releases that version after device work drains. Sessions starting
+  Prefill after publication use the new table.
 
 Publishers must keep the contents of each version immutable and reserve
 `__initial__` for the initial table. A request for the already committed

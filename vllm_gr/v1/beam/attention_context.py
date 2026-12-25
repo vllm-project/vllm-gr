@@ -22,13 +22,9 @@ from vllm_gr.v1.beam.session_registry import BeamSessionRegistry
 class BeamDecisionBuffers:
     """Device-resident beam-decision state.
 
-    Holds ``sequence`` / ``beam_scores`` / ``group_token_num`` so that the
-    beam decision (``beam_search_group`` / ``beam_search_rec_final_select`` +
-    ``select_unshared_kv``) can run on the NPU worker with stable addresses,
-    matching the device Beam update order. The
-    buffers are sized to (max_batch, max_beams, max_decode_steps) and are
-    never reallocated after construction — this keeps every address stable
-    for ACL graph capture/replay and for the fused xllm decision operators.
+    All three buffers have stable addresses for graph capture and replay.
+    Only ``sequence`` stores a history across decode steps. The scores and
+    group prefix sums each have shape ``[max_batch, max_beams]``.
     """
 
     def __init__(
@@ -49,25 +45,16 @@ class BeamDecisionBuffers:
         )
         # Cumulative log-probs per beam: [max_batch, max_beams]
         self.beam_scores = torch.zeros((max_batch, max_beams), dtype=torch.float32, device=device)
-        # Per-target-beam source-beam mapping (prefix sums consumed by the
-        # fused select_unshared_kv kernel): [max_batch, max_beams]
+        # CUDA binds this buffer for group prefix sums. Native Ascend uses
+        # the current BeamDecision.group_prefix_sums instead.
         self.group_token_num = torch.zeros((max_batch, max_beams), dtype=torch.int32, device=device)
-        # Host-side token count for the worker decision (next sequence slot to
-        # write).  Mirrors the session decode_step but lives with the buffers
-        # so the decision module owns it entirely and reset() clears it.
-        self.worker_decode_steps = 0
 
     def reset(self, batch_index: int | None = None) -> None:
-        """Clear all legacy state, or only one physical device row.
-
-        A row reset leaves the legacy shared host counter untouched. The
-        persistent CUDA runner owns separate per-row device counters.
-        """
+        """Clear all decision buffers or only one physical device row."""
         if batch_index is None:
             self.sequence.zero_()
             self.beam_scores.zero_()
             self.group_token_num.zero_()
-            self.worker_decode_steps = 0
         else:
             if isinstance(batch_index, bool) or not isinstance(batch_index, int):
                 raise TypeError("batch_index must be an integer")
@@ -106,7 +93,6 @@ class BeamAttentionContext:
         device: torch.device,
         dtype: torch.dtype,
     ):
-        self.decode_mode = "cascade"
         self.enable_short_suffix_attention = False
         _validate_pool_dtype(dtype)
 

@@ -50,6 +50,7 @@ def test_prepare_serving_config_reuses_inputs_and_publishes_loadable_tables(
     args = ["--model", str(local_model), "--workdir", str(workdir)]
     config = workdir / "vllm_gr_config.yaml"
     assert serving_config.main(args) == 0
+    assert read_settings(config)["compilation-config"] == {"ir_enable_torch_wrap": False}
     previous = read_settings(config)["gr"]["constraint_table"]
     assert serving_config.main([*args, "--raw-catalog", str(raw_catalog)]) == 0
     current = read_settings(config)["gr"]["constraint_table"]
@@ -63,12 +64,13 @@ def test_prepare_serving_config_reuses_inputs_and_publishes_loadable_tables(
     assert (
         serving_config.main([*args, "--triples", str(triples), "--constraint-backend", "npu"]) == 0
     )
+    assert "compilation-config" not in read_settings(config)
     assert read_settings(config)["attention-config"] == {"backend": "CUSTOM"}
     constraint = load_gr_config(config).constraint
     assert constraint is not None
     spec = constraint.table
     assert spec is not None and spec.path is not None
-    assert spec.backend.value == "npu"
+    assert spec.backend.value == "platform"
     assert Path(spec.path).is_absolute()
     assert spec.artifact_digest and spec.artifact_digest == current["digests"]["artifact"]
     assert spec.tokenizer_digest and spec.tokenizer_digest == current["digests"]["tokenizer"]

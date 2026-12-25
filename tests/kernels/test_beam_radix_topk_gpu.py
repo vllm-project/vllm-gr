@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.helpers.topk_reference import stable_beam_topk_reference as _fp32_reference
 from tests.kernels.beam_runner_test_utils import make_request_runner as _runtime
 from tests.kernels.test_beam_search_runner_gpu import _write_kv
 from vllm_gr.ops.cuda.beam_radix_topk import (
@@ -37,43 +38,6 @@ pytestmark = [
     pytest.mark.gpu_test,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
 ]
-
-
-def _fp32_reference(
-    parent: torch.Tensor,
-    local: torch.Tensor,
-    valid: torch.Tensor | None,
-    batch: int,
-    width: int,
-    candidate_width: int,
-    winners: int,
-    *,
-    mask_invalid_indices: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    scores = parent.cpu().float().reshape(batch, width, 1) + local.cpu().float().reshape(
-        batch, width, candidate_width
-    )
-    scores = scores.reshape(batch, -1)
-    available = (
-        torch.ones_like(scores, dtype=torch.bool)
-        if valid is None
-        else valid.cpu().reshape(batch, -1)
-    )
-    scores = scores.masked_fill(scores.isnan() | ~available, -float("inf"))
-    scores = torch.where(scores == 0.0, 0.0, scores)
-    expected_scores = torch.full((batch, winners), -float("inf"), dtype=torch.float32)
-    expected_indices = torch.full((batch, winners), -1, dtype=torch.int32)
-    for request in range(batch):
-        # The input order breaks score ties by ascending request-local flat index.
-        indices = torch.arange(scores.shape[1])
-        if mask_invalid_indices:
-            indices = indices[available[request]]
-        row_scores = scores[request, indices]
-        order = torch.argsort(row_scores, descending=True, stable=True)[:winners]
-        count = order.numel()
-        expected_scores[request, :count] = row_scores[order]
-        expected_indices[request, :count] = indices[order].to(torch.int32)
-    return expected_scores, expected_indices
 
 
 def _assert_result(
@@ -426,7 +390,9 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
     flat = torch.arange(2 * width * candidates, device="cuda", dtype=torch.int32)
     flat = flat.view(2 * width, candidates)
     graph_scores = workspace.topk_scores.view(2 * width, candidates)
-    for step in range(2):
+    graph = workspace.radix_graphs[0].graph
+    # Row 0 replays and row 1 runs eagerly. The final step needs no live beams.
+    for step, expected_calls in enumerate((1, 0)):
         decode = replace(
             prefill, kind="decode", stage_index=step + 1, dispatch_id=step + 1, decode_step=step
         )
@@ -438,13 +404,19 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
             for runner in batch.runners:
                 _write_kv(runner)
         baseline.advance(BeamCandidateBatch(decode, tokens, scores, valid))
-        with patch.object(
-            beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
-        ) as eager_radix:
+        with (
+            patch.object(graph, "replay", wraps=graph.replay) as replay,
+            patch.object(
+                beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
+            ) as eager_radix,
+        ):
             radix.advance(BeamCandidateBatch(decode, tokens, graph_scores, valid))
-        assert eager_radix.call_count == 1
+        assert replay.call_count == expected_calls
+        assert eager_radix.call_count == expected_calls
         _assert_same_state(baseline.state, radix.state)
         assert not torch.any(radix.state.error_code)
 
+    assert torch.all(radix.state.is_finished)
+    assert torch.all(radix.state.num_completed > 0)
     radix.end_session()
     baseline.end_session()

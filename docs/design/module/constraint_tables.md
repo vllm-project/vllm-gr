@@ -39,8 +39,8 @@ range before allocating a native request or worker session. The selection stays
 with the request across all generation stages and parent-beam reordering. A
 mixed-Trie batch can therefore share one model forward while applying different
 catalog constraints to its rows. The selector identifies a Trie within the
-table. [Online catalog reload](../feature/weight_update.md#update-lifecycle)
-can change which table version serves a later lookup.
+table. The [reload contract](../feature/weight_update.md#online-catalog-replacement)
+defines when a session can observe a new table version.
 
 ## Device execution
 
@@ -91,23 +91,41 @@ on that path. The loader builds two shared prefix maps, for the first and
 second SID positions, plus three stage token-ID tables, all from the union of
 the Tries.
 
-Stage vocabulary is optional. `build_npu_stage_vocab` returns `None` when it
+Stage vocabulary is optional. `_build_constraint_stage_vocab` returns `None` when it
 cannot shrink the vocabulary, and the backend falls back to full-vocabulary
 selection when the active logits width does not match the stage vocabulary.
-The [NPU backend](../../../vllm_gr/constraints/npu_backend.py) groups
-contiguous rows with the same selector and invokes `rec_constrained_topk` on
-their table. The worker path uses `select_for_rows` with one host Trie ID per
-physical row, which avoids a device readback and keeps the call capture-safe.
+The [NPU backend](../../../vllm_gr/platforms/npu/candidates.py) receives one
+host Trie ID per physical row in `select_for_rows`, avoiding a device readback.
+With compact logits, it groups separated runs of the same Trie into one
+`rec_constrained_topk` call and restores the original row order in the result.
+Already grouped rows and full-vocabulary logits use contiguous slices.
 Selection runs outside the captured model forward. Scores are normalized over
 legal candidates at the current prefix.
+
+### MLU
+
+The [MLU backend](../../../vllm_gr/constraints/mlu_backend.py) runs the
+three-stage selection in eager PyTorch on a single `constraint_table_v1` Trie.
+MLU Beam uses full-vocabulary logits without LM-head slicing. The Trie limits
+which tokens can enter Top-K, but `score_selected_tokens()` computes their log
+probabilities using the logsumexp over the entire vocabulary. Ascend instead
+normalizes each row over the legal continuations of its current prefix. This
+can change both cumulative scores and rankings across parent beams, even when
+the legal tokens are identical on both platforms.
+
+Each row is padded to the larger of `K` and the maximum branching factor of
+any prefix at that stage of the Trie. The selector masks padding, stably sorts
+the entire row by descending score, and then takes the first `K` entries.
+Equal-scoring legal tokens retain their canonical ascending token-ID order.
+Temporary candidate memory and sorting work therefore follow the padded width,
+not just the number of children of the active prefixes.
 
 ### CPU
 
 The [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) is a host-table
 backend that follows the shared full-window scoring contract. It is not a
 reference for NPU log probabilities, because the fused NPU operator normalizes
-over the legal candidate set. Parity tests compare it with the torch fallback
-routed through a CPU-resident operator.
+over the legal candidate set.
 
 ## Reload and retention
 
@@ -121,8 +139,7 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | --- | --- |
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
-| [Backend parity tests](../../../tests/constraints/test_backend_parity.py) | CPU and torch fallback against the shared scoring contract. |
-| [NPU routing tests](../../../tests/constraints/test_multi_catalog_routing_npu.py) | Per-row selector expansion and grouped dispatch. |
+| [Ascend candidate tests](../../../tests/ascend/test_candidates.py) | Per-row Trie selection, grouped dispatch and legal-set scores. |
 
 ## Source map
 
@@ -131,6 +148,5 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Table validation](../../../vllm_gr/constraints/table.py) | Tensor shapes, offsets, pair keys and limits. |
 | [Artifact I/O](../../../vllm_gr/constraints/artifact.py) | Reads and writes single- and multi-Trie safetensors. |
 | [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) | CUDA lookup, slicing and selection. |
-| [NPU tables](../../../vllm_gr/constraints/npu_tables.py) | Six-table views, rebasing and stage vocabulary. |
-| [NPU backend](../../../vllm_gr/constraints/npu_backend.py) | Per-row routing and `rec_constrained_topk`. |
+| [Ascend candidates](../../../vllm_gr/platforms/npu/candidates.py) | Per-Trie views, rebasing, stage vocabulary and row routing. |
 | [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) | Host-table selection and the shared scoring contract. |

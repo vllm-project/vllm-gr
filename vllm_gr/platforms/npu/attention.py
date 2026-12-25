@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import KVCacheSpec
 
+    from .acl_graph import PrefillGraph
+
 
 @dataclass
 class AscendAttentionMetadata(AttentionMetadata):
@@ -31,6 +33,18 @@ class AscendAttentionMetadata(AttentionMetadata):
     block_table: torch.Tensor | None
     slot_mapping: torch.Tensor | None
     causal_mask: torch.Tensor | None = None
+    graph_prefill: PrefillGraph | None = None
+
+
+@dataclass
+class BeamDecodeMetadata(AttentionMetadata):
+    block_table: torch.Tensor
+    prefix_lens: torch.Tensor
+    suffix_caches: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    decode_step: int
+    slot_mapping: None = None
+    step_tensor: torch.Tensor | None = None
+    beam_slots: torch.Tensor | None = None
 
 
 def create_causal_mask(device: torch.device) -> torch.Tensor:
@@ -66,10 +80,17 @@ class AscendMetadataBuilder(AttentionMetadataBuilder[AscendAttentionMetadata]):
         block_table: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         causal_mask: torch.Tensor,
+        *,
+        graph_prefill: PrefillGraph | None = None,
     ) -> AscendAttentionMetadata:
         """Build from the native Runner's host lengths and device buffers."""
         return AscendAttentionMetadata(
-            query_start_loc, seq_lens, block_table, slot_mapping, causal_mask
+            query_start_loc,
+            seq_lens,
+            block_table,
+            slot_mapping,
+            causal_mask,
+            graph_prefill=graph_prefill,
         )
 
 
@@ -103,6 +124,8 @@ class AscendAttentionBackend(AttentionBackend):
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
+    decode_mode = "xllm"
+
     def __init__(
         self,
         num_heads: int,
@@ -137,17 +160,43 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: AscendAttentionMetadata | None,
+        attn_metadata: AscendAttentionMetadata | BeamDecodeMetadata | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        import torch_npu
-
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
+        if isinstance(attn_metadata, BeamDecodeMetadata):
+            from .ops import xattention
+
+            suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
+            result = xattention.xattention_decode(
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata.block_table,
+                attn_metadata.prefix_lens,
+                suffix_k,
+                suffix_v,
+                attn_metadata.decode_step,
+                self.scale,
+                **(
+                    {
+                        "step_tensor": attn_metadata.step_tensor,
+                        "beam_slots": attn_metadata.beam_slots,
+                    }
+                    if attn_metadata.step_tensor is not None
+                    else {}
+                ),
+            )
+            output.copy_(result)
+            return output
         if attn_metadata is None:
             raise ValueError("Ascend attention requires ModelRunner metadata")
+        import torch_npu
+
         metadata = attn_metadata
         block_table = metadata.block_table
         if block_table is not None:
@@ -165,6 +214,49 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             block_size = key_cache.shape[1]
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
+
+        entry = metadata.graph_prefill
+        # Per-request BNSD and batched TND round differently in FP16. Use
+        # the replay layout for paged eager Prefill as well.
+        if entry is not None or (
+            query.dtype == torch.float16
+            and block_table is not None
+            and metadata.causal_mask is not None
+        ):
+            if entry is not None and entry.layout == "BSND":
+                shape = (entry.batch, entry.capacity // entry.batch)
+                kwargs = {
+                    "query": query.reshape(*shape, self.num_heads, query.shape[-1]).contiguous(),
+                    "key": key.reshape(*shape, self.num_kv_heads, key.shape[-1]).contiguous(),
+                    "value": value.reshape(*shape, self.num_kv_heads, value.shape[-1]).contiguous(),
+                    "input_layout": "BSND",
+                }
+                graph_output = output.view(*shape, self.num_heads, output.shape[-1])
+            else:
+                kwargs = {
+                    "query": query.contiguous(),
+                    "key": flat_key,
+                    "value": flat_value,
+                    "input_layout": "TND",
+                    "block_table": metadata.block_table,
+                    "block_size": block_size,
+                    "actual_seq_qlen": list(metadata.query_start_loc[1:]),
+                    "actual_seq_kvlen": list(metadata.seq_lens),
+                }
+                graph_output = output
+            kwargs.update(
+                atten_mask=metadata.causal_mask,
+                num_query_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                softmax_scale=self.scale,
+                sparse_mode=3,
+            )
+            if entry is None:
+                result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
+                output.copy_(result)
+            else:
+                entry.fia(kwargs, graph_output)
+            return output
 
         mask = metadata.causal_mask
         for i, seq_len in enumerate(metadata.seq_lens):

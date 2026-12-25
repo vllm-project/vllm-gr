@@ -63,6 +63,7 @@ dev = [
     "mypy==1.11.1",
     "psutil",
     "PyYAML>=6.0",
+    "jsonschema==4.23.0",
     # Regenerates vllm_gr/entrypoints/grpc/generated/. Pinned: the bundled protoc
     # version is written into the output, so another release yields a diff.
     "grpcio-tools==1.84.0",
@@ -119,6 +120,7 @@ markers = [
     "cpu_test: mark test as CPU-only test",
     "gpu_test: mark test as requiring a CUDA device",
     "npu_test: mark test as requiring an Ascend NPU runtime",
+    "mlu_test: mark test as requiring a Cambricon MLU runtime or device",
     "model_test: mark test as requiring model weights",
     "cuda_ready: include a startup smoke test in the CUDA Ready system step",
     "cuda_merge: include an integration test in the CUDA Merge kernels step",
@@ -154,6 +156,8 @@ CANN = "CANN"
 arange_np = "arange_np"
 cann = "cann"
 fx_arange = "fx_arange"
+# BuildKit SolveStatus JSON field emitted by buildx --progress=rawjson.
+vertexes = "vertexes"
 
 [tool.typos.default.extend-words]
 # Vendor prefix in the Torch-MLU distribution alias.

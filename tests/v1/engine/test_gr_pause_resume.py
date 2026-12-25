@@ -10,12 +10,13 @@ from unittest.mock import Mock
 import pytest
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineCoreOutput, FinishReason
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import CheckpointState, EngineCoreProc
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from tests.v1.engine.test_gr_admission_queue import batch
 from tests.v1.engine.test_gr_admission_queue import core as _core_fixture
+from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch
 from tests.v1.engine.test_gr_admission_queue import scheduler as _scheduler_fixture
 from tests.v1.engine.test_gr_admission_queue import worker_receipt
 from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
@@ -76,7 +77,9 @@ def core(admission_core):
     core.model_executor = Executor(core)
     core.log_error_detail = lambda _: nullcontext()
     # Exercise native capture_iteration_details with logging disabled.
-    core.log_stats = False
+    core.collect_stats = False
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
     core._process_aborts_queue = lambda: None
     core.is_ec_consumer = True
     core.is_pooling_model = False
@@ -86,7 +89,7 @@ def core(admission_core):
 def submit(core, name, *, priority=0, **kwargs):
     request = batch(name, **kwargs)
     request.items[0].request.priority = priority
-    core._handle_submit_gr_session(request)
+    enqueue_gr_batch(core, request)
     core._process_input_queue()
     return core.scheduler._gr_v1_sessions[name]
 
@@ -309,12 +312,14 @@ def test_active_gr_pause_rejects_keep_with_cache_clear_and_wait_clears_after_dra
     core._set_kv_cache_reclaimable = Mock()
 
     with pytest.raises(ValueError, match=r"clear_cache=False"):
-        core.pause_scheduler(mode="keep", clear_cache=True)
+        core.pause_generation(mode="keep", clear_cache=True)
+    assert not core.reject_new_requests
     assert core.scheduler.pause_state is before
     assert core.has_work()
     reset.assert_not_called()
 
-    paused = core.pause_scheduler(mode="wait", clear_cache=True)
+    paused = core.pause_generation(mode="wait", clear_cache=True)
+    assert core.reject_new_requests
     assert isinstance(paused, Future) and not paused.done()
     reset.assert_not_called()
     drain(core)
@@ -322,6 +327,7 @@ def test_active_gr_pause_rejects_keep_with_cache_clear_and_wait_clears_after_dra
     assert paused.result() is None
     assert active.resource_status is GRResourceStatus.CLOSED
     assert core.scheduler._gr_v1_sessions == {"B": waiting}
+    core.reset_mm_cache.assert_called_once_with()
     reset.assert_called_once_with(reset_running_requests=True, reset_connector=True)
     core._set_kv_cache_reclaimable.assert_called_once_with(True)
 

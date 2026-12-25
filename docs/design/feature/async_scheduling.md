@@ -8,6 +8,27 @@ but implement the handoff differently.
 
 ## Scheduling model
 
+### Scheduler selection
+
+With Beam enabled, GR selects `GRAsyncScheduler` for vLLM's standard
+`AsyncScheduler`. Native FCFS and priority policies remain available.
+Engines without Beam keep their native scheduler selection.
+
+A platform that needs a vendor scheduling pass can return an importable,
+module-level class from `GRPlatform.get_gr_scheduler_cls(native_scheduler_cls)`:
+
+```python
+class VendorGRScheduler(GRSchedulerMixin, VendorAsyncScheduler):
+    pass
+```
+
+Return the same class for both `VendorAsyncScheduler` and `VendorGRScheduler`
+so the EngineCore recheck is idempotent. Return `None` for other classes.
+GR writes the path to an engine-local scheduler config. Keep the mixin first
+and inherit its `schedule()` so GR admission wraps one vendor pass through
+`super()`. Verify the vendor's queue, cancellation and completion behavior
+before opting in. Undeclared custom schedulers fail at Beam startup.
+
 ### Batch ownership
 
 The GR scheduler gives one fixed batch at a time ownership of native
@@ -79,8 +100,10 @@ rows. See [Ascend Decode execution](npu_decode_execution.md).
 
 EngineCore delivers the terminal result after issued stages drain and the
 worker confirms release for the matching session and owner generation. On
-Ascend, final sampling builds the result, releases the Beam state and sets
-`resources_released` in the same receipt. If stages have drained but the worker
+Ascend, final sampling starts the device-to-host copy. When the consumer calls
+[`get_output()`](../../../vllm_gr/platforms/npu/async_output.py), it waits for
+the copy event, formats the result, releases the session and sets
+`resources_released` in the receipt. If stages have drained but the worker
 still owns resources, the scheduler issues a zero-token cleanup and waits for
 its acknowledgement. The native member requests are then finished and
 suppressed; the frontend-visible finish reason is synthesized as `LENGTH` on
@@ -106,12 +129,12 @@ host preparation overlaps the previous GPU stage.
 ## Validation
 
 The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
-covers offline and online execution on the CUDA ModelRunner V2, including retirement
-at result delivery; on Ascend, the
-[V2 worker tests](../../../tests/v1/worker/test_ascend_v2_execution_capacity.py)
-cover session row order, request-slot release and the rejection of stages that
-miss a required graph, and the
-[dynamic-width](../../../tests/e2e/test_dynamic_beam_npu.py) test covers eager
+covers offline and online execution on CUDA ModelRunner V2, including retirement
+at result delivery. On Ascend, the
+[stage tests](../../../tests/ascend/test_gr_stage.py) check session ownership
+and constraint leases. The [output tests](../../../tests/ascend/test_async_output.py)
+check that retirement drains pending output exactly once. The
+[dynamic-width test](../../../tests/e2e/test_dynamic_beam_npu.py) covers eager
 and graph execution.
 
 ## Source map
@@ -121,7 +144,7 @@ and graph execution.
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
 | [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
-| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Executes and samples a pending stage. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
 admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows

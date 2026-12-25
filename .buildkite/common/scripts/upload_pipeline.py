@@ -3,11 +3,18 @@
 
 """Select and expand Buildkite steps before uploading pipelines."""
 
+from __future__ import annotations
+
 import argparse
+import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
+import urllib.request
+from copy import deepcopy
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +33,26 @@ PATCH_INVENTORY_PATHS = {
     b"docs/design/patch_inventory.yaml",
     b"docs/design/runtime_patch_inventory.md",
 }
+READY_E2E = {"cuda": "l3-gpu-onerec-v1-scheduler", "npu": "l3-npu-e2e"}
+CUDA_PATHS = (
+    b"vllm_gr/v1/worker/cuda/",
+    b"vllm_gr/v1/attention/backends/cuda/",
+    b"vllm_gr/ops/cuda/",
+    b"vllm_gr/platforms/cuda/",
+)
+NPU_PATHS = (b"vllm_gr/platforms/npu/", b"tools/npu/")
+SHARED_PATHS = (
+    b"vllm_gr/config/",
+    b"vllm_gr/engine/",
+    b"vllm_gr/entrypoints/beam_search/",
+    b"vllm_gr/v1/core/",
+    b"vllm_gr/v1/engine/",
+    b"vllm_gr/v1/beam/",
+    b"vllm_gr/v1/attention/",
+    b"vllm_gr/v1/worker/",
+    b"vllm_gr/ops/",
+    b"vllm_gr/constraints/",
+)
 
 
 def is_documentation(path: bytes) -> bool:
@@ -38,11 +65,190 @@ def is_documentation(path: bytes) -> bool:
     )
 
 
-def is_docs_only_pr() -> bool:
-    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+def _git(*args: str) -> bytes:
+    return subprocess.run(["git", *args], check=True, capture_output=True, timeout=60).stdout
+
+
+def _is_docs_only_main_merge() -> bool:
+    env = os.environ
+    if (
+        env.get("BUILDKITE_BRANCH") != "main"
+        or env.get("BUILDKITE_SOURCE") != "webhook"
+        or env.get("BUILDKITE_GITHUB_EVENT") != "push"
+        or env.get("BUILDKITE_TAG")
+        or env.get("BUILDKITE_REBUILT_FROM_BUILD_ID")
+        or env.get("NIGHTLY") == "1"
+    ):
         return False
-    if os.environ.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") != "main":
+
+    try:
+        head, parent = _git("rev-parse", "HEAD", "HEAD^1").decode("ascii").split()
+        if head != env.get("BUILDKITE_COMMIT") or not _docs_only(_changed_paths(parent, head)):
+            return False
+
+        # A push can contain earlier code commits. Only skip if GitHub confirms
+        # that the local diff spans the entire main branch update for a PR merge.
+        # This relies on main blocking non-fast-forward updates. Otherwise, a
+        # force-push back to an earlier merge could match its old activity record
+        # before GitHub reports the rewind.
+        url = "https://api.github.com/repos/vllm-project/vllm-gr/activity?ref=refs%2Fheads%2Fmain"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            events = json.load(response)
+        if not isinstance(events, list):
+            return False
+        matches = [
+            event
+            for event in events
+            if isinstance(event, dict)
+            and event.get("ref") == "refs/heads/main"
+            and event.get("after") == head
+        ]
+        return (
+            len(matches) == 1
+            and matches[0].get("activity_type") == "pr_merge"
+            and matches[0].get("before") == parent
+        )
+    except (OSError, HTTPException, subprocess.SubprocessError, ValueError) as error:
+        print(f"Cannot classify main merge, running normal CI: {error}", file=sys.stderr)
         return False
+
+
+def _ready_e2e_platforms(paths: list[bytes]) -> set[str]:
+    """Select additional L3 coverage without filtering any existing Ready jobs."""
+    platforms: set[str] = set()
+    for path in paths:
+        if is_documentation(path) or path.startswith(b"vllm_gr/v1/worker/musa/"):
+            continue
+        # Match device-specific paths before their shared parent directories.
+        if path.startswith(CUDA_PATHS) or path in {
+            b"vllm_gr/v1/attention/backends/beam_attn_gpu.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_calibrate.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_kernels.py",
+            b"vllm_gr/v1/attention/backends/beam_prefix_policy.py",
+            b"vllm_gr/v1/attention/backends/beam_short_suffix.py",
+            b"vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py",
+            b"vllm_gr/constraints/cuda_backend.py",
+            b"vllm_gr/platforms/cuda_family.py",
+        }:
+            platforms.add("cuda")
+        elif path.startswith(NPU_PATHS):
+            platforms.add("npu")
+        elif path.startswith(SHARED_PATHS) or path in {
+            b"vllm_gr/entrypoints/llm.py",
+            b"vllm_gr/patch.py",
+            b"vllm_gr/plugin.py",
+            b"vllm_gr/platforms/__init__.py",
+            b"vllm_gr/platforms/compat.py",
+            b"vllm_gr/platforms/interface.py",
+            b"vllm_gr/sampling_params.py",
+            b"vllm_gr/user_kv.py",
+            b"vllm_gr/v1/forward_context.py",
+        }:
+            return set(READY_E2E)
+    return platforms
+
+
+# Keep this trial narrower than the L3 selector. In particular, a shared
+# fixture, unknown path or the other side of a move must veto a proposal.
+SHADOW_PATHS = {
+    "cuda": {
+        b"vllm_gr/ops/cuda/gr_prefill_inputs.py",
+        b"tests/kernels/test_gr_prefill_inputs_gpu.py",
+        b"tests/kernels/test_beam_radix_topk_gpu.py",
+        b"tests/kernels/test_rec_constrained_topk_gpu.py",
+    },
+    "npu": {
+        b"vllm_gr/platforms/npu/ops/xattention.py",
+        b"tests/ascend/test_npu_xattention.py",
+        b"tests/ascend/test_npu_attention.py",
+        b"tests/ascend/test_qkv_fusion.py",
+    },
+}
+
+
+def _ready_shadow_report(paths: list[bytes], extra: set[str]) -> str:
+    heading = "### Ready coverage experiment (shadow only)\n\nAll scheduled jobs still run. "
+    changed = set(paths)
+    for platform, allowed in SHADOW_PATHS.items():
+        if changed and changed <= allowed and extra <= {platform}:
+            break
+    else:
+        return heading + "No proposed skips. The diff is unavailable or outside one allowlist."
+
+    other = "npu" if platform == "cuda" else "cuda"
+    source = CI_STEPS_PATH.with_name(f"test-{other}-ready.yml")
+    jobs = yaml.safe_load(source.read_text(encoding="utf-8"))["steps"]
+    # Propose only reviewed platform-specific jobs. Unknown jobs retain their image.
+    reviewed = {
+        "npu": {
+            "npu-beam-search-performance",
+            "npu-decode-benchmark",
+            "l2-npu-contract",
+            "l2-npu-onerec-parity",
+        },
+        "cuda": {
+            "beam-v1-performance",
+            "decode-benchmark",
+            "l2-gpu-kernels",
+            "l2-gpu-inproc",
+            "l2-gpu-constraints",
+            "l2-gpu-engine",
+            "l2-gpu-ops",
+            "l2-gpu-v1-attention",
+            "l2-gpu-v1-beam",
+            "l2-gpu-sidecar",
+            "l2-gpu-system",
+        },
+    }
+    skipped = [job["key"] for job in jobs if job.get("key") in reviewed[other]]
+    if other == "npu" and jobs and len(skipped) == len(jobs):
+        skipped.append("npu-image-build")
+    reason = f"all changed paths are on the {platform.upper()} allowlist"
+    lines = [heading + "Keep CPU L1, its CUDA image and all selected L3 jobs.", ""]
+    lines.extend(f"- Would skip `{key}` because {reason}." for key in skipped)
+    return "\n".join(lines)
+
+
+def _annotate_ready_shadow(paths: list[bytes], extra: set[str]) -> None:
+    env = os.environ
+    if (
+        env.get("VLLM_GR_READY_SHADOW") != "1"
+        or env.get("BUILDKITE_STEP_KEY") != "select-ci-steps"
+        or env.get("BUILDKITE_SOURCE") != "webhook"
+        or env.get("BUILDKITE_PULL_REQUEST_DRAFT") == "true"
+        or env.get("BUILDKITE_PULL_REQUEST_LABELS") != "ready"
+        or env.get("BUILDKITE_REBUILT_FROM_BUILD_ID")
+        or env.get("BUILDKITE_RETRY_COUNT", "") not in ("", "0")
+        or env.get("NIGHTLY") == "1"
+    ):
+        return
+    try:
+        report = _ready_shadow_report(paths, extra)
+        print(report, file=sys.stderr)
+        subprocess.run(
+            ["buildkite-agent", "annotate", report, "--style", "info", "--context", "ready-shadow"],
+            check=True,
+            timeout=10,
+        )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        yaml.YAMLError,
+    ) as error:
+        print(f"Ready shadow report unavailable: {error}", file=sys.stderr)
+
+
+def select_ci_steps() -> set[str] | None:
+    """Return extra Ready platforms, or None to skip a verified docs-only build."""
+    pr = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+    if pr == "false":
+        return None if _is_docs_only_main_merge() else set()
+    if not pr.isdigit() or os.environ.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") != "main":
+        return set()
 
     try:
         # Buildkite can check out GitHub's synthetic merge instead of the PR head.
@@ -51,46 +257,75 @@ def is_docs_only_pr() -> bool:
             len(head) != 40 or any(c not in "0123456789abcdef" for c in head.lower())
         ):
             raise ValueError("invalid PR head SHA")
-        git_options = {"check": True, "capture_output": True, "timeout": 60}
-        if (
-            subprocess.run(
-                ["git", "rev-parse", "--is-shallow-repository"], **git_options
-            ).stdout.strip()
-            != b"false"
-        ):
+        if _git("rev-parse", "--is-shallow-repository").strip() != b"false":
             raise ValueError("shallow checkout")
-        subprocess.run(["git", "fetch", "--no-tags", "origin", "refs/heads/main"], **git_options)
-        bases = subprocess.run(
-            ["git", "merge-base", "--all", "FETCH_HEAD", head], **git_options
-        ).stdout.split()
+        _git("fetch", "--no-tags", "origin", "refs/heads/main")
+        bases = _git("merge-base", "--all", "FETCH_HEAD", head).split()
         if len(bases) != 1:
             raise ValueError("no unique PR merge base")
-        diff = subprocess.run(
-            [
-                "git",
-                "diff",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "--name-status",
-                "-z",
-                bases[0].decode("ascii"),
-                head,
-                "--",
-            ],
-            **git_options,
-        ).stdout
+        paths = _changed_paths(bases[0].decode("ascii"), head)
+        if _docs_only(paths):
+            return None
+        platforms = _ready_e2e_platforms(paths)
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        print(f"Cannot classify PR diff, running normal CI: {error}", file=sys.stderr)
-        return False
+        print(f"Cannot classify PR diff, keeping both Ready E2E jobs: {error}", file=sys.stderr)
+        paths, platforms = [], set(READY_E2E)
+    _annotate_ready_shadow(paths, platforms)
+    return platforms
 
+
+def _changed_paths(base: str, head: str) -> list[bytes]:
+    diff = _git(
+        "diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z", base, head, "--"
+    )
     # With rename detection disabled, a move must qualify at both paths.
     if not diff.endswith(b"\0"):
-        return False
+        raise ValueError("empty or incomplete diff")
     fields = diff[:-1].split(b"\0")
-    return len(fields) % 2 == 0 and all(
-        status in {b"A", b"D", b"M"} and is_documentation(path)
-        for status, path in zip(fields[::2], fields[1::2])
-    )
+    if len(fields) % 2 or not all(fields) or any(s not in {b"A", b"D", b"M"} for s in fields[::2]):
+        raise ValueError("unexpected diff record")
+    return fields[1::2]
+
+
+def _docs_only(paths: list[bytes]) -> bool:
+    return bool(paths) and all(map(is_documentation, paths))
+
+
+def add_ready_e2e(steps: list[dict[str, Any]], platforms: set[str]) -> None:
+    """Reuse the Merge commands, hardware and artifacts ahead of the summary barrier."""
+    uploads = {step["key"]: step for step in steps if "key" in step}
+    barrier = next((i for i, step in enumerate(steps) if "wait" in step), None)
+    if barrier is None:
+        raise ValueError("missing wait before CI summary")
+    extra = []
+    for platform in sorted(platforms):
+        prefix = "upload-npu-" if platform == "npu" else "upload-"
+        ready = uploads[prefix + "ready-pipeline"]
+        merge = uploads[prefix + "merge-pipeline"]
+        key = READY_E2E[platform]
+        source = CI_STEPS_PATH.with_name(f"test-{platform}-merge.yml")
+        pipeline = yaml.safe_load(source.read_text(encoding="utf-8"))
+        matches = [
+            job
+            for step in pipeline["steps"]
+            for job in step.get("steps", [step])
+            if job.get("key") == key
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"expected one {key} job in {source.name}")
+        job = matches[0]
+        # A skipped dependency is satisfied in Buildkite. Gate the job itself,
+        # and avoid repeating it when Merge already runs in the same build.
+        job["if"] = f"({ready['if']}) && !({merge['if']})"
+        if platform == "npu":
+            # Native NPU Nightly includes Merge coverage. CUDA Nightly omits the scheduler.
+            nightly = uploads["upload-npu-nightly-pipeline"]
+            job["if"] += f" && !({nightly['if']})"
+        job["depends_on"] = ready["depends_on"]
+        job["key"] = f"ready-{key}"
+        job["label"] = f"Ready L3: {job['label']}"
+        extra.append(job)
+    steps[barrier:barrier] = extra
 
 
 def _preset_uses_scoped_hf_token(preset: dict[str, Any]) -> bool:
@@ -193,6 +428,24 @@ def _monitor_cpu(step: dict[str, Any]) -> None:
     ]
 
 
+def _diagnose_command(step: dict[str, Any]) -> None:
+    field = "commands" if "commands" in step else "command"
+    command = step.get(field)
+    if command is None:
+        return
+    if isinstance(command, list):
+        command = "\n".join(command)
+    step[field] = "python3 tools/ci/job_diagnostics.py --shell " + shlex.quote(command)
+
+
+def _select_cuda_image(step: dict[str, Any]) -> None:
+    """Match the canary tag in build-ci-image.sh without changing the shared preset."""
+    if os.environ.get("VLLM_GR_CUDA_CI_LAYERED") == "1":
+        step["plugins"] = deepcopy(step["plugins"])
+        container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
+        container["image"] += "-layered"
+
+
 def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
     for step in steps:
         if not isinstance(step, dict):
@@ -200,6 +453,9 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if "group" in step:
             expand_steps(step["steps"], presets)
         if "mirror_hardwares" not in step:
+            # The CPU parity job uses the CUDA image directly without an L4 preset.
+            if step.get("key") == "l1-parity-cpu":
+                _select_cuda_image(step)
             continue
         name = step.pop("mirror_hardwares")
         if not isinstance(name, str) or name not in presets:
@@ -209,7 +465,10 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
+        if name == "l4_1":
+            _select_cuda_image(step)
         _monitor_cpu(step)
+        _diagnose_command(step)
         if _preset_uses_scoped_hf_token(preset):
             _prepend_hf_token_export(step)
 
@@ -220,13 +479,22 @@ def main() -> int:
     parser.add_argument("--upload", action="store_true", help="Upload instead of printing YAML")
     args = parser.parse_args()
 
-    if args.upload and args.pipeline.resolve() == CI_STEPS_PATH and is_docs_only_pr():
-        print("Skipping Buildkite CI steps for a documentation-only pull request.", file=sys.stderr)
-        return 0
-
     try:
+        platforms: set[str] | None = set()
+        if args.upload and args.pipeline.resolve() == CI_STEPS_PATH:
+            platforms = select_ci_steps()
+            if platforms is None:
+                print(
+                    "Skipping Buildkite CI steps for documentation-only changes.", file=sys.stderr
+                )
+                return 0
         presets = yaml.safe_load(HARDWARE_PATH.read_text(encoding="utf-8"))["mirror_hardwares"]
         pipeline = yaml.safe_load(args.pipeline.read_text(encoding="utf-8"))
+        if platforms:
+            add_ready_e2e(pipeline["steps"], platforms)
+        if args.upload and args.pipeline.resolve() == CI_STEPS_PATH:
+            cache = runpy.run_path(str(Path(__file__).with_name("cuda_cache.py")))
+            cache["configure_publisher"](pipeline["steps"])
         expand_steps(pipeline["steps"], presets)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))

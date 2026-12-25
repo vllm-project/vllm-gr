@@ -31,9 +31,8 @@ MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
 # Conservative startup resource policy, including the implicit max-width bank.
 # This bounds retained width count; it is not a guarantee that graphs fit memory.
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
+# Protocol range. Each engine admits only the exact counts in gr.beam_batch_sizes.
 SUPPORTED_BEAM_BATCH_SIZES = tuple(range(1, 9))
-
-
 DEFAULT_BEAM_BATCH_SIZES = (1, 2, 4)
 DEFAULT_PREFILL_TOKEN_BUCKETS = tuple(range(128, 8193, 128))
 
@@ -81,6 +80,7 @@ class DeploymentOptions:
     dense_prefill: str = "off"
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
+    """Allowed prompt counts per Beam request across all backends, including eager mode."""
     prefill_kv_bound: int | None = None
     npu_bsnd_capture_specs: str = ""
     npu_stage_lm_head: bool = True
@@ -138,11 +138,18 @@ class DeploymentOptions:
                 continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"gr.{key} requires a positive integer")
-        if any(v > 8 for v in self.beam_batch_sizes):
-            raise ValueError("GR beam batch sizes must be in 1..8")
-        if self.topk_keep > 256 or self.topk_select not in ("i32", "i64", "flash"):
+        if any(v not in SUPPORTED_BEAM_BATCH_SIZES for v in self.beam_batch_sizes):
+            raise ValueError("gr.beam_batch_sizes entries must be in 1..8")
+        if self.topk_keep > 256 or self.topk_select not in (
+            "i32",
+            "i64",
+            "flash",
+            "flash_wide",
+            "flash_sliced",
+        ):
             raise ValueError(
-                "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
+                "gr.topk_keep must be in 1..256 and topk_select must be "
+                "i32, i64, flash, flash_wide or flash_sliced"
             )
         for key in (
             "beam_only",
@@ -234,7 +241,6 @@ class ConstraintBackendKind(str, Enum):
     PLATFORM = "platform"
     CPU = "cpu"
     CUDA = "cuda"
-    NPU = "npu"
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,13 +337,6 @@ class ConstraintConfig:
     table: ConstraintTableSpec | None = None
 
 
-class NPUDecodeExecution(str, Enum):
-    """Execution mode for the NPU incremental beam decode branch."""
-
-    CASCADE = "cascade"
-    XLLM = "xllm"
-
-
 @dataclass(frozen=True)
 class GRConfig:
     """Validated vLLM-GR configuration reconstructed in each process."""
@@ -394,18 +393,6 @@ class GRConfig:
         },
     )
     """Maximum Beam decode steps, excluding the SID begin and end tokens."""
-    # None = unset: the runtime picks per-platform defaults (xllm on NPU when
-    # the operator library is present, cascade otherwise and on CUDA).
-    npu_decode_execution: NPUDecodeExecution | None = field(
-        default=None,
-        metadata={
-            "gr": ConfigFieldSpec(
-                "validate_npu_decode_execution",
-                canonical_path=("gr", "npu_decode_execution"),
-            )
-        },
-    )
-    """NPU decode mode; None leaves platform selection to the runtime."""
     npu_xllm_beam_decision: bool = field(
         default=True,
         metadata={
@@ -418,9 +405,7 @@ class GRConfig:
     """Enable xLLM's fixed-width Beam decision and grouped suffix KV reorder."""
 
     # None = unset (the Driver applies platform defaults).  True moves the beam
-    # decision (beam_search_group / beam_search_rec_final_select +
-    # select_unshared_kv) into the V1 stage runner, which owns the result.
-    # CUDA beam deployments default to True; NPU requires xllm execution.
+    # decision into the platform's stage runner, which owns the result.
     # Explicit False is preserved; it does not enable a legacy frontend path.
     beam_worker_decision: bool | None = field(
         default=None,
@@ -432,9 +417,6 @@ class GRConfig:
         },
     )
     """Worker decision override; None defers selection and False opts out."""
-    # Exact logical B captured by the NPU Beam graph adapter. This is a graph
-    # signature dimension, not a scheduler capacity: other B values do not use
-    # the Beam FULL graph (native PIECEWISE/NONE dispatch remains available).
     beam_graph_batch_size: int = field(
         default=1,
         metadata={
@@ -444,7 +426,7 @@ class GRConfig:
             )
         },
     )
-    """Exact logical batch size captured by the Beam graph adapter."""
+    """NPU Decode graph shape hint. Only gr.beam_batch_sizes controls allowed prompt counts."""
 
     # Like beam_graph_enabled, this flag is dormant without a Beam pool.
     enable_short_suffix_attention: bool = field(
@@ -621,7 +603,6 @@ class GRConfig:
         return (
             self.constraint is not None
             or self.attention_backend is not None
-            or self.npu_decode_execution is not None
             or self.beam_worker_decision is not None
             or self.beam_sid_stage_vocab
             or self.user_kv.enabled
@@ -708,8 +689,8 @@ def resolve_candidate_width(config: GRConfig) -> int:
     return candidate_width
 
 
-def resolve_constraint_backend(config: GRConfig, device_type: str) -> GRConfig:
-    """Bind AUTO to the driver device before publishing the worker payload."""
+def resolve_constraint_backend(config: GRConfig, canonical_backend: str) -> GRConfig:
+    """Bind AUTO to the selected platform's backend before publishing the worker payload."""
     constraint = config.constraint
     if (
         constraint is None
@@ -717,9 +698,9 @@ def resolve_constraint_backend(config: GRConfig, device_type: str) -> GRConfig:
         or constraint.table.backend is not ConstraintBackendKind.AUTO
     ):
         return config
-    backend = ConstraintBackendKind(device_type)
+    backend = ConstraintBackendKind(canonical_backend)
     if backend is ConstraintBackendKind.AUTO:
-        raise ValueError("auto requires a concrete platform device type")
+        raise ValueError("auto requires a concrete constraint backend")
     return replace(
         config, constraint=replace(constraint, table=replace(constraint.table, backend=backend))
     )

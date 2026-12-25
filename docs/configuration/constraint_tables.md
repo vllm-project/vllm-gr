@@ -63,6 +63,9 @@ including the `sha256:` prefix.
 ```yaml
 attention-config:
   backend: CUSTOM
+# CUDA OneRec only. Omit this block on Ascend.
+compilation-config:
+  ir_enable_torch_wrap: false
 gr:
   worker_decision: true
   beam_width: [128, 128, 128]
@@ -81,10 +84,12 @@ gr:
 For the two-Trie example below, use `./regions.safetensors` as the path,
 `constraint_table_v2` as the format, and the digests from the manifest build.
 
-`backend: auto` uses the canonical table implementation selected by the GR
-platform. CUDA and Ascend ship with device implementations. A vendor plugin
-can supply its own table backend. The CPU implementation serves as a
-reference. See the [platform contract](../design/module/platform_backend.md#platform-classes).
+Leave `gr.constraint_table.backend` at `auto` to use the
+[platform's canonical implementation](../design/module/platform_backend.md#platform-classes).
+On Ascend, `auto` resolves to `platform`. The offline example's
+`--constraint-backend npu` selects the device. Use `auto` or `platform` in YAML.
+Vendor plugins can supply their own backend. The CPU implementation serves
+as a reference.
 
 ## Requests
 
@@ -168,10 +173,13 @@ checks HTTP routing, graph reuse and cleanup on the CUDA ModelRunner V2.
   can widen the vocabulary window used for scoring and change rankings.
   Ascend normalizes over the legal candidates at the current prefix. Raw
   scores from the two backends can differ.
-- CUDA asynchronous Beam serving supports online table replacement. The new
-  table must preserve the loaded Trie count and vocabulary projection. On
-  Ascend, restart the engine with the replacement table. Follow the
-  [catalog update guide](../user_guide/weight_update.md) for the CUDA procedure.
+- With asynchronous Beam scheduling, CUDA and Ascend can replace the canonical
+  table online. Both require the same number of Tries in the replacement.
+  CUDA also requires the same vocabulary window (`vocab_slice`). Ascend can
+  rebuild the stage projection at a different width or use the full LM head.
+  Active Ascend sessions keep the table and projection they acquired at
+  Prefill. See [serving prerequisites](../user_guide/weight_update.md#serving-prerequisites)
+  for the management endpoint and deployment limits.
 
 For tensor layout, backend execution and compatibility, see the
 [constraint table design](../design/module/constraint_tables.md).

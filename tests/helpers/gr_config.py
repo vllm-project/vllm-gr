@@ -23,14 +23,33 @@ from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.platforms.interface import GRPlatform
 
 
+def attention_test_config(**kwargs: Any) -> Any:
+    """Build a native host test config without chunked Prefill or graph capture."""
+    from vllm.config import (
+        CompilationConfig,
+        CUDAGraphMode,
+        SchedulerConfig,
+        VllmConfig,
+    )
+
+    return VllmConfig(
+        scheduler_config=SchedulerConfig.default_factory(
+            enable_chunked_prefill=False, max_num_batched_tokens=8192
+        ),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        **kwargs,
+    )
+
+
 def test_platform(device: str | None) -> GRPlatform:
     """Supply native defaults for the platform simulated by an EngineArgs test."""
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from tests.helpers.cuda_platform import CudaGRPlatform
 
     if device == "cuda":
         return CudaGRPlatform()
     if device == "npu":
+        from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+
         return AscendGRPlatform()
 
     class GenericPlatform(GRPlatform):  # type: ignore[misc]
@@ -50,19 +69,52 @@ def publish_test_limits(config: Any, device: str) -> None:
     if not hasattr(config, "additional_config"):
         config.additional_config = {}
     device = device.split(":", 1)[0]
-    limits = test_platform(device).get_beam_limits(config)
+    if device == "npu":
+        # Frontend-only fixtures may omit worker-side geometry and scheduling.
+        hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+        scheduler = getattr(config, "scheduler_config", None)
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                num_key_value_heads=getattr(hf, "num_key_value_heads", 8),
+                head_dim=getattr(hf, "head_dim", 128),
+            )
+        )
+        limits_config = SimpleNamespace(
+            model_config=model,
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=getattr(scheduler, "max_num_batched_tokens", 8192)
+            ),
+        )
+    else:
+        limits_config = config
+    limits = test_platform(device).get_beam_limits(limits_config)
     if device not in ("cuda", "npu"):
         limits = replace(limits, constraint_backend=None)
     config.additional_config["vllm_gr_limits"] = asdict(limits)
 
 
-def config_host(additional_config: object | None = None) -> SimpleNamespace:
+class SchedulerConfigStub(SimpleNamespace):
+    """Resolve the native scheduler on the lightweight engine config fixtures."""
+
+    scheduler_cls: Any = None
+
+    def get_scheduler_cls(self) -> Any:
+        from vllm.config import SchedulerConfig
+
+        return SchedulerConfig.get_scheduler_cls(self)
+
+
+def config_host(
+    additional_config: object | None = None, *, device: str = "cuda"
+) -> SimpleNamespace:
     return SimpleNamespace(
         additional_config={} if additional_config is None else additional_config,
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
-        model_config=SimpleNamespace(is_hybrid=False),
-        use_v2_model_runner=False,
+        model_config=SimpleNamespace(
+            is_hybrid=False, hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128)
+        ),
+        use_v2_model_runner=device == "npu",
     )
 
 
@@ -200,10 +252,9 @@ def npu_dynamic_engine_args(
         "beam_graph_enabled": False,
         "decode_graph_batch_size": 2,
         "decode_graph_widths": [8, 16, 32],
-        "npu_decode_execution": "xllm",
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "npu",
+            "backend": "platform",
             "max_top_k": beam_width,
             "path": str(artifact),
             "format": "constraint_table_v1",

@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.logger import init_logger
 
-logger = init_logger("vllm_gr.utils.npu_adapter")
+logger = init_logger(__name__)
 
 
 def is_npu_available() -> bool:
@@ -74,7 +74,7 @@ def _cleanup_torch_backend(backend, *, collect_ipc: bool) -> bool:
 
 
 def release_accelerator_memory() -> None:
-    """Release cached CUDA/NPU memory after engine shutdown."""
+    """Release frontend CUDA and initialized Ascend caches."""
     npu = getattr(torch, "npu", None)
     try:
         npu_initialized = npu is not None and npu.is_initialized()

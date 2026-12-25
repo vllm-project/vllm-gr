@@ -17,16 +17,20 @@ These GPUs were validated with OneRec offline Beam search and HTTP serving on
 ModelRunner V2 using vLLM `v0.34.0` built from source on ROCm 10.1
 with PyTorch 2.12 (`rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.12.0`).
 
+The hardware results above cover the previous release. The 0.36.0rc0 candidate still needs ROCm validation.
+
 ## Prerequisites
 
 - Python 3.12 with a ROCm build of PyTorch and Triton. Keep the existing ROCm
   PyTorch stack: pass a constraints file that pins `torch`, `torchvision`,
   `torchaudio` and `triton` to every `pip install` below. Neither vLLM nor
   vLLM-GR ships one; create it from the stack that is already installed, in the
-  directory where you run the commands below:
+  root of the vLLM-GR checkout:
 
   ```bash
-  pip list --format=freeze | grep -iE '^(torch|torchvision|torchaudio|triton)==' > constraints.txt
+  GR_ROOT="$(pwd)"
+  CONSTRAINTS_FILE="$GR_ROOT/constraints.txt"
+  pip list --format=freeze | grep -iE '^(torch|torchvision|torchaudio|triton)==' > "$CONSTRAINTS_FILE"
   ```
 
   Add `apex` to the pattern if your ROCm image provides it.
@@ -49,12 +53,12 @@ echo "$ROCM_PATH/share/amd_smi" > "$(python -c 'import sysconfig; print(sysconfi
 
 ## Install vLLM from source
 
-vLLM-GR requires vLLM 0.34.0. Build a wheel and install it without dependencies:
+vLLM-GR requires vLLM 0.36.0rc0. Build a wheel and install it without dependencies:
 
 ```bash
-git clone --branch v0.34.0 https://github.com/vllm-project/vllm.git
+git clone --branch v0.36.0rc0 https://github.com/vllm-project/vllm.git
 cd vllm
-pip install -r requirements/rocm.txt -c constraints.txt
+pip install -r requirements/rocm.txt -c "$CONSTRAINTS_FILE"
 VLLM_TARGET_DEVICE=rocm python setup.py bdist_wheel --dist-dir=dist
 pip install --no-deps dist/vllm-*.whl
 ```
@@ -76,7 +80,7 @@ Beam attention uses the upstream `flash_attn` package that vLLM loads on ROCm.
     ```bash
     git clone https://github.com/Dao-AILab/flash-attention.git
     cd flash-attention
-    git checkout 0e60e394
+    git checkout 4a948e9c
     git submodule update --init
     GPU_ARCHS=gfx950 python setup.py bdist_wheel --dist-dir=dist
     pip install --no-deps dist/flash_attn-*.whl
@@ -117,7 +121,8 @@ Install the shared requirements, then vLLM-GR without dependencies.
 CUDA wheel.
 
 ```bash
-pip install -r requirements/common.txt -c constraints.txt
+cd "$GR_ROOT"
+pip install -r requirements/common.txt -c "$CONSTRAINTS_FILE" 'pandas>=3.0.0'
 VLLM_GR_TARGET_DEVICE=cuda pip install --no-deps --no-build-isolation -e .
 ```
 

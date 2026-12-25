@@ -123,15 +123,23 @@ python tools/constraints/build_constraint_table.py \
 
 ## Write the server configuration
 
-Generate the server YAML using the printed digest values.
+Generate the server YAML using the printed digest values. On Ascend,
+`--constraint-backend npu` tells the preparer to write `backend: platform`
+under `gr.constraint_table`. Use the same mapping below. On CUDA, both
+the preparer and the commands below disable IR wrapping for OneRec.
 
 ```bash
 ARTIFACT_DIGEST=$(awk '$1 == "artifact_digest:" {print $2}' "$ONEREC_WORKDIR/digests.txt")
 TOKENIZER_DIGEST=$(awk '$1 == "tokenizer_digest:" {print $2}' "$ONEREC_WORKDIR/digests.txt")
+TABLE_BACKEND="$ONEREC_BACKEND"
+if [ "$ONEREC_BACKEND" = npu ]; then
+  TABLE_BACKEND=platform
+fi
 cat > "$ONEREC_WORKDIR/vllm_gr_config.yaml" <<EOF
 attention-config:
   backend: CUSTOM
 gr:
+  beam_batch_sizes: [1, 2, 4]
   beam_graph_enabled: true
   worker_decision: true
   beam_width: [128, 128, 128]
@@ -139,7 +147,7 @@ gr:
   max_decode_steps: 3
   constraint_mode: table
   constraint_table:
-    backend: $ONEREC_BACKEND
+    backend: $TABLE_BACKEND
     max_top_k: 128
     path: "$ONEREC_WORKDIR/constraint_table.safetensors"
     format: constraint_table_v1
@@ -147,7 +155,14 @@ gr:
       artifact: "${ARTIFACT_DIGEST:?Build the Constraint Table first}"
       tokenizer: "${TOKENIZER_DIGEST:?Build the Constraint Table first}"
 EOF
+if [ "$ONEREC_BACKEND" = cuda ]; then
+  printf 'compilation-config:\n  ir_enable_torch_wrap: false\n' >> "$ONEREC_WORKDIR/vllm_gr_config.yaml"
+fi
 ```
+
+HTTP and gRPC share [the same allowed prompt counts](../../../docs/configuration/README.md#batch-sizes-and-token-budgets).
+For five prompts, set `gr.beam_batch_sizes` to `[1, 2, 4, 5]` before starting
+the server. Increasing `--max-num-seqs` alone cannot enable a new count.
 
 ## Change the beam width
 

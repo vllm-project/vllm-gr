@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
 import pytest
 
 from tests.helpers.paths import TESTS_DIR
+from tests.kernels.attention.cascade_beam_attn_cases import (
+    GPU_CASCADE_CASES,
+    GPU_PARAM_NAMES,
+)
 from tests.level_policy import (
     ClassificationError,
     canonical_nodeid,
@@ -52,88 +55,24 @@ def test_unknown_nodes_and_explicit_errors() -> None:
         resolve_level(policy, "t.py::test_x", {}, {})
 
 
-def test_cascade_gpu_specification_partitions_full_parameter_matrix() -> None:
+def test_cascade_gpu_specification_partitions_case_table() -> None:
     key = "tests/kernels/attention/test_cascade_beam_attn_gpu.py::test_beam_cascade"
-    values = product(
-        [1, 4],
-        [16, 32],
-        [(1, 8, 8), (1, 32, 8), (1, 64, 4), (1, 16, 4), (1, 16, 7), (1, 128, 1), (1, 32, 7)],
-        [(4, 4), (8, 2), (16, 2)],
-        [128, 256],
-        ["float16", "bfloat16"],
-        [16, 32],
-        [None, 50],
-        [2, 3],
-    )
-    names = (
-        "batch_size",
-        "beam_width",
-        "seq_lens_and_common_prefix",
-        "num_heads",
-        "head_size",
-        "dtype",
-        "block_size",
-        "soft_cap",
-        "fa_version",
-    )
+    names = GPU_PARAM_NAMES
     levels = [
-        resolve_level(INVENTORY, key, dict(zip(names, values_row, strict=True)), {})
-        for values_row in values
+        resolve_level(INVENTORY, key, dict(zip(names, case, strict=True)), {})
+        for case in GPU_CASCADE_CASES
     ]
-    assert len(levels) == 2688
+    assert len(levels) == 186
     assert levels.count("l2") == 24
-    assert levels.count("l4") == 2664
+    assert levels.count("l4") == 162
     baseline = dict(
         zip(names, (1, 16, (1, 32, 8), (4, 4), 128, "float16", 16, None, 2), strict=True)
     )
     assert resolve_level(INVENTORY, key, {**baseline, "dtype": "float64"}, {}) == "l4"
 
 
-def test_npu_case_specification_partitions_full_parameter_matrix() -> None:
-    @dataclass
-    class Case:
-        batch_size: int
-        beam_width: int
-        scenario: tuple[int, int, int]
-        num_query_heads: int
-        num_kv_heads: int
-        head_size: int
-        block_size: int
-        dtype: str
-
-    key = "tests/kernels/attention/test_cascade_beam_attn_npu.py::test_beam_cascade_npu"
-    vals = product(
-        [1, 4],
-        [16, 32],
-        [(1, 32, 8), (1, 64, 4), (1, 16, 4), (1, 16, 7), (1, 128, 1), (1, 32, 7)],
-        [(4, 4), (8, 2), (16, 2)],
-        [128],
-        [32, 128],
-        ["float16", "bfloat16"],
-    )
-    levels = []
-    for batch, beam, scenario, (qh, kvh), head_size, block, dtype in vals:
-        levels.append(
-            resolve_level(
-                INVENTORY,
-                key,
-                {"case": Case(batch, beam, scenario, qh, kvh, head_size, block, dtype)},
-                {},
-            )
-        )
-    assert len(levels) == 288
-    assert levels.count("l2") == 12
-    assert levels.count("l4") == 276
-    assert (
-        resolve_level(
-            INVENTORY, key, {"case": Case(1, 16, (1, 32, 8), 4, 4, 128, 128, "float32")}, {}
-        )
-        == "l4"
-    )
-
-
 def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
-    key = "tests/v1/worker/test_model_runner_patch_npu.py::test_npu_single_step_filters_candidates_before_return_limit"
+    key = "tests/v1/worker/test_ascend_v2_terminal_npu.py::test_npu_single_step_filters_candidates_before_return_limit"
     for device, batch, width, case in product(["cpu", "npu"], [1, 4], [1, 2], ["nan", "finite"]):
         expected = "l1" if device == "cpu" else "l2" if batch == width == 1 else "l4"
         assert (
@@ -167,13 +106,6 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
     assert resolve_level(INVENTORY, key, {**common, "device": "cpu"}, {}) == "l1"
     assert resolve_level(INVENTORY, key, {**common, "dtype": "float64"}, {}) == "l4"
     assert resolve_level(INVENTORY, key, {**common, "slice_mode": "future"}, {}) == "l4"
-    key = "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_cascade_execution_batch_matches_individual_requests"
-    assert (
-        resolve_level(
-            INVENTORY, key, {"batch_size": 1, "decode_step": 0, "num_query_heads": 32}, {}
-        )
-        == "l2"
-    )
     key = (
         "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_supported_specialization_matrix"
     )

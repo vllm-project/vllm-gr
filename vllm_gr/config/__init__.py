@@ -18,7 +18,6 @@ if TYPE_CHECKING:
         ConstraintTableSpec,
         GRAttentionBackend,
         GRConfig,
-        NPUDecodeExecution,
         resolve_candidate_width,
     )
     from vllm_gr.config.parser import (
@@ -41,7 +40,6 @@ __all__ = [
     "ConstraintTableSpec",
     "GRAttentionBackend",
     "GRConfig",
-    "NPUDecodeExecution",
     "GRConfigInput",
     "resolve_candidate_width",
     "gr_config_from_mapping",

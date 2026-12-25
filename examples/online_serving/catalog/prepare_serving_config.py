@@ -70,6 +70,7 @@ def prepare_serving_config(
         config = {
             "attention-config": {"backend": "CUSTOM"},
             "gr": {
+                "beam_batch_sizes": [1, 2, 4],
                 "beam_graph_enabled": True,
                 "worker_decision": True,
                 "beam_width": [128, 128, 128],
@@ -77,7 +78,7 @@ def prepare_serving_config(
                 "max_decode_steps": 3,
                 "constraint_mode": "table",
                 "constraint_table": {
-                    "backend": backend,
+                    "backend": "platform" if backend == "npu" else backend,
                     "max_top_k": 128,
                     "path": str(table_path),
                     "format": "constraint_table_v1",
@@ -85,6 +86,8 @@ def prepare_serving_config(
                 },
             },
         }
+        if backend == "cuda":
+            config["compilation-config"] = {"ir_enable_torch_wrap": False}
         pending_config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
         publishing = True
         pending_config.replace(config_path)

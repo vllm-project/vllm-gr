@@ -12,7 +12,7 @@ execution optimizations while using vLLM for model loading and execution.
 - Run recommendation inference offline or expose it through a serving API.
 - Restrict generated identifiers to a prepared item catalog and select a
   catalog per request.
-- Use the supported CUDA or Ascend NPU execution path for your workload.
+- Use the supported CUDA, ROCm, or Ascend NPU execution path for your workload.
 
 See the [OneRec model guide](models/onerec.md) for inputs and outputs. Check
 [features and compatibility](user_guide/feature_compatibility.md) for the

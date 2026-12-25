@@ -90,8 +90,16 @@ def _reload_trie(core: Any, path: str, version: str) -> dict[str, Any]:
     table = runtime_constraint_table(config)
     if table is None or not table.enabled:
         raise ValueError("Online Trie reload requires an enabled canonical constraint table")
-    if table.backend.value != "cuda":
-        raise ValueError("Online Trie reload currently requires the CUDA GR execution path")
+    from vllm_gr.platforms import get_current_gr_platform
+
+    platform = get_current_gr_platform(required=False)
+    if (
+        not platform.supports_online_trie_reload
+        or table.backend.value != platform.canonical_constraint_backend
+    ):
+        raise ValueError(
+            "Online Trie reload requires a supported platform and its canonical backend"
+        )
     if not core.vllm_config.scheduler_config.async_scheduling:
         raise ValueError("Online Trie reload requires asynchronous GR scheduling")
     resources = _resources(core)
@@ -104,14 +112,3 @@ def _reload_trie(core: Any, path: str, version: str) -> dict[str, Any]:
 
 def reload_trie(core: Any, path: str, version: str) -> Any:
     return _guard(_reload_trie, core, path, version)
-
-
-def install_core_hot_update_hooks(core_cls: type) -> None:
-    """Expose individual utility methods without changing the Core execution loop."""
-    for name, method in {
-        "service_status": service_status,
-        "pause": pause,
-        "resume": resume,
-        "reload_trie": reload_trie,
-    }.items():
-        setattr(core_cls, name, method)

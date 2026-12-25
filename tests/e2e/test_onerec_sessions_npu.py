@@ -36,10 +36,9 @@ from tests.helpers.processes import stop_process_group
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
+from vllm_gr.platforms.npu.ops import xattention  # noqa: E402
 
-if not xattention.is_available():
-    pytest.skip("NPU XAttention operators are unavailable", allow_module_level=True)
+assert xattention.is_available(), "NPU XAttention operators are required"
 
 
 pytestmark = pytest.mark.npu_test
@@ -47,7 +46,7 @@ pytestmark = pytest.mark.npu_test
 _STEPS = 3
 # Each 127-token prompt plus the SID begin token occupies 128 Prefill tokens.
 # Four prompts fill max_num_batched_tokens=512 with chunked Prefill disabled.
-_SESSION_SIZES = (1, 3, 4)
+_SESSION_SIZES = (1, 2, 4)
 
 
 class SessionTraceWorkerExtension:
@@ -55,6 +54,11 @@ class SessionTraceWorkerExtension:
 
     model_runner: Any
     _session_trace: NPUV2BeamTrace
+
+    def check_session_released(self, request_ids: tuple[str, ...]) -> None:
+        beam = self.model_runner.beam_execution
+        assert beam is not None and beam.session is None and not beam.request_ids
+        assert set(request_ids).isdisjoint(self.model_runner.requests)
 
     def session_trace_start(self) -> None:
         self._session_trace = NPUV2BeamTrace(self.model_runner)
@@ -147,11 +151,13 @@ def _run_session_case(
     first = events[0]
     assert first["session_id"] and len(set(first["session_items"])) == count, events
     for event in events:
+        assert event["enforce_eager"] and event["runtime_mode"] == "NONE", events
         assert event["session_id"] == first["session_id"], events
         assert event["owner_generation"] == first["owner_generation"], events
         assert event["request_ids"] == first["session_items"], events
     assert all("session_items" not in event for event in events[1:]), events
     assert not llm.llm_engine.has_unfinished_requests()
+    llm.collective_rpc("check_session_released", args=(tuple(first["session_items"]),))
     assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(f"NPU session: items={count}, stages={events}, passed", flush=True)
     return outputs
@@ -166,13 +172,11 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
     vocab_size = AutoConfig.from_pretrained(model, trust_remote_code=True).vocab_size
     legal: set[tuple[int, int, int]] | None = None
     config: dict[str, Any] = {
-        "beam_only": True,
-        "beam_graph_enabled": False,
+        # Leave both graph flags at their defaults to exercise enforce_eager.
         "worker_decision": True,
         "beam_width": [_BEAM_WIDTH] * _STEPS,
         "max_decode_steps": _STEPS,
         "candidate_width": [_BEAM_WIDTH] * _STEPS,
-        "npu_decode_execution": "xllm",
     }
     if constrained:
         tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
@@ -181,7 +185,7 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         config.update(
             constraint_mode="table",
             constraint_table={
-                "backend": "npu",
+                "backend": "platform",
                 "max_top_k": _BEAM_WIDTH,
                 "path": str(work_dir / "onerec_npu_sessions.safetensors"),
                 "format": "constraint_table_v1",
@@ -217,8 +221,10 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
             enforce_eager=True,
         ) as llm,
     ):
-        expected_client = "InprocClient" if in_process else "SyncMPClient"
+        expected_client = "GRInprocClient" if in_process else "SyncMPClient"
         assert type(llm.llm_engine.engine_core).__name__ == expected_client
+        if expected_client == "GRInprocClient":
+            assert type(llm.llm_engine.engine_core.engine_core).__name__ == "GREngineCore"
         backend = llm.collective_rpc("session_backend")[0]
         assert (backend is None) is (not constrained), backend
         for count in _SESSION_SIZES:

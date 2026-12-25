@@ -55,8 +55,8 @@ interaction history to predict which items will interest them.
 - Reuse the same `gr` configuration for offline Python inference,
   OpenAI-compatible HTTP completions, and experimental gRPC serving.
 - Roll out model weights and replace item catalogs independently. Weight updates
-  pause and drain instances. Online catalog replacement requires asynchronous
-  Beam execution on CUDA.
+  pause and drain instances. [Online catalog replacement](docs/user_guide/weight_update.md#serving-prerequisites)
+  uses asynchronous Beam execution and a canonical constraint table.
 - Reuse vLLM's platform abstraction to support CUDA GPUs and Ascend NPUs with
   device-specific worker and ModelRunner optimizations, and extend support to
   other hardware backends.

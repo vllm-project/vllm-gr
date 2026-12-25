@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -15,15 +16,12 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 
-from tests.helpers.gr_config import table_constraint, worker_config
-from tests.helpers.native_platform import requires_native_v1_runner
+from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintOutput,
-    metadata_from_request,
-    result_from_output,
 )
-from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
+from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchItem,
@@ -31,12 +29,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamOutputOptions,
 )
-from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
-from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
-    NPUEagerStagePlan,
-    validate_npu_eager_capabilities,
-)
-from vllm_gr.v1.worker.npu.npu_beam_stage_runner import NPUEagerBeamStageRunner
 
 
 def _scalar_reference(
@@ -222,159 +214,6 @@ def test_selection_preserves_caller_owned_fp32_nonfinite_logits() -> None:
     assert result.logprobs[0, 0] == 0
 
 
-def _prefill_runner(batch_size: int, constrained: bool) -> NPUEagerBeamStageRunner:
-    execution = BeamBatchExecutionView(
-        session_id="catalog-free-session",
-        dispatch_id=0,
-        stage_index=0,
-        kind="prefill",
-        decode_step=None,
-        owner_generation=1,
-        request_ids=tuple(f"request-{index}" for index in range(batch_size)),
-        num_prompt_tokens_by_request=(2,) * batch_size,
-        beam_width=2,
-        produces_output=True,
-    )
-    plan = NPUEagerStagePlan(
-        execution,
-        (2,) * batch_size,
-        batch_size * 2,
-        tuple(2 * index + 1 for index in range(batch_size)),
-        tuple(range(batch_size)),
-        None,
-    )
-    metadata = SimpleNamespace(
-        beam_params=SimpleNamespace(temperature=0.5), is_last_stage=False, output_device_state=None
-    )
-    worker = SimpleNamespace(
-        vllm_config=worker_config(
-            GRConfig(constraint=table_constraint() if constrained else ConstraintConfig())
-        ),
-        _current_scheduler_output=SimpleNamespace(
-            gr_stage_metadata={execution.session_id: metadata}
-        ),
-        execute_model_state=object(),
-        kv_connector_output=object(),
-    )
-    stage = object.__new__(NPUEagerBeamStageRunner)
-    stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
-    stage._rejected_stage = None
-    stage.logits = torch.arange(batch_size * 7, dtype=torch.float32).view(batch_size, 7) / 10
-    stage.attention_batch = None
-    return stage
-
-
-@requires_native_v1_runner
-@pytest.mark.parametrize("batch_size", [1, 4])
-def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
-    batch_size: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stage = _prefill_runner(batch_size, constrained=False)
-    assert stage.logits is not None
-    assert stage.pending_plan is not None
-    execution = stage.pending_plan.execution
-    logits = stage.logits.clone()
-    # A leftover backend must not override explicit unconstrained generation.
-    stage.worker.constraint_backend = SimpleNamespace(
-        select=Mock(side_effect=AssertionError("catalog-free selection queried the backend")),
-        select_request=Mock(
-            side_effect=AssertionError("catalog-free selection queried the backend")
-        ),
-    )
-    monkeypatch.setattr(
-        stage, "_constraint_prefixes", Mock(side_effect=AssertionError("unexpected prefix access"))
-    )
-    output = stage.sample()
-    assert stage.prefill_candidates is not None
-    _assert_matches_reference(stage.prefill_candidates, logits, torch.full((batch_size,), 0.5), 2)
-    assert stage.latest_token_ids is stage.prefill_candidates.token_ids
-    assert stage.previous is execution
-    receipt = output.gr_worker_results["catalog-free-session"]
-    assert not receipt.finished and not receipt.resources_released
-    assert receipt.owner_generation == 1 and receipt.terminal_result is None
-    stage.worker.constraint_backend.select.assert_not_called()
-    assert stage.pending_plan is stage.logits is None
-
-
-@requires_native_v1_runner
-@pytest.mark.parametrize("batch_size", [1, 4])
-def test_constrained_prefill_keeps_backend_scores_and_prefix_metadata(batch_size: int) -> None:
-    stage = _prefill_runner(batch_size, constrained=True)
-    ids = torch.tensor([[5, 1]] * batch_size, dtype=torch.int32)
-    candidates = ConstraintOutput(
-        ids, torch.full((batch_size, 2), -2.5), torch.ones_like(ids).bool()
-    )
-    backend = SimpleNamespace(
-        info=SimpleNamespace(max_rows=batch_size), select=Mock(return_value=candidates)
-    )
-    backend.select_request = lambda logits, request: result_from_output(
-        backend.select(logits, metadata_from_request(request))
-    )
-    stage.worker.constraint_backend = backend
-    stage.sample()
-    backend.select.assert_called_once()
-    metadata = backend.select.call_args.args[1]
-    assert metadata.prefix_token_ids.shape == (batch_size, 3)
-    assert metadata.current_step == 0 and metadata.top_k == 2
-    torch.testing.assert_close(metadata.temperatures, torch.full((batch_size,), 0.5))
-    assert stage.prefill_candidates.token_ids is candidates.token_ids
-    assert stage.prefill_candidates.logprobs is candidates.logprobs
-    assert stage.prefill_candidates.valid_mask is candidates.valid_mask
-
-
-@pytest.mark.parametrize(
-    "eager,steps,expected", [(True, 3, False), (False, 1, False), (False, 3, True)]
-)
-def test_unconstrained_startup_selects_the_existing_npu_graph_adapter(
-    eager: bool, steps: int, expected: bool
-) -> None:
-    from vllm_gr.v1.worker.gr_startup import _capture_enabled
-
-    worker = SimpleNamespace(
-        device="npu",
-        model_config=SimpleNamespace(enforce_eager=eager),
-        vllm_config=worker_config(
-            GRConfig(
-                constraint=ConstraintConfig(mode=ConstraintMode.NONE),
-                beam_worker_decision=True,
-                beam_max_width=2,
-                beam_max_decode_steps=steps,
-                beam_graph_enabled=True,
-            ),
-            SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True)),
-        ),
-    )
-    assert _capture_enabled(worker) is expected
-
-
-@pytest.mark.parametrize("capacity", [3, 4, 5, 6, 7])
-def test_npu_generation_capacity_is_checked_before_worker_state_is_allocated(
-    capacity: int,
-) -> None:
-    config = SimpleNamespace(
-        additional_config={},
-        device_config=SimpleNamespace(device="npu"),
-        model_config=SimpleNamespace(
-            get_num_kv_heads=lambda parallel: 8, get_head_size=lambda: 128
-        ),
-    )
-    GRConfig(
-        constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=capacity
-    ).write_to_vllm_config(config)
-    worker = SimpleNamespace(
-        device="npu",
-        use_async_scheduling=True,
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        parallel_config=None,
-        vllm_config=config,
-    )
-    if capacity <= 6:
-        validate_npu_eager_capabilities(worker)
-    else:
-        with pytest.raises(ValueError, match=r"NPU unconstrained.*1\.\.6 generated tokens"):
-            validate_npu_eager_capabilities(worker)
-
-
 def _generation_request(
     steps: int, *, dynamic_beam_widths: tuple[int, ...] | None = None
 ) -> BeamBatchRequest:
@@ -433,13 +272,11 @@ def test_generation_horizon_checks_actual_request_and_capacity(
     config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device=device),
-        model_config=SimpleNamespace(
-            get_num_kv_heads=lambda parallel: 8, get_head_size=lambda: 128
-        ),
     )
     GRConfig(
         constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=capacity
     ).write_to_vllm_config(config)
+    publish_test_limits(config, config.device_config.device)
     request = _generation_request(steps)
 
     def validate() -> None:
@@ -454,63 +291,19 @@ def test_generation_horizon_checks_actual_request_and_capacity(
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("entry", ["startup", "request", "worker"])
-@pytest.mark.parametrize("capacity", [6, 7])
-def test_v2_extended_generation_is_independent_of_legacy_reorder_capacity(
-    entry: str, capacity: int
-) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    parallel = SimpleNamespace()
-    model = SimpleNamespace(
-        dtype=torch.bfloat16, get_num_kv_heads=lambda _: 64, get_head_size=lambda: 128
-    )
-    config = SimpleNamespace(
-        additional_config={},
-        device_config=SimpleNamespace(device="npu"),
-        model_config=model,
-        parallel_config=parallel,
-    )
-    GRConfig(
-        constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=capacity
-    ).write_to_vllm_config(config)
-
-    def validate() -> None:
-        if entry == "worker":
-            validate_npu_eager_capabilities(
-                SimpleNamespace(
-                    device="npu",
-                    use_async_scheduling=True,
-                    model_config=model,
-                    parallel_config=parallel,
-                    vllm_config=config,
-                )
-            )
-        else:
-            request = _generation_request(6) if entry == "request" else None
-            validate_gr_device_config(config, request)
-
-    if capacity == 6:
-        validate()
-    else:
-        with pytest.raises(ValueError, match=r"supports 1\.\.6 generated tokens"):
-            validate()
-
-
-@pytest.mark.l1
 def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
     from dataclasses import asdict
 
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.v1.beam.admission import beam_limits
     from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
 
     config = SimpleNamespace(
         additional_config={},
         device_config=SimpleNamespace(device="npu"),
-        use_v2_model_runner=False,
-        model_config=SimpleNamespace(get_num_kv_heads=lambda parallel: 2, get_head_size=lambda: 64),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(num_key_value_heads=2, head_dim=64)),
     )
     GRConfig(
         constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=5
@@ -518,30 +311,11 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
     integration = AscendGRPlatform()
     config.additional_config["vllm_gr_limits"] = asdict(integration.get_beam_limits(config))
     config.device_config.device = "cpu"
-    config.use_v2_model_runner = True
     config.model_config = SimpleNamespace(get_num_kv_heads=Mock(side_effect=AssertionError))
     validate_gr_device_config(config)
+    limits = beam_limits(config)
+    assert (limits.local_kv_heads, limits.head_size, limits.runner_generation) == (2, 64, "v2")
     config.model_config.get_num_kv_heads.assert_not_called()
-
-
-@pytest.mark.l1
-@pytest.mark.parametrize(
-    "heads,head_size", [(0, 128), (-1, 128), (True, 128), (8, 0), (8, None), (8, 128.0)]
-)
-def test_extended_generation_rejects_invalid_model_geometry(heads: Any, head_size: Any) -> None:
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    config = SimpleNamespace(
-        additional_config={},
-        device_config=SimpleNamespace(device="npu"),
-        model_config=SimpleNamespace(
-            get_num_kv_heads=lambda parallel: heads, get_head_size=lambda: head_size
-        ),
-    )
-    GRConfig(constraint=ConstraintConfig(), beam_max_decode_steps=6).write_to_vllm_config(config)
-    with pytest.raises(ValueError, match="positive integer KV-head geometry"):
-        validate_gr_device_config(config)
 
 
 @pytest.mark.l1
@@ -559,6 +333,7 @@ def test_extended_generation_admission_does_not_require_model_geometry(
     GRConfig(constraint=ConstraintConfig(), beam_max_decode_steps=capacity).write_to_vllm_config(
         config
     )
+    publish_test_limits(config, device)
     validate_gr_device_config(config)
 
 
@@ -587,6 +362,7 @@ def test_bounded_generic_support_preserves_sid_stage_capacity(steps: int) -> Non
         beam_max_decode_steps=3,
         beam_sid_stage_vocab=True,
     ).write_to_vllm_config(config)
+    publish_test_limits(config, config.device_config.device)
     request = _generation_request(steps)
     validate_gr_device_config(config, request)
     with pytest.raises(ValueError, match="runtime limit 3"):
@@ -612,7 +388,7 @@ def test_bounded_generic_support_preserves_catalog_depth(steps: int) -> None:
             mode=ConstraintMode.TABLE,
             table=ConstraintTableSpec(
                 enabled=True,
-                backend=ConstraintBackendKind.NPU,
+                backend=ConstraintBackendKind.PLATFORM,
                 path="/tmp/test-constraint-table.safetensors",
                 format="constraint_table_v1",
                 artifact_digest="sha256:" + "a" * 64,
@@ -622,6 +398,7 @@ def test_bounded_generic_support_preserves_catalog_depth(steps: int) -> None:
         ),
     )
     write_canonical_gr_config(config, gr_config)
+    publish_test_limits(config, "npu")
     table = GRConfig.from_vllm_config(config).constraint_config.table
     assert table is not None and table.enabled and table.format == "constraint_table_v1"
     validate_gr_request(_generation_request(3), config=config)
@@ -694,19 +471,14 @@ def test_native_request_candidate_width_is_checked_at_device_admission(
     )
     # The wire payload is structurally valid even when it carries an NPU-only
     # unsupported K. Native submission must reject it before a Worker starts.
+    publish_test_limits(config, device)
     validate_gr_request(request, config=config)
-    unsupported = candidate_width is not None and (candidate_width != 2 or widths is not None)
+    unsupported = candidate_width == 4
     if device == "npu" and unsupported:
-        with pytest.raises(ValueError, match="candidate_width.*beam width"):
+        with pytest.raises(ValueError, match="candidate_width"):
             validate_gr_device_config(config, request)
     else:
         validate_gr_device_config(config, request)
-
-
-def test_npu_device_validation_accepts_partial_non_beam_config() -> None:
-    from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
-
-    validate_gr_device_config(SimpleNamespace(device_config=SimpleNamespace(device="npu")))
 
 
 pytestmark = pytest.mark.cpu_test
@@ -723,3 +495,63 @@ def select_test_npu_platform(
     monkeypatch.setattr(
         vllm_gr.platforms, "get_current_gr_platform", lambda **kw: test_platform(device)
     )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("ignore_stop_tokens", [False, True])  # type: ignore[misc]
+def test_npu_dynamic_beam_admission_requires_fixed_horizon(ignore_stop_tokens: bool) -> None:
+    from vllm_gr.v1.beam.batch_contracts import BeamBatchParams
+    from vllm_gr.v1.beam.dispatch import _validate_gr_generation_params
+
+    params = BeamBatchParams(
+        beam_width=4,
+        max_tokens=3,
+        temperature=0.0,
+        stop_token_ids=(99,),
+        ignore_stop_tokens=ignore_stop_tokens,
+        dynamic_beam_widths=(4, 2, 1),
+    )
+    if ignore_stop_tokens:
+        _validate_gr_generation_params(params)
+    else:
+        with pytest.raises(ValueError, match="requires ignore_eos=True"):
+            _validate_gr_generation_params(params)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_dynamic_npu_cases_use_public_engine_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.helpers.gr_config import npu_dynamic_engine_args, prepared_engine_args
+    from vllm_gr.config import GRConfig
+
+    # Exercise EngineArgs with the fixture platform without starting its device runtime.
+    monkeypatch.setattr("vllm.plugins.load_general_plugins", lambda: None)
+    observed: list[Any] = []
+
+    def probe(**kwargs: Any) -> None:
+        args = prepared_engine_args(**kwargs)
+        assert args.dtype == "float16"
+        config = GRConfig.from_vllm_config(args)
+        assert args.attention_config.backend.name == "CUSTOM"
+        assert args.enforce_eager is not config.beam_graph_enabled
+        assert config.beam_max_width == 32
+        assert config.deployment.candidate_width == (32, 32, 32)
+        assert config.constraint is not None and config.constraint.table is not None
+        assert config.constraint.table.backend.value == "platform"
+        observed.append(config)
+
+    for graph, explicit_widths in ((False, True), (True, True), (True, False)):
+        probe(
+            **npu_dynamic_engine_args(
+                str(tmp_path),
+                tmp_path / "table.safetensors",
+                "sha256:" + "a" * 64,
+                "sha256:" + "b" * 64,
+                beam_width=32,
+                graph=graph,
+                explicit_widths=explicit_widths,
+            )
+        )
+    assert [config.beam_graph_enabled for config in observed] == [False, True, True]
+    assert [config.beam_graph_widths for config in observed] == [(8, 16, 32), (8, 16, 32), None]

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from vllm.exceptions import VLLMValidationError
 
 import vllm_gr.config.execution as execution
 import vllm_gr.entrypoints.beam_search as beam_search_package
@@ -28,11 +29,6 @@ from vllm_gr.sampling_params import BeamSearchParams
 
 BEAM_WIDTH = 128
 MAX_TOKENS = 3
-
-
-async def _rank(client: object) -> int:
-    del client
-    return 0
 
 
 def _run(
@@ -72,7 +68,6 @@ def _run(
     with pytest.MonkeyPatch.context() as monkeypatch:
         # Startup validation is covered by the dispatch tests.
         monkeypatch.setattr(execution, "require_beam_config", lambda *a, **k: None)
-        monkeypatch.setattr(serving_engine, "_next_data_parallel_rank", _rank)
         monkeypatch.setattr(
             serving_engine, "create_online_beam_search_client", lambda self: object()
         )
@@ -86,6 +81,52 @@ def _run(
         asyncio.run(drain())
 
     return freezes
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("local", [False, True])  # type: ignore[misc]
+def test_concurrent_batches_choose_once_per_unpinned_session(
+    monkeypatch: pytest.MonkeyPatch, local: bool
+) -> None:
+    parallel = SimpleNamespace(
+        data_parallel_size=4, data_parallel_size_local=2, local_engines_only=local
+    )
+    client = SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=parallel))
+    serving = SimpleNamespace(engine_client=client)
+    calls: dict[str, Any] = {}
+
+    async def record(client: object, call: Any) -> list[Any]:
+        await asyncio.sleep(0)
+        calls[call.request_id] = call
+        return []
+
+    async def submit(index: int, rank: int | None) -> None:
+        async for _ in beam_search(
+            serving,
+            ["a", "b"],
+            str(index),
+            _client_params(ignore_eos=False),
+            data_parallel_rank=rank,
+        ):
+            pass
+
+    async def run() -> None:
+        for invalid in (-1, 2 if local else 4):
+            with pytest.raises(VLLMValidationError, match="data_parallel_rank"):
+                await submit(-1, invalid)
+        await asyncio.gather(*(submit(i, rank) for i, rank in enumerate([None, 0, 1, None, None])))
+
+    monkeypatch.setattr(serving_engine, "_dp_rank_counter", 0)
+    monkeypatch.setattr(execution, "require_beam_config", lambda *a, **k: None)
+    monkeypatch.setattr(serving_engine, "create_online_beam_search_client", lambda self: object())
+    monkeypatch.setattr(beam_search_package, "run_beam_search_async", record)
+    monkeypatch.setattr(serving_engine, "schedule_frontend_gc_freeze", lambda: None)
+    asyncio.run(run())
+
+    assert len(calls) == 5
+    assert all(call.prompts == ("a", "b") for call in calls.values())
+    assert [calls[str(i)].data_parallel_rank for i in range(5)] == [0, 0, 1, 1, 0 if local else 2]
+    assert serving_engine._dp_rank_counter == 3
 
 
 def _sent_to_engine(client_params: BeamSearchParams) -> Any:

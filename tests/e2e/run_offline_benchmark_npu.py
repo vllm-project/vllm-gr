@@ -11,9 +11,12 @@ GPU-aligned e2e NPU dashboard from the archived results.
 The measured trend is the canonical offline E2E miss/hit pair: a cold prefix
 cache miss followed by an identical repeated call, each bracketed by one outer
 monotonic clock and a final ``torch.npu.synchronize()`` completion fence. A
-repeated call qualifies as a hit only with observed full-prefix reuse. This
-is the difference from the legacy NPU ``Batch latency`` metric, which stopped
-at output-object return without a device fence.
+repeated call qualifies as a hit only with observed full-prefix reuse.
+
+In graph mode, ``engine_config.measured_prefill_graph`` reports each worker's
+TND and BSND replays during canonical calls only. The replay rate includes
+oversized calls. The cold capture ceiling describes the configured policy
+and does not identify which individual calls ran eagerly.
 
 A post-canonical diagnostic pass then re-measures a subset of the batches with
 ``torch.npu.Event`` stage timing modeled on the GPU CUDA-event code in
@@ -30,6 +33,7 @@ import hashlib
 import json
 import os
 import statistics
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -39,6 +43,21 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Iterator, cast
 from unittest import mock
+
+# Direct script invocation has the script directory on sys.path, not the checkout.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from benchmarks.beam_search.runtime_checks_npu import runner_identity as runner_identity
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_graph_execution as verify_graph_execution,
+)
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_npu_runner as verify_npu_runner,
+)
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_npu_workers as verify_npu_workers,
+)
 
 # Mirrors MAX_CONSTRAINT_CANDIDATE_WIDTH / CONSTRAINT_TABLE_MAX_DECODE_STEPS
 # in vllm_gr.config.models (the constrained NPU operator limits).
@@ -170,29 +189,6 @@ def build_beam_schedule(
     }
 
 
-def runner_identity(worker: Any) -> dict[str, Any]:
-    """Read the actual worker class and device before timing; never infer from env."""
-    worker = getattr(worker, "worker", worker)
-    cls = type(worker.model_runner)
-    return {
-        "runner": f"{cls.__module__}.{cls.__name__}",
-        "native_v2": any(
-            base.__module__.startswith("vllm_ascend.worker.v2.") for base in cls.__mro__
-        ),
-        "device": str(getattr(worker, "device", "")),
-    }
-
-
-def verify_npu_runner(llm: Any) -> list[str]:
-    """Fail loudly when the engine did not land on an NPU worker."""
-    infos = llm.collective_rpc(runner_identity)
-    if not infos or any("npu" not in str(info.get("device", "")).lower() for info in infos):
-        raise RuntimeError(f"NPU benchmark requires an NPU worker, actual workers: {infos}")
-    if any(not info.get("native_v2") for info in infos):
-        raise RuntimeError(f"NPU benchmark requires the supported Ascend ModelRunner V2: {infos}")
-    return [str(info["runner"]) for info in infos]
-
-
 def load_triples(path: Path) -> list[list[str]]:
     document = json.loads(path.read_text(encoding="utf-8"))
     rows = document.get("triples") if isinstance(document, dict) else None
@@ -210,8 +206,7 @@ def make_prompt(tokenizer: Any, path: Path, input_len: int) -> list[int]:
     """Shape the single prompt text to ``input_len - 1`` tokens.
 
     ``input_len`` includes the begin token appended by ``beam_search_v1``, so the
-    submitted prompt is ``input_len - 1`` tokens (matching the legacy NPU
-    ``make_prompt`` contract).
+    submitted prompt is ``input_len - 1`` tokens.
     """
     submitted_len = input_len - 1
     if submitted_len <= 0:
@@ -293,7 +288,7 @@ def build_v1_constraint_config(
     )
     max_candidates = max(candidate_widths)
     constraint_table: dict[str, Any] = {
-        "backend": "npu",
+        "backend": "platform",
         "max_top_k": max_candidates,
         "path": str(artifact.resolve()),
         "format": "constraint_table_v1",
@@ -301,6 +296,7 @@ def build_v1_constraint_config(
     }
     config: dict[str, Any] = {
         "beam_graph_enabled": execution == "graph",
+        "prefill_graph_enabled": execution == "graph",
         "worker_decision": True,
         "beam_width": retained,
         "result_width": (schedule or {}).get("result_width"),
@@ -347,19 +343,6 @@ def build_engine_kwargs(
         "gpu_memory_utilization": 0.5,
         "enforce_eager": execution == "eager",
     }
-    # vllm-ascend 0.30 enables the ``norm_quant`` graph fusion by default. Its
-    # pattern references ``aclnnAddRmsNormBias``, a custom op whose tiling is
-    # only found when ASCEND_CUSTOM_OPP_PATH is set (EZ1008 "tiling function
-    # does not exist" otherwise). OneRec is loaded as float, so the quantization
-    # fusion has no benefit either way; this env gate lets the runner keep it
-    # off until a control run proves ASCEND_CUSTOM_OPP_PATH alone suffices.
-    if os.environ.get("NPU_FUSE_NORM_QUANT", "").strip().lower() in (
-        "0",
-        "false",
-        "off",
-        "no",
-    ):
-        kwargs["additional_config"] = {"ascend_compilation_config": {"fuse_norm_quant": False}}
     return kwargs
 
 
@@ -697,7 +680,7 @@ def measure_request_diagnostic(
     calibrated on Ascend 910B1. Treat the split as indicative.
     """
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
-    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
 
     npu = _get_npu()
     has_decode = int(params.max_tokens) > 3
@@ -940,6 +923,35 @@ def prefill_buckets(batch_size: int, input_length: int, max_model_len: int) -> l
     )
 
 
+def summarize_prefill_graph(
+    before: dict[str, Any], after: dict[str, Any], *, measured_calls: int
+) -> dict[str, Any]:
+    """Report one worker's canonical Prefill calls without gating on graph coverage."""
+    start = before.get("replays")
+    end = after.get("replays")
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        return {"unavailable": "missing Prefill replay counters"}
+
+    deltas: dict[str, int] = {}
+    for layout in ("TND", "BSND"):
+        first, last = start.get(layout), end.get(layout)
+        if type(first) is not int or type(last) is not int or not 0 <= first <= last:
+            return {"unavailable": f"invalid {layout} replay counters"}
+        deltas[layout] = last - first
+
+    # Chunked Prefill is disabled. Each call has one Prefill, whereas the
+    # worker's cumulative misses counter also includes Decode.
+    replayed = sum(deltas.values())
+    if measured_calls <= 0 or replayed > measured_calls:
+        return {"unavailable": "inconsistent Prefill replay count"}
+    return {
+        "calls": measured_calls,
+        **deltas,
+        "non_replays": measured_calls - replayed,
+        "replay_rate": replayed / measured_calls,
+    }
+
+
 def read_graph_execution(llm: Any, *, required: bool) -> list[dict[str, Any]]:
     try:
         return cast(list[dict[str, Any]], llm.collective_rpc("get_gr_beam_graph_runtime_stats"))
@@ -947,50 +959,6 @@ def read_graph_execution(llm: Any, *, required: bool) -> list[dict[str, Any]]:
         if required:
             raise RuntimeError("cannot verify NPU graph execution") from exc
         return [{"unavailable": f"{type(exc).__name__}: {exc}"}]
-
-
-def verify_graph_execution(
-    before: list[dict[str, Any]],
-    after: list[dict[str, Any]],
-    batch_size: int,
-    schedule: dict[str, Any],
-    beam_width: int,
-    *,
-    measured_calls: int,
-) -> list[dict[str, int]]:
-    """Require every measured Decode step to replay on every worker."""
-    widths = schedule["dynamic_beam_widths"] or [beam_width] * schedule["generated_steps"]
-    expected_shapes = {(batch_size, width) for width in widths[:-1]}
-    expected_replays = measured_calls * (len(widths) - 1)
-    if (
-        not isinstance(before, list)
-        or not isinstance(after, list)
-        or not before
-        or len(before) != len(after)
-    ):
-        raise RuntimeError("NPU Beam graph capture/replay requires matching worker reports")
-    measured = []
-    for rank, (baseline, stats) in enumerate(zip(before, after, strict=True)):
-        for report in (baseline, stats):
-            if not isinstance(report, dict) or not all(
-                isinstance(report.get(key), int) for key in ("full_dispatches", "fallbacks")
-            ):
-                raise RuntimeError(
-                    f"NPU Beam graph capture/replay counters missing on worker {rank}"
-                )
-        captured = {tuple(shape) for shape in stats.get("captured_shapes", ())}
-        replays = stats["full_dispatches"] - baseline["full_dispatches"]
-        fallbacks = stats["fallbacks"] - baseline["fallbacks"]
-        if not expected_shapes.issubset(captured) or replays != expected_replays or fallbacks != 0:
-            raise RuntimeError(
-                f"NPU Beam graph capture/replay failed on worker {rank}: "
-                f"measured {replays}/{expected_replays} Decode replays, {fallbacks} fallbacks, "
-                f"missing shapes {sorted(expected_shapes - captured)}"
-            )
-        measured.append(
-            {"full_dispatches": replays, "expected": expected_replays, "fallbacks": fallbacks}
-        )
-    return measured
 
 
 def summarize_diagnostic_samples(
@@ -1104,7 +1072,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         prompt_token_ids = make_prompt(tokenizer, args.prompt.resolve(), args.input_length)
         # Keep prefix caching enabled, but give each request a unique salt so
         # duplicate batch rows never share the same prompt block before their
-        # atomic Prefill completes (mirrors the legacy NPU benchmark).
+        # atomic Prefill completes.
         request_prompts = [
             {
                 "prompt_token_ids": list(prompt_token_ids),
@@ -1117,7 +1085,8 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
             for start in range(0, args.num_prompts, args.batch_size)
         ]
 
-        for group in groups[: args.warmup_requests]:
+        for index in range(args.warmup_requests):
+            group = groups[index % len(groups)]
             if not llm.reset_prefix_cache():
                 raise RuntimeError("prefix cache reset failed during warmup")
             measure_request_canonical(llm, group, params)
@@ -1138,7 +1107,9 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
 
         graph_execution: list[dict[str, Any]] = []
         measured_decode_graph = None
+        measured_prefill_graph = None
         if graph_required:
+            measured_calls = 2 * len(groups)  # One cold and one repeated call per batch.
             graph_execution = read_graph_execution(llm, required=True)
             measured_decode_graph = verify_graph_execution(
                 before,
@@ -1146,8 +1117,12 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
                 args.batch_size,
                 schedule,
                 args.beam_width,
-                measured_calls=2 * len(groups),  # One cold and one repeated call per batch.
+                measured_calls=measured_calls,
             )
+            measured_prefill_graph = [
+                summarize_prefill_graph(start, end, measured_calls=measured_calls)
+                for start, end in zip(before, graph_execution, strict=True)
+            ]
 
         # Stage timing deliberately runs after every canonical sample so its
         # monkeypatches cannot inflate the official daily E2E trend.
@@ -1210,6 +1185,15 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
     diagnostic_summary = summarize_diagnostic_samples(
         diagnostic_miss_samples, diagnostic_hit_samples, fields
     )
+    cold_tokens = args.batch_size * args.input_length
+    ceiling = min(8192, args.max_model_len)
+    prefill_policy = {
+        "token_buckets": v1_config["prefill_token_buckets"],
+        "cold_tokens": cold_tokens,
+        "capture_token_ceiling": ceiling,
+        "cold_exceeds_capture_ceiling": cold_tokens > ceiling,
+        "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
+    }
     raw: dict[str, Any] = {
         "schema_version": "vllm-gr.offline.raw.v2",
         "device": "npu",
@@ -1220,12 +1204,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         "pipeline_version": "beam-search-v1-npu-native-v2",
         "native_model_runner": "ascend-v2",
         "native_model_runner_classes": runner_classes,
-        "prefill_graph_policy": {
-            "token_buckets": v1_config["prefill_token_buckets"],
-            "cold_tokens": args.batch_size * args.input_length,
-            "capture_token_ceiling": min(8192, args.max_model_len),
-            "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
-        },
+        "prefill_graph_policy": prefill_policy,
         "measurement_mode": (
             "canonical-with-posthoc-diagnostic"
             if diagnostic_count and diagnostic_error is None
@@ -1365,13 +1344,14 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         "engine_config": {
             "attention_backend": "CUSTOM",
             "beam_graph_enabled": args.execution == "graph",
+            "prefill_graph_enabled": args.execution == "graph",
             "beam_max_width": args.beam_width,
             "beam_graph_batch_size": args.batch_size,
             "max_logprobs": candidate_width,
             "candidate_width": schedule["candidate_width"],
             "max_decode_steps": schedule["generated_steps"],
-            "constraint_backend": "npu",
-            "constraint_table_backend": "npu",
+            "constraint_backend": "platform",
+            "constraint_table_backend": "platform",
             "npu_execution": args.execution,
             "catalog_path": str(args.catalog.resolve()),
             "constraint_resource": v1_resource,
@@ -1387,14 +1367,10 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
             "pipeline_version": "beam-search-v1-npu-native-v2",
             "native_model_runner": "ascend-v2",
             "native_model_runner_classes": runner_classes,
-            "prefill_graph_policy": {
-                "token_buckets": v1_config["prefill_token_buckets"],
-                "cold_tokens": args.batch_size * args.input_length,
-                "capture_token_ceiling": min(8192, args.max_model_len),
-                "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
-            },
+            "prefill_graph_policy": prefill_policy,
             "graph_execution": graph_execution,
             "measured_decode_graph": measured_decode_graph,
+            "measured_prefill_graph": measured_prefill_graph,
         },
         "npu_beam_graph": npu_beam_graph,
     }
@@ -1466,7 +1442,12 @@ def main() -> int:
     )
     parser.add_argument("--prompt", type=Path, required=True, help="Prompt text file.")
     parser.add_argument("--num-prompts", type=int, default=100)
-    parser.add_argument("--warmup-requests", type=int, default=4)
+    parser.add_argument(
+        "--warmup-requests",
+        type=int,
+        default=4,
+        help="Run this many cold/repeat batch pairs before measurement, cycling through batches.",
+    )
     parser.add_argument(
         "--diagnostic-prompts",
         type=int,

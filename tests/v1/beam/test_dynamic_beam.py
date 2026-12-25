@@ -13,7 +13,6 @@ from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
 from vllm_gr.v1.beam.dynamic_width import (
     DynamicBeamState,
     get_stage_pools,
-    initialize_packed_stage_pools,
     prune_stage_pools,
     reorder_stage_kv,
 )
@@ -24,6 +23,7 @@ def context(batch, device):
         max_batch=batch,
         max_beams=4,
         max_decode_steps=3,
+        registry=SimpleNamespace(num_active_sessions=0),
         pools=[
             BeamAttentionPool(batch, 4, 1, 3, 8, torch.device(device), torch.float16)
             for _ in range(2)
@@ -66,80 +66,69 @@ def test_request_local_kv_fanout(device, batch, source, target):
                 )
 
 
-def packed_context(batch):
-    """An idle context whose pools are laid out as one packed width bank."""
-    return SimpleNamespace(
-        max_batch=batch,
-        max_beams=4,
-        max_decode_steps=3,
-        registry=SimpleNamespace(num_active_sessions=0),
-        pools=[
-            BeamAttentionPool(batch, 4, 1, 3, 8, torch.device("cpu"), torch.float16)
-            for _ in range(2)
-        ],
+@pytest.mark.l1
+def test_nonfinal_selection_reorders_request_local_kv():
+    ctx = context(3, "cpu")  # Two active requests and one spare row.
+    state = DynamicBeamState(ctx, batch_size=2, max_decode_steps=3)
+    ids = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    scores = torch.tensor([[-1.0, -2.0], [-1.0, -3.0]])
+    state.initialize(ConstraintOutput(ids, scores, torch.ones_like(ids, dtype=torch.bool)), 2)
+
+    # Tag each source beam by its first token and layer. The destination
+    # sentinel must survive at all future positions and in the spare row.
+    for layer, pool in enumerate(get_stage_pools(ctx, 2)):
+        tags = torch.arange(1, 7).reshape(3, 2, 1, 1, 1) + 10 * layer
+        pool.unshared_key.copy_(tags)
+        pool.unshared_value.copy_(-tags)
+    target = get_stage_pools(ctx, 3)
+    for pool in target:
+        pool.unshared_key.fill_(99)
+        pool.unshared_value.fill_(-99)
+
+    tokens = torch.tensor([[11, 12], [21, 22], [31, 32], [41, 42]], dtype=torch.int32)
+    local = torch.tensor([[-3.0, -8.0], [-1.0, -3.0], [-2.0, -4.0], [-1.0, -4.0]])
+    result = state.select(
+        ConstraintOutput(tokens, local, torch.ones_like(tokens, dtype=torch.bool)),
+        input_width=2,
+        output_width=3,
+        stage_index=1,
+        is_last=False,
     )
 
-
-def fill_packed_bank(ctx, width):
-    # Layer offsets stay inside FP16 range so copies can be compared exactly.
-    for layer, pool in enumerate(get_stage_pools(ctx, width)):
-        pool.unshared_key.copy_(
-            torch.arange(pool.unshared_key.numel(), dtype=torch.float16).reshape_as(
-                pool.unshared_key
-            )
-            + layer * 1000
-        )
-        pool.unshared_value.copy_(-pool.unshared_key)
-
-
-@pytest.mark.parametrize(
-    "max_batch,batch,source,target",
-    [(4, 2, 4, 2), (4, 4, 2, 4), (4, 4, 3, 3), (3, 2, 1, 3)],
-)
-def test_packed_reorder_matches_parent_gather(max_batch, batch, source, target):
-    """NPU packed banks take separate code paths from the per-pool gather."""
-    ctx = packed_context(max_batch)
-    initialize_packed_stage_pools(ctx)
-    fill_packed_bank(ctx, source)
-    before = [
-        (pool.unshared_key.clone(), pool.unshared_value.clone())
-        for pool in get_stage_pools(ctx, source)
+    # Cumulative scores are [-4, -9, -3, -5] and [-3, -5, -4, -7].
+    # Within each request the three winners are grouped by parent.
+    assert result["out_sequence"].tolist() == [
+        [[1, 11], [2, 21], [2, 22]],
+        [[3, 31], [3, 32], [4, 41]],
     ]
-    parents = torch.tensor([[(source - 1), 0, (source - 1), 0][:target]] * batch)
-    reorder_stage_kv(ctx, source, target, parents, 2)
-    for layer, pool in enumerate(get_stage_pools(ctx, target)):
-        for b in range(batch):
-            for child, parent in enumerate(parents[b].tolist()):
-                torch.testing.assert_close(
-                    pool.unshared_key[b, child, :, :2],
-                    before[layer][0][b, parent, :, :2],
-                    rtol=0,
-                    atol=0,
-                )
-                torch.testing.assert_close(
-                    pool.unshared_value[b, child, :, :2],
-                    before[layer][1][b, parent, :, :2],
-                    rtol=0,
-                    atol=0,
-                )
+    assert result["out_log_probs"].tolist() == [[-4, -3, -5], [-3, -5, -4]]
+    assert result["out_token_index"].tolist() == [[0, 1, 1], [2, 2, 3]]
+    inherited = torch.tensor([[1, 2, 2], [3, 3, 4]])
+    for layer, pool in enumerate(target):
+        expected = torch.full_like(pool.unshared_key, 99)
+        expected[:2, :, :, 0, :] = inherited[:, :, None, None] + 10 * layer
+        assert torch.equal(pool.unshared_key, expected)
+        assert torch.equal(pool.unshared_value, -expected)
 
 
-def test_packed_bank_pruning_releases_only_uncaptured_widths():
-    ctx = packed_context(2)
-    initialize_packed_stage_pools(ctx)
-    get_stage_pools(ctx, 2)
+@pytest.mark.l1
+def test_bank_pruning_releases_only_uncaptured_widths():
+    ctx = context(2, "cpu")
+    retained = get_stage_pools(ctx, 2)
     get_stage_pools(ctx, 3)
     assert prune_stage_pools(ctx, (2,)) == (3,)
-    assert set(ctx._npu_beam_width_pools) == {2}
+    assert set(ctx._beam_width_pools) == {2}
+    assert get_stage_pools(ctx, 2) is retained
     # The capacity bank is never released by pruning.
-    assert set(ctx._npu_packed_width_pools) == {2, 4}
+    assert get_stage_pools(ctx, 4) is ctx.pools
 
 
-def test_packed_initialization_rejects_active_sessions():
-    ctx = packed_context(2)
+@pytest.mark.l1
+def test_pruning_rejects_active_sessions():
+    ctx = context(2, "cpu")
     ctx.registry.num_active_sessions = 1
     with pytest.raises(RuntimeError, match="active"):
-        initialize_packed_stage_pools(ctx)
+        prune_stage_pools(ctx, ())
 
 
 def test_widening_keeps_multiple_winners_from_one_parent():
@@ -161,11 +150,17 @@ def test_widening_keeps_multiple_winners_from_one_parent():
         4,
         1,
         is_last=True,
-        result_width=2,
+        result_width=3,
     )
-    assert result["out_sequence"].tolist() == [[[1, 2], [1, 3]], [[9, 15], [9, 14]]]
-    assert result["out_token_index"].tolist() == [[0, 0], [1, 1]]
-    torch.testing.assert_close(result["out_log_probs"], torch.tensor([[-0.2, -0.3], [-0.3, -0.4]]))
+    assert state.sequence.shape == (2, 4, 2)
+    assert result["out_sequence"].tolist() == [
+        [[1, 2], [1, 3], [1, 4]],
+        [[9, 15], [9, 14], [9, 13]],
+    ]
+    assert result["out_token_index"].tolist() == [[0, 0, 0], [1, 1, 1]]
+    torch.testing.assert_close(
+        result["out_log_probs"], torch.tensor([[-0.2, -0.3, -0.4], [-0.3, -0.4, -0.5]])
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu_test)])

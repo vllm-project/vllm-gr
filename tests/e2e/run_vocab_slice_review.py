@@ -128,6 +128,7 @@ def main() -> None:
         GRLLM(
             model=str(model),
             trust_remote_code=True,
+            compilation_config={"ir_enable_torch_wrap": False},
             attention_config={"backend": "CUSTOM"},
             gr=cfg,
             async_scheduling=True,

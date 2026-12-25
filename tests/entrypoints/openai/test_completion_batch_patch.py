@@ -92,6 +92,7 @@ class _BatchSelf:
         del request
 
     _get_session_id = staticmethod(OpenAIServingCompletion._get_session_id)
+    _get_data_parallel_rank = staticmethod(OpenAIServingCompletion._get_data_parallel_rank)
     _get_priority = staticmethod(OpenAIServingCompletion._get_priority)
 
     async def _get_trace_headers(self, headers: Any) -> None:
@@ -157,7 +158,8 @@ def serving(make_serving: Callable[..., _BatchSelf]) -> _BatchSelf:
 
 @pytest.fixture  # type: ignore[misc]
 def make_request() -> Callable[..., Any]:
-    """Build a completion request whose beam parameters echo their budget."""
+    """Build a completion request with the GR Beam parameter adapter."""
+    from vllm_gr.entrypoints.openai.protocol import to_beam_search_params
 
     def _make(**overrides: Any) -> Any:
         fields: dict[str, Any] = {
@@ -171,10 +173,16 @@ def make_request() -> Callable[..., Any]:
             "session_id": None,
             "priority": 0,
             "vllm_xargs": None,
-            "to_beam_search_params": lambda tokens, _defaults: {"max_tokens": tokens},
+            "n": 128,
+            "ignore_eos": True,
+            "temperature": 1.0,
+            "length_penalty": 1.0,
+            "include_stop_str_in_output": False,
         }
         fields.update(overrides)
-        return SimpleNamespace(**fields)
+        request = SimpleNamespace(**fields)
+        request.to_beam_search_params = MethodType(to_beam_search_params, request)
+        return request
 
     return _make
 
@@ -214,10 +222,7 @@ def _declines(info: Mock) -> list[tuple[str, int, str]]:
     "overrides",
     [
         {"use_beam_search": False},
-        {"stream": True},
         {"prompt_embeds": b"embedding"},
-        {"prompt": ["only-one"]},
-        {"prompt": [1, 2, 3]},
         {"prompt": []},
     ],
 )
@@ -231,7 +236,7 @@ def test_everything_else_is_left_to_the_original_handler(
 def test_a_prompt_list_is_counted_before_capacity_is_consulted(
     make_serving: Callable[..., _BatchSelf], make_request: Callable[..., Any], count: int
 ) -> None:
-    """Count unsupported lists too, so the decline log can identify them."""
+    """A larger scheduler or a per-prompt fallback cannot admit an unlisted count."""
     capacity = make_serving(max_num_seqs=2)
     assert _batch_size(capacity, make_request(prompt=["a"] * count)) == count
     assert _batch_size(capacity, make_request(prompt=[[1, 2]] * count)) == count
@@ -246,10 +251,7 @@ def test_an_engine_without_gr_beam_is_left_alone(
 
 
 _DECLINE_CASES = [
-    ("count 3", {}, {"prompt": ["a"] * 3}, 0, "not one of the configured Beam batch sizes"),
-    ("count 5", {}, {"prompt": ["a"] * 5}, 0, "not one of the configured Beam batch sizes"),
-    ("count 6", {}, {"prompt": ["a"] * 6}, 0, "not one of the configured Beam batch sizes"),
-    ("count 9", {}, {"prompt": ["a"] * 9}, 0, "not one of the configured Beam batch sizes"),
+    ("streaming", {}, {"stream": True}, 0, "streaming"),
     ("capacity 2", {"max_num_seqs": 2}, {}, 1, "exceeds the sequence capacity 2"),
     (
         "active capacity 1",
@@ -319,8 +321,8 @@ def test_a_batch_renders_and_submits_once_at_capacity(
     serving.engine_client.vllm_config.cache_config = SimpleNamespace(
         enable_prefix_caching=cache_enabled
     )
-    to_params = Mock(return_value={"max_tokens": 990})
-    request = make_request(to_beam_search_params=to_params)
+    request = make_request()
+    to_params = request.to_beam_search_params = Mock(wraps=request.to_beam_search_params)
     assert _batch_size(serving, request) == 4
     assert asyncio.run(create_completion_batch_dispatch(serving, request)) == ("response-for-4")
     assert delegate == []
@@ -328,7 +330,8 @@ def test_a_batch_renders_and_submits_once_at_capacity(
     assert serving.render_calls == 1
     assert [call["prompt"] for call in serving.beam_calls] == [[0, 1, 2, 3]]
     to_params.assert_called_once_with(990, serving.default_sampling_params)
-    assert serving.beam_calls[0]["params"] == {"max_tokens": 990}
+    assert serving.beam_calls[0]["data_parallel_rank"] is None
+    assert serving.beam_calls[0]["params"].max_tokens == 990
     assert serving.logged == [f"cmpl-request-0-{i}" for i in range(4)]
     assert len(serving.response_calls) == 1
     assert [res.prompt for res in serving.response_calls[0]] == [f"text-{i}" for i in range(4)]
@@ -395,10 +398,10 @@ def test_prefix_cache_prefill_budget_fallback_preserves_prompt_order_and_selecto
 
 @pytest.mark.parametrize(
     "sizes",
-    [None, [1, 3, 7], [4], [1, 2], [1, 2, 8]],
-    ids=["default", "custom", "only-four", "without-four", "with-eight"],
+    [None, [1, 3, 5, 8], [4]],
+    ids=["default", "custom", "only-four"],
 )  # type: ignore[misc]
-@pytest.mark.parametrize("count", [2, 3, 4, 7, 8])  # type: ignore[misc]
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5, 8, 9])  # type: ignore[misc]
 def test_batch_policy_selects_fixed_http_sizes(
     make_serving: Callable[..., _BatchSelf],
     make_request: Callable[..., Any],
@@ -420,13 +423,36 @@ def test_batch_policy_selects_fixed_http_sizes(
     serving.engine_client.vllm_config.additional_config["vllm_gr"] = gr_config_to_mapping(config)
     request = make_request(prompt=["a"] * count)
     result = asyncio.run(create_completion_batch_dispatch(serving, request))
-    if count in (sizes if sizes is not None else [1, 2, 4]):
+    if count not in config.deployment.beam_batch_sizes:
+        assert result == "error-response" and serving.error[1]["status_code"] == 400
+        assert "gr.beam_batch_sizes" in serving.error[0]
+        assert not delegate and not serving.beam_calls and serving.render_calls == 0
+    elif count == 1:
+        assert result == "original" and delegate == [request]
+    else:
         assert result == f"response-for-{count}"
         assert [call["prompt"] for call in serving.beam_calls] == [list(range(count))]
         assert not delegate
-    else:
-        assert result == "original" and delegate == [request]
-        assert not serving.beam_calls and serving.render_calls == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("count, stream", [(5, True), (4, True), (4, False)])  # type: ignore[misc]
+def test_fallback_requires_both_original_size_and_singleton(
+    monkeypatch: pytest.MonkeyPatch,
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    count: int,
+    stream: bool,
+) -> None:
+    if count == 4:
+        monkeypatch.setattr(_ModeStub.deployment, "beam_batch_sizes", (4,))
+    serving = make_serving(max_num_seqs=2)
+    request = make_request(prompt=["a"] * count, stream=stream)
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == "error-response"
+    assert serving.error[1]["status_code"] == 400
+    assert "gr.beam_batch_sizes" in serving.error[0]
+    assert not delegate and not serving.beam_calls
 
 
 def test_different_lengths_can_share_the_real_generation_budget(
@@ -443,7 +469,57 @@ def test_different_lengths_can_share_the_real_generation_budget(
     asyncio.run(create_completion_batch_dispatch(serving, make_request()))
 
     assert len(serving.beam_calls) == 1
-    assert serving.beam_calls[0]["params"]["max_tokens"] == 5
+    assert serving.beam_calls[0]["params"].max_tokens == 5
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("header, rank", [(b"0", 0), (b"1", 1), (b"bad", None)])  # type: ignore[misc]
+def test_batch_uses_native_rank_header(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    header: bytes,
+    rank: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    delegate: list[Any],
+) -> None:
+    from starlette.requests import Request
+    from vllm.exceptions import VLLMValidationError
+
+    import vllm_gr.entrypoints.beam_search as beam
+    from vllm_gr.entrypoints.openai import serving_engine
+    from vllm_gr.entrypoints.openai.beam_search_patch import beam_search_dispatch
+
+    calls: list[Any] = []
+
+    async def record(client: object, call: Any) -> list[Any]:
+        calls.append(call)
+        return [SimpleNamespace(prompt=None) for _ in call.prompts]
+
+    # A list of integers denotes a single token prompt.
+    serving = make_serving(engine_inputs=list("abcd"), prompt_lengths=dict.fromkeys("abcd", 10))
+    config = serving.engine_client.vllm_config
+    config.parallel_config = SimpleNamespace(data_parallel_size=1)
+    config.additional_config["vllm_gr"] = {
+        "gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}
+    }
+    monkeypatch.setattr(serving, "beam_search", MethodType(beam_search_dispatch, serving))
+    monkeypatch.setattr(serving_engine, "create_online_beam_search_client", lambda self: object())
+    monkeypatch.setattr(serving_engine, "schedule_frontend_gc_freeze", lambda: None)
+    monkeypatch.setattr(beam, "run_beam_search_async", record)
+    raw = Request({"type": "http", "headers": [(b"x-data-parallel-rank", header)]})
+    response = create_completion_batch_dispatch(serving, make_request(priority=-10), raw)
+    if rank == 1:
+        with pytest.raises(VLLMValidationError, match="data_parallel_rank 1"):
+            asyncio.run(response)
+        assert not calls and not delegate
+        return
+    assert asyncio.run(response) == "response-for-4"
+    (call,) = calls
+    assert call.prompts == tuple("abcd")
+    assert call.data_parallel_rank == rank
+    assert call.priority == -10
+    assert call.request_id == "cmpl-request-0"
+    assert serving.logged == [f"cmpl-request-0-{i}" for i in range(4)]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -492,7 +568,9 @@ def test_explicit_trie_ids_allow_fallback(
     trie_ids = [index % 2 for index in range(count)]
     request = make_request(prompt=["a"] * count, vllm_xargs={"trie_ids": trie_ids}, **overrides)
     result = asyncio.run(create_completion_batch_dispatch(serving, request))
-    if count == 3 or overrides:
+    if count == 3:
+        assert result == "error-response" and not delegate and not serving.beam_calls
+    elif overrides:
         assert result == "original"
         assert delegate == [request]
         assert not serving.beam_calls
@@ -534,8 +612,8 @@ def test_fallback_resets_selectors_on_error(
     async def run() -> None:
         with pytest.raises(RuntimeError, match="upstream failure"):
             await create_completion_batch_dispatch(
-                make_serving(),
-                make_request(prompt=["a"] * 3, vllm_xargs={"trie_ids": [1, 0, 1]}),
+                make_serving(max_num_seqs=2),
+                make_request(prompt=["a"] * 4, vllm_xargs={"trie_ids": [1, 0, 1, 0]}),
             )
         assert _COMPLETION_TRIE_IDS.get() is None
 
@@ -589,7 +667,8 @@ def test_a_cancelled_client_is_answered_rather_than_raised(
 
     serving.beam_search = cancelled  # type: ignore[method-assign]
 
-    result = asyncio.run(_create_completion_batched(serving, request, None, [0], 5))
+    params = request.to_beam_search_params(5, {})
+    result = asyncio.run(_create_completion_batched(serving, request, None, [0], params))
 
     assert result == "error-response"
     assert serving.error[0] == "Client disconnected"
@@ -711,6 +790,49 @@ def test_restore_route_preserves_preinstalled_fallback(
     assert delegate == [request]
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "widths,override,steps,sizes,expected",
+    [
+        ([32, 64, 128], None, 3, [4], "response-for-4"),
+        ([32, 64, 128], None, 3, [1, 4], "response-for-4"),
+        ([32, 128, 64], None, 3, [4], "error-response"),
+        ([32, 128, 64], None, 2, [4], "response-for-4"),
+        ([32, 128, 64], [32, 64, 128], 3, [4], "response-for-4"),
+        ([32, 64, 128], [32, 128, 64], 3, [1, 4], "original"),
+    ],
+)
+def test_http_decode_budget_uses_input_widths(
+    monkeypatch: pytest.MonkeyPatch,
+    make_request: Callable[..., Any],
+    delegate: list[Any],
+    widths: list[int],
+    override: list[int] | None,
+    steps: int,
+    sizes: list[int],
+    expected: str,
+) -> None:
+    from vllm_gr.config import GRConfig, load_gr_config
+
+    monkeypatch.setattr(patch_module, "GRConfig", GRConfig)
+    serving = _BatchSelf(list(range(4)), _EQUAL_LENGTHS, 256)
+    native = serving.engine_client.vllm_config
+    load_gr_config(
+        overrides={"beam_width": widths, "candidate_width": widths, "beam_batch_sizes": sizes}
+    ).write_to_vllm_config(native)
+    native.additional_config["vllm_gr_limits"]["max_decode_rows"] = 256
+    request = make_request(
+        max_tokens=steps + 2,
+        vllm_xargs={"begin_token": "B", "end_token": "E", "dynamic_beam_widths": override},
+    )
+    assert asyncio.run(create_completion_batch_dispatch(serving, request)) == expected
+    assert len(serving.beam_calls) == int(expected == "response-for-4")
+    assert delegate == ([request] if expected == "original" else [])
+    if expected == "error-response":
+        assert serving.error[1]["status_code"] == 400
+        assert "Beam Decode requires 512 physical tokens" in serving.error[0]
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("decode_rows", "tokens", "width", "budget", "boundaries", "batched"),
     [
@@ -746,6 +868,7 @@ def test_decode_capacity_is_checked_before_batch_submission(
         max_num_batched_tokens=tokens, prompt_lengths=dict.fromkeys(range(4), 16)
     )
     from vllm_gr import platforms
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.admission import BeamLimits
 
     native = serving.engine_client.vllm_config
@@ -763,6 +886,9 @@ def test_decode_capacity_is_checked_before_batch_submission(
             )
         )
     }
+
+    monkeypatch.setattr(patch_module, "GRConfig", GRConfig)
+    GRConfig(beam_max_width=width).write_to_vllm_config(native)
 
     # A remote frontend consumes the worker's snapshot on any host device.
     def unavailable() -> None:

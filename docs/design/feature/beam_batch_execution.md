@@ -3,13 +3,23 @@
 A Beam batch request asks for ranked continuations of a fixed, ordered set of
 prompts. The frontend submits all prompts together. Each prompt keeps its own
 native request ID, scores and beam history, and the caller receives one
-terminal result for the batch on either CUDA or Ascend.
+terminal result for the batch.
 
 ## How a batch runs
 
-The frontend prepares every prompt before submission. EngineCore preprocesses
-the request and registers its members on the core thread, so the scheduler sees
-the whole batch before running any member. The diagram follows an admitted
+The frontend prepares every prompt before submission. The socket thread
+queues the batch as one message. Both local execution paths call
+`GREngineCore.submit_gr_session` on the Core thread. It validates the whole
+batch once and preprocesses all members before the first native ADD.
+
+During `GRSchedulerMixin.gr_batch_admission`, the scheduler checks live limits
+and accepts only the expected native requests in order. It publishes the
+session and member IDs after the last ADD succeeds. If registration fails,
+the scheduler removes the batch's requests and pending finish notifications
+before returning control to the client. A failed rollback stops the engine.
+Direct scheduler submissions still require full validation.
+
+The diagram follows an admitted
 batch through one stage cycle and the terminal handoff. Solid arrows mark calls,
 dashed arrows mark replies and shaded notes mark stage boundaries.
 
@@ -65,15 +75,22 @@ step.
 | --- | --- |
 | Request identity and encoding | Item indices start at zero and are contiguous. Native IDs are unique within the batch. The first ID equals the batch ID. Each prompt travels as a nonempty, contiguous, one-dimensional CPU array of nonnegative `int64` token IDs. EngineCore verifies every token fits signed `int32` before constructing native requests. |
 | Request form | Rejects `prompt_embeds`, `mm_features`, empty prompts and LoRA. Requires `ignore_eos=true`, `sampling_params.max_tokens` equal to `beam_params.max_tokens`, and `n=1`. EngineCore also clears native stop tokens. |
-| Engine capacity | Dispatch accepts one to eight prompts within native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
-| Dynamic widths | `dynamic_beam_widths` and `per_parent_beam_widths` must be tuples of length `max_tokens`; `max_tokens` must be 1 to 3 when either is set. Entries must be positive and at most the beam width, the first per-parent width must equal the first retained width, and each stage must satisfy `input_width * per_parent >= output_width`. |
-| Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. |
+| Batch admission | The wire protocol represents 1 to 8 prompts. Each request must match an exact count in `gr.beam_batch_sizes` (default `[1, 2, 4]`) on every backend, including eager execution. |
+| Engine capacity | Listed batches must fit native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
+| Dynamic widths | Each supplied schedule is a tuple of length `max_tokens` (1 to 3). Entries in `dynamic_beam_widths` range from 1 to `beam_width`. Entries in `per_parent_beam_widths` range from 1 to `MAX_CANDIDATE_WIDTH`, subject to backend capacity. The first widths must match. Later stages require `input_width * per_parent >= output_width`. |
+| Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. MLU Beam uses the Catalog for candidate selection and rejects active native structured-output constraints before scheduling. |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
+
+Platforms can impose narrower limits than the shared bounds above. The
+[MLU Beam profile](../module/platform_backend.md#mlu-beam-profile) accepts one
+prompt, Trie 0 and three generated tokens. Beam width, candidate width and
+`num_return_sequences` must all be four. MLU rejects `dynamic_beam_widths`
+and `per_parent_beam_widths` in this profile.
 
 Requests and results use wire protocol version 2. Multiprocess clients send
 `SUBMIT_GR_SESSION`; in-process clients invoke the core handler directly. Both
 ends must use the same positional schema. A batch uses the `default` constraint
-resource and can select a Trie per item. See
+resource. Platforms that support multiple Tries can select one per item. See
 [catalog routing](../module/constraint_tables.md#request-routing).
 
 ### What the caller receives
@@ -100,8 +117,8 @@ finish reason `length` with no stop token; it does not validate
 ## Configuration
 
 The [configuration reference](../../configuration/README.md#batch-sizes-and-token-budgets)
-owns batch eligibility and capacity settings. An explicit Beam batch outside
-the CUDA capture list can still pass admission; its Prefill dispatch follows
+owns batch eligibility and capacity settings. Frontends and EngineCore check
+each Beam batch against `gr.beam_batch_sizes` before dispatch. CUDA Prefill follows
 the [FULL and PIECEWISE selection rules](cuda_prefill_graph.md#capture-shape-selection).
 
 ## Performance

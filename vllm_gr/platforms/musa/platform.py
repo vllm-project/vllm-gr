@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 from vllm_musa.platform import MUSAPlatform as NativeMUSAPlatform
 
+from vllm_gr.platforms.attention import collect_legacy_attention_by_kind
+
 from ..compat import require_runtime_version
 from ..interface import GRPlatform
 
@@ -17,6 +19,8 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     backend_id = "musa"
     native_platform_type = NativeMUSAPlatform
     default_use_v2_model_runner = False
+
+    collect_attention_by_kind = staticmethod(collect_legacy_attention_by_kind)
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"

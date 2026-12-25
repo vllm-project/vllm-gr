@@ -396,6 +396,7 @@ def _engine_kwargs(model: str, config: dict[str, Any]) -> dict[str, Any]:
         # These STs assert Prefill replay for full prompts and cached tails.
         # Native defaults depend on max_num_seqs and need not cover either.
         compilation_config={
+            "ir_enable_torch_wrap": False,
             "cudagraph_capture_sizes": [1, 2, 16, *range(128, 2049, 128)],
         },
         worker_extension_cls="tests.e2e.test_onerec_scheduler_gpu.OneRecSchedulerWorkerExtension",
@@ -488,11 +489,13 @@ def _run_onerec_scheduler(work_dir: Path) -> None:
         ) as llm,
     ):
         expected_client = (
-            "InprocClient"
+            "GRInprocClient"
             if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
             else "SyncMPClient"
         )
         assert type(llm.llm_engine.engine_core).__name__ == expected_client
+        if expected_client == "GRInprocClient":
+            assert type(llm.llm_engine.engine_core.engine_core).__name__ == "GREngineCore"
         processes = (
             list(llm.llm_engine.engine_core.resources.engine_manager.processes)
             if expected_client == "SyncMPClient"
@@ -740,6 +743,7 @@ def _completion_inputs(work_dir: Path) -> tuple[Any, ...]:
         # vLLM enables both options together, and torch defaults it to False, so
         # passing `benchmark_combo_kernel` alone would disable the fusion.
         compilation_config={
+            "ir_enable_torch_wrap": False,
             "cudagraph_capture_sizes": [1, 2, 16, *range(128, 4097, 128)],
             "inductor_compile_config": {
                 "combo_kernels": True,

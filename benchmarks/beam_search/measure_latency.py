@@ -18,18 +18,16 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+# Bump when the timed operations or synchronization boundary change.
+OFFLINE_TIMING_PROTOCOL = "beam-compact-decode-sync-v1"
+
 
 def _load_sid_validator() -> ModuleType:
     root = os.environ.get("V1_PERF_REPO_ROOT")
     if root is None:
         return import_module("benchmarks.beam_search.sid_validation")
 
-    # A/B runs this candidate driver on both checkouts. Load the selected
-    # checkout's validator directly so an inherited PYTHONPATH cannot supply
-    # the candidate's module when only the old filename exists in the base.
     path = Path(root) / "benchmarks/beam_search/sid_validation.py"
-    if not path.exists():
-        path = path.with_name("v1_sid_validation.py")
     spec = spec_from_file_location("_beam_sid_validation", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load SID validator from {path}")
@@ -71,17 +69,6 @@ def distribution(values: list[float]) -> dict[str, float]:
     }
 
 
-def resolve_beam_search(llm: Any) -> Any:
-    """Select the public Beam method exposed by the loaded runtime.
-
-    This driver runs against both the pre-rename and the renamed checkout.
-    Pre-rename runtimes expose ``beam_search_v1`` while ``beam_search`` is a
-    retired stub; the renamed runtime exposes only ``beam_search``.
-    """
-    method = getattr(llm, "beam_search_v1", None)
-    return method if method is not None else llm.beam_search
-
-
 def write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
@@ -93,16 +80,7 @@ def prepare(args: argparse.Namespace) -> None:
     import yaml
     from vllm.platforms import current_platform
 
-    module_name = "tools.constraints.build_constraint_table"
-    try:
-        builder = import_module(module_name)
-    except ModuleNotFoundError as error:
-        if error.name not in {"tools.constraints", module_name}:
-            raise
-        # Keep this fallback until all supported CI bases have the new path and
-        # replaying checkouts from before the move is no longer supported.
-        builder = import_module("tools.build_constraint_table")
-
+    builder = import_module("tools.constraints.build_constraint_table")
     artifact = args.output_dir / "constraint_table.safetensors"
     args.output_dir.mkdir(parents=True, exist_ok=True)
     artifact_digest, tokenizer_digest, _ = builder.build_constraint_table(
@@ -144,6 +122,7 @@ def prepare(args: argparse.Namespace) -> None:
         args.output_dir / "setup.json",
         {
             "gr": config,
+            "timing_protocol": OFFLINE_TIMING_PROTOCOL,
             "benchmark_driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "model": args.model,
             "revision": args.revision,
@@ -240,25 +219,13 @@ def _measure_offline_batch(
     import torch
 
     start = time.perf_counter_ns()
-    # Pin compact on both revisions: the base defaults to compact and the head
-    # defaults to full, whose lazy text materialization would add PR-side work.
-    outputs = resolve_beam_search(llm)(prompts, params, use_tqdm=False, output_mode="compact")
-    # Consume identical generated IDs, scores and decoded text on both revisions.
-    # Do not import candidate-only output classes in this shared A/B driver.
+    outputs = llm.beam_search(prompts, params, use_tqdm=False, output_mode="compact")
     consumed = []
-    for request_index, output in enumerate(outputs):
-        prompt_ids = prompt_token_ids[request_index] if request_index < count else []
+    for output in outputs:
         candidates = []
         for sequence in output.sequences:
-            if hasattr(sequence, "token_ids"):
-                tokens = list(sequence.token_ids)
-                score = float(sequence.cumulative_logprob)
-            else:
-                # Preserve legacy lazy full-text materialization, then normalize
-                # to the same generated-only result that compact consumers use.
-                _ = sequence.text
-                tokens = sequence.tokens[len(prompt_ids) :]
-                score = float(sequence.cum_logprob)
+            tokens = list(sequence.token_ids)
+            score = float(sequence.cumulative_logprob)
             text = tokenizer.decode(
                 tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False
             )
@@ -270,18 +237,10 @@ def _measure_offline_batch(
         raise RuntimeError("offline: incomplete V1 output")
     for request_index, (output, candidates) in enumerate(zip(outputs, consumed, strict=True)):
         prompt_ids = prompt_token_ids[request_index]
-        compact_prompt = getattr(output, "prompt_token_ids", None)
-        compact_prompt_matches = compact_prompt is not None and tuple(compact_prompt) == tuple(
-            prompt_ids
-        )
-        for beam_index, (sequence, (tokens, score, text)) in enumerate(
-            zip(output.sequences, candidates, strict=True)
-        ):
-            prompt_matches = (
-                compact_prompt_matches
-                if hasattr(sequence, "token_ids")
-                else list(sequence.tokens[: len(prompt_ids)]) == prompt_ids
-            )
+        prompt_matches = output.prompt_token_ids is not None and tuple(
+            output.prompt_token_ids
+        ) == tuple(prompt_ids)
+        for beam_index, (tokens, score, text) in enumerate(candidates):
             context = f"offline B={count} request={request_index} beam={beam_index}"
             if not prompt_matches:
                 raise RuntimeError(f"{context}: output prompt/order mismatch")
@@ -291,38 +250,10 @@ def _measure_offline_batch(
     return elapsed
 
 
-def _legacy_ab_config(gr: dict[str, Any]) -> dict[str, Any]:
-    """Translate the fixed A/B workload to the base revision's schema."""
-    widths = gr["beam_width"]
-    steps = gr["max_decode_steps"]
-    if not widths or widths != [widths[0]] * steps or gr["candidate_width"] != widths:
-        raise ValueError("Legacy A/B requires one shared candidate and beam width")
-    table = gr["constraint_table"]
-    return {
-        "schema_version": 1,
-        "attention_backend": "CUSTOM",
-        "beam": {
-            "execution_mode": "v1",
-            "graph_enabled": gr["beam_graph_enabled"],
-            "worker_decision": gr["worker_decision"],
-            "max_width": widths[0],
-            "max_decode_steps": steps,
-            "online_batch_sizes": gr["beam_batch_sizes"],
-        },
-        "constraint_table": {
-            "enabled": True,
-            "backend": table["backend"],
-            "max_top_k": table["max_top_k"],
-            "path": table["path"],
-            "format": table["format"],
-            "artifact_digest": table["digests"]["artifact"],
-            "tokenizer_digest": table["digests"]["tokenizer"],
-            "candidate_width": widths[0],
-        },
-    }
-
-
 def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -> None:
+    import vllm
+    from vllm.platforms import current_platform
+
     from vllm_gr.entrypoints import gr
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
@@ -347,10 +278,9 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
         "enforce_eager": False,
         "seed": 0,
     }
-    if args.ab_legacy_config:
-        engine_args["vllm_gr_config"] = _legacy_ab_config(gr)
-    else:
-        engine_args.update(gr=gr, attention_config={"backend": "CUSTOM"})
+    engine_args.update(gr=gr, attention_config={"backend": "CUSTOM"})
+    if current_platform.is_cuda():
+        engine_args["compilation_config"] = {"ir_enable_torch_wrap": False}
     if args.revision:
         engine_args["revision"] = args.revision
     params = BeamSearchParams(
@@ -363,6 +293,9 @@ def run_offline(args: argparse.Namespace, prompt: str, result: dict[str, Any]) -
         end_token="<|sid_end|>",
     )
     with GRLLM(**engine_args) as llm:
+        compilation = llm.llm_engine.vllm_config.compilation_config
+        result["vllm_version"] = vllm.__version__
+        result["ir_enable_torch_wrap"] = getattr(compilation, "ir_enable_torch_wrap", None)
         tokenizer = llm.get_tokenizer()
         newline_tokens = tokenizer.encode("\n", add_special_tokens=False)
         if len(newline_tokens) != 1:
@@ -501,14 +434,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Capture the B=1,2,4 performance workload",
     )
-    parser.add_argument(
-        "--ab-legacy-config",
-        action="store_true",
-        help="Use schema-v1 startup for an offline A/B pass",
-    )
     args = parser.parse_args()
-    if args.ab_legacy_config and (not args.ab_prefill_grid or args.mode == "online"):
-        parser.error("--ab-legacy-config requires an offline A/B pass")
     if (
         args.beam_width <= 0
         or args.generated_steps != 3

@@ -9,12 +9,11 @@ the upstream vLLM defaults.
 For CUDA workloads, see the [GPU performance tuning guide](gpu_tuning.md)
 to choose settings and device-specific starting points.
 
-Set `gr.beam_only: true` for a deployment that exclusively serves GR Beam
-requests. This requires a configured Beam width. The engine rejects ordinary
-generation requests in this mode, and the Ascend V2 worker skips native
-sampler profiling during startup. Beam warmup and KV memory profiling still
-run. The default is `false`, which preserves ordinary generation and native
-sampler profiling.
+Native Ascend serves only GR Beam requests. It requires a configured Beam
+width and enforces `gr.beam_only: true` even if the setting is omitted or
+set to `false`. The scheduler rejects ordinary generation before dispatch
+to the worker. Other platforms default to `false` and can opt in to Beam-only
+admission by setting `gr.beam_only: true`.
 
 ## Load and override a configuration
 
@@ -147,11 +146,33 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
 
+## OneRec on CUDA
+
+For compiled BF16 OneRec on CUDA, use native RoPE with IR wrapping disabled
+to stabilize Beam candidate ordering. Set this native option at the top
+level of the OneRec deployment YAML, alongside `gr`:
+
+```yaml
+compilation-config:
+  ir_enable_torch_wrap: false
+```
+
+For Python, pass `compilation_config={"ir_enable_torch_wrap": False}` to
+`GRLLM`. For HTTP or gRPC, pass
+`--compilation-config '{"ir_enable_torch_wrap":false}'` to `vllm serve`
+or use the generated [OneRec YAML](../../examples/online_serving/catalog/README.md).
+Merge this field with any existing graph settings and rebuild cached AOT
+artifacts after changing it.
+
+This changes how the compiler traces all vLLM IR operations in this engine,
+including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
+inherit vLLM defaults unless they explicitly set this option.
+
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
-on CUDA and ROCm, and the vendor ModelRunner V2 on Ascend with vLLM-Ascend
-0.34.0rc1. No runner needs to be selected. vLLM 0.34.0 has removed Model
+on CUDA and ROCm. On Ascend, set `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend` to
+select the native GR Worker and ModelRunner V2. vLLM 0.36.0rc0 does not support Model
 Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.
@@ -166,8 +187,8 @@ setting.
 
 | Setting | How to choose it |
 | --- | --- |
-| `gr.beam_width` | Retained beams at each generated step. Set the request's `beam_width` (HTTP `n`) to the maximum of this list, including for a decreasing schedule such as `[8, 4, 2]`. |
-| `gr.candidate_width` | Candidates expanded per parent at each step. Supply one entry per retained width. The first entries must match because the first step has one parent. |
+| `gr.beam_width` | Beams retained per prompt at each step (W). Set the request's `beam_width` (HTTP `n`) to the maximum of this list, including for a decreasing schedule such as `[8, 4, 2]`. |
+| `gr.candidate_width` | Maximum candidates per parent at each step (K). Supply one entry per retained width. |
 | `max-logprobs` | Native vLLM setting. Its effective limit must cover the largest configured candidate width. The packaged default is 128. |
 | `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
@@ -175,13 +196,28 @@ setting.
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
-Unconstrained generation accepts widths from 1 to 1024. On Ascend,
-unconstrained generation requires equal candidate and retained widths at each
-step. Independent candidate widths are available with a constraint table.
+With both width lists set to `null`, native Ascend uses `gr.beam_max_width`
+as the fixed width. Omit `gr.beam_candidate_width` or set it to the same
+value. Unconstrained generation accepts widths from 1 to 1024.
 
-A dynamic-width request uses a matching prefix of its configured schedule and
-supports one to three effective steps. Fixed-width unconstrained generation on
-Ascend supports up to six steps, subject to the model's KV reorder capacity.
+CUDA and native Ascend V2 support independent K and W schedules with or
+without a constraint table. The first step has one parent, so `K[0] = W[0]`.
+Later steps can grow or shrink the beam as long as
+`W[i] <= W[i - 1] * K[i]`. For example, with `beam_width: [64, 128, 128]`
+and `candidate_width: [64, 64, 64]`, the second step takes up to 64 candidates
+from each of 64 parents, then keeps the 128 highest cumulative scores across
+those 4,096 candidates. Changing K can change which paths survive.
+
+In Python, `dynamic_beam_widths` overrides W. If the configured K varies
+by step, the request inherits the corresponding prefix of that schedule
+unless it also sets `per_parent_beam_widths`. For example, with both lists
+set to `[4, 4, 2]`, passing only `dynamic_beam_widths=[4, 4, 4]` keeps up to
+four paths in the last step with at most two candidates from each parent.
+Pass `per_parent_beam_widths=[4, 4, 4]` to consider four per parent.
+
+Dynamic schedules support one to three effective steps. Fixed-width
+unconstrained generation on Ascend supports up to six steps, subject to
+the model's KV reorder capacity.
 CUDA has no corresponding six-step limit. A constraint table requires exactly
 three effective steps on either device. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
@@ -195,13 +231,64 @@ corresponding arguments are `async_scheduling=True` and
 `enable_chunked_prefill=False`. See the [catalog-constrained example](constraint_tables.md#validate-and-troubleshoot)
 or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 
+Keep the default data parallel backend (`data_parallel_backend="mp"`
+in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
+`CUSTOM` attention reject the Ray data parallel backend even at DP=1.
+The native Ray actor bypasses GR worker readiness checks, engine controls
+and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
+
+### Beam graph execution
+
+Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
+reference on any backend. This takes precedence over both GR graph switches,
+even when they retain their default value of `true`.
+
+With `enforce-eager: false`, the switches independently allow GR Prefill
+and FULL Beam Decode graphs. Replay requires a supported shape and a
+matching capture. For example, to allow FULL Decode without GR Prefill graphs:
+
+```yaml
+enforce-eager: false
+gr:
+  beam_graph_enabled: true
+  prefill_graph_enabled: false
+```
+
+Disabling both GR switches can still allow native piecewise execution when
+`enforce-eager` is false. Features that require graphs, such as native Ascend
+User KV, reject eager execution at startup.
+
 ### Batch sizes and token budgets
 
-- `gr.beam_batch_sizes` selects the prompt counts eligible for one atomic
-  multi-prompt HTTP completion. The default is `[1, 2, 4]`. Add `8` to enable
-  the maximum size. Separate HTTP requests are not combined to fill a batch.
-  CUDA ModelRunner V2 uses this list for Prefill and Decode graph capture.
-  Ascend has separate Decode graph settings.
+`gr.beam_batch_sizes` is the engine-wide allowlist of **exact prompt counts**
+per Beam request. It applies to every backend, including CUDA and Ascend,
+with or without graphs. Count the prompts in one offline call, HTTP prompt
+list or gRPC batch. Beam width, result count and concurrent calls do not
+change this count. Frontends and EngineCore enforce the same list.
+
+The default `[1, 2, 4]` rejects five prompts even with `max-num-seqs: 8`.
+When migrating a deployment that previously relied on scheduler capacity,
+list every required count explicitly, including partial final batches.
+Each override replaces the entire list. Use a nonempty, strictly increasing
+list of integers from 1 through 8. This configuration adds five prompts to
+the default set.
+
+```yaml
+gr:
+  beam_batch_sizes: [1, 2, 4, 5]
+```
+
+This still excludes 3 and 8. Use `[1, 2, 3, 4, 5, 6, 7, 8]` to allow every
+protocol size. Include `1` for single requests and HTTP per-prompt fallback.
+HTTP checks the original count before considering fallback. Separate HTTP
+requests are never combined to fill a batch.
+
+Workers can use the list to plan storage, warmup and graph capture. CUDA
+ModelRunner V2 uses it for Prefill and Decode capture. Native Ascend plans
+FULL Decode for the admitted batch sizes. `gr.decode_graph_batch_size`
+selects the PIECEWISE Decode shape. Graph settings cannot
+admit another size. Listed sizes remain subject to these capacity limits.
+
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.
 - `max-num-batched-tokens` must cover the total prompt tokens at Prefill.
@@ -221,27 +308,34 @@ and [token budgets](#batch-sizes-and-token-budgets) apply.
 
 Use a unimodal recommendation decoder with a uniform layer layout. Run in
 FP16 or BF16 with asynchronous scheduling and TP/PP/DP/DCP/PCP all equal to
-one. The logical Beam batch size is 1 through 8, subject to
+one. The logical Beam batch size must be in `gr.beam_batch_sizes`, subject to
 `max-num-active-seqs` when set. With `VLLM_ENABLE_STARTUP_PLAN=1`, Ascend GR
-keys its automatic KV budget by the effective Beam batch limit and the GR
-memory budget version. Changing that limit triggers new profiling.
+adds the resolved device memory target, Beam workspace capacity, reserved
+memory, and graph capture plan to the native startup-plan fingerprint.
+See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
 ### xLLM fixed-width Beam decision
 
-On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to
-`true`. Set it to `false` to use the standard V2 decision path for all
-shapes. Ascend V2 prefers xLLM operators for eligible steps. Intermediate
-Decode uses `beam_search_group` and `select_unshared_kv` for fixed widths
-that are multiples of 8 up to 128, with the same per-parent candidate count.
-The largest copy of the physical BF16 suffix bank must fit in the
-`select_unshared_kv` buffer for each K/V plane. Wider middle-step shapes use
-standard V2 pending device validation. The final Decode uses
-`beam_search_rec_final_select` for aligned result widths (multiples of 32)
-and candidate counts (multiples of 8) that fit its merge buffer. Prefill,
-dynamic schedules, and unsupported shapes use the standard decision path.
+Ascend Beam Decode always uses xLLM XAttention. After the forward pass,
+`gr.npu_xllm_beam_decision` (default `true`) lets the runner use xLLM to
+select surviving beams and reorder their suffix KV. Set it to `false` to
+use the standard ModelRunner V2 decision for every step.
 
-xLLM groups intermediate results by parent. Exact score ties at the selection
-boundary can retain different candidates from the standard stable V2 ordering.
+The xLLM decision operators require 1 to 48 requests and a fixed Beam width
+W. Every step must use the same W and take W candidates per parent. The
+request must also return W sequences. The runner checks each Decode step
+separately against these additional limits.
+
+| Decode step | Width and storage requirements |
+| --- | --- |
+| Intermediate | W is a multiple of 8 up to 128. Each copy of the full physical suffix history must fit in 95 KiB per K/V plane. |
+| Final | W is a multiple of 32 up to 1024. There is no KV copy. |
+
+Prefill and ineligible steps use the standard decision. For example, with
+W = 16 and enough buffer space, xLLM can select intermediate beams while
+the standard decision selects the final results. Exact score ties can
+change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
+for the operator sequence.
 
 ### Full-vocabulary generation
 
@@ -253,12 +347,10 @@ Beam width and increase `gr.max_decode_steps` up to 6. A request's `max_tokens`
 selects its length within that capacity; raising the capacity does not lengthen
 shorter requests.
 
-The Ascend V2 runner reorders suffix KV in workspace buffers sized for the
-configured capacity. See
-[Ascend validation scope](../design/feature/npu_decode_execution.md#validation)
-for the measured model geometry and
-[candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
-for normalization and tie handling.
+See [candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
+for normalization and tie handling, and
+[Ascend validation](../design/feature/npu_decode_execution.md#validation)
+for the OneRec checks.
 
 ### SID token families without a catalog
 
@@ -322,6 +414,23 @@ artifact, write `table.yaml` and select a catalog per prompt.
 
 For driver/worker serialization and resolved capacities, see the
 [configuration lifecycle](../design/architecture_overview.md#configuration-lifecycle).
+
+## Upgrade saved configurations and Python calls
+
+Ascend Beam Decode needs no backend selector. When upgrading an existing
+deployment, check saved settings on every device, including CUDA snapshots.
+
+- Delete `gr.npu_decode_execution` from YAML and serialized mappings. The
+  parser rejects the key even if the value is `null`. No replacement is needed.
+- Move `additional_config.ascend_gr.stage_lm_head` to `gr.npu_stage_lm_head`
+  in the startup configuration.
+- If an older `GRConfig(...)` call passed the Decode selector as its fifth
+  positional argument, remove it and name the remaining options to prevent
+  a silent shift. For example, replace
+  `GRConfig(None, False, 16, 2, None, False)` with
+  `GRConfig(None, False, 16, 2, npu_xllm_beam_decision=False)`.
+- Remove the `enable_npu_stage_vocab` and `stage_lm_head` arguments from
+  `load_constraint_backend()`, even when their value is `False`.
 
 ## Migrate from `configs/`
 

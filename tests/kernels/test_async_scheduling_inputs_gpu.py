@@ -101,6 +101,7 @@ def test_each_decode_rebuilds_without_cache_or_device_reads(monkeypatch, width, 
                 num_kv_heads=1,
             )
         assert built.num_reqs == 1
+        assert built.prefix_block_table[0, :2].tolist() == [2 + step, 4]
         assert built.query_start_loc.tolist() == [0, width]
         assert built.seq_lens.tolist() == [17 + 2 * step + 1]
         assert built.suffix_seqlens_kv_device.tolist() == [step + 1] * width
@@ -299,7 +300,6 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
     update_worker_config(worker, beam_worker_decision=True)
 
     worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=1)
-    worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec = SimpleNamespace(block_size=16)
     install_decode_model(
         worker,
         lambda ids, positions: ids[:, None].to(torch.float16).expand(-1, 6) + positions[:, None],

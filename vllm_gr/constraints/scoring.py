@@ -16,6 +16,11 @@ import torch
 INVALID_LOGIT = -1.0e20
 
 
+def validate_temperature_shape(temperatures: torch.Tensor, rows: int) -> None:
+    if temperatures.dim() > 1 or temperatures.numel() not in (0, 1, rows):
+        raise ValueError("temperatures must be empty or contain one value or one value per row")
+
+
 def score_selected_tokens(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
@@ -41,8 +46,7 @@ def score_selected_tokens(
         raise ValueError("token_ids row count must match logits")
     if valid_mask.dtype != torch.bool:
         raise TypeError(f"valid_mask must use bool, got {valid_mask.dtype}")
-    if temperatures.dim() > 1 or temperatures.numel() not in (0, 1, logits.shape[0]):
-        raise ValueError("temperatures must be empty or contain one value or one value per row")
+    validate_temperature_shape(temperatures, logits.shape[0])
     if isinstance(vocab_offset, bool) or not isinstance(vocab_offset, int):
         raise TypeError("vocab_offset must be an int")
     if vocab_offset < 0:
@@ -91,4 +95,4 @@ def score_selected_tokens(
     return selected_logprobs
 
 
-__all__ = ["INVALID_LOGIT", "score_selected_tokens"]
+__all__ = ["INVALID_LOGIT", "score_selected_tokens", "validate_temperature_shape"]

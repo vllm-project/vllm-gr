@@ -28,38 +28,59 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 | Platform | What the runner executes |
 | --- | --- |
 | CUDA | Runs `pre-commit run --all-files` on the selected devices, including the test hook. |
-| Ascend NPU | Checks the vendor runtime, probes and builds xllm-ops as needed, loads the custom operators, then runs the test hook directly. Run other [pre-commit checks](../pre_commit_setup.md#choose-the-scope) separately when needed. |
+| Ascend NPU | Checks the prepared native runtime and runs the Ascend Ready tests. The wheel option selects the Merge tests. |
 
 ### Ascend test runtime
 
-For local NPU validation, use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
-and build xllm-ops for its CANN version. If the job activates Conda, check
-that `CONDA_PREFIX`, `PATH` and the CANN environment select that runtime.
-Use the vendor stack listed in the
-[runtime compatibility table](../../getting_started/installation.md#runtime-compatibility).
-
-From the repository root, check the selected Python against the versions
-declared by the checkout before installing the GR developer extras. The
-resolver reads package metadata without allocating an NPU.
+Use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
+or an equivalent native runtime with the xLLM operators already installed.
+Run from the checkout root on a device assigned by the scheduler.
 
 ```bash
-python3 tools/ci/resolve_runtime.py resolve --device npu \
-  --output /tmp/vllm-gr-npu-runtime.json
-VLLM_GR_TARGET_DEVICE=npu python3 -m pip install -e ".[dev]" --no-build-isolation
+export VLLM_GR_TARGET_DEVICE=npu
+export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
+bash tools/ci/run_native_npu_tests.sh ready
 ```
 
-Run the suite on your assigned devices as described above. The runner also
-checks the vendor runtime before its resource tests and operator setup.
-The xllm-ops installer checks the Python bindings for the required operators,
-including `rec_constrained_topk`, before and after a build. The runner loads
-the vendor's `bin/set_env.bash` when present. The fallback requires a single
-`set_env.bash` elsewhere in the vendor directory.
+The native runner preserves `ASCEND_RT_VISIBLE_DEVICES`. An explicit
+`--device-id` for `tools/run_test.sh` must match an existing allocation.
+For Merge or Nightly tests, set `ONEREC_MODEL` to the checkpoint directory
+to avoid downloading the model.
+
+## Cambricon MLU checks
+
+Use the Cambricon runtime from the [compatibility table](../../getting_started/installation.md#runtime-compatibility)
+and set `MLU_VISIBLE_DEVICES` to the device IDs assigned to your job.
+`VLLM_GR_TARGET_DEVICE=mlu bash tools/ci/run_test_level.sh pr-device`
+selects L1 MLU and L2 MLU or CPU tests. Device-independent MLU checks under
+`tests/mlu/` retain `cpu_test` and can run in the host lane.
+
+The separate L3 eager Beam regression exercises the frontend, scheduler and
+Worker. It compares Beam results against two full-prefix references produced
+by a native engine. Prepare the
+[OneRec-1.7B checkpoint](../../getting_started/quickstart.md#download-onerec)
+at revision `cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b`. The regression does not
+download weights and skips without `--run-slow`, a `VLLM_GR_TEST_MODEL` path,
+or the required MLU runtime or device. To run it and show skip reasons:
+
+```bash
+VLLM_GR_TARGET_DEVICE=mlu VLLM_GR_TEST_MODEL=/path/to/onerec-1.7b \
+  python -m pytest --strict-test-levels --run-slow -rs -m 'l3 and mlu_test' \
+  tests/mlu/e2e/test_beam_reorder_mlu.py
+```
+
+The default 250-second pytest timeout applies to the entire case, including
+startup and model loading for both engines. The MLU integration team should
+run the regression on assigned hardware when verifying MLU Beam changes and
+require a pass, not a skip. The hosted checks do not currently run this case.
+Integration and maintenance of a dedicated MLU runner, including provisioning
+the pinned snapshot, should follow when MLU CI hardware is available.
 
 ## Select devices and test levels
 
 On shared machines, pass the IDs allocated to your job. The runner uses
 `--device-id` to set `CUDA_VISIBLE_DEVICES` or `ASCEND_RT_VISIBLE_DEVICES`
-for the tests, replacing any inherited value. Without that option, the runner
+for the tests. On CUDA without that option, the runner
 first runs resource probes, then waits for an idle device from the visible
 set. A probe on multi-GPU hosts can temporarily select GPU 1. Automatic
 selection gives no exclusive reservation for the suite.
@@ -76,8 +97,8 @@ or invalid. CUDA locks verify the physical device UUID. Ascend locks use
 sleep processes as advisory markers.
 
 Buildkite runs L1 CPU and L2 CUDA and Ascend tests in the Ready pipelines,
-and L3 CUDA and Ascend tests in the Merge pipelines. Former L1 Ascend tests
-run as L2 in Buildkite Ready. The GitHub Actions device job prepares and
+and L3 CUDA and Ascend tests in the Merge pipelines. The GitHub Actions
+device job prepares and
 checks the accelerator and runs the isolated resource probe for automatic
 runs. CUDA Recall and performance A/B gates remain in GitHub Actions;
 the NPU Video-100 workload runs in Buildkite nightly. See

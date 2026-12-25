@@ -11,7 +11,6 @@ import msgspec
 import numpy as np
 import pytest
 from vllm.v1.engine import EngineCoreRequestType
-from vllm.v1.engine.core import EngineCore
 
 from tests.entrypoints.beam_search.test_beam_search_input_processor import (
     _canonical_gr_config,
@@ -26,6 +25,9 @@ from tests.v1.engine.test_gr_admission_queue import (
     complete,
 )
 from tests.v1.engine.test_gr_admission_queue import core as _core_fixture
+from tests.v1.engine.test_gr_admission_queue import (
+    enqueue_gr_batch,
+)
 from tests.v1.engine.test_gr_admission_queue import scheduler as _scheduler_fixture
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
 from vllm_gr.entrypoints.beam_search.input_processor import BeamSearchInputProcessor
@@ -39,20 +41,16 @@ from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _prepare_gr_session,
 )
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
-from vllm_gr.v1.engine.core import _handle_submit_gr_session
+from vllm_gr.v1.engine.core import GREngineCore
 
 core = _core_fixture
 scheduler = _scheduler_fixture
 
 
-@pytest.fixture(autouse=True)
-def npu_runner_policy(monkeypatch):
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-
-
 def _config(*, device="npu", budget=512, width=128, constrained=True):
     canonical = _canonical_gr_config(enabled=constrained, backend=device)
     gr = canonical["gr"]
+    gr["beam_batch_sizes"] = [1, 2, 4, 8]
     gr["beam_width"] = [width] * 3
     gr["candidate_width"] = [width] * 3
     if constrained:
@@ -90,6 +88,28 @@ def _request(*, size=8, width=128, steps=3, widths=None, prompt_len=16):
             num_return_sequences=width if widths is None else widths[-1],
         ),
     )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("graphs", [False, True])
+def test_batch_allowlist_is_independent_of_capacity_and_graphs(device, graphs):
+    from tests.helpers.gr_config import publish_test_limits
+
+    canonical = _canonical_gr_config(enabled=False, backend=device)
+    canonical["gr"]["beam_graph_enabled"] = graphs
+    request = _request(size=5, width=2, prompt_len=1)
+
+    def configured_engine():
+        config = _make_engine(additional_config={"vllm_gr": canonical}).vllm_config
+        config.scheduler_config.max_num_seqs = 8
+        publish_test_limits(config, device)
+        return config
+
+    with pytest.raises(ValueError, match="Beam batch size 5 is not in gr.beam_batch_sizes"):
+        validate_gr_request(request, config=configured_engine())
+    canonical["gr"]["beam_batch_sizes"] = [1, 2, 4, 5]
+    validate_gr_request(request, config=configured_engine())
 
 
 # These expected results follow the actual Decode input schedule, independently
@@ -185,8 +205,8 @@ def test_grpc_uses_admitted_decode_budget(size, steps, widths, budget, accepted)
     from dataclasses import asdict
 
     from tests.entrypoints.grpc.test_grpc_entry import engine, message
-    from tests.helpers.ascend_platform import AscendGRPlatform
     from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
+    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
 
     backend = engine()
     config = _config(budget=budget, constrained=steps == 3).vllm_config
@@ -241,7 +261,8 @@ def test_npu_budget_rejection_before_native_add_then_valid_request_completes(cor
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     bad = _oversized_core_request()
     if via_socket:
-        core._handle_submit_gr_session(bad)
+        enqueue_gr_batch(core, bad)
+        core._process_input_queue()
         assert core.input_queue.empty()
     else:
         core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, bad)
@@ -254,7 +275,7 @@ def test_npu_budget_rejection_before_native_add_then_valid_request_completes(cor
     assert getattr(scheduler, "_gr_owner_generation", 0) == 0
     assert getattr(scheduler, "_gr_execution_capacity", None) is None
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
-    core._handle_submit_gr_session(batch("good", prompt=1))
+    enqueue_gr_batch(core, batch("good", prompt=1))
     core._process_input_queue()
     complete(core, "good")
     assert core.output_queue.empty()
@@ -262,20 +283,20 @@ def test_npu_budget_rejection_before_native_add_then_valid_request_completes(cor
 
 
 def test_npu_budget_inprocess_rejection_then_valid_request_completes(scheduler):
-    core = bare_core(scheduler, EngineCore)
+    core = bare_core(scheduler, GREngineCore)
     _configure_core_budget(core)
     with pytest.raises(GRAdmissionError, match="max_num_batched_tokens=4"):
-        _handle_submit_gr_session(core, _oversized_core_request())
+        core.submit_gr_session(_oversized_core_request())
     assert not scheduler.requests
     assert not getattr(scheduler, "_gr_v1_sessions", {})
     assert getattr(scheduler, "_gr_execution_capacity", None) is None
-    _handle_submit_gr_session(core, batch("good", prompt=1))
+    core.submit_gr_session(batch("good", prompt=1))
     complete(core, "good")
 
 
 def test_npu_budget_rejection_preserves_inflight_owner(core):
     _configure_core_budget(core)
-    core._handle_submit_gr_session(batch("active", prompt=1))
+    enqueue_gr_batch(core, batch("active", prompt=1))
     core._process_input_queue()
     scheduler = core.scheduler
     session = scheduler._gr_v1_sessions["active"]
@@ -285,7 +306,8 @@ def test_npu_budget_rejection_preserves_inflight_owner(core):
     generation = scheduler._gr_owner_generation
     pending = set(session._in_flight_dispatches)
     bad = _oversized_core_request()
-    core._handle_submit_gr_session(bad)
+    enqueue_gr_batch(core, bad)
+    core._process_input_queue()
     assert core.input_queue.empty()
     assert_one_error(core, bad.batch_id, client=bad.items[0].request.client_index)
     assert scheduler._gr_v1_sessions == {"active": session}

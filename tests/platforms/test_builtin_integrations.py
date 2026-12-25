@@ -11,14 +11,14 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-from tests.helpers.ascend_platform import AscendGRPlatform
 from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import table_constraint
+from tests.helpers.rocm_platform import RocmGRPlatform
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.platforms.interface import GRPlatform
 
 cuda = CudaGRPlatform()
-npu = AscendGRPlatform()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -44,67 +44,27 @@ def test_cuda_runtime_patch_is_noop() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    (
-        "batch_sizes",
-        "max_num_seqs",
-        "active_limit",
-        "prefill_enabled",
-        "mode",
-        "backend",
-        "extensible",
-    ),
-    [
-        pytest.param((4,), 4, None, True, CUDAGraphMode.FULL, "CUSTOM", False, id="full-multi"),
-        pytest.param((1,), 4, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="full-single"),
-        pytest.param(
-            (4,), 4, None, False, CUDAGraphMode.FULL, "CUSTOM", True, id="prefill-disabled"
-        ),
-        pytest.param((4,), 4, None, True, CUDAGraphMode.PIECEWISE, "CUSTOM", True, id="piecewise"),
-        pytest.param((4,), 4, None, True, CUDAGraphMode.FULL, None, True, id="native-attention"),
-        pytest.param(
-            (1, 2, 4), 1, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="capacity-one"
-        ),
-        pytest.param(
-            (1, 2, 4), 8, 1, True, CUDAGraphMode.FULL, "CUSTOM", True, id="active-limit-one"
-        ),
-        pytest.param(
-            (4,), 2, None, True, CUDAGraphMode.FULL, "CUSTOM", True, id="case-over-capacity"
-        ),
-        pytest.param(
-            (1, 2, 4), 2, None, True, CUDAGraphMode.FULL, "CUSTOM", False, id="case-at-capacity"
-        ),
-    ],
-)
-def test_cuda_prefill_cache_allocation(
-    batch_sizes: tuple[int, ...],
-    max_num_seqs: int,
-    active_limit: int | None,
-    prefill_enabled: bool,
-    mode: CUDAGraphMode,
-    backend: str | None,
-    extensible: bool,
+@pytest.mark.parametrize("platform", [cuda, RocmGRPlatform()])  # type: ignore[misc]
+@pytest.mark.parametrize("extensible", [False, True])  # type: ignore[misc]
+def test_multi_request_prefill_preserves_native_kv_mode(
+    platform: GRPlatform, extensible: bool
 ) -> None:
     config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(enable_extensible_kv_cache=True),
-        compilation_config=SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=mode),
-        model_config=SimpleNamespace(enforce_eager=False),
-        scheduler_config=SimpleNamespace(
-            max_num_seqs=max_num_seqs, max_num_active_seqs=active_limit
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=extensible),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL
         ),
+        model_config=SimpleNamespace(enforce_eager=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     GRConfig(
         beam_max_width=128,
-        attention_backend=GRAttentionBackend(backend) if backend is not None else None,
-        deployment=DeploymentOptions(
-            beam_batch_sizes=batch_sizes,
-            prefill_graph_enabled=prefill_enabled,
-        ),
+        attention_backend=GRAttentionBackend.CUSTOM,
+        deployment=DeploymentOptions(beam_batch_sizes=(4,), prefill_graph_enabled=True),
     ).write_to_vllm_config(config)
 
-    cuda.check_and_update_gr_config(config)
-
+    platform.check_and_update_gr_config(config)
     assert config.cache_config.enable_extensible_kv_cache is extensible
 
 
@@ -259,23 +219,6 @@ def test_cuda_qwen3_beam_precision_defaults(
             assert persistent not in options
         assert not hasattr(hf_config, "head_dtype")
     assert options["combo_kernels"] is True
-
-
-def test_npu_runtime_patches_preserve_order_and_sum_counts(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.ascend import config_compat, spawn_patch
-
-    events = []
-
-    def spawn() -> bool:
-        events.append("spawn")
-        return True
-
-    monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", spawn)
-    monkeypatch.setattr(
-        config_compat, "apply_engine_core_config_sanitizer", lambda cls: events.append("sanitize")
-    )
-    assert npu.prepare_gr_engine() == 1
-    assert events == ["spawn", "sanitize"]
 
 
 def test_cuda_environment_check_validates_platform_and_versions(

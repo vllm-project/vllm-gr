@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Host tests with explicit vLLM 0.34 and TorchNPU contract doubles."""
+"""Host tests with explicit vLLM and TorchNPU contract doubles."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from typing import Any, Self
 from unittest.mock import Mock
 
 import pytest
+
+from vllm_gr.platforms import compat
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -96,7 +98,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     torch = module(
         "torch",
         inference_mode=inference_mode,
-        __version__="2.10.0+vendor",
+        __version__=f"{compat.SUPPORTED_NPU_TORCH_VERSION}+vendor",
         npu=npu,
         accelerator=SimpleNamespace(
             empty_cache=event("native_empty_cache"),
@@ -105,6 +107,8 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         float16="fp16",
         bfloat16="bf16",
         float32="fp32",
+        int32="int32",
+        int64="int64",
         device=Device,
         distributed=SimpleNamespace(
             is_initialized=lambda: state.distributed,
@@ -112,9 +116,9 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             get_backend=Mock(return_value="hccl"),
         ),
     )
-    torch_npu = module("torch_npu", __version__="2.10.0.post7")
+    torch_npu = module("torch_npu", __version__=compat.SUPPORTED_TORCH_NPU_VERSION)
     cann = module("torch_npu.utils", get_cann_version=Mock(return_value="9.3.0"))
-    vllm = module("vllm", __version__="0.34.0+empty")
+    vllm = module("vllm", __version__=f"{compat.SUPPORTED_VLLM_VERSION}+empty")
 
     @contextmanager
     def current_config(config: Any) -> Iterator[None]:
@@ -127,9 +131,12 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     module(
         "vllm.config",
         CompilationMode=SimpleNamespace(NONE="none", VLLM_COMPILE="vllm_compile"),
-        CUDAGraphMode=SimpleNamespace(NONE="none"),
+        CUDAGraphMode=SimpleNamespace(NONE="none", PIECEWISE="piecewise"),
         set_current_vllm_config=current_config,
     )
+
+    unset = object()
+    module("vllm.config.utils", is_runtime_default=lambda value: value is unset)
 
     class Platform:
         @classmethod
@@ -209,7 +216,11 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             self.current_platform = AscendPlatform()
             self.device = None
 
-    module("vllm.v1.worker.worker_base", WorkerBase=WorkerBase)
+    module(
+        "vllm.v1.worker.worker_base",
+        WorkerBase=WorkerBase,
+        WorkerWrapperBase=type("WorkerWrapperBase", (), {}),
+    )
     package = importlib.import_module("vllm_gr.platforms.npu")
     native_modules = (
         "platform",
@@ -240,7 +251,7 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             assigned_physical_gpu_ids=None,
         ),
         compilation_config=SimpleNamespace(
-            mode=None, cudagraph_mode=None, static_forward_context={}
+            mode=unset, backend="eager", cudagraph_mode=unset, static_forward_context={}
         ),
         model_config=SimpleNamespace(
             seed=123,
@@ -304,6 +315,11 @@ def test_registration_and_platform_operations(
     setattr(layers, "IR_PROVIDER", "gr_ascend")
     monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.ops.layers", layers)
     monkeypatch.setattr(ops, "layers", layers, raising=False)
+    qkv_fusion = ModuleType("vllm_gr.platforms.npu.qkv_fusion")
+    monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.qkv_fusion", qkv_fusion)
+    monkeypatch.setattr(
+        sys.modules["vllm_gr.platforms.npu"], "qkv_fusion", qkv_fusion, raising=False
+    )
     platform.import_ir_kernels()
     assert (platform._enum, platform.device_type, platform.dispatch_key, platform.dist_backend) == (
         "OOT",
@@ -330,6 +346,14 @@ def test_platform_config(native: SimpleNamespace) -> None:
     platform.apply_config_platform_defaults(native.config)
     platform.check_and_update_config(native.config)
     assert native.config.parallel_config.worker_cls == "vllm_gr.platforms.npu.worker.AscendWorker"
+    for old in (
+        "vllm_gr.v1.worker.npu.worker.AscendGRWorker",
+        "vllm_ascend.worker.worker.NPUWorker",
+        "vllm_gr_ascend.worker.Worker",
+    ):
+        native.config.parallel_config.worker_cls = old
+        with pytest.raises(ValueError, match="Legacy Ascend worker_cls"):
+            platform.check_and_update_config(native.config)
     native.config.parallel_config.worker_cls = "external.Worker"
     platform.check_and_update_config(native.config)
     assert native.config.parallel_config.worker_cls == "external.Worker"
@@ -381,9 +405,9 @@ def test_unsupported_parallelism(native: SimpleNamespace, field: str, value: int
 @pytest.mark.parametrize(  # type: ignore[misc]
     "package,version,message",
     [
-        ("vllm", "0.30.0", "vLLM 0.34.0"),
-        ("torch", "2.14.0", "Torch 2.10.0"),
-        ("torch_npu", "2.10.0", "torch-npu 2.10.0.post7"),
+        ("vllm", "0.30.0", f"vLLM {compat.SUPPORTED_VLLM_VERSION}"),
+        ("torch", "2.10.0", f"Torch {compat.SUPPORTED_NPU_TORCH_VERSION}"),
+        ("torch_npu", "2.10.0.post7", f"torch-npu {compat.SUPPORTED_TORCH_NPU_VERSION}"),
     ],
 )
 def test_incompatible_versions(
@@ -394,8 +418,18 @@ def test_incompatible_versions(
         native.runtime.check_runtime()
 
 
+def test_public_runtime_versions_ignore_only_local_builds() -> None:
+    expected = "2.13.0.post1+dev20261216"
+    assert compat.matches_public_version(expected, expected)
+    assert compat.matches_public_version("2.13.0.post1+cpu", expected)
+    assert not compat.matches_public_version("2.13.0.post2", expected)
+    assert not compat.matches_public_version("invalid", expected)
+
+
 def test_runtime_checks_cann_npu_and_hccl(native: SimpleNamespace) -> None:
     native.runtime.check_runtime()
+    native.cann.get_cann_version.return_value = "9.3.0_build"
+    assert native.runtime.check_runtime()["cann"] == "9.3.0_build"
     native.cann.get_cann_version.return_value = None
     with pytest.raises(RuntimeError, match="CANN 9.3.0"):
         native.runtime.check_runtime()
@@ -428,6 +462,19 @@ def test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent(
     native.torch.accelerator.current_accelerator.return_value = SimpleNamespace(type="cuda")
     native.torch.accelerator.empty_cache()
     original.assert_called_once_with()
+
+
+def test_worker_startup_transport_and_readiness_rpc(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = make_worker(native)
+    # Avoid native plugin discovery while the fixture replaces vllm modules.
+    monkeypatch.setitem(
+        vars(sys.modules["vllm_gr.platforms"]), "current_gr_platform", worker.current_platform
+    )
+    assert worker._pp_transport is None
+    with pytest.raises(RuntimeError, match="GR ModelRunner before serving"):
+        worker.get_gr_worker_readiness()
 
 
 def test_worker_lifecycle_and_model_loading(native: SimpleNamespace) -> None:
@@ -619,6 +666,12 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     native.distributed.init_distributed_environment.assert_not_called()
 
 
+def test_runtime_accepts_ascend_950_soc(native: SimpleNamespace) -> None:
+    native.npu.get_soc_version.return_value = 260
+    native.runtime.check_device()
+    assert not native.runtime.is_a2_soc(260)
+
+
 def test_worker_rejects_gloo_fallback(native: SimpleNamespace) -> None:
     native.torch.distributed.get_backend.return_value = "gloo"
     with pytest.raises(RuntimeError, match="did not select HCCL"):
@@ -645,3 +698,28 @@ def test_platform_selects_native_eager_attention(
     selector.use_non_causal = True
     with pytest.raises(ValueError, match="non-causal attention"):
         native.platform.get_attn_backend_cls(None, selector)
+
+
+@pytest.mark.parametrize("mode", ["none", "vllm_compile"])  # type: ignore[misc]
+def test_model_construction_with_ascend_backend(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    construction = Mock(return_value=nullcontext())
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_gr.platforms.npu.compilation",
+        SimpleNamespace(jit_model_construction=construction),
+    )
+    worker = make_worker(native)
+    worker.init_device()
+    compilation = native.config.compilation_config
+    compilation.mode = mode
+    compilation.backend = native.platform.get_compile_backend()
+    try:
+        worker.load_model()
+        if mode == "none":
+            construction.assert_not_called()
+        else:
+            construction.assert_called_once_with(compilation)
+    finally:
+        worker.shutdown()

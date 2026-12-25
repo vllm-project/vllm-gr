@@ -16,27 +16,70 @@ INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "missing_dependency", [False, True], ids=["legacy-parent-absent", "dependency-absent"]
+    "scenario", ["legacy-parent-absent", "dependency-absent", "preloaded-runner", "native-ascend"]
 )
-def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) -> None:
+def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
     checkout = tmp_path / "checkout"
     files = {
         "vllm/__init__.py": "",
         "vllm_gr/__init__.py": "",
         "vllm_gr/v1/__init__.py": "",
         "vllm_gr/v1/beam/__init__.py": "",
-        "vllm_gr/v1/worker/__init__.py": "",
         "vllm_gr/v1/beam/beam_decision.py": (
             "def run_beam_decision_candidates():\n    return 'legacy'\n"
         ),
     }
-    if missing_dependency:
-        files.update(
-            {
-                "vllm_gr/v1/worker/npu/__init__.py": "",
-                "vllm_gr/v1/worker/npu/beam_decision.py": "import missing_timing_probe_dependency\n",
-            }
+    invoke = (
+        "import sitecustomize\n"
+        "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
+        "assert run_beam_decision_candidates() == 'legacy'\n"
+    )
+    if scenario == "preloaded-runner":
+        files["vllm_gr/v1/worker/__init__.py"] = ""
+        files["vllm_gr/v1/worker/npu/__init__.py"] = ""
+        files["vllm_gr/v1/worker/npu/beam_decision.py"] = files.pop(
+            "vllm_gr/v1/beam/beam_decision.py"
         )
+        files["vllm_gr/v1/worker/npu/npu_beam_stage_runner.py"] = (
+            "from .beam_decision import run_beam_decision_candidates\n"
+        )
+        invoke = (
+            "from vllm_gr.v1.worker.npu import npu_beam_stage_runner as runner\n"
+            "import sitecustomize\n"
+            "assert runner.run_beam_decision_candidates() == 'legacy'\n"
+        )
+    elif scenario == "native-ascend":
+        files["vllm_gr/platforms/__init__.py"] = "def npu_platform_plugin(): return 'native'\n"
+        files["vllm_gr/platforms/npu/__init__.py"] = ""
+        files["vllm_gr/platforms/npu/beam_runner.py"] = (
+            "def advance_beams(): return 'gather'\ndef select_xllm_beams(): return 'xllm'\n"
+        )
+        files["vllm_gr/platforms/npu/model_runner.py"] = """
+from types import SimpleNamespace
+from . import beam_runner
+
+class AscendModelRunner:
+    def execute_model(self, scheduler_output):
+        stage = scheduler_output.gr_stage_metadata['session']
+        self.beam_execution = SimpleNamespace(pending=(stage, None, None, False))
+    def sample_tokens(self, fused):
+        self.beam_execution.pending = None
+        return beam_runner.select_xllm_beams() if fused else beam_runner.advance_beams()
+    def shutdown(self): pass
+"""
+        invoke = """
+import sitecustomize, sys
+from types import SimpleNamespace
+from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+assert 'vllm_gr.v1.beam.beam_decision' not in sys.modules
+runner = AscendModelRunner()
+for kind, fused in [('prefill', False), ('decode', False), ('decode', True)]:
+    runner.execute_model(SimpleNamespace(gr_stage_metadata={'session': SimpleNamespace(kind=kind)}))
+    assert runner.sample_tokens(fused) == ('xllm' if fused else 'gather')
+runner.shutdown()
+"""
+    elif scenario == "dependency-absent":
+        files["vllm_gr/v1/beam/decision.py"] = "import missing_timing_probe_dependency\n"
     for name, source in files.items():
         path = checkout / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,11 +91,7 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
             sys.executable,
             "-S",  # Skip installed .pth hooks in this synthetic runtime.
             "-c",
-            "from os import getpid\n"
-            "import sitecustomize\n"
-            "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
-            "assert run_beam_decision_candidates() == 'legacy'\n"
-            "print(getpid())\n",
+            f"from os import getpid\n{invoke}print(getpid())\n",
         ],
         cwd=tmp_path,
         env={
@@ -67,8 +106,12 @@ def test_beam_worker_decision_probe(tmp_path: Path, missing_dependency: bool) ->
     )
     assert not completed.stderr
     receipt = output / f"cpu-timing-{int(completed.stdout)}.json"
-    if missing_dependency:
+    if scenario == "dependency-absent":
         assert not receipt.exists()
     else:
         timing = json.loads(receipt.read_text(encoding="utf-8"))
-        assert timing["metrics"]["beam_worker_decision"]["count"] == 1
+        if scenario == "native-ascend":
+            for name in ("execute_model", "sample_tokens", "beam_worker_decision"):
+                assert timing["metrics"][name]["count"] == 2
+        else:
+            assert timing["metrics"]["beam_worker_decision"]["count"] == 1

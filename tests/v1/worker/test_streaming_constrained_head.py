@@ -96,6 +96,7 @@ def test_prewarm_oom_rejects_publication_and_closes_candidate(
     from vllm_gr.constraints.versioned_table import INITIAL_CONSTRAINT_VERSION
     from vllm_gr.v1.worker import hot_update
     from vllm_gr.v1.worker.cuda import streaming_constrained_head
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import prewarm_replacement
 
     old, candidate = Mock(vocab_slice=None), Mock(vocab_slice=None)
     old.info.table_metadata.trie_count = candidate.info.table_metadata.trie_count = 2
@@ -104,7 +105,7 @@ def test_prewarm_oom_rejects_publication_and_closes_candidate(
     prewarm = Mock(side_effect=torch.OutOfMemoryError("prewarm out of memory"))
     monkeypatch.setattr(streaming_constrained_head, "prewarm_streaming_constrained_head", prewarm)
     monkeypatch.setattr(hot_update, "_load_trie", Mock(return_value=candidate))
-    manager = hot_update.versioned_constraint_table(worker, old)
+    manager = hot_update.versioned_constraint_table(worker, old, before_publish=prewarm_replacement)
 
     with pytest.raises(torch.OutOfMemoryError, match="prewarm out of memory"):
         manager.reload("candidate", "new")
@@ -121,6 +122,8 @@ def test_prewarm_oom_rejects_publication_and_closes_candidate(
         (torch.bfloat16, False, False, True, True),
         (torch.float16, False, False, False, False),
         (torch.float32, False, False, False, True),
+        (None, False, True, False, False),
+        (torch.bfloat16, False, True, False, False),
         (torch.float32, False, True, False, False),
         (torch.float32, True, False, False, False),
     ],
@@ -167,3 +170,55 @@ def test_streaming_uses_shared_native_projection_guard(
         assert (head is not None) == streaming
         if head is not None:
             assert head.logits_dtype == (head_dtype or torch.bfloat16)
+
+
+def test_direct_projection_requires_native_qwen3_method() -> None:
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+    from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
+
+    from vllm_gr.models import ProjectionCapabilities, projection_capabilities
+
+    class Inherited(Qwen3ForCausalLM):  # type: ignore[misc]
+        pass
+
+    class OtherModel:
+        def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+            return hidden
+
+    dense = Inherited.__new__(Inherited)
+    moe = Qwen3MoeForCausalLM.__new__(Qwen3MoeForCausalLM)
+
+    class Override(Inherited):
+        def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return hidden_states
+
+    assert projection_capabilities(dense) == ProjectionCapabilities(
+        direct_head=True, indexed_stage=True, piecewise_capture=True
+    )
+    assert projection_capabilities(moe) == ProjectionCapabilities(indexed_stage=True)
+    for model in (
+        Override.__new__(Override),
+        OtherModel(),
+        SimpleNamespace(),
+        SimpleNamespace(compute_logits=lambda hidden: hidden),
+    ):
+        assert projection_capabilities(model) == ProjectionCapabilities()
+
+
+def test_configuration_does_not_authorize_projection() -> None:
+    from vllm_gr.models import (
+        model_features,
+        projection_capabilities,
+        supports_transposed_head,
+    )
+
+    dense = model_features("qwen3")
+    moe = model_features("qwen3_moe")
+    assert dense.preserve_bf16_rounding and not moe.preserve_bf16_rounding
+    assert moe.unquantized_moe and not dense.unquantized_moe
+    assert dense.fused_qkv and moe.fused_qkv
+    assert not any(model_features("unknown"))
+    config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+    assert supports_transposed_head(config)
+    assert not supports_transposed_head(SimpleNamespace(architectures=["Qwen3MoeForCausalLM"]))
+    assert not projection_capabilities(SimpleNamespace(config=config)).direct_head

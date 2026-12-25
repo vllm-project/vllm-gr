@@ -37,7 +37,7 @@ def test_decode_gate_configuration_reaches_public_loader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tests.e2e.test_onerec_video_benchmark import build_gr_overrides
+    from tests.e2e.test_onerec_video_benchmark import build_gr_overrides, server_command
 
     digests = ("sha256:" + "a" * 64, "sha256:" + "b" * 64)
     monkeypatch.setitem(
@@ -49,13 +49,19 @@ def test_decode_gate_configuration_reaches_public_loader(
     overrides = build_gr_overrides(tmp_path / "model", tmp_path / "triples", artifact, backend)
     config = load_gr_config(overrides=overrides)
     assert config.constraint is not None and config.constraint.table is not None
-    assert config.constraint.table.backend.value == backend
+    assert config.constraint.table.backend.value == ("platform" if backend == "npu" else backend)
     assert config.constraint.table.artifact_digest == digests[0]
     assert config.constraint.table.tokenizer_digest == digests[1]
     assert config.beam_max_width == 128
     assert config.deployment.candidate_width == (128, 128, 128)
     assert config.beam_graph_enabled is (backend == "cuda")
     assert config.deployment.beam_only is (backend == "npu")
+    command = server_command("model", 8000, overrides)
+    if backend == "cuda":
+        value = command[command.index("--compilation-config") + 1]
+        assert json.loads(value) == {"ir_enable_torch_wrap": False}
+    else:
+        assert "--compilation-config" not in command
 
 
 def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Path) -> None:
@@ -420,6 +426,27 @@ def test_cli_and_python_apply_one_document_once(
     assert cli.max_model_len == args.max_model_len
 
 
+def test_onerec_compilation_settings_are_scoped_to_deployment(tmp_path: Path) -> None:
+    from vllm.config.utils import is_runtime_default
+
+    from tests.helpers.gr_config import prepared_engine_args
+    from vllm_gr.entrypoints.cli.serve import GRServeSubcommand
+    from vllm_gr.entrypoints.cli.serve_config import GRArgumentParser
+
+    path = tmp_path / "onerec.yaml"
+    path.write_text("compilation-config:\n  ir_enable_torch_wrap: false\ngr: {}\n")
+    parser = GRArgumentParser()
+    GRServeSubcommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    previous = parser.parse_args(["serve", "other"]).compilation_config
+    cli = parser.parse_args(["serve", "onerec", "--config", str(path)])
+    assert cli.compilation_config["ir_enable_torch_wrap"] is False
+    args = prepared_engine_args(model=str(tmp_path), config=path)
+    assert args.compilation_config.ir_enable_torch_wrap is False
+    other = prepared_engine_args(model=str(tmp_path))
+    assert is_runtime_default(other.compilation_config.ir_enable_torch_wrap)
+    assert parser.parse_args(["serve", "other"]).compilation_config == previous
+
+
 def test_python_explicit_arguments_override_file(tmp_path: Path) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -466,12 +493,7 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A requested native CUSTOM backend reaches the worker through GR settings.
-
-    The native field is not the carrier: vLLM-Ascend resets it to None while
-    creating the configuration, and the GR Worker writes it back from these
-    settings before building its runner.
-    """
+    """A requested native CUSTOM backend reaches the worker through GR settings."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_gr.config import GRAttentionBackend
@@ -502,3 +524,33 @@ def test_existing_runner_reads_republished_config() -> None:
         cfg = GRConfig(beam_max_width=width)
         cfg.write_to_vllm_config(host)
         assert _get_gr_config(runner) is cfg
+
+
+def test_platform_replaced_additional_config_receives_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.engine import arg_utils_gr
+
+    host = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(max_num_seqs=8, async_scheduling=True),
+        parallel_config=SimpleNamespace(data_parallel_size=1, use_ray=False),
+    )
+    original_additional = host.additional_config
+    platform = test_platform("cuda")
+
+    def replace_additional(config: SimpleNamespace) -> None:
+        config.additional_config = dict(config.additional_config)
+
+    monkeypatch.setattr(platform, "check_and_update_gr_config", replace_additional)
+    monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: host)
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: platform)
+    assert (
+        arg_utils_gr.create_engine_config(
+            SimpleNamespace(additional_config={"vllm_gr": {"gr": {}}})
+        )
+        is host
+    )
+    assert host.additional_config is not original_additional
+    assert "vllm_gr_limits" in host.additional_config
+    assert "vllm_gr_limits" not in original_additional

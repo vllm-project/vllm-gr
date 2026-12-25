@@ -126,14 +126,15 @@ def test_session_begin_can_reset_one_decision_row() -> None:
     session = BeamSearchSession("s", slot, context)
     context.decision.sequence.fill_(17)
     context.decision.beam_scores.fill_(-3)
-    context.decision.worker_decode_steps = 7
+    context.decision.group_token_num.fill_(7)
     session.begin_session(4, 0, decision_index=1)
-    assert torch.all(context.decision.sequence[0] == 17)
-    assert torch.all(context.decision.sequence[1] == 0)
-    assert context.decision.worker_decode_steps == 7
-    session.begin_session(4, 0)
-    assert torch.all(context.decision.sequence == 0)
-    assert context.decision.worker_decode_steps == 0
+    for buffer, value in (
+        (context.decision.sequence, 17),
+        (context.decision.beam_scores, -3),
+        (context.decision.group_token_num, 7),
+    ):
+        assert torch.all(buffer[0] == value)
+        assert torch.all(buffer[1] == 0)
 
 
 pytestmark = pytest.mark.cpu_test

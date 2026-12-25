@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Measure fixed-sample OneRec Recall@32 through CUDA Beam Search."""
+"""Measure fixed-sample OneRec Recall@32 through CUDA or Ascend Beam Search."""
 
 import argparse
 import copy
@@ -20,7 +20,6 @@ from importlib.metadata import version
 from pathlib import Path
 
 import regex as re
-from packaging.version import Version
 
 from benchmarks.beam_search.compare_latency_ab import artifact_workload_digest
 from benchmarks.beam_search.recall_diagnostics import (
@@ -28,6 +27,10 @@ from benchmarks.beam_search.recall_diagnostics import (
     prefix_environment,
     prompt_workload_digest,
     token_digest,
+)
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_graph_execution,
+    verify_npu_workers,
 )
 from benchmarks.beam_search.sid_validation import validate_sid_tokens
 
@@ -53,43 +56,48 @@ def recall_prefill_buckets(token_budget: int) -> list[int]:
     return list(RECALL_PREFILL_BUCKETS[: end + 1])
 
 
-def recall_runtime_prefill_buckets(
-    buckets: list[int], token_limit: int, vllm_version: str
-) -> list[int]:
-    if Version(vllm_version).release < (0, 34):
-        return buckets
-    # V1 clamped oversized buckets to the cap. V2 skips them, so pass the
-    # effective V1 capture sizes while retaining the requested calibration grid.
+def recall_runtime_prefill_buckets(buckets: list[int], token_limit: int) -> list[int]:
+    # V2 skips oversized buckets. Capture the token limit explicitly.
     return sorted({min(bucket, token_limit) for bucket in buckets})
 
 
 def recall_gr_config(
     *,
     beam_width: int,
-    batch_size: int,
+    batch_sizes: list[int],
     buckets: list[int],
     artifact: Path,
     artifact_digest: str,
     tokenizer_digest: str,
+    device: str = "cuda",
 ) -> dict[str, object]:
-    return {
+    config: dict[str, object] = {
         "beam_width": [beam_width] * 3,
         "candidate_width": [beam_width] * 3,
         "max_decode_steps": 3,
         "beam_graph_enabled": True,
         "worker_decision": True,
-        "beam_batch_sizes": [batch_size],
-        "prefill_token_buckets": buckets,
-        "prefill_kv_bound": RECALL_PREFILL_KV_BOUND,
+        "beam_batch_sizes": batch_sizes,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            "backend": "platform" if device == "npu" else device,
             "max_top_k": beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",
             "digests": {"artifact": artifact_digest, "tokenizer": tokenizer_digest},
         },
     }
+    if device == "npu":
+        config.update(
+            decode_graph_batch_size=max(batch_sizes),
+            decode_graph_widths=[beam_width],
+            prefill_graph_enabled=False,
+        )
+    else:
+        config.update(prefill_token_buckets=buckets, prefill_kv_bound=RECALL_PREFILL_KV_BOUND)
+        if calibration_path := os.getenv("V1_RECALL_PREFIX_CALIBRATION_PATH"):
+            config["prefix_calibration_path"] = calibration_path
+    return config
 
 
 def sha256_file(path):
@@ -197,10 +205,7 @@ def infer_batch(llm, tokenizer, token_rows, params, diagnostics=None):
 
 def graph_stats(llm):
     stats = llm.llm_engine.collective_rpc("get_gr_beam_graph_runtime_stats")
-    if not stats or any(
-        "gr_prefill_dispatches" not in worker and "prefill_graph_captured_shapes" not in worker
-        for worker in stats
-    ):
+    if not stats or any("prefill_graph_captured_shapes" not in worker for worker in stats):
         raise RuntimeError("prefill graph runtime statistics are unavailable")
     return stats
 
@@ -211,51 +216,35 @@ def graph_delta(before, after, expected_batches):
     captures = []
     effective_profiles = []
     dispatches = Counter()
-    native_v2 = "prefill_graph_captured_shapes" in after[0]
     for previous, current in zip(before, after, strict=True):
-        if any(
-            ("prefill_graph_captured_shapes" in worker) != native_v2
-            for worker in (previous, current)
+        if any("prefill_graph_captured_shapes" not in worker for worker in (previous, current)):
+            raise RuntimeError("Recall requires native V2 prefill graph statistics")
+        # This snapshot window contains only synchronous B=4 Beam batches.
+        # Require each worker to replay every batch with FULL Prefill.
+        worker_captures = [
+            [tokens, count] for count, tokens in current["prefill_graph_captured_shapes"]
+        ]
+        counts = {}
+        for mode, key in (
+            ("full", "replay:4"),
+            ("piecewise", "fallback:4:piecewise"),
+            ("none", "fallback:4:none"),
         ):
-            raise RuntimeError("prefill graph statistics format changed during Recall run")
-        if native_v2:
-            # This snapshot window contains only synchronous B=4 Beam batches.
-            # Require each worker to replay every batch with FULL Prefill.
-            worker_captures = [
-                [tokens, count] for count, tokens in current["prefill_graph_captured_shapes"]
-            ]
-            counts = {}
-            for mode, key in (
-                ("full", "replay:4"),
-                ("piecewise", "fallback:4:piecewise"),
-                ("none", "fallback:4:none"),
-            ):
-                field = f"prefill_graph_{mode}_dispatches"
-                counts[key] = current[field] - previous[field]
-            if counts["replay:4"] != expected_batches or any(
-                count for key, count in counts.items() if key.startswith("fallback:")
-            ):
-                raise RuntimeError(
-                    f"Recall V2 B=4 graph policy requires {expected_batches} FULL replays "
-                    f"per worker with zero fallbacks, got {counts}"
-                )
-            dispatches.update(counts)
-        else:
-            worker_captures = current.get("gr_prefill_captures", [])
-            for key, value in current["gr_prefill_dispatches"].items():
-                change = value - previous["gr_prefill_dispatches"].get(key, 0)
-                if change < 0:
-                    raise RuntimeError("prefill graph counters moved backwards")
-                dispatches[key] += change
+            field = f"prefill_graph_{mode}_dispatches"
+            counts[key] = current[field] - previous[field]
+        if counts["replay:4"] != expected_batches or any(
+            count for key, count in counts.items() if key.startswith("fallback:")
+        ):
+            raise RuntimeError(
+                f"Recall V2 B=4 graph policy requires {expected_batches} FULL replays "
+                f"per worker with zero fallbacks, got {counts}"
+            )
+        dispatches.update(counts)
         captures.append(worker_captures)
         effective_profiles.append(
             {
                 "runner": current["runner"],
-                "buckets": (
-                    current["prefill_graph_captured_buckets"]
-                    if native_v2
-                    else current.get("gr_prefill_buckets", [])
-                ),
+                "buckets": current["prefill_graph_captured_buckets"],
                 "kv_bounds": current.get("gr_prefill_kv_bounds", {}),
             }
         )
@@ -270,7 +259,7 @@ def graph_delta(before, after, expected_batches):
             f"expected {expected_replays} replays, got {dict(dispatches)}"
         )
     return {
-        "stats_api": "native_v2" if native_v2 else "legacy_v1",
+        "stats_api": "native_v2",
         "captures": captures,
         "effective_profiles": effective_profiles,
         "dispatches": dict(dispatches),
@@ -287,12 +276,19 @@ def count_full_recall_batches(batches, batch_size):
     return full_batches
 
 
-def infer_recall_task(llm, tokenizer, item, params, batch_size, *, diagnostics_enabled):
+def infer_recall_task(
+    llm, tokenizer, item, params, batch_size, *, diagnostics_enabled, device="cuda"
+):
     batches = item["batches"]
     full_batches = count_full_recall_batches(batches, batch_size)
     from tqdm import tqdm
 
-    graph_before = graph_stats(llm)
+    def snapshot():
+        if device == "npu":
+            return llm.collective_rpc("get_gr_beam_graph_runtime_stats")
+        return graph_stats(llm)
+
+    graph_before = snapshot()
     graph_after = graph_before
     samples = {}
     diagnostic_samples = [] if diagnostics_enabled else None
@@ -308,7 +304,7 @@ def infer_recall_task(llm, tokenizer, item, params, batch_size, *, diagnostics_e
         elapsed += time.perf_counter() - begin
         if index == full_batches:
             # Take the final snapshot before running any tail batches.
-            graph_after = graph_stats(llm)
+            graph_after = snapshot()
         for sid, generations in zip(sample_ids, predictions, strict=True):
             original = item["dataset"][sid]
             samples[sid] = {
@@ -327,12 +323,28 @@ def infer_recall_task(llm, tokenizer, item, params, batch_size, *, diagnostics_e
                         "beams": beams,
                     }
                 )
-    graph_runtime = graph_delta(graph_before, graph_after, full_batches)
+    if device == "npu":
+        measured = verify_graph_execution(
+            graph_before,
+            graph_after,
+            batch_size,
+            {"dynamic_beam_widths": None, "generated_steps": 3},
+            params.beam_width,
+            measured_calls=full_batches,
+        )
+        graph_runtime = {
+            "stats_api": "ascend_v2",
+            "decode_workers": measured,
+            "captured_shapes": [worker["captured_shapes"] for worker in graph_after],
+        }
+    else:
+        graph_runtime = graph_delta(graph_before, graph_after, full_batches)
     return samples, diagnostic_samples, elapsed, graph_runtime
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-revision", help="Immutable model snapshot commit")
     parser.add_argument("--source-commit", help="Git commit of the source archive, if used")
@@ -365,6 +377,8 @@ def parse_args():
         "--validate-only", action="store_true", help="Load/tokenize data without an engine"
     )
     args = parser.parse_args()
+    if args.device == "npu" and args.prefill_token_buckets is not None:
+        parser.error("CUDA Prefill capture buckets do not apply to Ascend Decode")
     if args.task_types is not None and len(set(args.task_types)) != len(args.task_types):
         parser.error("--task-types must not contain duplicates")
     if args.num_prompts is not None and args.num_prompts <= 0:
@@ -492,27 +506,44 @@ def main():
             prefill_budget,
         )
     max_prefill_budget = max(item["prefill_budget"] for item in prepared)
-    if args.prefill_token_buckets is None:
+    npu = args.device == "npu"
+    buckets: list[int]
+    bucket_grid: tuple[int, ...] | list[int]
+    if npu:
+        buckets = []
+        bucket_grid = ()
+    elif args.prefill_token_buckets is None:
         buckets = recall_prefill_buckets(max_prefill_budget)
         bucket_grid = RECALL_PREFILL_BUCKETS
     else:
         buckets = bucket_grid = args.prefill_token_buckets
         if buckets[-1] < max_prefill_budget:
             raise ValueError(f"prefill graph buckets do not cover {max_prefill_budget} tokens")
-    logger.info("Recall prefill graph buckets: %s", buckets)
+    if not npu:
+        logger.info("Recall prefill graph buckets: %s", buckets)
     # Keep report fields and value types compatible with the calibrated baseline.
-    graph_profile = {
+    graph_profile: dict[str, object] = {
         "prefill_bucket_grid": ",".join(map(str, bucket_grid)),
         "prefill_capture_num_reqs": str(args.batch_size),
         "prefill_kv_bound": str(RECALL_PREFILL_KV_BOUND),
         "v1_startup_capture_batch_size": str(args.batch_size),
     }
+    token_budget = max(args.max_model_len, max_prefill_budget)
+    if npu:
+        # Align CANN workspace capacity without changing any input tokens.
+        token_budget = ((token_budget + 127) // 128) * 128
+        graph_profile = {
+            "backend": "ascend_v2",
+            "decode_batch_size": args.batch_size,
+            "decode_width": args.n,
+            "prefill_graph_enabled": False,
+        }
     engine_config = {
         "async_scheduling": True,
         "enable_prefix_caching": True,
         "enable_chunked_prefill": False,
         "max_model_len": args.max_model_len,
-        "max_num_batched_tokens": max(args.max_model_len, max_prefill_budget),
+        "max_num_batched_tokens": token_budget,
         "max_num_seqs": max(args.n, args.batch_size),
         "max_logprobs": args.n * 2,
         "gpu_memory_utilization": args.gpu_memory_utilization,
@@ -522,7 +553,7 @@ def main():
     }
     logger.info("engine_config=%s", engine_config)
     if args.validate_only:
-        print("Data, prompt lengths and batch plan validated; no GPU inference started.")
+        print("Data, prompt lengths and batch plan validated; no accelerator inference started.")
         return
 
     repo = Path(__file__).resolve().parents[2]
@@ -569,12 +600,15 @@ def main():
         )
         logger.info("constraint_artifact=%s digest=%s", artifact, artifact_digest)
         vllm_version = version("vllm")
-        if Version(vllm_version).release >= (0, 34):
+        if not npu:
             # V2 Recall requires FULL Prefill for every batch. Capturing the
             # PIECEWISE grid as well can exhaust memory before FULL warmup.
-            engine_config["compilation_config"] = {"cudagraph_mode": "FULL"}
+            engine_config["compilation_config"] = {
+                "cudagraph_mode": "FULL",
+                "ir_enable_torch_wrap": False,
+            }
         runtime_buckets = recall_runtime_prefill_buckets(
-            buckets, engine_config["max_num_batched_tokens"], vllm_version
+            buckets, engine_config["max_num_batched_tokens"]
         )
         if runtime_buckets != buckets:
             logger.info("Effective native Prefill capture buckets: %s", runtime_buckets)
@@ -585,15 +619,30 @@ def main():
         )
         config = recall_gr_config(
             beam_width=args.n,
-            batch_size=args.batch_size,
+            batch_sizes=sorted(
+                {end - start for item in prepared for start, end in item["batches"]}
+            ),
             buckets=runtime_buckets,
             artifact=artifact,
             artifact_digest=artifact_digest,
             tokenizer_digest=tokenizer_digest,
+            device=args.device,
         )
-        engine_config["gpu_memory_utilization"] = resolve_memory_utilization(
-            args.gpu_memory_utilization
-        )
+        if npu:
+            import torch_npu
+
+            if not torch_npu.npu.is_available():
+                raise RuntimeError("Ascend Recall requires an available NPU")
+            engine_config["gpu_memory_utilization"] = args.gpu_memory_utilization or 0.5
+            provenance = {
+                "accelerator": torch_npu.npu.get_device_name(0),
+                "torch_npu": torch_npu.__version__,
+            }
+        else:
+            engine_config["gpu_memory_utilization"] = resolve_memory_utilization(
+                args.gpu_memory_utilization
+            )
+            provenance = {"accelerator": torch.cuda.get_device_name(0), "cuda": torch.version.cuda}
         init_start = time.perf_counter()
         with GRLLM(
             model=str(args.model),
@@ -602,6 +651,11 @@ def main():
             gr=config,
             **engine_config,
         ) as llm:
+            if npu:
+                workers = verify_npu_workers(llm)
+                provenance["runner_classes"] = [worker["runner"] for worker in workers]
+                provenance["worker_identities"] = workers
+                logger.info("Verified Ascend ModelRunner V2: %s", provenance)
             logger.info(
                 "Initialized one GRLLM for %s in %.1f s", tasks, time.perf_counter() - init_start
             )
@@ -615,6 +669,7 @@ def main():
                     params,
                     args.batch_size,
                     diagnostics_enabled=diagnostics_enabled,
+                    device=args.device,
                 )
 
                 # Preserve the existing per-task evaluator and SID/PID definitions.
@@ -644,8 +699,7 @@ def main():
                     catalog_path=str(args.catalog_path),
                     engine_config=engine_config,
                     runtime_provenance={
-                        "accelerator": torch.cuda.get_device_name(0),
-                        "cuda": torch.version.cuda,
+                        **provenance,
                         "torch": torch.__version__,
                         "vllm": vllm_version,
                         "python": platform.python_version(),
@@ -655,9 +709,6 @@ def main():
                     effective_max_num_batched_tokens=(
                         llm.llm_engine.vllm_config.scheduler_config.max_num_batched_tokens
                     ),
-                    prefill_graph_buckets=",".join(map(str, buckets)),
-                    prefill_graph_capture_num_reqs=graph_profile["prefill_capture_num_reqs"],
-                    v1_startup_capture_batch_size=graph_profile["v1_startup_capture_batch_size"],
                     elapsed_time=elapsed,
                     time_per_sample=elapsed / len(samples),
                     artifact_digest=artifact_digest,
@@ -669,6 +720,19 @@ def main():
                         tokenizer.convert_tokens_to_ids(params.end_token),
                     ),
                 )
+                if not npu:
+                    metrics.update(
+                        effective_ir_enable_torch_wrap=getattr(
+                            llm.llm_engine.vllm_config.compilation_config,
+                            "ir_enable_torch_wrap",
+                            None,
+                        ),
+                        prefill_graph_buckets=",".join(map(str, buckets)),
+                        prefill_graph_capture_num_reqs=graph_profile["prefill_capture_num_reqs"],
+                        v1_startup_capture_batch_size=graph_profile[
+                            "v1_startup_capture_batch_size"
+                        ],
+                    )
                 output = item["result_dir"] / (
                     f"{args.model.name}_{task}_bw{args.n}_bs{args.batch_size}_{len(samples)}.json"
                 )
@@ -689,6 +753,9 @@ def main():
                         "tokenizer_digest": tokenizer_digest,
                         "runtime_provenance": metrics["runtime_provenance"],
                         "engine_config": engine_config,
+                        "effective_ir_enable_torch_wrap": metrics.get(
+                            "effective_ir_enable_torch_wrap"
+                        ),
                         "gr_config": gr_config_to_mapping(resolved)["gr"],
                         "prefix_environment": prefix_environment(resolved.deployment),
                         "graph_runtime": graph_runtime,

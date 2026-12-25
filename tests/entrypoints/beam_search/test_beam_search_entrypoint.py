@@ -162,10 +162,14 @@ def test_grllm_v1_default_output_mode_keeps_upstream_text_contract(
     assert result[0].sequences[0].text == "decoded"
 
 
+@pytest.mark.parametrize("device_type", [None, "cuda", "npu", "mlu"])  # type: ignore[misc]
 @pytest.mark.parametrize("fail_shutdown", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("unconstrained", [False, True])  # type: ignore[misc]
 def test_v1_heap_is_prepared_before_serving_and_released_on_close(
-    monkeypatch: pytest.MonkeyPatch, fail_shutdown: bool, unconstrained: bool
+    monkeypatch: pytest.MonkeyPatch,
+    fail_shutdown: bool,
+    unconstrained: bool,
+    device_type: str | None,
 ) -> None:
     from vllm.entrypoints.llm import LLM
 
@@ -185,10 +189,10 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
         }
         if unconstrained:
             additional_config["vllm_gr"]["gr"]["constraint_mode"] = "none"
-        llm.llm_engine = SimpleNamespace(
-            vllm_config=SimpleNamespace(additional_config=additional_config),
-            shutdown=shutdown,
-        )
+        config = SimpleNamespace(additional_config=additional_config)
+        if device_type is not None:
+            config.device_config = SimpleNamespace(device_type=device_type)
+        llm.llm_engine = SimpleNamespace(vllm_config=config, shutdown=shutdown)
         events.append("engine_ready")
 
     monkeypatch.setattr(LLM, "__init__", initialize)
@@ -199,7 +203,22 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
     monkeypatch.setattr(
         engine_lifecycle, "release_frontend_startup_heap", lambda: events.append("unfreeze")
     )
-    monkeypatch.setattr("vllm_gr.entrypoints.gr.release_accelerator_memory", lambda: None)
+    from unittest.mock import Mock
+
+    from vllm_gr import platforms
+
+    release_memory = Mock()
+    platform_cleanup = Mock()
+    monkeypatch.setattr("vllm_gr.entrypoints.gr.release_accelerator_memory", release_memory)
+    monkeypatch.setattr(
+        platforms,
+        "get_current_gr_platform",
+        lambda **_: SimpleNamespace(
+            default_worker_decision=False,
+            release_frontend_accelerator_memory=platform_cleanup,
+            worker_shutdown_timeout=None,
+        ),
+    )
     monkeypatch.setattr("vllm_gr.entrypoints.gr.gc.collect", lambda: 0)
     frontend = _Frontend()
     monkeypatch.setattr(GRLLM, "_create_beam_search_client", lambda self: frontend)
@@ -209,13 +228,68 @@ def test_v1_heap_is_prepared_before_serving_and_released_on_close(
     llm.beam_search([[1, 2]], object())
     llm.beam_search([[1, 2]], object())
     assert events == ["engine_ready", "freeze"]
+    expected_engine = llm.llm_engine if fail_shutdown else None
     if fail_shutdown:
         with pytest.raises(RuntimeError, match="engine shutdown failed"):
             llm.shutdown()
     else:
         llm.shutdown()
+    assert llm.llm_engine is expected_engine
     llm.shutdown()
+    assert llm.llm_engine is expected_engine
     assert events == ["engine_ready", "freeze", "shutdown", "unfreeze"]
+    if fail_shutdown or device_type is not None:
+        release_memory.assert_not_called()
+    else:
+        release_memory.assert_called_once_with()
+    if fail_shutdown or device_type is None:
+        platform_cleanup.assert_not_called()
+    else:
+        platform_cleanup.assert_called_once_with(in_process=False)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("device_type", ["cuda", "npu", "mlu"])  # type: ignore[misc]
+@pytest.mark.parametrize("in_process", [False, True])  # type: ignore[misc]
+def test_shutdown_collects_engine_before_device_cache_cleanup(
+    monkeypatch: pytest.MonkeyPatch, device_type: str, in_process: bool
+) -> None:
+    import weakref
+    from unittest.mock import Mock
+
+    from vllm.v1.engine.core_client import InprocClient
+
+    from vllm_gr import platforms
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    class Engine:
+        def __init__(self) -> None:
+            self.engine_core = Mock(spec=InprocClient) if in_process else object()
+            self.vllm_config = SimpleNamespace(
+                engine=self, device_config=SimpleNamespace(device_type=device_type, engine=self)
+            )
+
+        def shutdown(self) -> None:
+            pass
+
+    llm = object.__new__(GRLLM)
+    llm._shutdown_complete = False
+    llm._worker_shutdown_timeout = None
+    llm.llm_engine = Engine()
+    engine = weakref.ref(llm.llm_engine)
+    cleaned: list[bool] = []
+
+    def release_memory(*, in_process: bool) -> None:
+        assert engine() is None
+        cleaned.append(in_process)
+
+    monkeypatch.setattr(
+        platforms,
+        "get_current_gr_platform",
+        lambda **_: SimpleNamespace(release_frontend_accelerator_memory=release_memory),
+    )
+    llm.shutdown()
+    assert cleaned == [in_process]
 
 
 def test_v1_startup_heap_keeps_dynamic_cycles_collectible_and_releases_owners() -> None:

@@ -21,7 +21,6 @@ from vllm_gr.config.models import (
     DeploymentOptions,
     GRAttentionBackend,
     GRConfig,
-    NPUDecodeExecution,
     UserKVConfig,
     absolute_config_path,
 )
@@ -189,22 +188,6 @@ def validate_attention_backend(value: object) -> GRAttentionBackend | None:
         ) from exc
 
 
-def validate_npu_decode_execution(value: object) -> NPUDecodeExecution | None:
-    if value is None:
-        return None
-    if isinstance(value, NPUDecodeExecution):
-        return value
-    if not isinstance(value, str):
-        raise ValueError("vllm-gr npu_decode_execution must be a string")
-    try:
-        return NPUDecodeExecution(value.lower())
-    except ValueError as exc:
-        supported = ", ".join(mode.value for mode in NPUDecodeExecution)
-        raise ValueError(
-            f"unsupported vllm-gr npu_decode_execution {value!r}; supported: {supported}"
-        ) from exc
-
-
 def validate_npu_xllm_beam_decision(value: object) -> bool:
     if not isinstance(value, bool):
         raise TypeError("gr.npu_xllm_beam_decision must be a boolean")
@@ -252,7 +235,7 @@ def validate_beam_graph_enabled(value: object) -> bool:
 
 
 def validate_beam_graph_batch_size(value: object) -> int:
-    """Validate the exact logical batch shape captured for Beam graph replay."""
+    """Validate the NPU Decode graph setting independently of Beam request admission."""
 
     batch_size = _validate_positive_int(value, "beam_graph_batch_size")
     if batch_size > 128:

@@ -3,9 +3,8 @@
 """
 Setup script for vllm-gr with hardware-dependent installation.
 
-This setup.py implements platform-aware dependency routing so users can run
-`pip install vllm-gr` and automatically receive the correct platform-specific
-dependencies (CUDA/NPU/CPU) without requiring extras like `[gpu]`.
+This setup.py routes CUDA, NPU, MLU and CPU dependencies without extras.
+Use VLLM_GR_TARGET_DEVICE=mlu when building for a prepared Cambricon runtime.
 """
 
 import logging
@@ -17,13 +16,11 @@ from email.parser import Parser
 from pathlib import Path
 
 from packaging.version import Version
-from setuptools import setup
-from setuptools_scm import get_version
 
 logger = logging.getLogger("vllm_gr.setup")
 
-_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa"))
-VLLM_GR_BASE_VERSION = "0.34.0"
+_VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
+VLLM_GR_BASE_VERSION = "0.36.0rc0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
 
@@ -49,38 +46,66 @@ def warn_deprecated_extra_install() -> None:
             return
 
 
-def detect_target_device() -> str:
-    """
-    Detect the target device for installation.
+def _sdist_version() -> str | None:
+    metadata_path = ROOT_DIR / "PKG-INFO"
+    if not metadata_path.is_file():
+        return None
+    version = Parser().parsestr(metadata_path.read_text(encoding="utf-8"))["Version"]
+    if not version:
+        raise ValueError("sdist PKG-INFO is missing its Version")
+    return version
 
-    Priority order:
-    1. VLLM_GR_TARGET_DEVICE environment variable (highest priority)
-    2. READTHEDOCS=1 -> cpu
-    3. Torch backend detection (cuda, npu)
-    4. No torch -> default cuda
-    5. Torch present but no GPU/NPU backend -> cpu
 
-    The result is cached after the first call.
-    """
-    global _cached_device
-    if _cached_device is not None:
-        return _cached_device
-
+def configured_target_device() -> str | None:
+    """Resolve the source distribution or explicit target without probing the host."""
     target_device = os.environ.get("VLLM_GR_TARGET_DEVICE")
+    source_version = _sdist_version()
+    local = Version(source_version).local if source_version else None
+    source_device = local.rsplit(".", 1)[-1] if local else None
+    if source_device is not None and source_device in _VALID_DEVICES:
+        if target_device and target_device.lower() != source_device:
+            raise ValueError(
+                f"VLLM_GR_TARGET_DEVICE={target_device!r} conflicts with sdist device "
+                f"{source_device!r} in version {source_version!r}"
+            )
+        logger.info("Using target device from the source distribution: %s", source_device)
+        return source_device
+
     if target_device:
         if target_device.lower() in _VALID_DEVICES:
             logger.info("Using target device from VLLM_GR_TARGET_DEVICE: %s", target_device.lower())
-            _cached_device = target_device.lower()
-            return _cached_device
+            return target_device.lower()
         logger.warning(
             "Invalid VLLM_GR_TARGET_DEVICE '%s', falling back to auto-detection",
             target_device,
         )
+    return None
+
+
+def detect_target_device() -> str:
+    """Use the configured target, then detect a platform from the build environment."""
+    global _cached_device
+    if _cached_device is not None:
+        return _cached_device
+
+    _cached_device = configured_target_device()
+    if _cached_device is not None:
+        return _cached_device
 
     if os.environ.get("READTHEDOCS"):
         logger.info("Detected READTHEDOCS=1; using cpu requirements for docs build")
         _cached_device = "cpu"
         return _cached_device
+
+    # An invalid non-empty value already produced a more specific warning in
+    # configured_target_device(); only warn about host probing when the
+    # variable is genuinely unset.
+    if not os.environ.get("VLLM_GR_TARGET_DEVICE"):
+        logger.warning(
+            "VLLM_GR_TARGET_DEVICE is not set; auto-detecting the target device "
+            "from the ambient torch install. Set it explicitly for reproducible "
+            "wheels."
+        )
 
     try:
         import torch
@@ -99,7 +124,7 @@ def detect_target_device() -> str:
             except Exception:
                 pass
 
-        logger.info("No GPU/NPU backend detected in torch, defaulting to CPU")
+        logger.info("No automatic accelerator target detected in torch, defaulting to CPU")
         _cached_device = "cpu"
         return _cached_device
 
@@ -114,43 +139,36 @@ def get_vllm_gr_version() -> str:
     Get the vllm-gr version with optional device-specific suffix.
 
     Version format examples:
-        - 0.34.0 (cuda, no suffix)
-        - 0.34.0+npu
-        - 0.34.0+cpu
-        - 0.34.0+musa
+        - <version> (cuda, no suffix)
+        - <version>+npu
+        - <version>+cpu
+        - <version>+musa
+        - <version>+mlu
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely
-        VLLM_GR_TARGET_DEVICE: Override device detection
+        VLLM_GR_TARGET_DEVICE: Override automatic device detection
     """
+    from setuptools_scm import get_version
+
     override = (
         os.getenv("VLLM_GR_VERSION_OVERRIDE")
         or os.getenv(_SCM_OVERRIDE)
         or os.getenv("SETUPTOOLS_SCM_PRETEND_VERSION")
     )
-    if override:
-        version = override
-    elif (ROOT_DIR / "PKG-INFO").is_file():
-        # An sdist has already declared its distribution identity. Preserve it
-        # through metadata preparation and wheel building, even on another target.
-        metadata = Parser().parsestr((ROOT_DIR / "PKG-INFO").read_text(encoding="utf-8"))
-        version = metadata["Version"]
-        if not version:
-            raise ValueError("sdist PKG-INFO is missing its Version")
-    else:
+    version = override or _sdist_version()
+    if version is None:
         # PEP 517 executes setup.py without necessarily adding the tree to sys.path.
         version_tools = Path(__file__).resolve().parent / "tools/packaging/git_version.py"
         checkout_version = runpy.run_path(str(version_tools))["checkout_version"]
         version = checkout_version(ROOT_DIR, VLLM_GR_BASE_VERSION)
         device = detect_target_device()
 
-        if device == "cuda":
-            pass
-        elif device in ("npu", "cpu", "musa"):
+        if device not in _VALID_DEVICES:
+            raise RuntimeError(f"Unknown target device: {device}")
+        if device != "cuda":
             sep = "+" if "+" not in version else "."
             version += f"{sep}{device}"
-        else:
-            raise RuntimeError(f"Unknown target device: {device}")
 
     # Write the final normalized version, including any device suffix.
     # Scope the override to this distribution and restore it after the write:
@@ -215,6 +233,8 @@ def get_install_requires() -> list[str]:
 
 
 if __name__ == "__main__":
+    from setuptools import setup
+
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     setup(
         version=get_vllm_gr_version(),

@@ -36,6 +36,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamBatchResult,
     GRAdmissionError,
+    GRLocalAdmissionError,
     materialize_beam_result,
 )
 
@@ -146,12 +147,14 @@ class BeamSearchClient:
         self.engine = llm.llm_engine
         self._boundary_tokens: tuple[str, tuple[int | None, int | None]] | None = None
         self._original_prompt_token_ids: tuple[tuple[int, ...], ...] | None = None
+        self._compact_batch_id: str | None = None
 
     def prepare_request(self, call: OfflineBeamSearchRequest) -> BeamBatchRequest:
         processor = BeamSearchInputProcessor(self.engine)
         request = processor.process_offline_inputs(self.llm, call)
         self._boundary_tokens = (request.batch_id, processor.boundary_token_ids)
         self._original_prompt_token_ids = processor.original_prompt_token_ids
+        self._compact_batch_id = request.batch_id if call.output_mode == "compact" else None
         return request
 
     def submit_once(self, request: BeamBatchRequest) -> BeamSearchSession:
@@ -163,7 +166,14 @@ class BeamSearchClient:
         except EngineDeadError:
             raise
         except Exception as exc:
-            _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
+            from vllm_gr.v1.engine.core_client import GRInprocClient
+
+            # A synchronous in-process failure has already unwound admission
+            # and frontend routing. Aborting by ID could cancel an older owner.
+            if not isinstance(exc, GRLocalAdmissionError) and not isinstance(
+                getattr(self.engine, "engine_core", None), GRInprocClient
+            ):
+                _run_sync_cleanup(lambda: abort(request.batch_id), request.batch_id)
             raise failure_exception(_submission_failure(exc)) from exc
         return BeamSearchSession(
             batch_id=request.batch_id,
@@ -181,6 +191,9 @@ class BeamSearchClient:
                 raise TypeError("EngineCore returned a non-BeamBatchResult terminal value")
             session.terminal = True
             session.failed = result.failure is not None
+            if session.batch_id == self._compact_batch_id:
+                # The compact converter consumes validated columns directly.
+                return result
             return materialize_beam_result(result)
         except EngineDeadError:
             raise
@@ -266,7 +279,8 @@ class AsyncBeamSearchClient:
         except (EngineDeadError, GracefulHTTPError):
             raise
         except Exception as exc:
-            await self._rollback_submission(request.batch_id, submission)
+            if not isinstance(exc, GRLocalAdmissionError):
+                await self._rollback_submission(request.batch_id, submission)
             raise failure_exception(_submission_failure(exc)) from exc
         return BeamSearchSession(
             batch_id=request.batch_id,
@@ -284,6 +298,9 @@ class AsyncBeamSearchClient:
             if submission is not None:
                 try:
                     await submission
+                except GRLocalAdmissionError:
+                    # The shielded submission was rejected before any send.
+                    return
                 except EngineDeadError:
                     raise
                 except (Exception, asyncio.CancelledError):

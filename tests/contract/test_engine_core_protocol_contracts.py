@@ -28,6 +28,7 @@ UPSTREAM_REQUEST_WIRE_VALUES = {
     "UTILITY": b"\x03",
     "EXECUTOR_FAILED": b"\x04",
     "WAKEUP": b"\x05",
+    "FT_PAUSE": b"\x06",
 }
 
 
@@ -102,15 +103,22 @@ def test_native_request_payload_schema() -> None:
 
 def _transport_engine(optional_features: bool):
     from vllm.config.kv_events import KVEventsConfig
-    from vllm.v1.engine import PrefixHashConfig
+    from vllm.v1.engine import KVCacheGroupMetadata, PrefixHashConfig
     from vllm.v1.engine.core import EngineCoreProc
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            max_model_len=1024, dtype=torch.bfloat16, enable_sleep_mode=optional_features
+            max_model_len=1024,
+            dtype=torch.bfloat16,
+            enable_sleep_mode=optional_features,
+            enable_prompt_embeds=optional_features,
+            multimodal_config=SimpleNamespace(allow_missing_mm_embeddings=True)
+            if optional_features
+            else None,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks=11,
+            kv_sharing_fast_prefill=optional_features,
             block_size=32,
             effective_attention_block_size=32,
             mamba_block_size=64 if optional_features else None,
@@ -120,6 +128,7 @@ def _transport_engine(optional_features: bool):
         ),
         parallel_config=SimpleNamespace(
             world_size=8,
+            distributed_executor_backend="uni" if optional_features else "mp",
             data_parallel_size=2,
             tensor_parallel_size=2,
             pipeline_parallel_size=2,
@@ -129,6 +138,12 @@ def _transport_engine(optional_features: bool):
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=17, max_num_batched_tokens=512),
         instance_id="transport-test",
+        device_config=SimpleNamespace(device_type="cuda"),
+        observability_config=SimpleNamespace(kv_cache_metrics=optional_features),
+        aux_output_config=SimpleNamespace(enabled=optional_features, object_key_prefix="test/"),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, connector_names=lambda: ["test"])
+        if optional_features
+        else None,
         lora_config=SimpleNamespace(max_loras=3) if optional_features else None,
         weight_transfer_config=SimpleNamespace(backend="test-backend")
         if optional_features
@@ -137,6 +152,11 @@ def _transport_engine(optional_features: bool):
     engine = SimpleNamespace(
         vllm_config=config,
         engine_index=1,
+        _kv_cache_group_metadata=lambda: [
+            KVCacheGroupMetadata(group_idx=0, kind="full_attention", block_size=32)
+        ]
+        if optional_features
+        else [],
         frontend_stats_publish_address="tcp://127.0.0.1:9999",
         tensor_ipc_receiver=None,
         addresses=SimpleNamespace(coordinator_input=None, coordinator_output=None),
@@ -146,7 +166,8 @@ def _transport_engine(optional_features: bool):
         aborts_queue=Queue(),
         output_queue=Queue(),
         scheduler=SimpleNamespace(
-            get_kv_event_publisher_config=lambda: KVEventsConfig() if optional_features else None
+            max_mm_embeds_per_request=64 if optional_features else None,
+            get_kv_event_publisher_config=lambda: KVEventsConfig() if optional_features else None,
         ),
         model_executor=SimpleNamespace(supports_draft_weight_updates=lambda: optional_features),
         preprocess_add_request=Mock(side_effect=lambda req: (req, req.current_wave)),
@@ -170,19 +191,24 @@ def _transport_engine(optional_features: bool):
 
 
 @contextmanager
-def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optional_features=False):
+def _socket_loop(
+    monkeypatch,
+    implementation="gr",
+    *,
+    coordinator=False,
+    optional_features=False,
+    coordinator_reply=b"READY",
+):
     """Real ZMQ transport; only poll termination is supplied by the test."""
     from vllm.v1.engine.core import EngineCoreProc
 
-    import vllm_gr.v1.engine.engine_core_patch as ecp
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+    from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
-    ecp.apply_engine_core_request_patches()
+    register_engine_core_request_types()
     loop = (
-        ecp.UPSTREAM_PROCESS_INPUT_SOCKETS
-        if implementation == "native"
-        else EngineCoreProc.process_input_sockets
-    )
-    assert loop is not None
+        EngineCoreProc if implementation == "native" else GREngineCoreProc
+    ).process_input_sockets
     stop = Event()
     ready = Event()
     errors = []
@@ -196,9 +222,11 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
             self.poller = poller_class()
 
         def register(self, *args):
+            assert not ready.is_set()
             return self.poller.register(*args)
 
-        def poll(self):
+        def poll(self, timeout=None):
+            assert ready.is_set()
             while not stop.is_set():
                 events = self.poller.poll(20)
                 if events:
@@ -207,6 +235,7 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
 
     monkeypatch.setattr(zmq, "Poller", StoppablePoller)
     engine = _transport_engine(optional_features)
+    engine._gr_stop_input = stop
     identity = b"engine-1"
     sockets = []
     with zmq.Context() as context:
@@ -234,15 +263,25 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
         thread = Thread(target=worker, daemon=True)
         thread.start()
         try:
+            if coord is not None:
+                assert coord.recv() == b"\x01"
+                # The coordinator gates both frontend handshakes, not just the event.
+                assert not any(router.poll(50, zmq.POLLIN) for router, _ in frontends)
+                engine._make_ready_response.assert_not_called()
+                assert not ready.is_set()
+                coord.send(coordinator_reply)
+                if coordinator_reply != b"READY":
+                    thread.join(5)
+                    assert not thread.is_alive()
+                    assert not ready.is_set()
+                    engine._make_ready_response.assert_not_called()
+                    assert len(errors) == 1
+                    raise errors.pop()
             payloads = []
             for router, _ in frontends:
                 sender, payload = router.recv_multipart()
                 assert sender == identity
                 payloads.append(payload)
-            if coord is not None:
-                assert not ready.is_set()
-                assert coord.recv() == b"\x01"
-                coord.send(b"READY")
             assert ready.wait(5)
 
             def send(kind, payload, *, frontend=0, via_coordinator=False):
@@ -257,13 +296,20 @@ def _socket_loop(monkeypatch, implementation="gr", *, coordinator=False, optiona
             )
         finally:
             stop.set()
-            if coord is not None:
+            if coord is not None and thread.is_alive():
                 coord.send(b"READY")  # release a coordinator handshake on a failing test
             thread.join(5)
             for item in sockets:
                 item.close()
             assert not thread.is_alive(), "input thread did not stop"
             assert not errors, errors
+
+
+@pytest.mark.l1
+def test_invalid_coordinator_reply_stops_before_frontend_ready(monkeypatch):
+    with pytest.raises(RuntimeError, match="Expected READY"):
+        with _socket_loop(monkeypatch, coordinator=True, coordinator_reply=b"INVALID"):
+            pytest.fail("invalid coordinator reply must not start the input loop")
 
 
 @pytest.mark.parametrize("implementation", ["native", "gr"])
@@ -297,6 +343,7 @@ def test_process_input_sockets_adapter_preserves_upstream_handshake(
                 stats_update_address=None,
                 _effective_attention_block_sizes=set(),
                 _kv_event_sources={},
+                _kv_cache_groups=[],
             )
             client.vllm_config.parallel_config = SimpleNamespace(_coord_store_port=0)
             MPClient._apply_ready_response(client, payload)
@@ -310,6 +357,16 @@ def test_process_input_sockets_adapter_preserves_upstream_handshake(
             assert cache.kv_cache_size_tokens == 352
             assert cache.kv_cache_max_concurrency == 0.34375
             assert client.stats_update_address == expected.dp_stats_address
+            assert client._kv_cache_groups == response.kv_cache_groups
+            assert bool(response.kv_cache_groups) is optional_features
+            assert response.supports_prompt_logprobs is not optional_features
+            assert response.allow_missing_mm_embeddings is optional_features
+            assert response.writes_aux_objects is optional_features
+            assert response.is_kv_consumer is optional_features
+            assert response.kv_connectors == (["test"] if optional_features else [])
+            assert response.kv_cache_metrics is optional_features
+            assert response.max_mm_embeds_per_request == (64 if optional_features else None)
+            assert response.device_type == "cuda"
 
 
 @pytest.mark.parametrize("implementation", ["native", "gr"])
@@ -367,6 +424,9 @@ def test_input_socket_control_and_error_routes(monkeypatch, implementation, coor
         kind, decoded = engine.input_queue.get(timeout=5)
         assert kind == EngineCoreRequestType.UTILITY
         assert tuple(decoded) == utility
+
+        transport.send(EngineCoreRequestType.FT_PAUSE, None)
+        assert engine.input_queue.get(timeout=5) == (EngineCoreRequestType.FT_PAUSE, None)
 
         ids = ["request-0", "request-1"]
         transport.send(EngineCoreRequestType.ABORT, ids)
@@ -429,29 +489,57 @@ def test_only_v1_extends_native_wire_types() -> None:
         assert EngineCoreRequestType(value) is getattr(EngineCoreRequestType, name)
 
 
-@pytest.mark.parametrize("value", [b"\x06", b"\x07", b"\x08", b"\x09"])
+@pytest.mark.parametrize("value", [b"\x07", b"\x08", b"\x09"])
 def test_retired_wire_bytes_rejected(value: bytes) -> None:
     register_engine_core_request_types()
     with pytest.raises(ValueError):
         EngineCoreRequestType(value)
 
 
-def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
-    from vllm_gr.v1.engine import core
+@pytest.mark.l1
+def test_gr_handler_preserves_native_ft_pause():
+    from vllm.v1.engine.core import FaultTolerancePause
+
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 
     register_engine_core_request_types()
-    handled = []
-    engine = SimpleNamespace()
-    batch = object()
-    monkeypatch.setattr(core, "_admit_gr_session", lambda *args: handled.append(args))
-    for kind in UPSTREAM_REQUEST_WIRE_VALUES:
-        assert not core.dispatch_gr_engine_core_input(
-            engine, getattr(EngineCoreRequestType, kind), batch
-        )
-    assert core.dispatch_gr_engine_core_input(
-        engine, EngineCoreRequestType.SUBMIT_GR_SESSION, batch
-    )
-    assert handled == [(engine, batch)]
+    sentinel = SimpleNamespace(pause_requested=False, engine_recovery_timeout_sec=17)
+    engine = object.__new__(GREngineCoreProc)
+    engine.ft_sentinel = sentinel
+    engine.model_executor = Mock()
+    kind = EngineCoreRequestType(b"\x06")
+    engine._handle_client_request(kind, None)
+    engine.model_executor.collective_rpc.assert_not_called()
+    sentinel.pause_requested = True
+    with pytest.raises(FaultTolerancePause):
+        engine._handle_client_request(kind, None)
+    rpc = engine.model_executor.collective_rpc
+    rpc.assert_called_once()
+    assert rpc.call_args.args == ("handle_ft_command",)
+    assert rpc.call_args.kwargs["args"][0].instruction == "pause"
+    assert rpc.call_args.kwargs["timeout"] == 17
+
+
+def test_gr_dispatch_only_admits_v1(monkeypatch) -> None:
+    from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+
+    register_engine_core_request_types()
+    engine = object.__new__(GREngineCoreProc)
+    engine.submit_gr_session = Mock()
+    engine._reject_add_in_shutdown = Mock(return_value=False)
+    batch = SimpleNamespace(items=[SimpleNamespace(request=_native_request())])
+    native = Mock()
+    monkeypatch.setattr(EngineCoreProc, "_handle_client_request", native)
+    for name in UPSTREAM_REQUEST_WIRE_VALUES:
+        kind = getattr(EngineCoreRequestType, name)
+        engine._handle_client_request(kind, batch)
+        native.assert_called_with(kind, batch)
+    engine.submit_gr_session.assert_not_called()
+    engine._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch)
+    engine.submit_gr_session.assert_called_once_with(batch)
+    assert native.call_count == len(UPSTREAM_REQUEST_WIRE_VALUES)
 
 
 @pytest.mark.l1
@@ -468,10 +556,10 @@ def test_legacy_engine_import_uses_same_module(old, owner):
 
 @pytest.mark.l1
 def test_legacy_engine_symbols_resolve_to_runtime_owners():
-    from vllm_gr.v1.engine import core, core_client, core_client_patch, core_socket
+    from vllm_gr.v1.engine import core_client, core_client_patch, core_proc, core_socket
     from vllm_gr.v1.engine.engine_core_patch import run_engine_core
 
-    assert core.process_input_sockets is core_socket.process_input_sockets
+    assert core_proc.GREngineCoreProc.process_input_sockets is core_socket.process_input_sockets
     assert core_client_patch.inproc_engine_failure is core_client.inproc_engine_failure
     assert run_engine_core.__module__ == "vllm_gr.v1.engine.engine_core_patch"
 

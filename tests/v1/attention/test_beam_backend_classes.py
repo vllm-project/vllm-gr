@@ -11,24 +11,17 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import set_current_vllm_config
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
+from tests.helpers.gr_config import attention_test_config
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
-from vllm_gr.v1.attention.backends.ascend.beam_attn import (
-    AscendBeamAttentionBackend,
-    AscendBeamAttentionImpl,
-)
-from vllm_gr.v1.attention.backends.ascend.metadata import (
-    AscendBeamAttentionMetadata,
-    AscendBeamAttentionMetadataBuilder,
-)
 from vllm_gr.v1.attention.backends.beam_attn import (
     BeamAttentionBackend,
     BeamAttentionImpl,
@@ -79,7 +72,6 @@ def _attention_configuration(**overrides: Any) -> dict[str, Any]:
     "backend,impl,builder",
     [
         (CudaBeamAttentionBackend, CudaBeamAttentionImpl, CudaBeamAttentionMetadataBuilder),
-        (AscendBeamAttentionBackend, AscendBeamAttentionImpl, AscendBeamAttentionMetadataBuilder),
     ],
 )
 def test_backend_supplies_matching_classes(backend: Any, impl: Any, builder: Any) -> None:
@@ -92,23 +84,16 @@ def test_backend_supplies_matching_classes(backend: Any, impl: Any, builder: Any
 def test_layout_and_capabilities_are_per_class() -> None:
     cuda = object.__new__(CudaBeamAttentionImpl)
     cuda.head_size = 8
-    ascend = object.__new__(AscendBeamAttentionImpl)
     key = torch.arange(2 * 16 * 2 * 8).reshape(2, 16, 2, 8)
     value = key + 1024
     cuda_cache = torch.cat((key, value), dim=-1).transpose(1, 2)
-    ascend_cache = torch.stack((key, value))
-    # Interleave both implementations in one process, preserving cache views.
-    for impl, cache in [(cuda, cuda_cache), (ascend, ascend_cache), (cuda, cuda_cache)]:
-        k, v = impl._kv_cache_views(cache)
-        torch.testing.assert_close(k, key)
-        torch.testing.assert_close(v, value)
-        assert k.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
-        assert v.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
+    impl, cache = cuda, cuda_cache
+    k, v = impl._kv_cache_views(cache)
+    torch.testing.assert_close(k, key)
+    torch.testing.assert_close(v, value)
+    assert k.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
+    assert v.untyped_storage().data_ptr() == cache.untyped_storage().data_ptr()
     assert CudaBeamAttentionBackend.supports_batch_invariance()
-    assert not AscendBeamAttentionBackend.supports_batch_invariance()
-    assert not AscendBeamAttentionBackend.supports_kv_cache_dtype("fp8")
-    assert not AscendBeamAttentionBackend.supports_sink()
-    assert hasattr(ascend, "update_graph_params")
     assert not hasattr(cuda, "update_graph_params")
 
 
@@ -132,7 +117,7 @@ def test_plugin_can_choose_its_own_attention_family(monkeypatch: pytest.MonkeyPa
         beam_attention_backend_cls = f"{__name__}._PluginBackend"
 
     monkeypatch.setattr(sys.modules[__name__], "_PluginBackend", PluginBackend, raising=False)
-    config = VllmConfig()
+    config = attention_test_config()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
     with set_current_vllm_config(config):
         assert PluginPlatform.get_attn_backend_cls(
@@ -147,33 +132,6 @@ def test_plugin_can_choose_its_own_attention_family(monkeypatch: pytest.MonkeyPa
     assert not PluginBuilder.device_seqlens
     assert not PluginBuilder.non_blocking_uploads
     assert not PluginBuilder.slice_identity_block_rows
-
-
-def test_contiguous_kv_policy_recognizes_real_ascend_implementation() -> None:
-    from vllm.v1.attention.backend import AttentionType
-
-    from vllm_gr.v1.attention.backends.ascend import beam_attn
-    from vllm_gr.v1.worker.npu.kv_layout_patch import _plain_beam_impl
-
-    class ExtendedAscendImpl(AscendBeamAttentionImpl):  # type: ignore[misc]
-        pass
-
-    for impl_cls, expected in (
-        (AscendBeamAttentionImpl, True),
-        (CudaBeamAttentionImpl, False),
-        (ExtendedAscendImpl, False),
-    ):
-        impl = object.__new__(impl_cls)
-        impl.__dict__.update(
-            attn_type=AttentionType.DECODER,
-            sliding_window=(-1, -1),
-            kv_sharing_target_layer_name=None,
-            alibi_slopes=None,
-            sinks=None,
-            logits_soft_cap=0,
-            kv_cache_dtype="auto",
-        )
-        assert _plain_beam_impl(SimpleNamespace(impl=impl), beam_attn) is expected
 
 
 def _metadata_config() -> Any:
@@ -213,18 +171,12 @@ def _common_metadata() -> CommonAttentionMetadata:
     "backend,metadata_cls,private_field,foreign_field",
     [
         (CudaBeamAttentionBackend, CudaBeamAttentionMetadata, "max_num_splits", "bsnd_resources"),
-        (
-            AscendBeamAttentionBackend,
-            AscendBeamAttentionMetadata,
-            "bsnd_resources",
-            "explicit_fa_version",
-        ),
     ],
 )
 def test_native_group_preserves_metadata_family_and_resource_ownership(
     backend: Any, metadata_cls: Any, private_field: str, foreign_field: str
 ) -> None:
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     group = AttentionGroup(backend, ["layer.0", "layer.1"], spec, 0)
     group.create_metadata_builders(_metadata_config(), torch.device("cpu"), num_metadata_builders=2)
     common = _common_metadata()
@@ -242,11 +194,6 @@ def test_native_group_preserves_metadata_family_and_resource_ownership(
     assert updated.block_table is blocks
     assert updated.slot_mapping is slots
     assert live.block_table is common.block_table_tensor
-    if isinstance(live, AscendBeamAttentionMetadata):
-        assert live.npu_causal_atten_mask is captured.npu_causal_atten_mask
-        assert live.npu_causal_atten_mask is not other.npu_causal_atten_mask
-        live.bsnd_resources["workspace"] = object()
-        assert captured.bsnd_resources == other.bsnd_resources == {}
 
 
 def test_plugin_can_build_and_execute_without_flash_attention() -> None:
@@ -317,7 +264,7 @@ def test_plugin_can_build_and_execute_without_flash_attention() -> None:
     cache_write, beam_write = Mock(), Mock()
     impl = PluginBackend.get_impl_cls()(2, 64, 0.125, 1, None, None, "auto")
     assert not hasattr(impl, "vllm_flash_attn_version")
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = PluginBackend.get_builder_cls()(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )
@@ -357,7 +304,7 @@ def test_validation_respects_native_block_size_declaration(
         ) -> list[int | MultipleOf]:
             return [MultipleOf(8)]
 
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     assert (
         select_common_block_size(
             16,
@@ -370,7 +317,6 @@ def test_validation_respects_native_block_size_declaration(
     for backend, multiple in (
         (PluginBackend, 8),
         (CudaBeamAttentionBackend, 16),
-        (AscendBeamAttentionBackend, 16),
     ):
         reasons = backend.validate_configuration(**_attention_configuration(block_size=block_size))
         expected = (
@@ -380,7 +326,7 @@ def test_validation_respects_native_block_size_declaration(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend", [BeamAttentionBackend, CudaBeamAttentionBackend, AscendBeamAttentionBackend]
+    "backend", [BeamAttentionBackend, CudaBeamAttentionBackend]
 )
 @pytest.mark.parametrize(  # type: ignore[misc]
     "options,expected",
@@ -484,7 +430,7 @@ def test_cuda_impl_supplies_real_kernel_signature_arguments(
     for name, function in vars(execution).items():
         monkeypatch.setattr(beam_attn_gpu, name, function)
     impl = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = CudaBeamAttentionMetadataBuilder(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )
@@ -544,7 +490,7 @@ def test_pure_prefill_runs_vendor_metadata_finalizer(capture: bool) -> None:
             metadata.finalized = True
             return metadata
 
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = PluginBuilder(spec, ["layer.0"], _metadata_config(), torch.device("cpu"))
     metadata = (
         builder.build_for_cudagraph_capture(_common_metadata())
@@ -562,7 +508,7 @@ def test_cuda_pure_prefill_finalizes_split_policy(
     from vllm import envs
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = CudaBeamAttentionMetadataBuilder(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )

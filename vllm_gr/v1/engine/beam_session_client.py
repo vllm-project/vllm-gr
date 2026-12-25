@@ -19,8 +19,12 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchResult,
     BeamOutputSequence,
     BeamRequestOutput,
+    GRDuplicateRequestError,
+    GRLocalAdmissionError,
     validate_terminal_beam_batch_result,
 )
+from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
+from vllm_gr.v1.engine.output_processor import track_beam_members
 
 
 @dataclass(slots=True)
@@ -90,8 +94,27 @@ def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
     )
 
 
+def _validate_frontend_route(engine: Any, request: BeamBatchRequest) -> None:
+    validate_gr_submission_route(request, getattr(engine, "vllm_config", None))
+    # Native OutputProcessor registers only the leader, but a Core abort by
+    # any member ID would cancel that member's entire batch.
+    processor = engine.output_processor
+    states = getattr(processor, "request_states", {})
+    members = getattr(processor, "_gr_beam_members", {})
+    if states or members:
+        if request.batch_id in states or request.batch_id in members:
+            raise GRDuplicateRequestError(f"GR request already exists: {request.batch_id}")
+        for item in request.items:
+            request_id = item.request.request_id
+            if request_id in states or request_id in members:
+                raise GRDuplicateRequestError(f"GR request already exists: {request_id}")
+
+
 def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> SyncGRSessionHandle:
+    _validate_frontend_route(engine, request)
     native_request = request.items[0].request
+    if not callable(getattr(engine.engine_core, "submit_gr_session", None)):
+        raise GRLocalAdmissionError("This EngineCore client does not support GR Beam submission")
     engine.output_processor.add_request(native_request, None)
     try:
         engine.engine_core.submit_gr_session(request)
@@ -100,6 +123,7 @@ def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> SyncGRSess
         # this frontend registration. Drop it before the caller sees the error.
         engine.output_processor.abort_requests([native_request.request_id], internal=True)
         raise
+    track_beam_members(engine.output_processor, request)
     return SyncGRSessionHandle(request)
 
 
@@ -151,6 +175,7 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
         remove_beam_queue_usage,
     )
 
+    _validate_frontend_route(engine, request)
     native_request = request.items[0].request
     scheduler = engine.scheduler_config
     count = len(request.items)
@@ -174,10 +199,11 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
         if tracked:
             remove_beam_queue_usage(engine.output_processor, native_request.request_id)
         raise
+    track_beam_members(engine.output_processor, request)
     engine._run_output_handler()
     try:
         await engine.engine_core.submit_gr_session_async(request)
-    except EngineDeadError:
+    except (EngineDeadError, GRLocalAdmissionError):
         # Nothing reached EngineCore, so nothing will finish this registration.
         # Other failures may have been delivered; the caller's rollback aborts
         # those through EngineCore as well.
@@ -229,21 +255,23 @@ _FRONTEND_NATIVE: dict[str, Callable[..., Any]] = {}
 
 
 def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
-    """Roll back frontend registration when EngineCore is dead.
+    """Roll back frontend registration on a failed hand-off to EngineCore.
 
     Native ``LLMEngine.add_request`` registers each request (and, with n > 1,
     each child and its parent) with the output processor before handing it to
     EngineCore. A dead engine rejects the hand-off with EngineDeadError, which
-    would leave the registration behind on every retry. Only the entries added
-    by this call are removed; other errors keep native behavior.
+    would leave the registration behind on every retry. In-process admission
+    rejections are synchronous and need the same cleanup.
     """
     from vllm.v1.engine.exceptions import EngineDeadError
+
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 
     processor = self.output_processor
     states, parents = len(processor.request_states), len(processor.parent_requests)
     try:
         return _FRONTEND_NATIVE["llm_engine_add_request"](self, *args, **kwargs)
-    except EngineDeadError:
+    except (EngineDeadError, GRAdmissionError):
         # Dicts keep insertion order, so this call's entries are the tail.
         added = list(processor.request_states)[states:]
         added += list(processor.parent_requests)[parents:]

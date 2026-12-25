@@ -8,11 +8,14 @@ from importlib import metadata
 
 # Exact versions supported by the in-tree integrations. The CI resolver reads
 # these literals without importing the target checkout.
-SUPPORTED_VLLM_VERSION = "0.34.0"
-SUPPORTED_VLLM_ASCEND_VERSION = "0.34.0rc1"
+SUPPORTED_VLLM_VERSION = "0.36.0rc0"
+# Native Ascend uses separate PyTorch and torch-npu distributions.
+SUPPORTED_NPU_TORCH_VERSION = "2.14.0"
+SUPPORTED_TORCH_NPU_VERSION = "2.14.0"
 SUPPORTED_TRITON_ASCEND_VERSION = "3.6.0.post2"
-#: ROCm builds vLLM from source; accept the 0.34.0 release tag and its local ROCm suffix.
-SUPPORTED_ROCM_VLLM_VERSION_RANGE = ">=0.34.0,<=0.34.0"
+SUPPORTED_CANN_VERSION = "9.3.0"
+#: ROCm builds vLLM from source; accept the pinned release tag and its local ROCm suffix.
+SUPPORTED_ROCM_VLLM_VERSION_RANGE = f"=={SUPPORTED_VLLM_VERSION}"
 
 
 def installed_version(distribution: str) -> str | None:
@@ -23,6 +26,16 @@ def installed_version(distribution: str) -> str | None:
         return None
 
 
+def matches_public_version(actual: str, expected: str) -> bool:
+    """Compare runtime releases independently of local wheel builds."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        return Version(actual).public == Version(expected).public
+    except InvalidVersion:
+        return False
+
+
 def require_runtime_version(distribution: str, required: str) -> str:
     """Require an exact public runtime version and retain its local suffix."""
     installed = installed_version(distribution)
@@ -31,7 +44,7 @@ def require_runtime_version(distribution: str, required: str) -> str:
             f"vllm-gr requires {distribution} to be installed before runtime initialization"
         )
     # Match the CI resolver's public version comparison for built-in pins.
-    if installed.partition("+")[0] != required:
+    if not matches_public_version(installed, required):
         raise RuntimeError(
             f"Unsupported {distribution} version: found {installed}, required {required}."
         )

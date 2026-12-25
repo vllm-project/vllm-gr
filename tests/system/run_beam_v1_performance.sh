@@ -113,6 +113,7 @@ server_args=(
   --served-model-name "$server_identity"
   --seed 0
   --config "$output_dir/gr-config.yaml"
+  --compilation-config '{"ir_enable_torch_wrap":false}'
   --async-scheduling
   --max-logprobs "$beam_width"
   --max-num-seqs "$max_batch_size"
