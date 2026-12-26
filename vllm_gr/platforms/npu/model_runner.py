@@ -20,6 +20,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .user_kv import supports_repeat_source
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -72,6 +73,7 @@ class AscendModelRunner:
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
         self.graph_manager: AscendGraphManager | None = None
+        self._startup_repeat_routes: tuple[tuple[int, int, int], ...] | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -298,9 +300,22 @@ class AscendModelRunner:
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
+        # The scheduler reads the startup policy once. Snapshot it before the
+        # first reload retires the captures, even if no routes qualified.
+        qualified = getattr(graphs, "repeat_shapes", ())
+        if self._startup_repeat_routes is None:
+            groups = getattr(graphs, "repeat_groups", {})
+            self._startup_repeat_routes = tuple(
+                (full, query, groups.get((full, query), full)) for full, query in qualified
+            )
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            # Projection plans are qualified against real weights at capture.
+            if not (
+                qualified
+                or options.get("enable_static_kernel")
+                or options.get("enable_super_kernel")
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
@@ -323,6 +338,17 @@ class AscendModelRunner:
                     assert graphs is not None
                     graphs.close()
                 self.capture_startup_graphs()
+                # Keeping each member compatible with its startup anchor
+                # preserves all pairs even when groups merge or re-anchor.
+                if any(
+                    self.graph_manager is None
+                    or (full, query) not in self.graph_manager.repeat_shapes
+                    or not supports_repeat_source(
+                        self.graph_manager.repeat_groups, full, query, anchor
+                    )
+                    for full, query, anchor in self._startup_repeat_routes
+                ):
+                    raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
         except BaseException:
             if graphs is not None and signature is not None:
                 graphs.close()
@@ -605,6 +631,7 @@ class AscendModelRunner:
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
         user_kv_prefill: tuple[int, int] | None = None,
+        user_kv_repeat: bool = False,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -658,6 +685,10 @@ class AscendModelRunner:
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
+        if user_kv_repeat:
+            if user_kv_prefill_tokens is None or not user_kv_prefill or not user_kv_prefill[0]:
+                raise UserKVGraphReplayRejected("Missing repeated user history")
+            metadata.user_kv_repeat = True
         logits = self._forward(
             tokens,
             positions,

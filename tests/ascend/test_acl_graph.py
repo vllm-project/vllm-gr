@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -23,6 +23,25 @@ def graph_module() -> Any:
     from vllm_gr.platforms.npu import acl_graph
 
     return acl_graph
+
+
+def test_repeat_prefill_rejects_revisited_graph_without_plans(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    manager = graph_module.AscendGraphManager.__new__(graph_module.AscendGraphManager)
+    manager.runner = SimpleNamespace(
+        kv_cache=SimpleNamespace(block_size=128),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+    )
+    manager.buckets = (64, 192)
+    manager.max_kvlen = 256
+    manager.prefill = {("repeat", 64, 192): SimpleNamespace(repeat_planned=False)}
+    qualify = Mock()
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    assert manager._capture_repeat(192, 64, [], None) is None
+    qualify.assert_not_called()
 
 
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
@@ -266,6 +285,39 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
     assert updates[0][2].tolist() == [[1, 2, 0, 0]]
     assert manager.replays == {"TND": 1, "BSND": 0}
 
+    # A repeated populate must never fall through to the normal reuse graph.
+    manager.repeat_shapes = set()
+    manager.repeat_buckets = {(136, 8): 8}
+    metadata.user_kv_repeat = True
+    args = (torch.arange(8), torch.arange(128, 136), metadata)
+    repeat = _prefill_entry(m, "TND")
+    repeat.update = lambda *_: None
+    manager.prefill["repeat", 8, 136] = repeat
+    assert manager._replay_prefill(*args, user_kv_prefill_tokens=136) is None
+    manager.repeat_shapes.add((136, 8))
+    assert manager._replay_prefill(*args, user_kv_prefill_tokens=136) is not None
+    assert len(updates) == 1
+    assert manager.replays == {"TND": 2, "BSND": 0, "repeat": 1}
+
+    # A shorter qualified repeat reuses the same graph. Only real rows go
+    # to live KV and the model returns no hidden rows for padding.
+    manager.repeat_shapes.add((133, 5))
+    manager.repeat_buckets[133, 5] = 8
+    metadata = m.AscendAttentionMetadata(
+        (0, 5),
+        (133,),
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.arange(256, 261, dtype=torch.int32),
+        user_kv_repeat=True,
+    )
+    result = manager._replay_prefill(
+        torch.arange(5), torch.arange(128, 133), metadata, user_kv_prefill_tokens=133
+    )
+    assert result[:, 0].tolist() == list(range(5))
+    assert repeat.slots[:5].tolist() == list(range(256, 261))
+    assert torch.equal(repeat.slots[5:], repeat.scratch_slots[:3])
+    assert manager.replays["repeat"] == 2
+
 
 @pytest.mark.parametrize("updating", [False, True])  # type: ignore[misc]
 def test_failed_fia_ends_task_once(
@@ -405,6 +457,70 @@ def _multi_batch_graph_manager(
     )
     gr.write_to_vllm_config(config)
     return m.AscendGraphManager(runner, gr, {})
+
+
+@pytest.mark.parametrize("outcome", ["no-plan", "rejected", "shared"])  # type: ignore[misc]
+def test_repeat_graph_cleanup_after_all_shapes(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    shapes = [[136, 8], [144, 16]] if outcome == "shared" else [[136, 8]]
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_rows=256,
+        prefill_token_buckets=[8, 16, 64, 136, 144],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True, namespace="test", max_users=1, max_blocks=8, repeat_prefill_shapes=shapes
+        ),
+    )
+    manager.decode_shapes = ()
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=8, block_size=128)
+    manager.runner.vllm_config.model_config.dtype = torch.bfloat16
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    mode = MagicMock()
+    mode.plans = {} if outcome == "no-plan" else {"layout": (64, 0)}
+    monkeypatch.setattr(repeat_prefill, "RepeatProjections", lambda *_: mode)
+    qualify = Mock(side_effect=lambda _, full, query, entry, anchor: full if query == 16 else None)
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    graphs: dict[int, Mock] = {}
+    scratch: dict[int, torch.Tensor] = {}
+    sync = manager.runner.synchronize = Mock()
+
+    def capture(entry: Any, metadata: Any) -> None:
+        entry.graph = Mock()
+        entry.output = entry.ids
+        if ("repeat", entry.capacity, 128 + entry.capacity) in manager.prefill:
+            assert entry.capacity not in graphs
+            graphs[entry.capacity] = entry.graph
+            scratch[entry.capacity] = torch.empty(1)
+            entry.shared_workspaces.append(scratch[entry.capacity])
+            entry.workspaces["fia"] = scratch[entry.capacity]
+
+    manager._capture = capture
+    manager.capture_startup()
+    sync.assert_called_once()
+    assert set(graphs) == {8, 64}
+    graphs[8].reset.assert_called_once()
+    assert ("repeat", 8, 136) not in manager.prefill
+    cold = manager.prefill["TND", 136, 0]
+    cold.graph.reset.assert_not_called()
+    if outcome == "shared":
+        assert manager.repeat_buckets == {(144, 16): 64}
+        assert manager.prefill["repeat", 64, 192].graph is graphs[64]
+        graphs[64].reset.assert_not_called()
+        assert len(cold.shared_workspaces) == 1 and cold.shared_workspaces[0] is scratch[64]
+    else:
+        assert not manager.repeat_shapes and not manager.repeat_buckets
+        assert ("repeat", 64, 192) not in manager.prefill
+        graphs[64].reset.assert_called_once()
+        assert not cold.shared_workspaces
+        assert qualify.call_count == (0 if outcome == "no-plan" else 2)
+    manager.close()
+    for graph in graphs.values():
+        graph.reset.assert_called_once()
 
 
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
