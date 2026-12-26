@@ -236,6 +236,11 @@ def _primitive(value: object) -> object:
     return value
 
 
+_LEGACY_GPU_OPTIONS = frozenset(
+    {"head_slice", "head_slice_min_rows", "unconstrained_head_layout", "topk_keep"}
+)
+
+
 def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
     if not isinstance(config, GRConfig):
         raise TypeError("config must be a GRConfig")
@@ -243,12 +248,18 @@ def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
     options = config.deployment
     for public, attribute in CONFIG_ATTRIBUTES.items():
         value = getattr(config, attribute)
+        if public == "enable_radix_topk" and value == "auto":
+            continue
         # Schedules already determine both capacities. Standalone scalar
         # capacities carry no per-step request defaults.
         if public in CAPACITY_FIELDS and (options.beam_width is not None or value is None):
             continue
         gr[public] = _primitive(value)
-    gr.update({f.name: _primitive(getattr(options, f.name)) for f in fields(options)})
+    for option in fields(options):
+        value = getattr(options, option.name)
+        if option.name in _LEGACY_GPU_OPTIONS and value == option.default:
+            continue
+        gr[option.name] = _primitive(value)
     constraint = config.constraint
     if constraint is not None:
         gr["constraint_mode"] = constraint.mode.value

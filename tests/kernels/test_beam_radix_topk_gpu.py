@@ -192,8 +192,10 @@ def _assert_same_state(actual: BeamSearchState, expected: BeamSearchState) -> No
 
 
 @pytest.mark.l2
-def test_radix_capture_refusal_uses_eager_fp32_selection(
+@pytest.mark.parametrize("radix", [False, True])
+def test_capture_refusal_uses_eager_fp32_selection(
     monkeypatch: pytest.MonkeyPatch,
+    radix: bool,
 ) -> None:
     width = 4
     baseline = _runtime(width=width, steps=3)
@@ -205,7 +207,7 @@ def test_radix_capture_refusal_uses_eager_fp32_selection(
         max_decode_steps=3,
         device=candidate.state.device,
         logits_dtype=torch.float16,
-        enable_radix_topk=True,
+        enable_radix_topk=radix,
     )
     fallback = BeamSearchRunner(candidate.session, candidate.state, workspace)
     with monkeypatch.context() as capture:
@@ -214,8 +216,8 @@ def test_radix_capture_refusal_uses_eager_fp32_selection(
             "graph",
             Mock(side_effect=RuntimeError("operation not supported when stream is capturing")),
         )
-        fallback.capture_radix_selection()
-    assert workspace.radix_graphs == {}
+        fallback.capture_selection()
+    assert workspace.selection_graphs == {}
     _assert_same_state(fallback.state, baseline.state)
 
     tokens = torch.arange(width, device="cuda", dtype=torch.int32)[None, :]
@@ -237,22 +239,33 @@ def test_radix_capture_refusal_uses_eager_fp32_selection(
         mask_invalid_indices=True,
     )
     baseline.advance(candidates, local_scores, valid)
+    eager_name = "beam_radix_topk_out" if radix else "_hierarchical_topk_out"
     with patch.object(
-        beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
-    ) as eager_radix:
+        beam_search_runner, eager_name, wraps=getattr(beam_search_runner, eager_name)
+    ) as eager_select:
         fallback.advance(candidates, local_scores, valid)
-    eager_radix.assert_called_once()
+    eager_select.assert_called_once()
     _assert_same_state(fallback.state, baseline.state)
-    scratch = workspace.radix_scratch
-    assert scratch is not None
-    _assert_result((scratch.scores, scratch.indices, scratch.scores.shape[1]), reference)
+    if radix:
+        assert workspace.radix_scratch is not None
+        selected = workspace.radix_scratch.scores, workspace.radix_scratch.indices
+    else:
+        # One tile needs no merge pass.
+        selected = (
+            workspace.selection_scratch.local_scores,
+            workspace.selection_scratch.local_flat_indices,
+        )
+    _assert_result((*selected, selected[0].stride(0)), reference)
     baseline.end_session()
     fallback.end_session()
 
 
-@pytest.mark.parametrize(("width", "candidates"), [(512, 128), (1024, 256)])
-def test_startup_radix_graph_replays_current_candidates_across_requests(
-    width: int, candidates: int
+@pytest.mark.parametrize(
+    ("width", "candidates", "radix"),
+    [(64, 32, False), (128, 128, False), (512, 128, True), (1024, 256, True)],
+)
+def test_startup_selection_graph_replays_current_candidates_across_requests(
+    width: int, candidates: int, radix: bool
 ) -> None:
     eager = _runtime(width=width, candidate_width=candidates, steps=4)
     capture_input = _runtime(width=width, candidate_width=candidates, steps=4)
@@ -263,12 +276,13 @@ def test_startup_radix_graph_replays_current_candidates_across_requests(
         max_decode_steps=4,
         device=capture_input.state.device,
         logits_dtype=torch.float16,
-        enable_radix_topk=True,
+        enable_radix_topk=radix,
     )
     captured = BeamSearchRunner(capture_input.session, capture_input.state, workspace)
-    captured.capture_radix_selection()
-    graph = workspace.radix_graphs[0]
-    assert graph.scratch is workspace.radix_scratch
+    captured.capture_selection()
+    graph = workspace.selection_graphs[0]
+    assert graph.scratch is (workspace.radix_scratch if radix else workspace.selection_scratch)
+    eager_name = "beam_radix_topk_out" if radix else "_hierarchical_topk_out"
     _assert_same_state(captured.state, eager.state)
 
     columns = torch.arange(candidates, device="cuda", dtype=torch.int32)[None, :]
@@ -293,8 +307,9 @@ def test_startup_radix_graph_replays_current_candidates_across_requests(
             tokens = flat + (request * 4 + step + 1) * width * candidates
             scores = -((flat * (step + 1) + request) % 113).to(torch.float32) / 16
             valid = (columns + rows * 3 + step + request) % candidates < 4
+            final = step == eager.state.max_new_tokens - 2
             _write_kv(eager)
-            eager.advance(tokens, scores, valid)
+            eager.advance(tokens, scores, valid, final_decode=final)
             _write_kv(captured)
             foreign_scores = request == 0 and step == 1
             if foreign_scores:
@@ -305,12 +320,16 @@ def test_startup_radix_graph_replays_current_candidates_across_requests(
                 graph_scores.copy_(scores)
                 replay_scores = graph_scores
 
-            with patch.object(
-                beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
-            ) as eager_radix:
-                captured.advance(tokens, replay_scores, valid)
-            assert eager_radix.call_count == int(foreign_scores)
-            assert captured.workspace.radix_graphs[0] is graph
+            with (
+                patch.object(graph.graph, "replay", wraps=graph.graph.replay) as replay,
+                patch.object(
+                    beam_search_runner, eager_name, wraps=getattr(beam_search_runner, eager_name)
+                ) as eager_select,
+            ):
+                captured.advance(tokens, replay_scores, valid, final_decode=final)
+            assert replay.call_count == int(not foreign_scores and not final)
+            assert eager_select.call_count == int(foreign_scores)
+            assert captured.workspace.selection_graphs[0] is graph
             _assert_same_state(captured.state, eager.state)
             assert captured.state.error_code.item() == 0
             assert captured.state.num_generated_tokens.item() == step + 2
@@ -324,6 +343,47 @@ def test_startup_radix_graph_replays_current_candidates_across_requests(
 
     captured.end_session()
     eager.end_session()
+
+
+@pytest.mark.parametrize("mode", ["eager", "replay", "terminal"])
+def test_group_calibration_checks_both_backends_before_timing(mode: str) -> None:
+    from vllm_gr.v1.worker.cuda import decode_selection
+
+    width = 128
+    device = torch.device("cuda:0")
+    parent = torch.empty(width, device=device)
+    scores = torch.empty((width, width), device=device)
+    mask = torch.empty_like(scores, dtype=torch.bool)
+    hierarchical = allocate_beam_selection_scratch(1, width, width, width, device)
+    radix = allocate_beam_radix_scratch(1, width, width, width, device)
+    with patch.object(decode_selection, "fastest_cuda", return_value="radix") as timed:
+        chosen, graph = beam_search_runner.calibrate_group(
+            parent,
+            scores,
+            mask,
+            hierarchical,
+            radix,
+            capture=mode == "replay",
+            terminal=mode == "terminal",
+        )
+    assert timed.call_args.args[0] == ["hierarchical", "radix"]
+    assert chosen
+    if mode != "replay":
+        assert graph is None
+        return
+    assert graph is not None and graph.scratch is radix
+    scores.zero_()
+    mask.fill_(True)
+    mask[:, 0] = False
+    reference = _hierarchical_topk_out(
+        parent, scores, mask, 1, width, width, width, hierarchical, mask_invalid_indices=True
+    )
+    selected = graph.replay(parent, scores, mask, selection_width=width)
+    assert selected is not None
+    for actual, expected in zip(selected[:2], reference[:2], strict=True):
+        assert torch.equal(
+            actual.view(-1)[:width].view(torch.uint8), expected.view(-1)[:width].view(torch.uint8)
+        )
 
 
 def _batch_runner(
@@ -357,7 +417,10 @@ def _batch_runner(
     return BeamBatchSearchRunner(tuple(runners), layout)
 
 
-def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
+@pytest.mark.parametrize("enable_radix", [False, True])
+def test_batched_decode_shares_selection_scratch_between_replay_and_eager(
+    enable_radix: bool,
+) -> None:
     width, candidates = 9, 7
     prefill = BeamBatchExecutionView(
         session_id="batch",
@@ -373,24 +436,26 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
         candidate_width=candidates,
     )
     baseline = _batch_runner(prefill, enable_radix_topk=False)
-    radix = _batch_runner(prefill, enable_radix_topk=True)
-    radix.runners[0].capture_radix_selection()
-    workspace = radix.workspace
+    captured = _batch_runner(prefill, enable_radix_topk=enable_radix)
+    captured.runners[0].capture_selection()
+    workspace = captured.workspace
     assert baseline.workspace.radix_scratch is None
-    assert set(workspace.radix_graphs) == {0}
-    assert workspace.radix_graphs[0].scratch is workspace.radix_scratch
+    assert set(workspace.selection_graphs) == {0}
+    scratch = workspace.radix_scratch if enable_radix else workspace.selection_scratch
+    assert workspace.selection_graphs[0].scratch is scratch
+    eager_name = "beam_radix_topk_out" if enable_radix else "_hierarchical_topk_out"
 
     tokens = torch.arange(2 * candidates, device="cuda", dtype=torch.int32).view(2, candidates)
     scores = -tokens.to(torch.float32) / 16
     initial = BeamCandidateBatch(prefill, tokens, scores, torch.ones_like(tokens, dtype=torch.bool))
     baseline.initialize_from_prefill(initial)
-    radix.initialize_from_prefill(initial)
-    _assert_same_state(baseline.state, radix.state)
+    captured.initialize_from_prefill(initial)
+    _assert_same_state(baseline.state, captured.state)
 
     flat = torch.arange(2 * width * candidates, device="cuda", dtype=torch.int32)
     flat = flat.view(2 * width, candidates)
     graph_scores = workspace.topk_scores.view(2 * width, candidates)
-    graph = workspace.radix_graphs[0].graph
+    graph = workspace.selection_graphs[0].graph
     # Row 0 replays and row 1 runs eagerly. The final step needs no live beams.
     for step, expected_calls in enumerate((1, 0)):
         decode = replace(
@@ -400,23 +465,23 @@ def test_batched_decode_shares_radix_scratch_between_replay_and_eager() -> None:
         scores = -((flat * 3 + step) % 23).to(torch.float32) / 16
         valid = (flat + step) % 3 != 0
         graph_scores.copy_(scores)
-        for batch in (baseline, radix):
+        for batch in (baseline, captured):
             for runner in batch.runners:
                 _write_kv(runner)
         baseline.advance(BeamCandidateBatch(decode, tokens, scores, valid))
         with (
             patch.object(graph, "replay", wraps=graph.replay) as replay,
             patch.object(
-                beam_search_runner, "beam_radix_topk_out", wraps=beam_radix_topk_out
-            ) as eager_radix,
+                beam_search_runner, eager_name, wraps=getattr(beam_search_runner, eager_name)
+            ) as eager_select,
         ):
-            radix.advance(BeamCandidateBatch(decode, tokens, graph_scores, valid))
+            captured.advance(BeamCandidateBatch(decode, tokens, graph_scores, valid))
         assert replay.call_count == expected_calls
-        assert eager_radix.call_count == expected_calls
-        _assert_same_state(baseline.state, radix.state)
-        assert not torch.any(radix.state.error_code)
+        assert eager_select.call_count == expected_calls
+        _assert_same_state(baseline.state, captured.state)
+        assert not torch.any(captured.state.error_code)
 
-    assert torch.all(radix.state.is_finished)
-    assert torch.all(radix.state.num_completed > 0)
-    radix.end_session()
+    assert torch.all(captured.state.is_finished)
+    assert torch.all(captured.state.num_completed > 0)
+    captured.end_session()
     baseline.end_session()

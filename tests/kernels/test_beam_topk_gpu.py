@@ -29,13 +29,14 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     allocate_flash_logits,
     allocate_mcap_topk_scratch,
     finish,
-    flash_logits_rows,
     local_slice,
     mcap_topk_tiling,
     merge_chunk_width,
     repair_emit,
     repair_fold,
     repair_plan,
+    rescore_full_candidates,
+    rescore_streaming_candidates,
     stream_slice,
     unconstrained_topk_mcap_out,
 )
@@ -363,9 +364,8 @@ def test_mcap_matches_legacy_on_onerec_shape() -> None:
     assert torch.equal(new_counts, ref_counts)
 
 
-def test_mcap_i32_surrogate_stays_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The optional 32-bit surrogate must not change any emitted value."""
-
+@pytest.mark.l2  # type: ignore[misc]
+def test_mcap_ties_and_duplicate_scores_are_exact() -> None:
     generator = torch.Generator().manual_seed(4242)
     vocab_size, top_k = 8192, 128
     base = torch.randn((2, vocab_size), generator=generator).cuda()
@@ -382,7 +382,7 @@ def test_mcap_i32_surrogate_stays_bit_exact(monkeypatch: pytest.MonkeyPatch) -> 
                 new_valid,
                 new_counts,
             ),
-        ) = _run_both(logits, torch.ones(2, device="cuda"), top_k, select="i32")
+        ) = _run_both(logits, torch.ones(2, device="cuda"), top_k)
         assert torch.equal(new_ids, ref_ids)
         assert torch.equal(new_lp, ref_lp)
         assert torch.equal(new_valid, ref_valid)
@@ -390,14 +390,8 @@ def test_mcap_i32_surrogate_stays_bit_exact(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize("top_k", [1, 2])  # type: ignore[misc]
-def test_mcap_i32_small_k_repairs_collision_at_cutoff(
-    monkeypatch: pytest.MonkeyPatch, top_k: int
-) -> None:
-    """An i32 prefix collision must still return the exact Top-K when keep == top_k."""
-
-    # 1.0 and the next float share one truncated surrogate prefix, and the third
-    # value is the larger of the three, so the surrogate alone would rank the tie
-    # by lane and drop the true winner.
+@pytest.mark.l2  # type: ignore[misc]
+def test_mcap_small_k_preserves_adjacent_floats(top_k: int) -> None:
     rows = 3
     logits = torch.full((rows, 1024), -float("inf"), device="cuda")
     logits[:, 0] = 1.0
@@ -406,7 +400,7 @@ def test_mcap_i32_small_k_repairs_collision_at_cutoff(
     temperatures = torch.ones(rows, dtype=torch.float32, device="cuda")
 
     (ref_ids, ref_lp, ref_valid, ref_counts), (new_ids, new_lp, new_valid, new_counts) = _run_both(
-        logits, temperatures, top_k, select="i32"
+        logits, temperatures, top_k
     )
 
     assert new_ids.cpu().tolist() == [[2, 0][:top_k]] * rows
@@ -565,12 +559,9 @@ def test_budget_reduced_slice_width_matches_full_scan() -> None:
         assert torch.equal(got, want), "budget-reduced slices diverged from the full scan"
 
 
-@pytest.mark.parametrize(
-    "top_k,mode",
-    [(1, "i64"), (3, "i64"), (32, "i64"), (128, "i64"), (2, "i32"), (32, "i32")],
-)  # type: ignore[misc]
+@pytest.mark.parametrize("top_k", [1, 2, 3, 32, 128])  # type: ignore[misc]
 def test_mcap_streaming_slices_repair_before_buffer_reuse(
-    monkeypatch: pytest.MonkeyPatch, top_k: int, mode: str
+    monkeypatch: pytest.MonkeyPatch, top_k: int
 ) -> None:
     """Repair hot/tied tiles without a host read, even in a captured graph."""
 
@@ -592,10 +583,8 @@ def test_mcap_streaming_slices_repair_before_buffer_reuse(
             torch.empty(rows, dtype=torch.int32, device="cuda"),
         )
 
-    scratch = allocate_mcap_topk_scratch(rows, vocab_size, top_k, logits.device, select=mode)
-    reference_scratch = allocate_mcap_topk_scratch(
-        rows, vocab_size, top_k, logits.device, select=mode
-    )
+    scratch = allocate_mcap_topk_scratch(rows, vocab_size, top_k, logits.device)
+    reference_scratch = allocate_mcap_topk_scratch(rows, vocab_size, top_k, logits.device)
     result, expected = buffers(), buffers()
     buffer = torch.empty((rows, slice_cols), device="cuda")
 
@@ -808,6 +797,7 @@ def _select_out(
     scratch: MCarryTopKScratch,
     *,
     unit_temperature: bool,
+    require_flash: bool = False,
 ) -> _SelectOut:
     rows = logits.shape[0]
     out = (
@@ -817,7 +807,13 @@ def _select_out(
         torch.empty((rows,), dtype=torch.int32, device=logits.device),
     )
     unconstrained_topk_mcap_out(
-        logits, temperatures, top_k, scratch, *out, unit_temperature=unit_temperature
+        logits,
+        temperatures,
+        top_k,
+        scratch,
+        *out,
+        unit_temperature=unit_temperature,
+        require_flash=require_flash,
     )
     return out
 
@@ -877,6 +873,93 @@ def _expect_flash(backend: str) -> bool:
 
 
 _FLASH_BACKENDS = pytest.mark.parametrize("backend", ["flashinfer", "reference_topk"])
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+@pytest.mark.parametrize("k", [128, 256, 1024])  # type: ignore[misc]
+@_FLASH_BACKENDS  # type: ignore[misc]
+def test_auto_flash_full_preserves_score_bits(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, k: int, backend: str
+) -> None:
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection
+
+    if not _expect_flash(backend):
+        pytest.skip("FilteredTopK not available")
+    calls = _flash_backend(backend, monkeypatch)
+    device = torch.device("cuda")
+    rows, vocab = 8, 176384
+    generator = torch.Generator(device=device).manual_seed(153)
+    x = torch.randn((rows, vocab), dtype=dtype, device=device, generator=generator)
+    x[0, : k + 1] = 32
+    x[1].zero_()
+    x[1, 1::2] = -0.0
+    x[2].fill_(float("nan"))
+    x[3, : k + 1] = float("inf")
+    x[4, 5:] = -float("inf")
+    temps = torch.arange(rows, dtype=torch.float32, device=device) % 2
+    sc = allocate_mcap_topk_scratch(rows, vocab, k, device)
+    expected = _select_out(x, temps, k, sc, unit_temperature=True)
+    plan = DecodeSelection(8, backend="flash")
+    selected = plan.bind(sc, x, rows, vocab)
+    got = _select_out(x, temps, k, selected, unit_temperature=True, require_flash=True)
+    if backend == "reference_topk":
+        assert calls == [(rows, vocab)]
+    for actual, reference in zip(got, expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@_FLASH_BACKENDS  # type: ignore[misc]
+@pytest.mark.parametrize("k", [128, 512, 1024])  # type: ignore[misc]
+def test_auto_flash_stream_reuses_bounded_storage(
+    monkeypatch: pytest.MonkeyPatch, backend: str, k: int
+) -> None:
+    from vllm_gr.v1.worker.cuda import decode_selection as ds
+
+    if not _expect_flash(backend):
+        pytest.skip("FilteredTopK not available")
+    calls = _flash_backend(backend, monkeypatch)
+    rows, vocab, cols = 1024, 17408, 16384
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(175)
+    weight = torch.randn((16, vocab), device=device, dtype=torch.bfloat16, generator=generator)
+    hidden = torch.randn((rows, 16), device=device, dtype=weight.dtype, generator=generator)
+    hidden[0].zero_()
+    temps = torch.ones(rows, device=device)
+    storage = weight.new_empty(rows * (cols + vocab))
+    tile = storage[: rows * cols].view(rows, cols)
+    full = ds.buffered_logits(storage, rows, cols, vocab)
+    scratch = allocate_mcap_topk_scratch(rows, vocab, k, device)
+    out = (
+        torch.empty((rows, k), device=device, dtype=torch.int32),
+        torch.empty((rows, k), device=device, dtype=torch.float32),
+        torch.empty((rows, k), device=device, dtype=torch.bool),
+    )
+    counts = torch.empty(rows, dtype=torch.int32, device=device)
+    ds.select_projected_tiles(hidden, weight, tile, temps, scratch, out, counts)
+    expected = [t.clone() for t in (*out, counts)]
+    for plan in ds._flash_choices(rows, vocab, k, 8, cols, True):
+        bound = plan.bind(scratch, storage, rows, cols)
+        if plan.buffered:
+            assert bound.flash_logits is not None
+            assert bound.flash_logits.data_ptr() == full.data_ptr()
+        ds.select_projected_tiles(
+            hidden,
+            weight,
+            tile,
+            temps,
+            bound,
+            out,
+            counts,
+            full=full if plan.buffered else None,
+            allow_inplace_flash=True,
+            require_flash=True,
+        )
+        for actual, reference in zip((*out, counts), expected, strict=True):
+            assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+    if backend == "reference_topk":
+        assert calls == [(rows, vocab), (rows, cols)]
 
 
 @pytest.mark.l2  # type: ignore[misc]
@@ -1092,9 +1175,7 @@ def test_flash_topk_serves_wide_beam_multi_request_prefill(
     logits = torch.randn((prefill_rows, vocab_size), generator=generator)
     logits = logits.to(torch.bfloat16).cuda()
     temperatures = torch.ones(prefill_rows, dtype=torch.float32, device="cuda")
-    reserved = flash_logits_rows(512, 2)
-    assert reserved == prefill_rows
-    shared = allocate_flash_logits(reserved, vocab_size, logits.dtype, logits.device)
+    shared = allocate_flash_logits(prefill_rows, vocab_size, logits.dtype, logits.device)
     assert (shared is not None) == _expect_flash(backend)
     flash = allocate_mcap_topk_scratch(
         prefill_rows, vocab_size, top_k, logits.device, select="flash", flash_logits=shared
@@ -1121,21 +1202,6 @@ def test_flash_topk_serves_wide_beam_multi_request_prefill(
 def test_flash_logits_are_shared_and_sized_for_eligible_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # W=64: batches of 1, 2 and 4 use 64, 128 and 256 rows and share one
-    # 256-row buffer; B=8 would need 512 rows, beyond FLASH_MAX_ROWS.
-    assert flash_logits_rows(64, 8) == 256
-    assert flash_logits_rows(64, 2) == 128
-    assert flash_logits_rows(32, 8) == 256
-    assert flash_logits_rows(4, 8) == 32
-    assert flash_logits_rows(0, 8) == 0
-    assert flash_logits_rows(64, 0) == 0
-    # From width 257 no Decode batch fits in FLASH_MAX_ROWS, but Prefill selects
-    # one row per request and still qualifies: B=2 at width 512 is 2 rows.
-    assert flash_logits_rows(257, 8) == 8
-    assert flash_logits_rows(512, 2) == 2
-    assert flash_logits_rows(1024, 8) == 8
-    assert flash_logits_rows(1024, 1) == 1
-
     calls = _flash_backend("reference_topk", monkeypatch)
     vocab_size = 2048
     logits = _flash_parity_logits()
@@ -1254,6 +1320,10 @@ def test_flash_topk_falls_back_to_i64_without_touching_flashinfer(
     reference = allocate_mcap_topk_scratch(rows, vocab_size, 7, logits.device, select="i64")
     try:
         got = _select_out(logits, temperatures, 7, flash, unit_temperature=True)
+        with pytest.raises(mcap.FlashSelectionUnavailable):
+            unconstrained_topk_mcap_out(
+                logits, temperatures, 7, flash, *got, unit_temperature=True, require_flash=True
+            )
     finally:
         mcap._flash_topk_kernel.cache_clear()
     want = _select_out(logits, temperatures, 7, reference, unit_temperature=True)
@@ -1334,6 +1404,48 @@ def test_mcap_peeled_min_matches_legacy_for_partial_and_invalid_tiles(
 
 
 @pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
+@pytest.mark.parametrize(("k", "keep"), [(256, 4), (512, 8), (1024, 16)])  # type: ignore[misc]
+def test_half_tile_preserves_i64_keys_and_marginals(dtype: torch.dtype, k: int, keep: int) -> None:
+    rows, vocab = 5, 176387
+    x = torch.randn((rows, vocab + 5), generator=torch.Generator().manual_seed(116)).to(
+        device="cuda", dtype=dtype
+    )[:, :vocab]
+    x[0].zero_()
+    x[0, ::2] = -0.0
+    x[1, ::2] = -torch.inf
+    x[1, 1::4] = torch.nan
+    x[1, 3::4] = torch.inf
+    x[2, -k:] = 44
+    x[3, :k] = -torch.finfo(dtype).tiny
+    x[3, k:] = torch.finfo(dtype).min
+    temperatures = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0], device=x.device)
+
+    def run(
+        unit: bool,
+    ) -> tuple[MCarryTopKScratch, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sc = allocate_mcap_topk_scratch(rows, vocab, k, x.device, keep_limit=keep)
+        ids = torch.empty((rows, k), device=x.device, dtype=torch.int32)
+        scores = torch.empty_like(ids, dtype=torch.float32)
+        valid = torch.empty_like(ids, dtype=torch.bool)
+        counts = torch.empty((rows,), device=x.device, dtype=torch.int32)
+        unconstrained_topk_mcap_out(
+            x, temperatures, k, sc, ids, scores, valid, counts, unit_temperature=unit
+        )
+        return sc, ids, scores, valid, counts
+
+    sc, ids, scores, valid, counts = run(True)
+    ref, ref_ids, ref_scores, ref_valid, ref_counts = run(False)
+    assert torch.equal(sc.local_keys, ref.local_keys)
+    assert torch.equal(sc.local_marginal, ref.local_marginal)
+    assert torch.equal(sc.repair_flag, ref.repair_flag)
+    assert torch.equal(ids, ref_ids)
+    assert torch.equal(counts, ref_counts)
+    assert torch.equal(valid, ref_valid)
+    torch.testing.assert_close(scores, ref_scores, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.l2  # type: ignore[misc]
 def test_mcap_interleaved_tiling_eliminates_cluster_repair_and_stays_exact() -> None:
     """Interleaved tiling avoids repair on contiguous Semantic ID clusters while remaining exact."""
     vocab_size, top_k = 176384, 256
@@ -1374,6 +1486,97 @@ def test_mcap_interleaved_tiling_eliminates_cluster_repair_and_stays_exact() -> 
             logprobs[row, : masks[row]].cpu(), lp_expected[row], rtol=1e-4, atol=1e-4
         )
         assert valid[row, : masks[row]].all().item()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "k,reference,selected",
+    [(128, 8, 4), (128, 8, 32), (512, 8, 4), (512, 8, 16), (1024, 8, 16), (1024, 16, 8)],
+)  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
+def test_full_keep_preserves_reference_repair_rows(
+    k: int, reference: int, selected: int, dtype: torch.dtype
+) -> None:
+    rows, vocab = 32, 176384
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    x = torch.randn((rows, vocab), generator=generator, dtype=dtype, device="cuda")
+    # Interleaved blocks contain eight consecutive lanes every 173 segments.
+    # Exercise the ordinary merge and both sides of each repair threshold.
+    for row, count in enumerate((4, 5, 8, 9, 16, 17, 32, 33)):
+        positions = [(i // 8) * 173 * 8 + i % 8 for i in range(count)]
+        x[row, positions] = 32
+    x[8].fill_(-float("inf"))
+    x[9, 1:] = float("nan")
+    x[10].zero_()
+    x[10, ::2] = -0.0
+    x[11, ::2] = float("inf")
+    temperatures = torch.ones(rows, device=x.device)
+    temperatures[::2] = 0
+
+    def scratch(keep: int) -> MCarryTopKScratch:
+        return allocate_mcap_topk_scratch(rows, vocab, k, x.device, keep_limit=keep)
+
+    expected = _select_out(x, temperatures, k, scratch(reference), unit_temperature=True)
+    chosen = scratch(selected)
+    got = _select_out(x, temperatures, k, chosen, unit_temperature=True)
+    rescore_full_candidates(x, chosen, got[0], got[1], got[2], reference)
+    for actual, want in zip(got, expected, strict=True):
+        assert torch.equal(actual.view(torch.uint8), want.view(torch.uint8))
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("keep", [8, 16, 32])  # type: ignore[misc]
+def test_interleaved_selection_restores_streaming_bits(keep: int) -> None:
+    rows, vocab, k = 7, 176384, 1024
+    generator = torch.Generator(device="cuda").manual_seed(5537)
+    x = torch.randn((rows, vocab), device="cuda", dtype=torch.bfloat16, generator=generator)
+    x[0, :k] = 32  # Winners concentrated in one tile, with a boundary tie.
+    x[0, -1] = 32
+    x[1].zero_()
+    x[1, ::2] = -0.0
+    x[2].fill_(-float("inf"))
+    x[3, ::2] = float("nan")
+    x[3, 1::2] = float("inf")
+    x[3, -7:] = 0
+    temperatures = torch.tensor([0, 1, 0, 1, 1, 1, 1], device=x.device, dtype=torch.float32)
+
+    def scratch(limit: int) -> MCarryTopKScratch:
+        return allocate_mcap_topk_scratch(
+            batch_size=rows, vocab_size=vocab, top_k=k, device=x.device, keep_limit=limit
+        )
+
+    ref = scratch(16)
+    fast = scratch(keep)
+    want = _select_out(x, temperatures, k, ref, unit_temperature=True)
+    got = _select_out(x, temperatures, k, fast, unit_temperature=True)
+
+    def check() -> None:
+        for start in range(0, vocab, 29696):
+            stream_slice(
+                x[:, start : start + 29696],
+                temperatures,
+                k,
+                ref,
+                rows,
+                tile_offset=start // LOCAL_TILE_SIZE,
+            )
+        repair_emit(rows, k, ref, *want)
+        unconstrained_topk_mcap_out(x, temperatures, k, fast, *got, unit_temperature=True)
+        rescore_streaming_candidates(x, temperatures, fast, got[0], got[1], got[2])
+
+    def assert_bits() -> None:
+        for actual, expected in zip(got, want, strict=True):
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+    check()
+    assert_bits()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        check()
+    x.normal_(generator=generator)
+    got[0].fill_(-1)
+    graph.replay()
+    assert_bits()
 
 
 @pytest.mark.l2  # type: ignore[misc]
@@ -1453,8 +1656,8 @@ def test_mcap_interleaved_full_matches_sliced_normalization_parity() -> None:
 
 
 @pytest.mark.l2  # type: ignore[misc]
-def test_mcap_i32_interleaved_and_defensive_guards() -> None:
-    """Cover select='i32' with INTERLEAVE_SEG>0, interleave guards, and rows > gridDim.y."""
+def test_mcap_interleaved_and_defensive_guards() -> None:
+    """Cover interleaved repair, invalid geometry and rows above gridDim.y."""
     vocab_size, top_k = 16384, 128
     tiles, keep, _, _ = mcap_topk_tiling(vocab_size, top_k)
     seg = _resolved_interleave_seg(tiles, keep, top_k)
@@ -1469,33 +1672,26 @@ def test_mcap_i32_interleaved_and_defensive_guards() -> None:
     offsets = torch.arange(24, device="cuda")
     tile0_indices = ((offsets // seg) * tiles) * seg + (offsets % seg)
     logits[1, tile0_indices] = torch.linspace(25.0, 18.0, 24, dtype=torch.bfloat16, device="cuda")
-    # Row 2: near-tied scores triggering i32 surrogate prefix collision + exact repair.
+    # Row 2: scores tied after BF16 rounding.
     logits[2].fill_(1.0)
     logits[2, tile0_indices[:12]] = torch.tensor(
         [1.0 + 1e-4 * i for i in range(12)], dtype=torch.bfloat16, device="cuda"
     )
     temperatures = torch.ones(rows, dtype=torch.float32, device="cuda")
 
-    def run_select(select: str) -> tuple[MCarryTopKScratch, tuple[torch.Tensor, ...]]:
-        sc = allocate_mcap_topk_scratch(rows, vocab_size, top_k, logits.device, select=select)
-        out = (
-            torch.empty((rows, top_k), dtype=torch.int32, device="cuda"),
-            torch.empty((rows, top_k), dtype=torch.float32, device="cuda"),
-            torch.empty((rows, top_k), dtype=torch.bool, device="cuda"),
-            torch.empty((rows,), dtype=torch.int32, device="cuda"),
-        )
-        unconstrained_topk_mcap_out(logits, temperatures, top_k, sc, *out)
-        return sc, out
-
-    sc_i64, out_i64 = run_select("i64")
-    sc_i32, out_i32 = run_select("i32")
-    assert sc_i32.repair_flag[0].item() == 0
-    assert sc_i32.repair_flag[1].item() == 1
-    assert torch.equal(out_i32[0], out_i64[0])
-    assert torch.equal(out_i32[1], out_i64[1])
-    assert torch.equal(out_i32[2], out_i64[2])
-    assert torch.equal(out_i32[3], out_i64[3])
-    assert sc_i64.repair_flag[0].item() == 0
+    sc_i64 = allocate_mcap_topk_scratch(rows, vocab_size, top_k, logits.device)
+    out = (
+        torch.empty((rows, top_k), dtype=torch.int32, device="cuda"),
+        torch.empty((rows, top_k), dtype=torch.float32, device="cuda"),
+        torch.empty((rows, top_k), dtype=torch.bool, device="cuda"),
+        torch.empty((rows,), dtype=torch.int32, device="cuda"),
+    )
+    unconstrained_topk_mcap_out(logits, temperatures, top_k, sc_i64, *out)
+    assert sc_i64.repair_flag[:2].tolist() == [0, 1]
+    assert torch.equal(out[0], logits.argsort(descending=True, stable=True)[:, :top_k])
+    expected = logits.float().log_softmax(-1).gather(1, out[0].long())
+    torch.testing.assert_close(out[1], expected, atol=1e-5, rtol=1e-5)
+    assert out[2].all() and (out[3] == top_k).all()
 
     # Defensive guard: _launch_local_slice rejects invalid interleave preconditions.
     with pytest.raises(ValueError, match="interleaved tiling requires"):

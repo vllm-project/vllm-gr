@@ -432,19 +432,28 @@ def test_common_prefill_grid_and_head_defaults_round_trip() -> None:
         assert custom.deployment.head_slice == overrides["head_slice"]
 
 
-def test_topk_selection_config_round_trip(tmp_path: Path) -> None:
-    assert load_gr_config().deployment.topk_select == "i64"
+def test_topk_backend_is_worker_owned(tmp_path: Path) -> None:
     path = tmp_path / "selector.yaml"
     path.write_text("gr:\n  topk_select: flash_sliced\n")
-    sliced = load_gr_config(path)
-    assert sliced.deployment.topk_select == "flash_sliced"
-    assert gr_config_from_mapping(gr_config_to_mapping(sliced)) == sliced
-    config = load_gr_config(path, overrides={"topk_select": "flash_wide"})
-    assert config.deployment.topk_select == "flash_wide"
-    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
-    for invalid in ("wide", None):
+    with pytest.raises(ValueError, match="topk_select"):
+        load_gr_config(path)
+    for selector in ("i64", "i32", "flash", "flash_wide"):
         with pytest.raises(ValueError, match="topk_select"):
-            load_gr_config(path, overrides={"topk_select": invalid})
+            load_gr_config(overrides={"topk_select": selector})
+
+
+def test_projection_budget_overrides_and_validation(tmp_path: Path) -> None:
+    path = tmp_path / "budget.yaml"
+    path.write_text("gr:\n  head_slice_max_mb: 128\n")
+    assert load_gr_config().deployment.head_slice_max_mb == "auto"
+    assert load_gr_config(path).deployment.head_slice_max_mb == 128
+    for value in ("auto", 0, 128.5, 4096):
+        config = load_gr_config(path, overrides={"head_slice_max_mb": value})
+        assert config.deployment.head_slice_max_mb == value
+        assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    for invalid in (True, -1, None, float("nan"), float("inf"), "128"):
+        with pytest.raises(ValueError, match="head_slice_max_mb"):
+            load_gr_config(path, overrides={"head_slice_max_mb": invalid})
 
 
 def test_driver_rejects_mapping_in_place_of_file() -> None:

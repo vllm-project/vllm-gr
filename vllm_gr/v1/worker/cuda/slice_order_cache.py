@@ -154,67 +154,13 @@ class SliceOrderCache:
 
 def prepare_slice_cache(runner: Any) -> None:
     """Run after a complete load or in-place reload, outside graph capture."""
-    from vllm_gr.config import resolve_candidate_width
-    from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-    from vllm_gr.ops.cuda.unconstrained_topk_mcap import warmup_flash_sliced
-    from vllm_gr.v1.worker.cuda.decode_shapes import (
-        admitted_decode_batch_sizes,
-        decode_input_widths,
-    )
-    from vllm_gr.v1.worker.cuda.head_projection import (
-        SLICE_AUTO,
-        head_slice_plan,
-        unconstrained_head_weight,
-    )
-    from vllm_gr.v1.worker.gr_context import _get_gr_config
     from vllm_gr.v1.worker.lm_head_cache import invalidate_slice_orders
 
-    cfg = _get_gr_config(runner)
-    settings = cfg.deployment
-    if (
-        settings.topk_select != "flash_sliced"
-        or settings.head_slice != "auto"
-        or cfg.beam_max_width is None
-        or cfg.beam_max_decode_steps <= 1
-        or configured_constraint_mode(cfg) is not ConstraintMode.NONE
-    ):
+    # The startup sweep has already checked hardware, admitted rows and K.
+    # Only a winning first-slice plan consumes persisted slice orders.
+    pool = getattr(runner, "_beam_postprocess_workspaces", None)
+    if pool is None or not pool.uses_flash_slices:
         return
-    weight = unconstrained_head_weight(runner)
-    if weight is None:
-        return
-    # Admission uses the exact beam_batch_sizes allowlist even in eager mode,
-    # and supported request width schedules can select any Decode input width
-    # up to beam_max_width. Evaluate only those reachable Decode shapes before
-    # paying for a model digest and cache lookup.
-    batch_sizes = admitted_decode_batch_sizes(cfg, runner.vllm_config.scheduler_config)
-    if not batch_sizes:
-        return
-    widths = decode_input_widths(cfg)
-    reachable_rows = {batch * width for batch in batch_sizes for width in widths}
-    min_rows = settings.head_slice_min_rows
-    max_bytes = int(settings.head_slice_max_mb * 2**20)
-    sliced_rows = [
-        rows
-        for rows in reachable_rows
-        if head_slice_plan(
-            rows,
-            weight.shape[0],
-            weight.element_size(),
-            SLICE_AUTO,
-            min_rows,
-            max_bytes,
-        )[0]
-    ]
-    if not sliced_rows:
-        return
-    # Kernel readiness is independent of whether calibration hints are persisted.
-    if weight.is_cuda:
-        warmup_flash_sliced(
-            weight.device,
-            sliced_rows,
-            candidate_width=resolve_candidate_width(cfg),
-            beam_width=cfg.beam_max_width,
-        )
     model = runner.get_model()
     head = model.lm_head
     # Finish queued writes before rescanning a possibly identical weight digest.

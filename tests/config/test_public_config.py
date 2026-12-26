@@ -80,7 +80,19 @@ def test_default_document_declares_every_public_option() -> None:
     # The packaged schedules determine both capacities.
     assert settings.pop("admin_host") == "127.0.0.1"
     assert settings.pop("admin_port") is None
-    assert set(settings) == (set(CONFIG_ATTRIBUTES) - set(CAPACITY_FIELDS)) | OPTION_KEYS | {
+    compatibility = {
+        "unconstrained_head_layout",
+        "head_slice",
+        "head_slice_min_rows",
+        "topk_keep",
+        "topk_select",
+        "enable_radix_topk",
+    }
+    assert not settings.keys() & compatibility
+    assert settings["head_slice_max_mb"] == "auto"
+    assert set(settings) == (
+        (set(CONFIG_ATTRIBUTES) - set(CAPACITY_FIELDS)) | OPTION_KEYS
+    ) - compatibility | {
         "constraint_mode",
         "constraint_table",
     }
@@ -322,12 +334,12 @@ def test_radix_topk_round_trips_through_public_and_worker_config(
     assert load_gr_config(document).enable_radix_topk is enabled
 
     driver_config = SimpleNamespace(additional_config={})
-    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk is False
+    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk == "auto"
     config.write_to_vllm_config(driver_config)
     snapshot = json.loads(json.dumps(driver_config.additional_config))
     assert GRConfig.from_vllm_config(SimpleNamespace(additional_config=snapshot)) == config
     GRConfig().write_to_vllm_config(driver_config)
-    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk is False
+    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk == "auto"
 
 
 @pytest.mark.parametrize("invalid", [None, 1, "true"])  # type: ignore[misc]

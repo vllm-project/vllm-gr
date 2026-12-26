@@ -86,7 +86,8 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
         execution_mask=Mock(),
         beam=SimpleNamespace(
             session=SimpleNamespace(context=SimpleNamespace(decode_step_buf=Mock())),
-            workspace=SimpleNamespace(radix_scratch=None),
+            workspace=SimpleNamespace(selection_graphs={}),
+            runners=(),
         ),
         capture_forward=Mock(return_value=graph),
     )
@@ -130,7 +131,9 @@ def radix_capture_runtime(
     _worker, owner, _graph, _stream, _health = capture_runtime
     workspace = SimpleNamespace(
         radix_scratch=object(),
-        radix_graphs={},
+        auto_group=False,
+        graph_radix=None,
+        selection_graphs={},
         topk_scores=torch.empty(1, 4, 4),
     )
     runner = cast(Any, BeamSearchRunner.__new__(BeamSearchRunner))
@@ -152,6 +155,38 @@ def radix_capture_runtime(
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("use_radix", [True, False])  # type: ignore[misc]
+def test_auto_selection_measures_once_and_binds_each_row(
+    radix_capture_runtime: tuple[CaptureRuntime, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    use_radix: bool,
+) -> None:
+    from vllm_gr.v1.worker.cuda import beam_search_runner as search
+
+    (_, owner, _, _, _), _ = radix_capture_runtime
+    runner = owner.beam.runners[0]
+    workspace = runner.workspace
+    workspace.auto_group = True
+    workspace.selection_scratch = object()
+    workspace.topk_scores = torch.empty(2, 4, 4)
+    choose = Mock(return_value=(use_radix, object()))
+    capture = Mock(return_value=object())
+    monkeypatch.setattr(search, "calibrate_group", choose)
+    monkeypatch.setattr(search.BeamSelectionGraph, "capture", capture)
+    runner.capture_selection()
+    runner.workspace_index = 1
+    runner.capture_selection()
+    runner.capture_selection()
+    assert choose.call_count == capture.call_count == 1
+    assert choose.call_args.kwargs == {"capture": True}
+    assert workspace.graph_radix is use_radix
+    selected = workspace.radix_scratch if use_radix else workspace.selection_scratch
+    assert capture.call_args.args[-1] is selected
+    assert capture.call_args.args[1].data_ptr() == workspace.topk_scores[1].data_ptr()
+    assert workspace.selection_graphs == {0: choose.return_value[1], 1: capture.return_value}
+
+
+@pytest.mark.l1  # type: ignore[misc]
 def test_radix_capture_refusal_preserves_forward_graph(
     radix_capture_runtime: tuple[CaptureRuntime, Mock],
 ) -> None:
@@ -164,7 +199,7 @@ def test_radix_capture_refusal_preserves_forward_graph(
 
     assert _capture(worker)
     assert owner.graph is graph
-    assert owner.beam.workspace.radix_graphs == {}
+    assert owner.beam.workspace.selection_graphs == {}
     assert operations.call_count == 2
     assert owner.closed
     health.assert_called_once_with(torch.device("cpu"))
@@ -195,7 +230,7 @@ def test_radix_warmup_and_fatal_capture_failures_abort_startup(
         _capture(worker)
     assert caught.value is error
     assert owner.graph is None
-    assert owner.beam.workspace.radix_graphs == {}
+    assert owner.beam.workspace.selection_graphs == {}
     assert owner.closed
     graph.clear.assert_called_once_with()
     health.assert_not_called()
@@ -224,7 +259,7 @@ def test_radix_capture_refusal_requires_healthy_device(
     with pytest.raises(RuntimeError, match=expected):
         _capture(worker)
     assert owner.graph is None
-    assert owner.beam.workspace.radix_graphs == {}
+    assert owner.beam.workspace.selection_graphs == {}
     assert owner.closed
     graph.clear.assert_called_once_with()
 
@@ -264,27 +299,32 @@ def test_success_publishes_only_after_release_and_sync(
     "hooks_type,profile_only",
     [(CudaStageHooksV2, False), (CudaStageHooksV2, True)],
 )
-def test_startup_summarizes_radix_capture_across_batches(
+@pytest.mark.parametrize("radix", [False, True])  # type: ignore[misc]
+def test_startup_summarizes_selection_capture_across_batches(
     capture_runtime: CaptureRuntime,
     hooks_type: type[CudaStageHooks],
     profile_only: bool,
+    radix: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
-        BeamRadixSelectionGraph,
-    )
     from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
+    from vllm_gr.v1.worker.cuda.beam_selection_graph import (
+        BeamSelectionGraph,
+    )
 
     worker, owner, graph, _stream, _health = capture_runtime
     update_worker_config(
         worker,
-        enable_radix_topk=True,
+        enable_radix_topk=radix,
         deployment=DeploymentOptions(beam_batch_sizes=(2, 4)),
     )
     worker.vllm_config.scheduler_config.max_num_seqs = 4
     workspace = SimpleNamespace(
-        radix_scratch=object(),
-        radix_graphs={},
+        radix_scratch=object() if radix else None,
+        auto_group=False,
+        graph_radix=None,
+        selection_scratch=object(),
+        selection_graphs={},
         topk_scores=torch.empty(4, 4, 4),
     )
     owner.beam.workspace = workspace
@@ -309,7 +349,7 @@ def test_startup_summarizes_radix_capture_across_batches(
 
     monkeypatch.setattr(stages, "get_stage_runner", prepare_stage)
 
-    # Row 0 is reused. Row 1 succeeds on retry, and only row 2 uses eager Radix.
+    # Row 0 is reused. Row 1 succeeds on retry, and only row 2 uses eager selection.
     capture_results = iter((object(), None, object(), None, object()))
 
     def capture_selection(*_args: Any) -> object | None:
@@ -317,11 +357,13 @@ def test_startup_summarizes_radix_capture_across_batches(
         return next(capture_results)
 
     capture = Mock(side_effect=capture_selection)
-    monkeypatch.setattr(BeamRadixSelectionGraph, "capture", capture)
+    monkeypatch.setattr(BeamSelectionGraph, "capture", capture)
     info = Mock()
     monkeypatch.setattr(startup.logger, "info", info)
 
     assert capture_multibatch_forward(worker, profile_only=profile_only)
+    scratch = workspace.radix_scratch if radix else workspace.selection_scratch
+    assert all(call.args[3] is scratch for call in capture.call_args_list)
     assert [call.args[1].data_ptr() for call in capture.call_args_list] == [
         workspace.topk_scores[row].data_ptr() for row in (0, 1, 1, 2, 3)
     ]
@@ -330,7 +372,7 @@ def test_startup_summarizes_radix_capture_across_batches(
         info.assert_not_called()
     else:
         info.assert_called_once_with(
-            "Radix selection startup capture: captured_rows=%d, eager_rows=%d", 3, 1
+            "Beam selection startup capture: captured_rows=%d, eager_rows=%d", 3, 1
         )
 
 

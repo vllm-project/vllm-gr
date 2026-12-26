@@ -83,23 +83,9 @@ gr:
 
   # GPU: CUDA graphs and vocabulary projection
   adapter_cache_enabled: false             # Cache adapters by B to avoid recapture for dynamic widths. Fixed-width Decode inputs are worker-owned.
-  enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
-  unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.
-                                           # Unconstrained, unquantized FP16/BF16 Qwen3 only; TP=PP=1 and no LoRA.
-  head_slice: auto                         # CUDA Beam: auto by row count; 0 disables; positive requests a tile width.
-                                           # Tile sizes are aligned to the selected reducer's granularity.
-  head_slice_min_rows: 1024                # Minimum logits rows for automatic slicing; nonnegative.
-  head_slice_max_mb: 128                   # Slice budget in MiB; 0 disables budget-based shrinking.
-                                           # Constrained slicing also budgets candidate and normalization storage.
-  topk_keep: 8                             # Local candidates per vocabulary block in CUDA unconstrained Top-K; 1..256.
-                                           # Smaller values reduce merging; exact repair preserves the requested result count.
-  topk_select: i64                         # i64, i32, flash, flash_wide or flash_sliced. See the GPU tuning guide.
-                                           # FlashInfer options apply to unconstrained CUDA selection.
-                                           # flash: at most 256 rows. Both flash and flash_wide reserve full logits.
-                                           # flash_wide: 1024..2048 Decode rows, 16-bit logits, up to 768 MiB.
-                                           # flash_sliced: calibrate the first slice per Decode step and prune by score.
-                                           # Ineligible FlashInfer calls use i64 selection.
+  head_slice_max_mb: auto                 # CUDA Decode projection workspace per worker, in MiB.
+                                           # Reject insufficient budgets without changing numerical results.
   prefix_policy: "off"                      # auto: select shared-prefix segments using calibration and shape; off: disable.
   prefix_min_chain_us: 150.0                 # Minimum predicted unsplit prefix latency for segmentation, in microseconds.
   prefix_calibration: true                 # Reuse calibration cache or measure and save on a miss; false: skip calibration.

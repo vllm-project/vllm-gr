@@ -742,8 +742,6 @@
     "tests/kernels/test_beam_topk_gpu.py::test_hierarchical_topk_matches_reference": "l2",
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_accepts_padded_rows_empty_tiles_and_nan": "l2",
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_counts_only_finite_candidates": "l2",
-    "tests/kernels/test_beam_topk_gpu.py::test_mcap_i32_small_k_repairs_collision_at_cutoff": "l2",
-    "tests/kernels/test_beam_topk_gpu.py::test_mcap_i32_surrogate_stays_bit_exact": "l2",
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_matches_legacy_and_oracle": "l2",
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_matches_legacy_on_onerec_shape": "l2",
     "tests/kernels/test_beam_topk_gpu.py::test_mcap_repair_path_is_exact_and_actually_taken": "l2",

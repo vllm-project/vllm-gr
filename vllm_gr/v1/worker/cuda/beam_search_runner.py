@@ -27,7 +27,10 @@ from vllm_gr.ops.cuda.beam_selection import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
-from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import BeamRadixSelectionGraph
+from vllm_gr.v1.worker.cuda.beam_selection_graph import (
+    BeamSelectionGraph,
+    calibrate_group,
+)
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspace
 
@@ -297,20 +300,32 @@ class BeamSearchRunner:
         """Initialize once from one GPU parent row; generated values stay on GPU."""
         self._advance(token_ids, logprobs, valid_mask, prefill=True)
 
-    def capture_radix_selection(self) -> None:
+    def capture_selection(self) -> None:
         """Bind a decode selection graph to the startup workspace row."""
         workspace = self.workspace
-        scratch = workspace.radix_scratch
         row = self.workspace_index
-        if scratch is not None and row not in workspace.radix_graphs:
-            graph = BeamRadixSelectionGraph.capture(
+        if row not in workspace.selection_graphs:
+            inputs = (
                 self._scratch["parent_scores"],
                 workspace.topk_scores[row],
                 self._scratch["selection_mask"],
-                scratch,
             )
+            radix = workspace.radix_scratch
+            if radix is not None and workspace.auto_group and workspace.graph_radix is None:
+                use_radix, graph = calibrate_group(
+                    *inputs, workspace.selection_scratch, radix, capture=True
+                )
+                if graph is not None:
+                    workspace.graph_radix = use_radix
+            else:
+                scratch = (
+                    radix
+                    if radix is not None and workspace.graph_radix is not False
+                    else workspace.selection_scratch
+                )
+                graph = BeamSelectionGraph.capture(*inputs, scratch)
             if graph is not None:
-                workspace.radix_graphs[row] = graph
+                workspace.selection_graphs[row] = graph
 
     def advance(
         self,
@@ -611,15 +626,21 @@ class BeamSearchRunner:
             )
         elif not final_decode:
             select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
-            radix_scratch = self.workspace.radix_scratch
-            if not prefill and radix_scratch is not None:
-                graph = self.workspace.radix_graphs.get(self.workspace_index)
-                selected = (
-                    graph.replay(*select_inputs, selection_width=width)
-                    if graph is not None
-                    else None
-                )
-                if selected is None:
+            workspace = self.workspace
+            radix_scratch = None if prefill else workspace.radix_scratch
+            graph = None if prefill else workspace.selection_graphs.get(self.workspace_index)
+            selected = None
+            graph_scratch = (
+                radix_scratch
+                if radix_scratch is not None and workspace.graph_radix is not False
+                else workspace.selection_scratch
+            )
+            if graph is not None and graph.scratch is graph_scratch:
+                selected = graph.replay(*select_inputs, selection_width=width)
+            if selected is None:
+                if radix_scratch is not None and (
+                    not workspace.auto_group or workspace.eager_radix
+                ):
                     selected = beam_radix_topk_out(
                         *select_inputs,
                         1,
@@ -629,16 +650,16 @@ class BeamSearchRunner:
                         radix_scratch,
                         mask_invalid_indices=True,
                     )
-            else:
-                selected = _hierarchical_topk_out(
-                    *select_inputs,
-                    1,
-                    rows,
-                    candidate_width,
-                    width,
-                    self.workspace.selection_scratch,
-                    mask_invalid_indices=True,
-                )
+                else:
+                    selected = _hierarchical_topk_out(
+                        *select_inputs,
+                        1,
+                        rows,
+                        candidate_width,
+                        width,
+                        workspace.selection_scratch,
+                        mask_invalid_indices=True,
+                    )
             selected_scores, selected_flat, stride = selected
             _group_beam_outputs_kernel[(1,)](
                 selected_scores,

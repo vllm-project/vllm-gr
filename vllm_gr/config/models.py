@@ -85,16 +85,39 @@ class DeploymentOptions:
     npu_bsnd_capture_specs: str = ""
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
-    head_slice_min_rows: int = 1024
-    head_slice_max_mb: float = 128
+    head_slice_min_rows: int | None = None
+    head_slice_max_mb: float | str = "auto"
     unconstrained_head_layout: str | None = "transposed"
-    topk_keep: int = 8
-    topk_select: str = "i64"
+    topk_keep: int | str = "auto"
     prefix_policy: str = "off"
     prefix_min_chain_us: float = 150.0
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+
+    @property
+    def legacy_slice_min_rows(self) -> int:
+        return 1024 if self.head_slice_min_rows is None else self.head_slice_min_rows
+
+    @property
+    def projection_limit_bytes(self) -> int | None:
+        mb = self.head_slice_max_mb
+        if isinstance(mb, str):
+            return None
+        numerator, denominator = mb.as_integer_ratio()
+        return (numerator << 20) // denominator
+
+    @property
+    def legacy_slice_bytes(self) -> int:
+        # The reference GEMM geometry is independent of the new storage cap.
+        if (
+            self.head_slice == "auto"
+            and self.head_slice_min_rows is None
+            and self.head_slice_max_mb != 0
+        ):
+            return 128 * 2**20
+        limit = self.projection_limit_bytes
+        return 128 * 2**20 if limit is None else limit
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -128,29 +151,18 @@ class DeploymentOptions:
             ):
                 raise ValueError(f"gr.{key} must be strictly increasing")
             object.__setattr__(self, key, tuple(value))
-        for key in (
-            "result_width",
-            "prefill_kv_bound",
-            "topk_keep",
-        ):
+        for key in ("result_width", "prefill_kv_bound"):
             value = getattr(self, key)
-            if value is None and key in ("result_width", "prefill_kv_bound"):
+            if value is None:
                 continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"gr.{key} requires a positive integer")
         if any(v not in SUPPORTED_BEAM_BATCH_SIZES for v in self.beam_batch_sizes):
             raise ValueError("gr.beam_batch_sizes entries must be in 1..8")
-        if self.topk_keep > 256 or self.topk_select not in (
-            "i32",
-            "i64",
-            "flash",
-            "flash_wide",
-            "flash_sliced",
+        if self.topk_keep != "auto" and (
+            type(self.topk_keep) is not int or not 1 <= self.topk_keep <= 256
         ):
-            raise ValueError(
-                "gr.topk_keep must be in 1..256 and topk_select must be "
-                "i32, i64, flash, flash_wide or flash_sliced"
-            )
+            raise ValueError("gr.topk_keep requires auto or an integer in 1..256")
         for key in (
             "beam_only",
             "prefill_graph_enabled",
@@ -161,10 +173,14 @@ class DeploymentOptions:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
             raise ValueError("gr.head_slice requires auto or a nonnegative integer")
-        if type(self.head_slice_min_rows) is not int or self.head_slice_min_rows < 0:
+        if self.head_slice_min_rows is not None and (
+            type(self.head_slice_min_rows) is not int or self.head_slice_min_rows < 0
+        ):
             raise ValueError("gr.head_slice_min_rows requires a nonnegative integer")
         for name in ("head_slice_max_mb", "trie_retention_seconds", "prefix_min_chain_us"):
             value = getattr(self, name)
+            if name == "head_slice_max_mb" and value == "auto":
+                continue
             if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"gr.{name} requires a finite nonnegative number")
         if self.prefix_policy not in (
@@ -505,8 +521,8 @@ class GRConfig:
     )
     """Resolved startup settings shared by the driver and workers."""
 
-    enable_radix_topk: bool = field(
-        default=False,
+    enable_radix_topk: bool | str = field(
+        default="auto",
         metadata={
             "gr": ConfigFieldSpec(
                 "validate_enable_radix_topk",
@@ -514,7 +530,7 @@ class GRConfig:
             )
         },
     )
-    """Opt into Radix Top-K for request-level CUDA Beam Decode selection."""
+    """Time eligible CUDA Beam selectors at startup or override with a boolean."""
 
     user_kv: UserKVConfig = field(
         default_factory=UserKVConfig,

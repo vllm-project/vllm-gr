@@ -15,6 +15,7 @@ import torch
 import triton
 
 from vllm_gr.ops.cuda import beam_state as beam_state_ops
+from vllm_gr.ops.cuda.beam_radix_topk import beam_radix_topk_out
 from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
@@ -324,16 +325,34 @@ class GPUBeamFinalOutput:
                         BLOCK=256,
                     )
                     ranking_scores = self._ranking_scores
-                _, selected_indices, _ = _hierarchical_topk_out(
-                    self._zero_score,
-                    ranking_scores,
-                    None,
-                    1,
-                    1,
-                    capacity,
-                    result_width,
-                    self._selection,
-                )
+                workspace = owner.beam.workspace
+                if (
+                    workspace.terminal_radix
+                    and workspace.radix_scratch is not None
+                    and result_width == workspace.key.beam_width
+                    and capacity == workspace.key.beam_width * workspace.key.top_k
+                ):
+                    _, selected_indices, _ = beam_radix_topk_out(
+                        self._zero_score,
+                        ranking_scores.view(-1)[:capacity],
+                        None,
+                        1,
+                        1,
+                        capacity,
+                        result_width,
+                        workspace.radix_scratch,
+                    )
+                else:
+                    _, selected_indices, _ = _hierarchical_topk_out(
+                        self._zero_score,
+                        ranking_scores,
+                        None,
+                        1,
+                        1,
+                        capacity,
+                        result_width,
+                        self._selection,
+                    )
                 member_offset = _CONTROL_WORDS + request_index * self.layout.member_stride
                 beam_state_ops._pack_final_beams_kernel[(result_width,)](
                     selected_indices,

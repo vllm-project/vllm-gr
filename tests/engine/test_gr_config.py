@@ -647,16 +647,16 @@ def test_native_yaml_types_match_cli_and_python(
     assert from_cli.model == str(tmp_path)
 
 
-@pytest.mark.parametrize("selector", ["flash_wide", "flash_sliced"])  # type: ignore[misc]
-def test_topk_selection_reaches_cli_and_python_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+def test_projection_budget_reaches_cli_and_python_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings = {"constraint_mode": "none", "topk_select": selector}
+    settings = {"constraint_mode": "none", "head_slice_max_mb": 256}
     cli = _parser().parse_args(["serve", str(tmp_path), "--gr-config", json.dumps(settings)])
     cli_args = _serve_engine_args(monkeypatch, cli)
     python_args = prepared_engine_args(model=str(tmp_path), gr=settings)
     for args in (cli_args, python_args):
-        assert GRConfig.from_vllm_config(args).deployment.topk_select == selector
+        assert not hasattr(GRConfig.from_vllm_config(args).deployment, "topk_select")
+        assert GRConfig.from_vllm_config(args).deployment.head_slice_max_mb == 256
 
 
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:

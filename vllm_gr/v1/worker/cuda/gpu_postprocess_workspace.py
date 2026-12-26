@@ -16,9 +16,10 @@ from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 if TYPE_CHECKING:
     from vllm_gr.ops.cuda.beam_radix_topk import BeamRadixScratch
     from vllm_gr.ops.cuda.beam_state import BeamStateScratch
-    from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
-        BeamRadixSelectionGraph,
+    from vllm_gr.v1.worker.cuda.beam_selection_graph import (
+        BeamSelectionGraph,
     )
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection
 
 logger = init_logger(__name__)
 
@@ -92,16 +93,20 @@ class BeamPostprocessWorkspace:
     state_scratch: BeamStateScratch | None = None
     execution_owner: Any = None
 
-    # Optional FlashInfer Top-K input shared by every batch adapter of this
-    # worker. It is allocated with the workspace, during model load, so KV-cache
-    # sizing already counts it. None for non-Flash selectors, unsupported
-    # devices or ineligible batch geometries.
-    flash_logits: torch.Tensor | None = None
+    # Shared by all Decode batch sizes, allocated before KV sizing.
+    decode_logits: torch.Tensor | None = None
+    combine_slices: bool = False
+    transposed_head: torch.Tensor | None = None
+    decode_selections: dict[tuple[int, int], DecodeSelection] = field(default_factory=dict)
+    auto_group: bool = False
+    eager_radix: bool = False
+    terminal_radix: bool = False
+    graph_radix: bool | None = None
 
     # Request-local selection runs serially on the owning stream. Each graph
     # binds one input row while sharing the same output scratch.
     radix_scratch: BeamRadixScratch | None = None
-    radix_graphs: dict[int, BeamRadixSelectionGraph] = field(default_factory=dict)
+    selection_graphs: dict[int, BeamSelectionGraph] = field(default_factory=dict)
 
     @classmethod
     def allocate(
@@ -113,8 +118,6 @@ class BeamPostprocessWorkspace:
         max_decode_steps: int,
         device: torch.device | str,
         logits_dtype: torch.dtype,
-        flash_logits_rows: int = 0,
-        flash_logits_vocab_size: int = 0,
         enable_radix_topk: bool = False,
     ) -> BeamPostprocessWorkspace:
         """Allocate every tensor once; callers retain the returned object."""
@@ -128,13 +131,6 @@ class BeamPostprocessWorkspace:
         from vllm_gr.ops.cuda.beam_selection import allocate_beam_selection_scratch
 
         key = BeamPostprocessWorkspaceKey(beam_width, top_k, logits_dtype)
-        flash_logits = None
-        if flash_logits_rows > 0 and flash_logits_vocab_size > 0:
-            from vllm_gr.ops.cuda.unconstrained_topk_mcap import allocate_flash_logits
-
-            flash_logits = allocate_flash_logits(
-                flash_logits_rows, flash_logits_vocab_size, logits_dtype, resolved_device
-            )
         candidate_shape = (max_batch, beam_width, top_k)
         beam_shape = (max_batch, beam_width)
         sequence_shape = (max_batch, beam_width, max_decode_steps)
@@ -177,7 +173,6 @@ class BeamPostprocessWorkspace:
             selected_flat_indices=device_empty(beam_shape, torch.int32),
             next_sequence=device_empty(sequence_shape, torch.int32),
             selection_scratch=selection_scratch,
-            flash_logits=flash_logits,
             radix_scratch=radix_scratch,
         )
 
@@ -202,8 +197,10 @@ class BeamPostprocessWorkspace:
         )
         if self.state_scratch is not None:
             tensors += self.state_scratch.device_tensors()
-        if self.flash_logits is not None:
-            tensors += (self.flash_logits,)
+        if self.decode_logits is not None:
+            tensors += (self.decode_logits,)
+        if self.transposed_head is not None:
+            tensors += (self.transposed_head,)
         if self.radix_scratch is not None:
             tensors += self.radix_scratch.device_tensors()
         return tensors
@@ -218,6 +215,7 @@ class BeamPostprocessWorkspacePool:
 
     def __init__(self) -> None:
         self._buckets: dict[BeamPostprocessWorkspaceKey, BeamPostprocessWorkspace] = {}
+        self.constrained_budget: int | None = None
 
     def add(self, workspace: BeamPostprocessWorkspace) -> None:
         if workspace.key in self._buckets:
@@ -238,15 +236,18 @@ class BeamPostprocessWorkspacePool:
         return tuple(self._buckets)
 
     @property
+    def uses_flash_slices(self) -> bool:
+        return any(
+            plan.backend == "flash_sliced"
+            for workspace in self._buckets.values()
+            for plan in workspace.decode_selections.values()
+        )
+
+    @property
     def device_memory_bytes(self) -> int:
         """Return the device storage owned by all prewarmed buckets."""
 
         return sum(workspace.device_memory_bytes for workspace in self._buckets.values())
-
-
-def flash_bytes(workspace: Any) -> int:
-    logits = getattr(workspace, "flash_logits", None)
-    return 0 if logits is None else logits.numel() * logits.element_size()
 
 
 def initialize_beam_postprocess_workspaces(
@@ -266,15 +267,7 @@ def initialize_beam_postprocess_workspaces(
 
     from vllm_gr.config import resolve_candidate_width
     from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-    from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
-        FLASH_MAX_TOP_K,
-        flash_logits_rows,
-        flash_wide_logits_rows,
-    )
-    from vllm_gr.v1.worker.cuda.decode_shapes import (
-        admitted_decode_batch_sizes,
-        decode_input_widths,
-    )
+    from vllm_gr.v1.worker.cuda.decode_shapes import admitted_decode_batch_sizes
     from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
@@ -282,7 +275,7 @@ def initialize_beam_postprocess_workspaces(
     if not bool(gr_cfg.beam_worker_decision) or width is None:
         return None
     candidate_width = resolve_candidate_width(gr_cfg)
-    enable_radix_topk = gr_cfg.enable_radix_topk
+    enable_radix_topk = gr_cfg.enable_radix_topk is True
 
     context = getattr(runner, "_beam_context", None)
     # The Beam context is created later, on the first admitted batch, with
@@ -305,39 +298,16 @@ def initialize_beam_postprocess_workspaces(
     head_dtype = getattr(model_config, "head_dtype", None)
     logits_dtype_matches = head_dtype is None or head_dtype == dtype
 
-    # Flash Top-K serves only the unconstrained selector. Reserve its input here,
-    # once per worker, rather than lazily in the first request.
-    # A forced positive head_slice slices every stage, so Flash never runs.
-    flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
-    if (
-        logits_dtype_matches
-        and deployment.topk_select in ("flash", "flash_wide")
-        and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
-        and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)
-    ):
-        if deployment.topk_select == "flash":
-            flash_rows = flash_logits_rows(int(width), resolved_max_batch)
-            flash_vocab_size = int(runner.model_config.get_vocab_size()) if flash_rows else 0
-        elif (
-            gr_cfg.beam_max_decode_steps > 1
-            and dtype in (torch.float16, torch.bfloat16)
-            and candidate_width <= FLASH_MAX_TOP_K
-        ):
-            # Only the wide Decode buffer follows admission. The shared
-            # workspace must still match the Beam context's fixed capacity.
-            vocab = int(runner.model_config.get_vocab_size())
-            flash_rows = flash_wide_logits_rows(
-                vocab,
-                admitted_decode_batch_sizes(
-                    gr_cfg,
-                    runner.vllm_config.scheduler_config,
-                    max_batch=resolved_max_batch,
-                ),
-                decode_input_widths(gr_cfg),
-            )
-            flash_vocab_size = vocab if flash_rows else 0
-
+    unconstrained = configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
+    auto_radix = (
+        gr_cfg.enable_radix_topk == "auto"
+        and unconstrained
+        and gr_cfg.beam_max_decode_steps > 1
+        and 1 < width <= 1024
+        and 1 <= candidate_width <= 1024
+        and torch.version.hip is None
+    )
     key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)
     if existing is not None:
@@ -345,7 +315,8 @@ def initialize_beam_postprocess_workspaces(
         if (
             workspace.max_batch != resolved_max_batch
             or workspace.max_decode_steps != int(gr_cfg.beam_max_decode_steps)
-            or (workspace.radix_scratch is not None) != enable_radix_topk
+            or (not auto_radix and (workspace.radix_scratch is not None) != enable_radix_topk)
+            or (auto_radix and not workspace.auto_group)
         ):
             raise RuntimeError(
                 "prewarmed Beam postprocess workspace geometry changed after "
@@ -360,22 +331,129 @@ def initialize_beam_postprocess_workspaces(
         max_decode_steps=int(gr_cfg.beam_max_decode_steps),
         device=device,
         logits_dtype=dtype,
-        flash_logits_rows=flash_rows,
-        flash_logits_vocab_size=flash_vocab_size,
         enable_radix_topk=enable_radix_topk,
     )
+    if auto_radix:
+        from vllm_gr.ops.cuda.beam_radix_topk import allocate_beam_radix_scratch
+        from vllm_gr.v1.worker.cuda.beam_selection_graph import calibrate_group
+
+        workspace.auto_group = True
+        try:
+            workspace.radix_scratch = allocate_beam_radix_scratch(
+                1, int(width), int(candidate_width), int(width), device
+            )
+            inputs = (
+                workspace.selected_scores[0],
+                workspace.topk_scores[0],
+                workspace.topk_valid_mask[0],
+                workspace.selection_scratch,
+                workspace.radix_scratch,
+            )
+            if gr_cfg.beam_max_decode_steps > 2:
+                workspace.eager_radix, _ = calibrate_group(*inputs, capture=False)
+            workspace.terminal_radix, _ = calibrate_group(*inputs, capture=False, terminal=True)
+        except torch.OutOfMemoryError:
+            workspace.radix_scratch = None
+            workspace.eager_radix = False
+            logger.warning("Insufficient memory for optional Radix selection, using hierarchical")
+    plan_projection = (
+        gr_cfg.beam_max_decode_steps > 1
+        and deployment.head_slice == "auto"
+        and torch.version.hip is None
+    )
+    if (
+        plan_projection
+        and unconstrained
+        and logits_dtype_matches
+        and dtype in (torch.bfloat16, torch.float16)
+    ):
+        from vllm_gr.v1.worker.cuda.head_projection import unconstrained_head_weight
+        from vllm_gr.v1.worker.cuda.postprocess_policy import (
+            projection_budget,
+            reserve_decode_logits,
+        )
+
+        weight = unconstrained_head_weight(runner)
+        if weight is not None and weight.dtype == dtype:
+            batch_sizes = admitted_decode_batch_sizes(
+                gr_cfg, runner.vllm_config.scheduler_config, max_batch=resolved_max_batch
+            )
+            if batch_sizes:
+                layout = None
+                tune = (
+                    deployment.topk_keep == "auto"
+                    and deployment.head_slice_min_rows is None
+                    and deployment.head_slice_max_mb != 0
+                )
+                needs_layout = max(batch_sizes) * int(width) >= deployment.legacy_slice_min_rows
+                if tune and needs_layout:
+                    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+                        _get_unconstrained_head_layout,
+                    )
+
+                    head = runner.model.lm_head
+                    cached = getattr(head, "_gr_unconstrained_head_layout", None)
+                    layout = _get_unconstrained_head_layout(runner)
+                    if cached is None and layout is not None:
+                        # Created outside the native model-load measurement.
+                        workspace.transposed_head = layout[0]
+                budget = projection_budget(runner, weight.device, deployment)
+                calibration: dict[int, int] = {}
+                logits, combine = reserve_decode_logits(
+                    weight,
+                    batch_sizes,
+                    int(width),
+                    candidate_width,
+                    deployment,
+                    budget,
+                    calibration=calibration if layout is not None else None,
+                )
+                workspace.decode_logits = logits
+                workspace.combine_slices = combine
+                if tune and (layout is not None or not needs_layout):
+                    from vllm_gr.v1.worker.cuda.decode_selection import (
+                        calibrate_workspace,
+                    )
+
+                    if layout is None:
+                        transposed = weight.t()
+                    else:
+                        transposed, ready = layout
+                        torch.cuda.current_stream(weight.device).wait_event(ready)
+                    workspace.decode_selections = calibrate_workspace(
+                        runner.model.lm_head,
+                        getattr(model_config, "model", ""),
+                        transposed,
+                        logits,
+                        batch_sizes,
+                        int(width),
+                        candidate_width,
+                        combine,
+                        calibration,
+                    )
+                logger.info(
+                    "CUDA Beam Decode projection: %d bytes (budget %d), combine_slices=%s",
+                    workspace.decode_logits.nbytes,
+                    budget,
+                    workspace.combine_slices,
+                )
     pool = BeamPostprocessWorkspacePool()
+    if plan_projection and not unconstrained:
+        from vllm_gr.v1.worker.cuda.head_projection import eligible_head
+        from vllm_gr.v1.worker.cuda.postprocess_policy import projection_budget
+
+        if eligible_head(runner, allow_fp32_output=True) is not None:
+            pool.constrained_budget = projection_budget(runner, device, deployment)
     pool.add(workspace)
     runner._beam_postprocess_workspaces = pool
     logger.info(
         "vllm-gr: prewarmed CUDA Beam postprocess workspace "
-        "(batch=%d, width=%d, top_k=%d, dtype=%s, device_bytes=%d, flash_logits_bytes=%d)",
+        "(batch=%d, width=%d, top_k=%d, dtype=%s, device_bytes=%d)",
         resolved_max_batch,
         width,
         candidate_width,
         dtype,
         workspace.device_memory_bytes,
-        flash_bytes(workspace),
     )
     return pool
 

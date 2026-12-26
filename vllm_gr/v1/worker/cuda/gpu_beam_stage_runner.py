@@ -32,18 +32,13 @@ from vllm_gr.constraints.versioned_table import (
     current_backend,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
-    FLASH_WIDE_MIN_ROWS,
-    LOCAL_TILE_SIZE,
-)
-from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     MCarryTopKScratch as UnconstrainedTopKScratch,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     allocate_mcap_topk_scratch as allocate_unconstrained_topk_scratch,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
-    repair_emit,
-    stream_slice,
+    rescore_full_candidates,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
@@ -79,6 +74,11 @@ from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamSearchRunner,
 )
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+from vllm_gr.v1.worker.cuda.decode_selection import (
+    DecodeSelection,
+    buffered_logits,
+    select_projected_tiles,
+)
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspaceKey
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import (
     CudaStageHooks,
@@ -95,7 +95,6 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     ProjectionSliceWorkspace,
     head_slice_order,
     head_slice_plan,
-    project_slices,
     projection_accepts,
     unconstrained_head_weight,
     worker_slice_workspace,
@@ -325,11 +324,7 @@ def _get_unconstrained_head_layout(
 
 
 class _HeadLogits:
-    """LM-head logits buffers, allocated only for the mode in use.
-
-    A stage switch releases the inactive mode, so an ``auto`` session never
-    keeps the full-vocabulary buffer alive beside the slice buffer.
-    """
+    """Stage-local buffers and optional preallocated worker storage."""
 
     def __init__(
         self,
@@ -337,10 +332,14 @@ class _HeadLogits:
         device: torch.device,
         workspace: ProjectionSliceWorkspace | None = None,
         *,
-        wide_logits: torch.Tensor | None = None,
+        decode_logits: torch.Tensor | None = None,
+        combine_slices: bool = False,
+        selections: dict[tuple[int, int], DecodeSelection] | None = None,
     ) -> None:
         self._layout = layout
-        self._wide_logits = wide_logits
+        self.decode_logits = decode_logits
+        self.combine_slices = combine_slices
+        self.selections = selections or {}
         self._device = device
         self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
@@ -349,28 +348,14 @@ class _HeadLogits:
     def slice(self) -> torch.Tensor | None:
         return self._workspace.tile
 
-    def can_project_wide(self, rows: int) -> bool:
-        shared = self._wide_logits
-        return (
-            shared is not None
-            and self._layout is not None
-            and FLASH_WIDE_MIN_ROWS <= rows <= shared.shape[0]
-            and shared.shape[1] == self._layout[0].shape[1]
-            and shared.dtype == self._layout[0].dtype
-            and shared.device == self._device
-        )
-
     def full_buffer(self, rows: int) -> torch.Tensor | None:
         """``[rows, vocab]`` logits for the monolithic path."""
 
         if self._layout is None or rows <= 0:
             return None
-        if self._wide_logits is not None and self.can_project_wide(rows):
-            # The exclusive Decode owner consumes the projection on the same
-            # stream. Each stats CTA sanitizes only the tile it just loaded.
-            # No other reader needs the raw logits after Top-K.
-            self.release_full()
-            return self._wide_logits[:rows]
+        if self.decode_logits is not None:
+            vocab = self._layout[0].shape[1]
+            return self.decode_logits.view(-1)[: rows * vocab].view(rows, vocab)
         if self.full is None or self.full.shape[0] < rows:
             self.full = torch.empty(
                 (rows, self._layout[0].shape[1]),
@@ -384,6 +369,9 @@ class _HeadLogits:
 
         if self._layout is None or rows <= 0 or cols <= 0:
             return None
+        if self.decode_logits is not None:
+            # Keep the original contiguous tile stride even for a partial tail.
+            return self.decode_logits.view(-1)[: rows * cols].view(rows, cols)
         return self._workspace.acquire_tile(rows, cols, self._layout[0].dtype)
 
     def release_full(self) -> None:
@@ -529,7 +517,6 @@ class GPUBeamStageRunner:
         host = getattr(worker, "vllm_config", None)
         self.gr_settings = deployment_for(host)
         self._unit_temperature = True
-        self._flash_temperature_ok = True
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
@@ -537,29 +524,21 @@ class GPUBeamStageRunner:
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
-        # The transposed copy is only consumed by the opt-in sliced-head path.
-        # Gate before creating it: the worker cache retains this allocation.
+        # Matching the pre-refactor GEMM also requires its contiguous weight layout.
         self._head_layout = _get_unconstrained_head_layout(worker) if slice_request else None
-        # Opt-in vocabulary slicing: drive the LM head one column block at a time
-        # and reduce each block before moving on.  ``auto`` slices only the
-        # stages whose row count makes it pay; switching modes releases the
-        # inactive logits buffer, so a mixed session keeps at most one of the
-        # full and slice allocations at a time.
         self.hidden: torch.Tensor | None = None
         self._hidden_staging: torch.Tensor | None = None
         self._head_buffers = _HeadLogits(
             self._head_layout,
             beam.state.device,
             worker_slice_workspace(worker, beam.state.device),
-            wide_logits=(
-                beam.workspace.flash_logits
-                if slice_request == SLICE_AUTO and settings.topk_select == "flash_wide"
-                else None
-            ),
+            decode_logits=beam.workspace.decode_logits,
+            combine_slices=beam.workspace.combine_slices,
+            selections=beam.workspace.decode_selections,
         )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
-        self._head_slice_min_rows = settings.head_slice_min_rows
-        self._head_slice_max_bytes = int(settings.head_slice_max_mb * 2**20)
+        self._head_slice_min_rows = settings.legacy_slice_min_rows
+        self._head_slice_max_bytes = settings.legacy_slice_bytes
         self._active_slice_cols = 0
         self.input_ids: torch.Tensor
         self.positions: torch.Tensor
@@ -794,8 +773,6 @@ class GPUBeamStageRunner:
         layout = self._head_layout
         if layout is None:
             return 0
-        if self._flash_temperature_ok and self._head_buffers.can_project_wide(rows):
-            return 0
         use_slicing, cols = head_slice_plan(
             rows,
             int(layout[0].shape[1]),
@@ -823,14 +800,9 @@ class GPUBeamStageRunner:
         counts: torch.Tensor,
         *,
         decode_step: int | None = None,
+        buffered: bool = False,
     ) -> None:
-        """Reduce the LM head one vocabulary block at a time.
-
-        Each block is consumed while it is still in cache, so the full
-        ``[rows, vocab]`` logits matrix never exists. Each block's retained set
-        is merged and repaired on the GPU before the buffer is reused, so no
-        host synchronization or repeated head GEMM is needed for exact Top-K.
-        """
+        """Keep the reference projection and use the calibrated vocabulary selector."""
 
         if hidden.ndim != 2 or hidden.shape[0] != rows or not hidden.is_contiguous():
             raise RuntimeError(
@@ -843,6 +815,34 @@ class GPUBeamStageRunner:
         transposed, ready = layout
         torch.cuda.current_stream(transposed.device).wait_event(ready)
         cols = self._active_slice_cols
+        full = self._head_buffers.decode_logits
+        if (
+            full is not None
+            and self._head_buffers.combine_slices
+            and decode_step is not None
+            and self.dynamic is None
+            and self._unit_temperature
+            and 4 * top_k <= rows <= full.shape[0]
+            and full.shape[1] == transposed.shape[1]
+            and full.dtype == hidden.dtype
+        ):
+            logits = full[:rows]
+            for start in range(0, logits.shape[1], cols):
+                end = start + cols
+                torch.mm(hidden, transposed[:, start:end], out=logits[:, start:end])
+            unconstrained_topk_out(
+                logits,
+                self.temperatures[:rows],
+                top_k,
+                scratch,
+                *candidates,
+                counts,
+                unit_temperature=True,
+            )
+            reference_keep = 16 if top_k == 1024 else 8
+            if scratch.keep_limit != reference_keep:
+                rescore_full_candidates(logits, scratch, *candidates, reference_keep)
+            return
         buffer = self._head_buffers.slice_buffer(rows, cols)
         if buffer is None:
             raise RuntimeError("vocabulary slicing requires a slice logits buffer")
@@ -854,19 +854,22 @@ class GPUBeamStageRunner:
                 self.worker.model.lm_head, decode_step, rows, top_k, transposed.shape[1], cols
             )
         order = plan.order() if plan is not None else None
-        slices = project_slices(hidden, transposed, buffer, order=order)
-        for index, (start, logits) in enumerate(slices):
-            stream_slice(
-                logits,
-                temperatures,
-                top_k,
-                scratch,
-                rows,
-                tile_offset=start // LOCAL_TILE_SIZE,
-                first=index == 0,
-                allow_inplace_flash=plan is not None and self._flash_temperature_ok,
-            )
-        repair_emit(rows, top_k, scratch, *candidates, counts)
+        staged = None
+        if buffered:
+            assert full is not None
+            staged = buffered_logits(full, rows, cols, transposed.shape[1])
+        select_projected_tiles(
+            hidden,
+            transposed,
+            buffer,
+            temperatures,
+            scratch,
+            candidates,
+            counts,
+            full=staged,
+            order=order,
+            allow_inplace_flash=plan is not None,
+        )
         if plan is not None and order is None:
             plan.observe(candidates[0], candidates[2])
 
@@ -900,11 +903,6 @@ class GPUBeamStageRunner:
         execution = self.admit(scheduler_output)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
-        )
-        # Scaling up preserves the ordering of distinct low-precision
-        # inputs. Leave downscaling and its possible underflow on i64.
-        self._flash_temperature_ok = self._unit_temperature or all(
-            0 <= entry.metadata.beam_params.temperature <= 1 for entry in execution.entries
         )
         worker = self.worker
         worker._current_scheduler_output = scheduler_output
@@ -1026,22 +1024,46 @@ class GPUBeamStageRunner:
                         vocab_size = int(self._head_layout[0].shape[1])
                     else:
                         vocab_size = int(model_output.shape[-1])
+                    selection = None
+                    if (
+                        self.dynamic is None
+                        and self._unit_temperature
+                        and (sliced or logits.dtype in (torch.bfloat16, torch.float16))
+                    ):
+                        selection = self._head_buffers.selections.get(
+                            (rows, layout.candidate_top_k)
+                        )
+                    keep = self.gr_settings.topk_keep
+                    if not isinstance(keep, int):
+                        keep = 8
+                    if self._head_buffers.combine_slices and layout.candidate_top_k == 1024:
+                        keep = 16
+                    reference_keep = keep
+                    if selection is not None:
+                        keep = selection.keep
                     if (
                         self.unconstrained_topk_scratch is None
                         or self.unconstrained_topk_scratch.top_k != layout.candidate_top_k
                         or self.unconstrained_topk_scratch.vocab_size != vocab_size
+                        or self.unconstrained_topk_scratch.keep_limit != keep
                     ):
-                        selector = self.gr_settings.topk_select
-                        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
-                            selector = "i64"
                         self.unconstrained_topk_scratch = allocate_unconstrained_topk_scratch(
                             batch_size=len(self.bindings) * self.beam.state.beam_width,
                             vocab_size=vocab_size,
                             top_k=layout.candidate_top_k,
                             device=device,
-                            keep_limit=self.gr_settings.topk_keep,
-                            select=selector,
-                            flash_logits=self.beam.workspace.flash_logits,
+                            keep_limit=keep,
+                        )
+                    scratch = self.unconstrained_topk_scratch
+                    backend = selection.backend if selection is not None else "i64"
+                    if scratch.select != backend or (
+                        scratch.flash_logits is not None and scratch.flash_logits.shape[0] != rows
+                    ):
+                        storage = self._head_buffers.decode_logits
+                        assert storage is not None
+                        plan = selection if selection is not None else DecodeSelection(keep)
+                        self.unconstrained_topk_scratch = plan.bind(
+                            scratch, storage, rows, self._active_slice_cols
                         )
                     if sliced:
                         self._select_from_hidden_slices(
@@ -1052,6 +1074,7 @@ class GPUBeamStageRunner:
                             candidates,
                             self.counts[:rows],
                             decode_step=m.decode_step,
+                            buffered=selection is not None and selection.buffered,
                         )
                     else:
                         unconstrained_topk_out(
@@ -1064,8 +1087,11 @@ class GPUBeamStageRunner:
                             candidates[2],
                             self.counts[:rows],
                             unit_temperature=self._unit_temperature,
-                            allow_scaled_flash=self._flash_temperature_ok,
                         )
+                        if keep != reference_keep:
+                            rescore_full_candidates(
+                                logits, self.unconstrained_topk_scratch, *candidates, reference_keep
+                            )
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:
                     self.dynamic.advance(layout, candidates, m.is_last_stage)

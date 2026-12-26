@@ -17,14 +17,3 @@ def admitted_decode_batch_sizes(
     if max_batch is not None:
         limit = min(limit, int(max_batch))
     return tuple(size for size in config.deployment.beam_batch_sizes if size <= limit)
-
-
-def decode_input_widths(config: Any) -> range:
-    """Return every Decode input width a supported CUDA request can reach.
-
-    CUDA accepts request-level dynamic widths and per-parent candidate
-    schedules, so a request can use any input width from 1 through the
-    configured Beam width.
-    """
-    width = int(config.beam_max_width or 0)
-    return range(1, width + 1)

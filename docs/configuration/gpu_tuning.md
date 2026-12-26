@@ -80,12 +80,7 @@ gr:
   prefill_flash_attn_version: auto
   enable_short_suffix_attention: true
   prefix_policy: "off"
-  unconstrained_head_layout: transposed
-  head_slice: auto
-  head_slice_min_rows: 1025
-  head_slice_max_mb: 128
-  topk_keep: 8
-  topk_select: i64
+  head_slice_max_mb: auto
 ```
 
 The example uses a full-projection reference for up to 1,024 Decode rows.
@@ -180,6 +175,95 @@ for the native engine and GR capacity relationship.
 
 ## LM head projection and slicing
 
+For eligible CUDA Decode, omit `gr.head_slice_max_mb` or use `auto`. The
+worker samples free device memory after loading weights and allocating fixed
+Beam buffers. It subtracts the fraction outside `gpu_memory_utilization` and
+any explicit KV cache reservation. The remainder bounds the projection
+workspace. A positive value such as `head_slice_max_mb: 512` places
+an additional 512 MiB ceiling on that worker's projection buffer. Weight
+storage, Top-K scratch, KV, graphs and other model allocations are separate.
+
+Automatic CUDA selection preserves the reference projection geometry.
+A different weight layout, row count, vocabulary tile width or reduction
+order can change BF16 logits and FP32 scores. Memory pressure never changes
+these parameters. An insufficient budget reports the minimum bytes and
+the ceiling rounded up to whole MiB.
+
+For eligible unconstrained Qwen3 heads (unquantized contiguous FP16/BF16,
+TP=PP=1, no LoRA, full vocabulary), the worker retains a contiguous
+transposed weight and reserves one reusable buffer before KV sizing. The
+buffer covers the largest projection across admitted batch sizes and
+reachable input widths, including widths immediately below the slicing
+threshold. No request queries free memory.
+
+- Below 1,024 rows the default projection uses one GEMM. Larger projections
+  retain the reference column plan, including its 128 MiB tile sizing
+  heuristic. This heuristic determines GEMM geometry independently of the
+  new memory ceiling. A tile covering the vocabulary uses one GEMM.
+- On compute capability 8.9, an eligible BF16 head with 176,384 tokens
+  and 2,048 hidden features retains joint reduction for fixed widths
+  W=K of 256, 512 and 1024 with at least four requests
+  (rows >= 4K) at unit temperature. It writes column GEMMs
+  directly into the full buffer before a single Top-K. For other sliced
+  projections the worker preserves the streaming order of score normalization.
+- For example, B=4 and W=128 require 172.25 MiB of BF16 logits at this
+  vocabulary size. A 64 MiB ceiling is rejected. B=8 and W=1024 require
+  2,756 MiB for joint reduction.
+- Eligible fixed-width table Decode retains the original vocabulary window,
+  aligned column plan and reduction order. The worker checks the active
+  window at selection time and counts candidate storage and normalization
+  statistics for streaming. Prefill, unsupported projections, dynamic
+  constrained execution and native model fallbacks retain their own allocation
+  behavior.
+
+### Automatic Decode selection
+
+Leave `gr.head_slice_max_mb` unset for the fastest measured compatible
+choice within the worker's available projection budget. For unconstrained
+CUDA with automatic slicing and retention, the worker tries applicable keep
+values from 4, 8, 16 and 32 per admitted batch. It also compares compatible
+FlashInfer kernels with the exact i64 reference when the device supports
+deterministic tie-breaking. Remove `gr.topk_select` from legacy configurations.
+The worker now owns backend selection.
+
+- Prefill and Decode with full logits use the same projection for every
+  choice. The worker times Top-K and any score correction. It preserves
+  the original local tile order and restores the FP32 reduction used by
+  the reference for ordinary and repaired rows.
+- For streamed Decode, timing includes projection. If a full matrix fits
+  alongside the compact GEMM tile, the worker can copy the tiles into
+  that matrix, select once and restore scores in the original contiguous
+  tile order. Copying preserves the GEMM stride, including the last tile.
+- Both intermediate and final Decode look up the same vocabulary plan
+  when their input and candidate widths match. Other temperatures than
+  zero or one, dynamic schedules and unmeasured shapes retain the original
+  selector. A sample match cannot authorize a different GEMM geometry.
+
+The worker uses actual head weights with seeded inputs and compares IDs,
+score bits, masks and counts against the reference. It picks the lowest
+median of five interleaved CUDA event measurements. First startup can
+take several minutes to compile new Triton specializations. The user cache
+stores vocabulary choices by hardware, software, head weights, shape and
+available buffer layout. Cached alternatives must pass the output check
+again.
+
+To audit a new machine, start the same workload with
+`VLLM_GR_SLICE_ORDER_CACHE=0` in the worker environment. At INFO level,
+look for `CUDA Beam` lines with `median_ms` and `selected`. Compare
+times within each line. `Decode-stream` includes projection while
+`Prefill-full` and `Decode-full` start from existing logits. For streamed
+inputs, `buffered=True` means one full vocabulary selection after the
+original tiled projection. `cached` indicates reuse. The per-request
+grouping measurements appear separately as `group eager`, `group replay`
+and `group terminal`. These timings exclude model forward and KV reorder.
+
+### Legacy projection settings
+
+The following controls are accepted for compatibility. An explicit slice
+width, disabled slicing or a disabled transposed head selects the legacy or
+native implementation. The automatic workspace limit applies to eligible
+automatic projection. Use the single budget field for new deployments.
+
 The LM head maps each hidden state to vocabulary logits. Full projection
 produces all R by V values. Vocabulary slicing computes C columns at a
 time, reduces them, and reuses the temporary buffer. The entire effective
@@ -190,16 +274,16 @@ traffic at the expense of extra GEMMs and kernel launches.
 
 | Setting | Principle and tuning guidance |
 | --- | --- |
-| `gr.unconstrained_head_layout` | `transposed` (default) caches a contiguous transposed LM head weight for full and sliced Decode projections. The current path requires compatible unquantized Qwen3 with contiguous FP16/BF16 weights, TP=PP=1 and no LoRA, among other eligibility checks. `null` uses the model's original layout. On models without this optimization, verify the native projection. |
-| `gr.head_slice` | `auto` (default) selects eligible Decode slicing by row count. A positive integer requests a width and bypasses the automatic row threshold; the planner aligns and clamps it. `0` disables tiling and keeps the native projection, including the existing catalog window in table mode. Prefill is unaffected. To isolate unconstrained slicing while retaining its transposed weight path, use `auto` and raise the threshold for the full-projection control. |
-| `gr.head_slice_min_rows` | Default 1024; a nonnegative minimum actual R for automatic slicing. Determine the point at which slicing is beneficial from measured workload shapes. For a full-projection reference, set it above the largest admitted R. |
-| `gr.head_slice_max_mb` | Default 128 MiB. Target budget for the slice workspace; 0 disables budget-based width reduction. Table mode also budgets candidate logits and normalization statistics. This is not a full-engine memory limit. |
+| `gr.unconstrained_head_layout` | `transposed` caches the contiguous transposed weight for direct projection. `null` retains the model implementation. |
+| `gr.head_slice` | `auto` enables automatic projection. A positive integer requests a legacy vocabulary tile width. Zero retains native projection. |
+| `gr.head_slice_min_rows` | Legacy row threshold for automatic vocabulary tiling. The legacy path uses 1024 when omitted. |
+| `gr.head_slice_max_mb` | Defaults to `auto`. Zero selects legacy uncapped tile sizing. Explicit legacy tile widths retain their alignment and soft minimum. |
 
 See the [CUDA stage runner](../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py)
 and [V2 Prefill projection](../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py)
 for the projection eligibility and planning logic.
 
-### Calculate the buffer cost
+### Calculate legacy vocabulary tile costs
 
 ```text
 Full logits bytes  = R * V * s
@@ -209,8 +293,8 @@ LM head FLOPs     ~ 2 * R * H * V
 Transposed weight bytes = H * V * bytes_per_weight
 ```
 
-The shared automatic planner starts by rounding `floor(V / 6)` up to the
-reducer alignment: 1,024 columns for MCAP and 2,048 for table mode. It limits
+The legacy planner rounds `floor(V / 6)` up to the reducer alignment of
+1,024 columns for MCAP and 2,048 for table mode. It limits
 automatic widths to 16,384 through 32,768 columns, then can reduce the width to
 fit the budget down to the minimum tile. Table mode can request a smaller
 explicit width in multiples of 2,048. The unconstrained buffer can exceed a
@@ -244,10 +328,8 @@ independent costs, and leave headroom for workload variation.
    intermediate traffic. A workload dominated by GEMM and additional launches
    may favor full projection. The GPU's advertised bandwidth and compute
    throughput alone cannot select the faster path.
-4. Measure several R values for the same other geometry, and choose a row
-   threshold near an observed latency crossover. Choose a memory-feasible
-   configuration when the full-projection control cannot fit. Use different
-   deployment profiles if one threshold does not serve the workload mix.
+4. For automatic projection, check the startup log for reserved bytes
+   and the available budget. Lowering the cap cannot change GEMM geometry.
 
 ## Top-K selection and merging
 
@@ -258,54 +340,50 @@ enter the final top K. A concentrated score distribution can require repairs
 even when the initial candidate pool contains many more than K elements.
 The final score normalization covers the entire vocabulary.
 
-| Setting | Principle and tuning guidance |
-| --- | --- |
-| `gr.topk_keep` | Default 8, range 1..256. Local retention per row and vocabulary tile, adjusted for K and coverage. More retained entries can reduce repair scans while increasing persistent scratch, sorting work, registers and shared memory. This setting applies to Prefill and Decode. |
-| `gr.topk_select: i64` | Default full 64-bit score and token-ID ordering keys. Use as the first reference for candidate quality and performance. |
-| `gr.topk_select: i32` | Short keys for local selection. Keys can collide near the cutoff and require extra boundary evidence and repair. Test independently with actual scores and K. Check the same logits against the reference before using this path. |
-| `gr.topk_select: flash` | Opt-in FlashInfer Top-K for eligible unsliced CUDA logits. Reserves a worker-shared logits buffer and computes normalization over the full vocabulary. Compare it on eligible small row counts and validate output. |
-| `gr.topk_select: flash_wide` | Opt-in FlashInfer Top-K for 1,024 to 2,048 rows of BF16 or FP16 Decode logits without catalog constraints. Uses full projection instead of automatic slicing when the shared buffer covers the batch. |
-| `gr.topk_select: flash_sliced` | Keep automatic vocabulary slicing and use the first slice to establish a per-row score cutoff. Eligible calls use FlashInfer on that slice. No full-vocabulary FlashInfer buffer is reserved. |
+For unconstrained fixed-width CUDA search with W from 2 through 1024
+and K up to 1024, the worker compares hierarchical and Radix selection
+for intermediate Decode and for terminal ranking. Each request selects
+independently, so these measurements use one workspace row. The worker
+checks the ordered indices and score bits and times eager and captured
+execution separately. Each additional row captures its own graph for
+the measured winner. Terminal ranking uses the measured choice when the
+candidate pool has W x K entries and the request returns W winners.
+Other result sizes keep hierarchical ranking. The legacy
+`gr.enable_radix_topk` boolean overrides automatic selection.
 
-The `flash` selector requires a compatible FilteredTopK implementation, at most
-256 rows within the reserved geometry, and temperatures of 0 or 1. Single-row
-calls with K below 1024 retain the regular selector. The hardware probe checks
-at least 128 KiB of shared memory per SM. Ineligible calls fall back to `i64`.
-For example, L20 lacks the required capacity. Forced positive head-slice widths
-disable the Flash buffer reservation. A `head_dtype` override that differs from
-the model dtype also disables the reservation for `flash` and `flash_wide`,
-because runtime selection rejects logits whose dtype differs from the buffer.
-Record actual dispatch and include the reserved buffer in memory measurements.
+The worker uses i64 ordering keys for the reference and keeps lower
+token IDs first on ties. Automatic retention starts at 8, or 16 for
+K=1024 on the joint-reduction workspace. An integer `gr.topk_keep` in
+1..256 overrides calibration for compatibility.
 
-The `flash_wide` selector requires temperatures in [0, 1], a compatible
-FilteredTopK implementation, and a worker-shared buffer of at most 768 MiB.
-For a 176,384-token vocabulary and 2,048 rows the reservation is 689 MiB. With
-`head_slice: auto` the eligible transposed head projects directly into this
-buffer. The selector sanitizes logits in place, computes normalization
-statistics over each full row and runs deterministic Top-K in the logits
-dtype. It calculates FP32 log probabilities only for selected candidates.
-A native head needs its own logits in addition to this reservation.
-At load time the worker sizes this buffer from the prompt counts admitted by
-`gr.beam_batch_sizes` within the scheduler limit and from the Decode input
-widths requests can select, capped by the 768 MiB budget. With the default
-`[1, 2, 4]` prompt counts, beam width 128 reserves none and beam width 256
-reserves 1,024 rows. Request width schedules can select any Decode input width
-up to `gr.beam_max_width`, so the reservation covers the widest reachable
-shape. Prefill-only workers and forced positive slice widths disable the
-reservation. Ineligible batches keep the original projection policy and
-`i64` selection. The default selector remains `i64`.
+### FlashInfer eligibility
 
-For unconstrained CUDA Decode with `head_slice: auto`, use `flash_sliced` to
-keep the slice memory budget. Forced slice widths, `head_slice: 0`, Prefill
-and unsliced calls retain `i64` selection.
+The startup probe checks for at least 128 KiB of shared memory per SM
+before loading FilteredTopK. L20 skips this step after the hardware
+check. Unsupported installations and shapes keep i64. A trial that
+falls back to i64 cannot win as FlashInfer. The following names appear
+in the worker logs.
 
-With `flash_sliced`, an eligible worker restores the slice order at model
-load. The worker evaluates automatic slicing for every Decode shape reachable
-from the exact prompt counts in `gr.beam_batch_sizes` within the scheduler
-limit and from the supported Decode input widths. Eager execution admits the
-same exact prompt counts. If none of those shapes can use automatic slicing,
-it skips the model hash and cache lookup. The first request can use an
-existing hint immediately. CUDA graph capture does not collect calibration
+- `flash` compares full-logits Top-K with K up to 2048. The normalization
+  uses the reference tile order and corrects for the original repair path.
+- `flash_wide` selects from assembled logits with K up to 2048. It requires space for
+  both the original projection tile and the assembled matrix.
+- `flash_sliced` selects the first projected slice for K of 128, 256,
+  512 or 1024. Subsequent tiles can skip local sorting when
+  their maximum is strictly below the running cutoff. All tiles still
+  contribute to normalization.
+
+These kernels reuse the projection storage under the same memory ceiling.
+The input to each FlashInfer call must fit the CUDA grid and 32-bit
+offsets (up to 65,535 rows and `2^31` elements). For sliced selection,
+these limits apply to the first slice.
+The worker probes only shapes it can measure before serving. It includes
+FlashInfer availability and version in cached backend decisions. Temperature
+scaling, dynamic widths and unmeasured shapes keep i64.
+
+When `flash_sliced` wins, the worker loads preferred first-slice orders at
+startup. The first request can use an existing hint immediately.
+CUDA graph capture does not collect calibration
 data. On a miss, the worker counts valid candidates by slice in the first
 two inference batches for each Decode step, projection row count, K,
 vocabulary size and slice width.
@@ -349,30 +427,8 @@ Use separate cache roots for different traffic distributions, or remove
 the hints while stopped to recalibrate. Changing the traffic mix alone
 does not invalidate the cache. This behavior is independent of JIT warmup.
 
-At model load, the worker probes FilteredTopK for eligible sliced shapes
-even when hint persistence is disabled. A request's `per_parent_beam_widths`
-can raise K above the configured candidate width, up to the stage's retained
-width. The worker probes if the scalar K is 128 or 256 or if a per-parent
-override can reach 128. Larger unsupported scalar values alone do not
-trigger a probe. The workspace keeps its configured size.
-
-On compatible devices, the first slice uses FlashInfer for BF16 or FP16
-logits with more than 256 rows, K of 128 or 256 and temperatures in [0, 1].
-Each row's current Kth score bounds later selection. Only tiles with a
-strictly lower maximum can skip selection. Ties still participate in token-ID
-ordering and all tiles contribute to normalization.
-
-Both modes rank the original sanitized logits. For a temperature such
-as 0.6, dividing before storing the BF16 or FP16 ranking keys can turn
-distinct logits into ties. The normalization scan and the selected scores
-use FP32 temperature scaling. Zero retains the existing behavior of one.
-If any request has temperature above one, the batch keeps the i64 selector
-for the full vocabulary or the first slice. The `flash` mode for small
-batches still requires temperatures of zero or one.
-
-Measure both modes on representative requests. Full projection avoids repeated
-merges. Slicing can save memory and skip more work when the highest scores
-cluster in one slice. Neither mode guarantees lower latency across workloads.
+Recheck the startup timings on each device and measure the selected path
+on representative requests. Input distributions can change pruning costs.
 
 See the [selection implementation](../../vllm_gr/ops/cuda/unconstrained_topk_mcap.py)
 and [postprocess workspace](../../vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py).
@@ -609,13 +665,10 @@ other workloads and GPU models require new measurements.
 
 ## Recommended starting points by GPU
 
-Start with i64, a feasible full-projection reference, and the packaged
-`topk_keep: 8`. Compare 16 and 32 at fixed workload geometry. For a small K,
-local retention up to K can remove i64 truncation repairs. For larger K, use
-the merge geometry and compiled resource checks to select additional values.
-Set the automatic slicing threshold above the largest reference R. Choose
-slice budgets from actual available memory and compare full and sliced
-projection when both fit.
+Start with the automatic projection budget and i64 selection. Check the
+reserved bytes and the admitted batch sizes. If peak memory is too high,
+reduce the maximum admitted batch size or width and revalidate your workload.
+The hardware notes below are for further investigation.
 
 | GPU | Nominal memory | Opt-in shared memory per thread block | Initial tuning priority |
 | --- | ---: | ---: | --- |

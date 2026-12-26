@@ -147,8 +147,6 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
         max_decode_steps=3,
         device=runner.device,
         logits_dtype=torch.float16,
-        flash_logits_rows=0,
-        flash_logits_vocab_size=0,
         enable_radix_topk=enable_radix_topk,
     )
     runner._beam_context = SimpleNamespace(max_batch=capacity)
@@ -164,6 +162,7 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
 def _flash_runner(
     *,
     constrained: bool = False,
+    auto_group: bool = False,
     beam_width: int = 64,
     width_schedule: tuple[int, ...] | None = None,
     candidate_schedule: tuple[int, ...] | None = None,
@@ -179,7 +178,7 @@ def _flash_runner(
         DeploymentOptions,
     )
 
-    deployment_options: dict[str, Any] = {"topk_select": "flash", **deployment}
+    deployment_options = deployment
     if width_schedule is not None:
         deployment_options["beam_width"] = width_schedule
     if candidate_schedule is not None:
@@ -188,6 +187,7 @@ def _flash_runner(
         beam_worker_decision=True,
         beam_max_width=beam_width,
         beam_max_decode_steps=max_decode_steps,
+        enable_radix_topk="auto" if auto_group else False,
         constraint=(
             table_constraint(max_top_k=beam_width)
             if constrained
@@ -208,175 +208,282 @@ def _flash_runner(
     )
 
 
-@pytest.mark.parametrize(
-    ("deployment", "rows"),
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("batch", "limit", "free_mib", "fits"),
     [
-        ({}, 256),
-        ({"topk_select": "i64"}, 0),
-        ({"topk_select": "flash_wide"}, 0),
-        ({"head_slice": 16384}, 0),
-        ({"head_slice": 0}, 256),
+        (4, "auto", 4096, True),
+        (2, "auto", 4096, True),
+        (4, 1378, 4096, True),
+        (4, 1377, 4096, False),
+        (4, "auto", 128, False),
     ],
-)  # type: ignore[misc]
-def test_workspace_reserves_shared_flash_logits_before_kv_cache_sizing(
-    monkeypatch: pytest.MonkeyPatch, deployment: dict[str, Any], rows: int
-) -> None:
-    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
-        BeamPostprocessWorkspace,
-    )
-
-    seen: dict[str, Any] = {}
-
-    def allocate(**kwargs: Any) -> Any:
-        seen.update(kwargs)
-        buffer = torch.empty((kwargs["flash_logits_rows"], 4), dtype=torch.bfloat16)
-        return SimpleNamespace(
-            key=workspace_support.BeamPostprocessWorkspaceKey(64, 64, torch.bfloat16),
-            max_batch=kwargs["max_batch"],
-            max_decode_steps=3,
-            device_memory_bytes=buffer.numel() * buffer.element_size(),
-            flash_logits=buffer if kwargs["flash_logits_rows"] else None,
-        )
-
-    monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", allocate)
-    runner = _flash_runner(**deployment)
-    runner.model_memory_usage = 0
-    wrapped = workspace_support.make_load_model_with_beam_postprocess_workspace(
-        lambda self: setattr(self, "model_memory_usage", 1000)
-    )
-    wrapped(runner)
-
-    # Eight prompts at width 64 would need 512 rows, so the buffer covers the
-    # largest eligible batch (four prompts, 256 rows) and is sized from the
-    # model vocabulary, not from the first request.
-    assert seen["flash_logits_rows"] == rows
-    assert seen["flash_logits_vocab_size"] == (176256 if rows else 0)
-    assert runner.model_memory_usage == 1000 + rows * 4 * 2
-
-
-@pytest.mark.parametrize(
-    ("beam_width", "rows"),
-    [
-        # Decode of four requests (4 x 64 rows) already covers Prefill.
-        (64, 256),
-        # No Decode batch fits in 256 rows from width 257 on, but Prefill
-        # still selects one row per request, so eight requests need 8 rows.
-        (512, 8),
-        (1024, 8),
-    ],
-)  # type: ignore[misc]
-def test_workspace_reserves_flash_logits_for_multi_request_prefill(
-    monkeypatch: pytest.MonkeyPatch, beam_width: int, rows: int
-) -> None:
-    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
-        BeamPostprocessWorkspace,
-    )
-
-    allocate = Mock(
-        return_value=SimpleNamespace(
-            key=workspace_support.BeamPostprocessWorkspaceKey(
-                beam_width, beam_width, torch.bfloat16
-            ),
-            max_batch=8,
-            max_decode_steps=3,
-            device_memory_bytes=0,
-        )
-    )
-    monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", allocate)
-    workspace_support.initialize_beam_postprocess_workspaces(_flash_runner(beam_width=beam_width))
-
-    assert allocate.call_args.kwargs["flash_logits_rows"] == rows
-    assert allocate.call_args.kwargs["flash_logits_vocab_size"] == 176256
-
-
-@pytest.mark.parametrize(
-    ("beam_width", "settings", "rows"),
-    [
-        (256, {}, 1024),
-        (128, {}, 0),
-        (256, {"head_slice": 16384}, 0),
-        (256, {"constrained": True}, 0),
-        (256, {"max_num_seqs": 2}, 0),
-        (256, {"max_num_seqs": 4}, 1024),
-        (256, {"max_decode_steps": 1}, 0),
-        (256, {"head_dtype": torch.bfloat16}, 1024),
-        (256, {"head_dtype": torch.float32}, 0),
-        (256, {"head_dtype": torch.float16}, 0),
-        (
-            768,
-            {
-                "width_schedule": (256, 256, 768),
-                "candidate_schedule": (256, 256, 256),
-                "beam_batch_sizes": (1, 2, 4, 8),
-            },
-            2048,
-        ),
-    ],
-)  # type: ignore[misc]
-def test_wide_workspace_eligibility(
+)
+@pytest.mark.parametrize("radix_oom", [True, False])  # type: ignore[misc]
+def test_shared_decode_logits_follow_admission(
+    radix_oom: bool,
     monkeypatch: pytest.MonkeyPatch,
-    beam_width: int,
-    settings: dict[str, Any],
-    rows: int,
+    batch: int,
+    limit: str | int,
+    free_mib: int,
+    fits: bool,
 ) -> None:
-    candidate_width = max(settings.get("candidate_schedule", (beam_width,)))
-    allocate = Mock(
-        return_value=SimpleNamespace(
-            key=workspace_support.BeamPostprocessWorkspaceKey(
-                beam_width, candidate_width, torch.bfloat16
-            ),
-            max_batch=8,
-            max_decode_steps=3,
-            device_memory_bytes=0,
-        )
+    from vllm_gr.v1.worker.cuda import head_projection
+
+    key = workspace_support.BeamPostprocessWorkspaceKey(1024, 1024, torch.bfloat16)
+    workspace = SimpleNamespace(
+        key=key,
+        max_batch=8,
+        max_decode_steps=3,
+        device_memory_bytes=0,
+        decode_logits=None,
+        combine_slices=False,
+        radix_scratch=None,
+        selected_scores=[object()],
+        topk_scores=[object()],
+        topk_valid_mask=[object()],
+        selection_scratch=object(),
     )
+    radix_alloc = Mock(side_effect=torch.OutOfMemoryError if radix_oom else None)
+    monkeypatch.setattr("vllm_gr.ops.cuda.beam_radix_topk.allocate_beam_radix_scratch", radix_alloc)
+    group = Mock(return_value=(False, None))
+    monkeypatch.setattr("vllm_gr.v1.worker.cuda.beam_selection_graph.calibrate_group", group)
+    allocate = Mock(return_value=workspace)
     monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
-    runner = _flash_runner(beam_width=beam_width, topk_select="flash_wide", **settings)
-    workspace_support.initialize_beam_postprocess_workspaces(runner)
-    assert allocate.call_args.kwargs["flash_logits_rows"] == rows
-    assert allocate.call_args.kwargs["flash_logits_vocab_size"] == (176256 if rows else 0)
-    assert allocate.call_args.kwargs["max_batch"] == 8
+    runner = _flash_runner(
+        beam_width=1024,
+        auto_group=True,
+        topk_keep=8,
+        head_slice_max_mb=limit,
+        beam_batch_sizes=(1, batch),
+    )
+    weight = SimpleNamespace(
+        is_cuda=True,
+        dtype=torch.bfloat16,
+        shape=(176384, 2048),
+        element_size=lambda: 2,
+        device=runner.device,
+        new_empty=Mock(return_value=torch.empty(1, device="meta", dtype=torch.bfloat16)),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda worker: weight)
+    probe = Mock(return_value=(free_mib * 2**20, 8192 * 2**20))
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", probe)
+    if not fits:
+        with pytest.raises(ValueError, match="1378 whole MiB"):
+            workspace_support.initialize_beam_postprocess_workspaces(runner, max_batch=8)
+        weight.new_empty.assert_not_called()
+        assert getattr(runner, "_beam_postprocess_workspaces", None) is None
+        return
+    pool = workspace_support.initialize_beam_postprocess_workspaces(runner, max_batch=8)
+    assert workspace_support.initialize_beam_postprocess_workspaces(runner, max_batch=8) is pool
+    allocate.assert_called_once()
+    probe.assert_called_once_with(runner.device)
+    assert workspace.auto_group and not allocate.call_args.kwargs["enable_radix_topk"]
+    radix_alloc.assert_called_once_with(1, 1024, 1024, 1024, runner.device)
+    if radix_oom:
+        assert workspace.radix_scratch is None and not workspace.eager_radix
+        group.assert_not_called()
+    else:
+        assert workspace.radix_scratch is radix_alloc.return_value
+        assert group.call_count == 2
+        assert group.call_args.kwargs == {"capture": False, "terminal": True}
+    assert workspace.combine_slices is (batch == 4)
+    weight.new_empty.assert_called_once_with((4096, 176384) if batch == 4 else (1023 * 176384,))
+    assert workspace.decode_logits is weight.new_empty.return_value
+
+
+def test_decode_selection_revalidates_cached_choice(tmp_path: Path) -> None:
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection, _fastest
+
+    reference = DecodeSelection(8)
+    other = DecodeSelection(16, buffered=True)
+    bits = torch.zeros(1, dtype=torch.float32)
+    calls = []
+    hint = tmp_path / "selection.hint"
+    hint.write_bytes(b"1\n")
+
+    def same(choice: DecodeSelection) -> None:
+        calls.append(choice)
+        bits.zero_()
+
+    choices = [reference, other]
+    assert _fastest(choices, same, (bits,), hint) == other
+    assert calls == choices
+
+    def changed(choice: DecodeSelection) -> None:
+        bits.fill_(-0.0 if choice.buffered else 0.0)
+
+    # Numerical equality is insufficient, even for a previously cached winner.
+    for value in (b"1\n", b"123\n", b"invalid"):
+        hint.write_bytes(value)
+        assert _fastest(choices, changed, (bits,), hint) == reference
+
+    def unavailable(choice: DecodeSelection) -> None:
+        if choice.buffered:
+            raise torch.OutOfMemoryError("scratch unavailable")
+
+    assert _fastest(choices, unavailable, (bits,)) == reference
+
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import FlashSelectionUnavailable
+
+    def fallback(choice: DecodeSelection) -> None:
+        if choice.backend == "flash":
+            raise FlashSelectionUnavailable("unsupported call")
+
+    hint.write_bytes(b"1\n")
+    assert (
+        _fastest([reference, DecodeSelection(8, backend="flash")], fallback, (bits,), hint)
+        == reference
+    )
+
+
+def test_decode_budget_preserves_geometry_under_memory_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.v1.worker.cuda.postprocess_policy import (
+        projection_budget,
+        reserve_decode_logits,
+    )
+
+    cache = SimpleNamespace(gpu_memory_utilization=0.75, kv_cache_memory_bytes=128)
+    runner = SimpleNamespace(vllm_config=SimpleNamespace(cache_config=cache))
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda device: (768, 1024))
+    assert projection_budget(runner, torch.device("cuda"), DeploymentOptions()) == 384
+    for limit, expected in ((1e300, 384), (1e-10, 0), (1 / 8192, 128)):
+        settings = DeploymentOptions(head_slice_max_mb=limit)
+        assert projection_budget(runner, torch.device("cuda"), settings) == expected
+    options = DeploymentOptions()
+    weight = torch.empty((176384, 8), dtype=torch.bfloat16, device="meta")
+    required = 512 * 176384 * 2
+    for cap in ("auto", 172.25, 512):
+        settings = DeploymentOptions(head_slice_max_mb=cap)
+        logits, combine = reserve_decode_logits(weight, (1, 4), 128, 128, settings, required)
+        assert logits.shape == (512, 176384) and not combine
+        assert settings.legacy_slice_bytes == 128 * 2**20
+    with pytest.raises(ValueError, match=f"at least {required} bytes"):
+        reserve_decode_logits(weight, (1, 4), 128, 128, options, required - 1)
+    alloc = Mock(side_effect=torch.OutOfMemoryError("allocation failed"))
+    monkeypatch.setattr(weight, "new_empty", alloc)
+    with pytest.raises(torch.OutOfMemoryError, match="allocation failed"):
+        reserve_decode_logits(weight, (1, 4), 128, 128, options, required)
+    alloc.assert_called_once_with((512, 176384))
+
+    # With two admitted requests the default K=512 shape uses streaming
+    # arithmetic even if a larger buffer is affordable.
+    head = torch.empty((176384, 2048), dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    minimum = 1022 * head.shape[0]
+    staged = 1024 * (head.shape[0] + 29696)
+    for budget, size in ((2 * staged - 1, minimum), (2 * staged, staged)):
+        shapes: dict[int, int] = {}
+        buf, joint = reserve_decode_logits(
+            head, (1, 2), 512, 512, options, budget, calibration=shapes
+        )
+        assert not joint and shapes == {1024: 29696}
+        assert buf.numel() == size
+    shapes = {}
+    buf, joint = reserve_decode_logits(
+        head, (1, 2, 4), 512, 512, options, 2**31, calibration=shapes
+    )
+    assert joint and shapes == {1024: 29696}
+    assert buf.shape == (2048, 176384)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("head_dtype", "rows"),
-    [(None, 256), (torch.bfloat16, 256), (torch.float16, 0), (torch.float32, 0)],
+    ("rows", "k", "cols", "buffered", "expected"),
+    [
+        (1, 128, 176384, False, ["flash"]),
+        (1, 1024, 176384, False, ["flash"]),
+        (256, 256, 176384, False, ["flash"]),
+        (257, 128, 176384, False, ["flash"]),
+        (1024, 128, 29696, True, ["flash_wide", "flash_sliced"]),
+        (1024, 256, 29696, False, ["flash_sliced"]),
+        (1024, 512, 29696, False, ["flash_sliced"]),
+        (2048, 1024, 29696, True, ["flash_wide", "flash_sliced"]),
+        (4096, 256, 16384, True, ["flash_wide", "flash_sliced"]),
+        (4096, 512, 16384, True, ["flash_wide", "flash_sliced"]),
+        (1024, 192, 29696, False, []),
+        (128, 2049, 176384, False, []),
+    ],
 )
-def test_shared_flash_workspace_skips_a_different_head_dtype(
-    monkeypatch: pytest.MonkeyPatch, head_dtype: torch.dtype | None, rows: int
+def test_flash_candidates_follow_actual_storage(
+    rows: int, k: int, cols: int, buffered: bool, expected: list[str]
 ) -> None:
-    allocate = Mock(
-        return_value=SimpleNamespace(
-            key=workspace_support.BeamPostprocessWorkspaceKey(64, 64, torch.bfloat16),
-            max_batch=8,
-            max_decode_steps=3,
-            device_memory_bytes=0,
-        )
-    )
-    monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
-    workspace_support.initialize_beam_postprocess_workspaces(_flash_runner(head_dtype=head_dtype))
-    assert allocate.call_args.kwargs["flash_logits_rows"] == rows
+    from vllm_gr.v1.worker.cuda.decode_selection import _flash_choices
+
+    plans = _flash_choices(rows, 176384, k, 8, cols, buffered)
+    assert [c.backend for c in plans] == expected
+    assert all(c.buffered == (c.backend == "flash_wide") for c in plans)
 
 
-def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("available", [True, False])  # type: ignore[misc]
+def test_flash_sweep_binds_existing_storage(
+    monkeypatch: pytest.MonkeyPatch, available: bool, tmp_path: Path
 ) -> None:
-    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
-        BeamPostprocessWorkspace,
+    from vllm_gr.v1.worker.cuda import decode_selection as ds
+
+    observed = []
+    probe = Mock(return_value=available)
+    monkeypatch.setattr(ds, "flash_supported", probe)
+    monkeypatch.setattr(ds, "version", lambda _: "0.7.6")
+    storage = torch.empty(4 * 32768, dtype=torch.float16)
+    head = torch.zeros((8, 32768), dtype=storage.dtype)
+
+    def select(
+        logits: torch.Tensor,
+        temps: torch.Tensor,
+        k: int,
+        scratch: Any,
+        *outputs: torch.Tensor,
+        **kwargs: Any,
+    ) -> None:
+        observed.append(scratch.select)
+        if scratch.select == "flash":
+            assert kwargs["require_flash"]
+            assert scratch.flash_logits.data_ptr() == storage.data_ptr()
+        for out in outputs:
+            out.zero_()
+
+    monkeypatch.setattr(ds, "unconstrained_topk_mcap_out", select)
+    monkeypatch.setattr(ds, "rescore_full_candidates", Mock())
+    monkeypatch.setattr(ds, "fastest_cuda", lambda choices, *args: choices[-1])
+    choice = ds.calibrate_selection(head, storage, 4, 32768, 128, 8, tmp_path, full_logits=True)
+    probe.assert_called_once()
+    assert ("flash" in observed) == available
+    assert (choice.backend == "flash") == available
+    # A previously successful backend must never be loaded on an ineligible device.
+    probe.return_value = False
+    assert (
+        ds.calibrate_selection(head, storage, 4, 32768, 128, 8, tmp_path, full_logits=True).backend
+        == "i64"
     )
 
-    allocate = Mock(
-        return_value=SimpleNamespace(
-            key=workspace_support.BeamPostprocessWorkspaceKey(64, 64, torch.bfloat16),
-            max_batch=8,
-            max_decode_steps=3,
-            device_memory_bytes=0,
-        )
+
+@pytest.mark.parametrize("method", ["i64", "flash_wide", "flash_sliced"])  # type: ignore[misc]
+def test_only_sliced_winner_uses_slice_order_cache(
+    method: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.v1.worker.cuda import slice_order_cache
+    from vllm_gr.v1.worker.cuda.decode_selection import DecodeSelection
+
+    head = SimpleNamespace()
+    pool = workspace_support.BeamPostprocessWorkspacePool()
+    workspace = SimpleNamespace(
+        key=workspace_support.BeamPostprocessWorkspaceKey(128, 128, torch.bfloat16),
+        decode_selections={(1024, 128): DecodeSelection(8, backend=method)},
     )
-    monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", allocate)
-    runner = _flash_runner(constrained=True)
-    workspace_support.initialize_beam_postprocess_workspaces(runner)
-    assert allocate.call_args.kwargs["flash_logits_rows"] == 0
+    pool.add(cast(Any, workspace))
+    runner = SimpleNamespace(
+        _beam_postprocess_workspaces=pool, get_model=lambda: SimpleNamespace(lm_head=head)
+    )
+    digest = Mock(return_value="test-model")
+    monkeypatch.setattr(slice_order_cache, "_weight_digest", digest)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setenv("VLLM_GR_SLICE_ORDER_CACHE", "1")
+    slice_order_cache.prepare_slice_cache(runner)
+    assert digest.call_count == int(method == "flash_sliced")
+    assert hasattr(head, "_gr_slice_cache") == (method == "flash_sliced")
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -424,94 +531,6 @@ def test_slice_cache_ignores_bad_or_unusable_hints(
     cache.drain()
     assert name.read_text() == "0\n"
     assert list(tmp_path.iterdir()) == [name]
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("width", "limit", "vocab", "batch_sizes", "eligible"),
-    [
-        (128, 8, 176384, (1, 2, 4), False),  # Largest allowed batch is 512 rows.
-        (128, 8, 176384, (1, 2, 4, 8), True),  # Explicitly allowed eight prompts.
-        (128, 4, 176384, (1, 2, 4, 8), False),  # Scheduler limit excludes eight.
-        (256, 2, 176384, (1, 2, 4), False),  # The captured size of four cannot be admitted.
-        (256, 4, 8192, (1, 2, 4), False),  # A single tile covers the entire vocabulary.
-    ],
-)
-def test_slice_cache_uses_admitted_decode_shapes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    width: int,
-    limit: int,
-    vocab: int,
-    batch_sizes: tuple[int, ...],
-    eligible: bool,
-) -> None:
-    from vllm_gr.v1.worker.cuda import head_projection, slice_order_cache
-
-    runner = _flash_runner(
-        beam_width=width,
-        topk_select="flash_sliced",
-        beam_batch_sizes=batch_sizes,
-        max_num_seqs=limit,
-    )
-    head = SimpleNamespace()
-    runner.get_model = lambda: SimpleNamespace(lm_head=head)
-    weight = SimpleNamespace(
-        shape=(vocab, 16), element_size=lambda: 2, is_cuda=True, device=torch.device("cuda:0")
-    )
-    probe = Mock()
-    monkeypatch.setattr("vllm_gr.ops.cuda.unconstrained_topk_mcap._flash_topk_kernel", probe)
-    digest = Mock(return_value="test-model")
-    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
-    monkeypatch.setattr(slice_order_cache, "_weight_digest", digest)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    monkeypatch.delenv("VLLM_GR_SLICE_ORDER_CACHE", raising=False)
-
-    slice_order_cache.prepare_slice_cache(runner)
-
-    assert probe.call_count == int(eligible)
-    assert digest.call_count == int(eligible)
-    assert (getattr(head, "_gr_slice_cache", None) is not None) is eligible
-
-
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("widths", "candidates", "eligible"),
-    [
-        ((64, 256, 256), (64, 64, 64), True),  # A per-parent override can select K=128.
-        ((64, 64, 64), (64, 128, 128), True),  # Scalar K can exceed the beam width.
-        ((64, 64, 64), (64, 256, 256), True),
-        ((64, 64, 64), (64, 192, 192), False),  # An unsupported scalar is not a range.
-        ((64, 64, 64), (64, 512, 512), False),
-        ((64, 64, 64), (64, 64, 64), False),  # Both limits are below 128.
-    ],
-)
-def test_flash_sliced_probe_considers_request_and_configured_widths(
-    monkeypatch: pytest.MonkeyPatch,
-    widths: tuple[int, ...],
-    candidates: tuple[int, ...],
-    eligible: bool,
-) -> None:
-    from vllm_gr.v1.worker.cuda import head_projection, slice_order_cache
-
-    runner = _flash_runner(
-        beam_width=max(widths),
-        width_schedule=widths,
-        candidate_schedule=candidates,
-        topk_select="flash_sliced",
-        beam_batch_sizes=(8,),
-        head_slice_min_rows=512,
-    )
-    runner.get_model = lambda: SimpleNamespace(lm_head=SimpleNamespace())
-    weight = SimpleNamespace(
-        shape=(176384, 16), element_size=lambda: 2, is_cuda=True, device=torch.device("cuda:0")
-    )
-    probe = Mock()
-    monkeypatch.setattr("vllm_gr.ops.cuda.unconstrained_topk_mcap._flash_topk_kernel", probe)
-    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
-    monkeypatch.setenv("VLLM_GR_SLICE_ORDER_CACHE", "0")
-
-    slice_order_cache.prepare_slice_cache(runner)
-
-    assert probe.call_count == int(eligible)
 
 
 def test_flash_sliced_missing_flashinfer_caches_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -570,10 +589,8 @@ def test_slice_cache_tracks_backbone_reload_and_failure(
     )
     runner = cast(Any, CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2))
     runner.get_model = lambda: model
-    runner._beam_postprocess_workspaces = object()
-    runner.vllm_config = _flash_runner(
-        beam_width=256, topk_select="flash_sliced", beam_batch_sizes=(4,)
-    ).vllm_config
+    runner._beam_postprocess_workspaces = SimpleNamespace(uses_flash_slices=True)
+    runner.vllm_config = _flash_runner(beam_width=256, beam_batch_sizes=(4,)).vllm_config
     head = model.lm_head
     key = (0, 1024, 256, 4096, 2048)
     prepare_slice_cache(runner)
@@ -653,7 +670,7 @@ def test_slice_cache_skips_unsupported_byte_views(
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setenv("VLLM_GR_SLICE_ORDER_CACHE", "1")
-    runner = _flash_runner(beam_width=256, topk_select="flash_sliced", beam_batch_sizes=(4,))
+    runner = SimpleNamespace(_beam_postprocess_workspaces=SimpleNamespace(uses_flash_slices=True))
     model: Any = torch.nn.Module()
     model.scale = torch.nn.Parameter(torch.ones(2)[: 2 * length : 2])
     assert model.scale.is_contiguous() and model.scale.stride() == (2,)
@@ -694,12 +711,7 @@ def test_slice_cache_opt_out_keeps_in_memory_calibration(
 ) -> None:
     from vllm_gr.v1.worker.cuda import head_projection, slice_order_cache
 
-    runner = _flash_runner(
-        beam_width=128,
-        topk_select="flash_sliced",
-        beam_batch_sizes=(1, 2, 4, 8),
-        max_num_seqs=8,
-    )
+    runner = SimpleNamespace(_beam_postprocess_workspaces=SimpleNamespace(uses_flash_slices=True))
     head = SimpleNamespace()
     runner.get_model = lambda: SimpleNamespace(lm_head=head)
     weight = torch.empty((176384, 16), device="meta", dtype=torch.bfloat16)
@@ -736,12 +748,7 @@ def test_slice_cache_prunes_stale_digest_directories(
 ) -> None:
     from vllm_gr.v1.worker.cuda import head_projection, slice_order_cache
 
-    runner = _flash_runner(
-        beam_width=128,
-        topk_select="flash_sliced",
-        beam_batch_sizes=(1, 2, 4, 8),
-        max_num_seqs=8,
-    )
+    runner = SimpleNamespace(_beam_postprocess_workspaces=SimpleNamespace(uses_flash_slices=True))
     head = SimpleNamespace()
     runner.get_model = lambda: SimpleNamespace(lm_head=head)
     weight = torch.empty((176384, 16), device="meta", dtype=torch.bfloat16)

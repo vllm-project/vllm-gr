@@ -14,14 +14,12 @@ its flagged tiles.
 from __future__ import annotations
 
 import functools
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import torch
 import triton
 import triton.language as tl
 
-from vllm_gr.config.models import DEFAULT_DEPLOYMENT
 from vllm_gr.logger import init_logger
 from vllm_gr.ops.cuda.topk_sort_key import pack_score_index, unpack_score
 
@@ -34,7 +32,7 @@ LOCAL_TILE_SIZE = 1024
 # write-back and the merge traffic proportional to the read instead of to
 # ``tiles * top_k``.  Lowering it trades local ``tl.topk`` work for a higher
 # chance of the (exact) repair pass, so it stays tunable per deployment.
-LOCAL_KEEP_MAX = DEFAULT_DEPLOYMENT.topk_keep
+LOCAL_KEEP_MAX = 8
 # Width of one chunk in the first merge stage.  The stage is a plain
 # "sort this chunk, keep its best top_k" pass, so the chunk count (not the tile
 # count) bounds the second stage.
@@ -59,11 +57,6 @@ _INTERLEAVE_MIN_TILES = 16
 # Hardware ceiling on CUDA gridDim.y; fall back to row-major grid above this.
 _MAX_GRID_DIM_Y = 65535
 
-# The small and wide FlashInfer policies have independent row budgets.
-FLASH_MAX_ROWS = 256
-FLASH_WIDE_MIN_ROWS = 1024
-FLASH_WIDE_MAX_ROWS = 2048
-FLASH_WIDE_MAX_BYTES = 768 * 2**20
 # FlashInfer's index tie-break runs only in FilteredTopK, which caps K.
 FLASH_MAX_TOP_K = 2048
 # FilteredTopK needs 128 KiB of dynamic shared memory per SM
@@ -71,6 +64,10 @@ FLASH_MAX_TOP_K = 2048
 FLASH_MIN_SHARED_MEMORY_PER_SM = 128 * 1024
 
 logger = init_logger(__name__)
+
+
+class FlashSelectionUnavailable(RuntimeError):
+    """A calibration trial could not run the requested FlashInfer kernel."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +87,7 @@ class MCarryTopKScratch:
     top_k: int
     keep: int
     keep_limit: int = LOCAL_KEEP_MAX
-    select: str = DEFAULT_DEPLOYMENT.topk_select
+    select: str = "i64"
     # The full-vocabulary Flash modes use a worker-owned buffer reserved
     # before KV-cache sizing. Flash on a disposable slice needs no buffer.
     flash_logits: torch.Tensor | None = field(default=None, compare=False)
@@ -120,8 +117,6 @@ def _local_keys_kernel(
     keep_stride,
     partial_stride,
     keep_width,
-    tile_flag,
-    tile_flag_stride,
     tile_offset,
     slice_size,
     tile_count,
@@ -130,12 +125,11 @@ def _local_keys_kernel(
     BLOCK: tl.constexpr,
     KEEP_BLOCK: tl.constexpr,
     NEED_MARGINAL: tl.constexpr,
-    I32_SELECT: tl.constexpr,
-    LANE_BITS: tl.constexpr,
     PEEL_KEEP: tl.constexpr = 0,
     INTERLEAVE_SEG: tl.constexpr = 0,
     TILE_MAJOR: tl.constexpr = True,
     PRUNE: tl.constexpr = False,
+    EXACT_HALF_TILE: tl.constexpr = False,
 ):
     """Logsumexp statistics plus the retained keys of one vocabulary tile."""
 
@@ -165,10 +159,11 @@ def _local_keys_kernel(
         eviction_policy="evict_first",
     )
     values = values.to(tl.float32)
-    temperature_index = tl.where(temperature_count == 1, 0, row)
-    temperature = tl.load(temperatures + temperature_index)
-    temperature = tl.where(temperature == 0.0, 1.0, temperature)
-    values = values / temperature
+    if not EXACT_HALF_TILE:
+        temperature_index = tl.where(temperature_count == 1, 0, row)
+        temperature = tl.load(temperatures + temperature_index)
+        temperature = tl.where(temperature == 0.0, 1.0, temperature)
+        values = values / temperature
     # Non-finite logits cannot produce valid Beam candidates or probability mass.
     values = tl.where((values > -float("inf")) & (values < float("inf")), values, -float("inf"))
     # The normalization statistics stay beside the candidates so the final stage
@@ -191,7 +186,6 @@ def _local_keys_kernel(
                 mask=retained < keep_width,
             )
             tl.store(local_marginal + row * partial_stride + tile, _MAX_I64)
-            tl.store(tile_flag + row * tile_flag_stride + tile, 0)
             return
 
     packed = pack_score_index(values, flat, valid)
@@ -200,55 +194,29 @@ def _local_keys_kernel(
         head = tl.min(packed, axis=0)
         tl.store(local_keys + row * keep_stride + tile * keep_width, head)
         marginal = tl.full((1,), _MAX_I64, tl.int64)
-        tl.store(tile_flag + row * tile_flag_stride + tile, 0)
-    elif I32_SELECT:
-        sort_key = ((packed >> 32) & 0x00000000FFFFFFFF).to(tl.int32)
-        # 21 score bits above 10 lane bits keeps the surrogate non-negative.
-        # The packed key is a *signed* int64: a sort key >= 2**31 wraps into the
-        # negative half, which is what places every positive score ahead of
-        # every negative one.  XOR the prefix sign bit to reproduce that order.
-        unsigned_key = sort_key.to(tl.int64) & 0x00000000FFFFFFFF
-        prefix = (unsigned_key >> (LANE_BITS + 1)) ^ 0x100000
-        surrogate = ((prefix << LANE_BITS) | offsets).to(tl.int32)
-        ranked = ~tl.topk(~surrogate, KEEP_BLOCK)
-        lanes = ranked & ((1 << LANE_BITS) - 1)
-        if INTERLEAVE_SEG > 0:
-            selected_flat = ((lanes // INTERLEAVE_SEG) * tile_count + tile) * INTERLEAVE_SEG + (
-                lanes % INTERLEAVE_SEG
+    elif EXACT_HALF_TILE:
+        # Unscaled fp16/bf16 values have at least 13 trailing zero bits
+        # after widening to fp32. In the signed ordering word these bits
+        # are all copies of its sign bit. Use ten of them for the lane
+        # only during the reduction, then restore the original i64 key.
+        # Interleaving preserves increasing global IDs within one tile.
+        tl.static_assert(BLOCK == 1024 and INTERLEAVE_SEG > 0)
+        high = (packed >> 32).to(tl.int32)
+        cur = (high & -BLOCK) | offsets
+        for idx in tl.static_range(PEEL_KEEP + 1):
+            best = tl.min(cur, axis=0)
+            lane = best & (BLOCK - 1)
+            token = ((lane // INTERLEAVE_SEG) * tile_count + tile) * INTERLEAVE_SEG + (
+                lane % INTERLEAVE_SEG
             )
-        else:
-            selected_flat = tile * BLOCK + lanes
-        selected_local = selected_flat - tile_offset * BLOCK
-        selected_valid = (
-            (selected_flat < vocab_size) & (selected_local < slice_size) & (selected_local >= 0)
-        )
-        selected_values = tl.load(
-            logits + row * logits_stride + selected_local,
-            mask=selected_valid,
-            other=-float("inf"),
-        ).to(tl.float32)
-        selected_values = selected_values / temperature
-        selected_values = tl.where(
-            (selected_values > -float("inf")) & (selected_values < float("inf")),
-            selected_values,
-            -float("inf"),
-        )
-        exact = pack_score_index(selected_values, selected_flat, selected_valid)
-        tl.store(
-            local_keys + row * keep_stride + tile * keep_width + retained,
-            exact,
-            mask=retained < keep_width,
-        )
-        marginal = tl.min(tl.where(retained == keep_width, exact, _MAX_I64), axis=0)
-        max_i32: tl.constexpr = 2147483647
-        last_in = tl.min(tl.where(retained == keep_width - 1, ranked >> LANE_BITS, max_i32), axis=0)
-        first_out = tl.min(tl.where(retained == keep_width, ranked >> LANE_BITS, max_i32), axis=0)
-        # Equal truncated prefixes across the cutoff mean the surrogate cannot
-        # prove an order: let the exact repair pass own this tile.
-        tl.store(
-            tile_flag + row * tile_flag_stride + tile,
-            (last_in == first_out).to(tl.int8),
-        )
+            restored = (best & -BLOCK) | tl.where(best < 0, BLOCK - 1, 0)
+            token_id = tl.where(token < vocab_size, token.to(tl.int64), 0xFFFFFFFF)
+            exact = (restored.to(tl.int64) << 32) | token_id
+            if idx < PEEL_KEEP:
+                tl.store(local_keys + row * keep_stride + tile * keep_width + idx, exact)
+                cur = tl.where(cur == best, 2147483647, cur)
+            else:
+                marginal = exact
     elif PEEL_KEEP > 0:
         # For small retention caps (e.g. keep=8 on BLOCK=1024), peeling
         # PEEL_KEEP (+1 marginal) scalar min reductions avoids Triton's full
@@ -268,7 +236,6 @@ def _local_keys_kernel(
             marginal = tl.min(cur, axis=0)
         else:
             marginal = tl.full((), _MAX_I64, tl.int64)
-        tl.store(tile_flag + row * tile_flag_stride + tile, 0)
     else:
         # Complementing reverses the signed order, so a descending Top-K of the
         # complement is an ascending Top-K of the original packed keys.
@@ -279,7 +246,6 @@ def _local_keys_kernel(
             mask=retained < keep_width,
         )
         marginal = tl.min(tl.where(retained == keep_width, ranked, _MAX_I64), axis=0)
-        tl.store(tile_flag + row * tile_flag_stride + tile, 0)
     if NEED_MARGINAL:
         # Slot ``keep_width`` holds the (keep + 1)-th best key of this tile.
         tl.store(local_marginal + row * partial_stride + tile, marginal)
@@ -395,13 +361,7 @@ def _finalize_kernel(
         theta = tl.min(tl.where(ranks == top_k - 1, key, _MAX_I64), axis=0)
         # A tile is unsafe only if it could contribute more than ``keep`` keys
         # to the global Top-K.  Keys are unique, so the comparison is exact.
-        unsafe = tile_valid & (marginals < theta)
-        previous = tl.load(
-            tile_flag + row * tile_flag_stride + tile_offsets,
-            mask=tile_valid,
-            other=0,
-        )
-        flags = unsafe | (previous != 0)
+        flags = tile_valid & (marginals < theta)
         tl.store(
             tile_flag + row * tile_flag_stride + tile_offsets,
             flags.to(tl.int8),
@@ -491,17 +451,11 @@ def _repair_row_kernel(
                     (values > -float("inf")) & (values < float("inf")), values, -float("inf")
                 )
                 packed = pack_score_index(values, flat, valid)
-                if TOPK_BLOCK == 1:
-                    # The i32 cutoff can require exact repair even for K=1.
-                    # Avoid Triton's scalar reshape in tl.topk(..., 1).
-                    tile_top = tl.min(packed, axis=0, keep_dims=True)
-                    running = tl.minimum(running, tile_top)
-                else:
-                    # The final Top-K accepts unordered keys. When every key
-                    # in this tile survives local selection, merge them as-is.
-                    tile_top = packed if TOPK_BLOCK == BLOCK else ~tl.topk(~packed, TOPK_BLOCK)
-                    both = tl.cat(running, tile_top, can_reorder=True)
-                    running = ~tl.topk(~both, TOPK_BLOCK)
+                # The final Top-K accepts unordered keys. When every key
+                # in this tile survives local selection, merge them as-is.
+                tile_top = packed if TOPK_BLOCK == BLOCK else ~tl.topk(~packed, TOPK_BLOCK)
+                both = tl.cat(running, tile_top, can_reorder=True)
+                running = ~tl.topk(~both, TOPK_BLOCK)
         key = running
 
         tile_offsets = tl.arange(0, SCAN_BLOCK)
@@ -675,12 +629,7 @@ def _stream_slice_kernel(
         mask=tiles < SLICE_TILES,
         other=_MAX_I64,
     )
-    ambiguous = tl.load(
-        tile_flag + row * tile_stride + tile_offset + tiles,
-        mask=tiles < SLICE_TILES,
-        other=0,
-    )
-    flagged = (tiles < SLICE_TILES) & ((marginal < cutoff) | (ambiguous != 0))
+    flagged = (tiles < SLICE_TILES) & (marginal < cutoff)
     tl.store(
         tile_flag + row * tile_stride + tile_offset + tiles,
         flagged.to(tl.int8),
@@ -823,7 +772,7 @@ def allocate_mcap_topk_scratch(
     device: torch.device,
     *,
     keep_limit: int = LOCAL_KEEP_MAX,
-    select: str = DEFAULT_DEPLOYMENT.topk_select,
+    select: str = "i64",
     flash_logits: torch.Tensor | None = None,
 ) -> MCarryTopKScratch:
     if batch_size <= 0:
@@ -891,6 +840,7 @@ def _flash_topk_kernel(device_index: int):
         from flashinfer import top_k as flash_top_k
         from flashinfer.topk import can_implement_filtered_topk
 
+        tie_break = TopKTieBreak.SMALL
         with torch.accelerator.device_index(device_index):
             supported = bool(can_implement_filtered_topk())
     except Exception as exc:  # missing package, API drift or JIT build failure
@@ -907,52 +857,20 @@ def _flash_topk_kernel(device_index: int):
             torch.cuda.get_device_name(device_index),
         )
         return None
-    return flash_top_k, TopKTieBreak.SMALL
+    return flash_top_k, tie_break
 
 
 def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.accelerator.current_device_index()
 
 
-def flash_logits_rows(beam_width: int, max_batch: int) -> int:
-    """Size the shared Flash input for the largest eligible regular batch.
-
-    The regular selector can serve both Prefill and Decode.
-    """
-    if beam_width <= 0 or max_batch <= 0:
-        return 0
-    prefill = min(FLASH_MAX_ROWS, max_batch)
-    decode = min(FLASH_MAX_ROWS // beam_width, max_batch) * beam_width
-    return max(prefill, decode)
-
-
-def flash_wide_logits_rows(
-    vocab_size: int,
-    batch_sizes: Sequence[int],
-    decode_widths: Sequence[int],
-) -> int:
-    """Size the wide Flash input for reachable Decode shapes.
-
-    Each Decode call needs ``batch * input_width`` rows. Only shapes inside
-    the wide selector's row range and byte budget can use the buffer, so
-    reserve the largest such shape, or nothing when none qualifies.
-    """
-    if vocab_size <= 0:
-        return 0
-    max_rows = min(FLASH_WIDE_MAX_ROWS, FLASH_WIDE_MAX_BYTES // (2 * vocab_size))
-    if max_rows < FLASH_WIDE_MIN_ROWS:
-        return 0
-    rows = 0
-    for batch in batch_sizes:
-        if batch <= 0:
-            continue
-        for width in decode_widths:
-            if width <= 0:
-                continue
-            total = batch * width
-            if FLASH_WIDE_MIN_ROWS <= total <= max_rows:
-                rows = max(rows, total)
-    return rows
+def flash_shape_supported(rows: int, vocab: int, k: int) -> bool:
+    """Sanitization uses 32-bit offsets and one CUDA grid axis per row."""
+    return (
+        0 < rows <= _MAX_GRID_DIM_Y
+        and 0 < k <= min(vocab, FLASH_MAX_TOP_K)
+        and rows * vocab <= 1 << 31
+    )
 
 
 def allocate_flash_logits(
@@ -994,13 +912,20 @@ def _flash_stats_kernel(
     partial_stride,
     BLOCK: tl.constexpr,
     TILE_MAJOR: tl.constexpr = False,
+    INTERLEAVE_SEG: tl.constexpr = 0,
 ):
     # Wide Decode can project directly into sanitized. Each element is read
     # and written by exactly one CTA. Adjacent CTAs cover one row for locality.
     row = tl.program_id(1 if TILE_MAJOR else 0)
     tile = tl.program_id(0 if TILE_MAJOR else 1)
     offsets = tl.arange(0, BLOCK)
-    flat = tile * BLOCK + offsets
+    if INTERLEAVE_SEG:
+        # Match the i64 full-logits tile membership and reduction order.
+        flat = ((offsets // INTERLEAVE_SEG) * partial_stride + tile) * INTERLEAVE_SEG + (
+            offsets % INTERLEAVE_SEG
+        )
+    else:
+        flat = tile * BLOCK + offsets
     valid = flat < vocab_size
     values = tl.load(
         logits + row * logits_stride + flat,
@@ -1019,12 +944,13 @@ def _flash_stats_kernel(
     finite = (values > -float("inf")) & (values < float("inf"))
     values = tl.where(finite, values, -float("inf"))
     raw = tl.where(finite, raw, -float("inf"))
-    # pack_score_index treats -0.0 and +0.0 as equal (smaller token ID wins);
-    # FlashInfer's radix keys order +0.0 above -0.0, so store a single zero.
-    values = tl.where(values == 0.0, 0.0, values)
-    tl.store(
-        sanitized + row * sanitized_stride + flat, tl.where(values == 0.0, 0.0, raw), mask=valid
-    )
+    if sanitized is not None:
+        # pack_score_index treats -0.0 and +0.0 as equal (smaller token ID wins);
+        # FlashInfer's radix keys order +0.0 above -0.0, so store a single zero.
+        values = tl.where(values == 0.0, 0.0, values)
+        tl.store(
+            sanitized + row * sanitized_stride + flat, tl.where(values == 0.0, 0.0, raw), mask=valid
+        )
     tile_max = tl.max(values, axis=0)
     shifted = values - tl.where(tile_max == -float("inf"), 0.0, tile_max)
     tile_sum = tl.sum(tl.exp(shifted), axis=0)
@@ -1105,6 +1031,8 @@ def _flash_select(
     *,
     tile_major: bool,
     tile_offset: int = 0,
+    interleave_seg: int = 0,
+    half_tile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Use the same normalization slots and tie break for full and sliced logits."""
     flash = _flash_topk_kernel(_device_index(logits.device))
@@ -1130,11 +1058,15 @@ def _flash_select(
         maxima.stride(0),
         BLOCK=LOCAL_TILE_SIZE,
         TILE_MAJOR=tile_major,
-        num_warps=4,
+        INTERLEAVE_SEG=interleave_seg,
+        num_warps=1 if half_tile else 4,
     )
-    values, indices = flash_top_k(
-        sanitized, top_k, sorted=True, deterministic=True, tie_break=tie_break
-    )
+    try:
+        values, indices = flash_top_k(
+            sanitized, top_k, sorted=True, deterministic=True, tie_break=tie_break
+        )
+    except TypeError as exc:
+        raise FlashSelectionUnavailable(f"Incompatible FlashInfer Top-K API: {exc}") from exc
     return values, indices
 
 
@@ -1154,11 +1086,8 @@ def _flash_topk_out(
     wide = scratch.select == "flash_wide"
     if (
         shared is None
-        or (wide and not FLASH_WIDE_MIN_ROWS <= rows <= FLASH_WIDE_MAX_ROWS)
+        or not flash_shape_supported(rows, vocab_size, top_k)
         or not temperature_supported
-        or (rows == 1 and top_k < 1024)
-        or vocab_size < top_k
-        or top_k > FLASH_MAX_TOP_K
         or rows > shared.shape[0]
     ):
         return None
@@ -1169,7 +1098,19 @@ def _flash_topk_out(
     ):
         _warn_unusable_flash_logits(tuple(shared.shape), shared.dtype)
         return None
-    selected = _flash_select(logits, temperatures, top_k, scratch, shared[:rows], tile_major=wide)
+    # Wide selection consumes the assembled stream, whose reduction always
+    # uses contiguous tiles and four warps. Full inputs follow the i64 layout.
+    keep, segment, half, warps = full_selection_layout(vocab_size, top_k, scratch.keep_limit)
+    selected = _flash_select(
+        logits,
+        temperatures,
+        top_k,
+        scratch,
+        shared[:rows],
+        tile_major=wide,
+        interleave_seg=0 if wide else segment,
+        half_tile=not wide and half and logits.dtype in (torch.float16, torch.bfloat16),
+    )
     if selected is None:
         return None
     values, indices = selected
@@ -1197,6 +1138,20 @@ def _flash_topk_out(
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
         num_warps=4,
     )
+    if not wide and warps != 4:
+        # The four-warp finalizer already matches repaired rows. Recompute
+        # ordinary rows with the same reduction as the reference merge.
+        _rescore(
+            logits,
+            scratch,
+            out_token_ids,
+            out_logprobs,
+            out_valid_mask,
+            tiles,
+            warps,
+            keep,
+            segment,
+        )
     return out_token_ids, out_logprobs, out_valid_mask, out_valid_counts
 
 
@@ -1212,6 +1167,8 @@ def unconstrained_topk_mcap_out(
     *,
     unit_temperature: bool = False,
     allow_scaled_flash: bool = False,
+    require_flash: bool = False,
+    streaming: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write full-vocabulary Top-K/logprobs with one logits scan.
 
@@ -1280,6 +1237,8 @@ def unconstrained_topk_mcap_out(
         )
         if flash_result is not None:
             return flash_result
+    if require_flash:
+        raise FlashSelectionUnavailable("full selection fell back to i64")
 
     tiles, keep, _, _ = mcap_topk_tiling(vocab_size, top_k, scratch.keep_limit)
     interleave_seg = _resolved_interleave_seg(tiles, keep, top_k)
@@ -1292,8 +1251,9 @@ def unconstrained_topk_mcap_out(
         tile_offset=0,
         slice_size=vocab_size,
         interleave_seg=interleave_seg,
+        unit_temperature=unit_temperature,
     )
-    return finish(
+    result = finish(
         rows,
         top_k,
         scratch,
@@ -1305,6 +1265,12 @@ def unconstrained_topk_mcap_out(
         temperatures=temperatures,
         _interleave_seg=interleave_seg,
     )
+    if streaming:
+        # Also restore the streaming order if a wide kernel fell back to i64.
+        rescore_streaming_candidates(
+            logits, temperatures, scratch, out_token_ids, out_logprobs, out_valid_mask
+        )
+    return result
 
 
 def _resolved_interleave_seg(tiles: int, keep: int, top_k: int) -> int:
@@ -1315,28 +1281,21 @@ def _resolved_interleave_seg(tiles: int, keep: int, top_k: int) -> int:
 
 def _local_slice_plan(
     vocab_size: int, top_k: int, scratch: MCarryTopKScratch
-) -> tuple[int, int, int, int, bool, bool, int]:
+) -> tuple[int, int, int, int, bool, int]:
     tiles, keep, candidates, chunk_count = mcap_topk_tiling(vocab_size, top_k, scratch.keep_limit)
     if keep != scratch.keep:
         raise ValueError("bounded Top-K scratch retention width does not match its tiling")
     need_marginal = keep < top_k
-    i32_select = scratch.select == "i32"
-    # The i32 surrogate ranks a truncated key, so it must also retain the value
-    # just below the cutoff to notice a collision there.  That extra slot is
-    # needed even when ``keep == top_k``, where exact i64 selection is already
-    # complete and no marginal is stored.
-    keep_block = triton.next_power_of_2(
-        keep + 1 if need_marginal or (i32_select and keep > 1) else keep
-    )
-    # An ambiguous i32 cutoff can only be resolved by the exact repair pass, so
-    # verification runs even when the marginal check is not needed.
-    # NOTE: the i32 surrogate ranks a truncated key, so ``_finalize_kernel``
-    # only detects a collision at the cutoff (``last_in == first_out``).  A pair
-    # of same-prefix keys that both fall into the dropped set can make the
-    # reported marginal the second-best dropped key.  Default i64 selection is a
-    # strict total order and is unaffected; the monolithic path shares this edge.
-    verify = need_marginal or (i32_select and keep_block > 1)
-    return tiles, keep, candidates, chunk_count, need_marginal, verify, keep_block
+    keep_block = triton.next_power_of_2(keep + int(need_marginal))
+    return tiles, keep, candidates, chunk_count, need_marginal, keep_block
+
+
+def _use_half_tile(segment: int, k: int, keep: int) -> bool:
+    return segment > 0 and 256 <= k <= 1024 and keep <= 16
+
+
+def _final_warps(chunk_width: int, candidates: int) -> int:
+    return 4 if chunk_width == MERGE_CHUNK and 2048 < candidates <= 4096 else 8
 
 
 def _launch_local_slice(
@@ -1350,6 +1309,7 @@ def _launch_local_slice(
     slice_size: int,
     interleave_seg: int = 0,
     prune: bool = False,
+    unit_temperature: bool = False,
 ) -> None:
     if interleave_seg > 0 and (
         tile_offset != 0
@@ -1360,13 +1320,16 @@ def _launch_local_slice(
             "interleaved tiling requires a full-vocabulary scan (tile_offset=0, "
             "slice_size=vocab_size) with LOCAL_TILE_SIZE divisible by interleave_seg"
         )
-    tiles, keep, candidates, _, need_marginal, _, keep_block = _local_slice_plan(
+    tiles, keep, candidates, _, need_marginal, keep_block = _local_slice_plan(
         scratch.vocab_size, top_k, scratch
     )
-    mode = scratch.select
     slice_tiles = -(-slice_size // LOCAL_TILE_SIZE)
-    i32_select = mode == "i32"
-    peel_keep = keep if (not i32_select and 1 <= keep <= _PEEL_KEEP_MAX) else 0
+    exact_half_tile = (
+        unit_temperature
+        and logits.dtype in (torch.float16, torch.bfloat16)
+        and _use_half_tile(interleave_seg, top_k, keep)
+    )
+    peel_keep = keep if exact_half_tile or 1 <= keep <= _PEEL_KEEP_MAX else 0
     # Tile-major grid keeps adjacent tiles of a row resident together in L2,
     # while falling back to row-major if ``rows`` exceeds CUDA's gridDim.y limit.
     tile_major = rows <= _MAX_GRID_DIM_Y
@@ -1384,8 +1347,6 @@ def _launch_local_slice(
         candidates,
         tiles,
         keep,
-        scratch.tile_flag,
-        tiles,
         tile_offset,
         slice_size,
         tiles,
@@ -1394,15 +1355,12 @@ def _launch_local_slice(
         BLOCK=LOCAL_TILE_SIZE,
         KEEP_BLOCK=keep_block,
         NEED_MARGINAL=need_marginal,
-        I32_SELECT=i32_select,
-        LANE_BITS=(LOCAL_TILE_SIZE - 1).bit_length(),
         PEEL_KEEP=peel_keep,
         INTERLEAVE_SEG=interleave_seg,
         TILE_MAJOR=tile_major,
         PRUNE=prune,
-        # 4 warps balances register occupancy for both the bitonic and peeled
-        # paths on BLOCK=1024 tiles.
-        num_warps=4,
+        EXACT_HALF_TILE=exact_half_tile,
+        num_warps=1 if exact_half_tile else 4,
     )
 
 
@@ -1469,14 +1427,17 @@ def finish(
 
     if top_k != scratch.top_k:
         raise ValueError("bounded Top-K scratch shape does not match the requested width")
-    tiles, _, candidates, chunk_count, _, verify, _ = _local_slice_plan(
+    tiles, _, candidates, chunk_count, verify, _ = _local_slice_plan(
         scratch.vocab_size, top_k, scratch
     )
     # A chunk keeps ``chunk_width`` keys and that width is also its slot stride,
     # so ``merge_keys`` has exactly ``chunk_count * chunk_width`` columns.
     chunk_width = merge_chunk_width(top_k)
     chunk_stride = chunk_count * chunk_width
-    if chunk_count > 1:
+    # A full-width chunk cannot discard a key. Skip sorting it twice
+    # while the final sort still fits the same power-of-two network.
+    full_chunks = chunk_width == MERGE_CHUNK and candidates <= 4096
+    if chunk_count > 1 and not full_chunks:
         _merge_chunk_kernel[(rows, chunk_count)](
             scratch.local_keys,
             scratch.merge_keys,
@@ -1491,7 +1452,7 @@ def finish(
         final_input = scratch.merge_keys
         final_stride = chunk_stride
     else:
-        # No inter-CTA reduction is needed for a single candidate chunk.
+        # The final kernel can consume these unranked local keys directly.
         final_input = scratch.local_keys
         final_stride = candidates
     _finalize_kernel[(rows,)](
@@ -1516,7 +1477,7 @@ def finish(
         SCAN_BLOCK=triton.next_power_of_2(tiles),
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
         MERGE_BLOCK=triton.next_power_of_2(max(final_stride, top_k)),
-        num_warps=8,
+        num_warps=_final_warps(chunk_width, candidates),
     )
     if verify and repair_logits is None and not allow_unrepaired:
         raise ValueError(
@@ -1526,8 +1487,7 @@ def finish(
     if verify and repair_logits is not None:
         if temperatures is None:
             raise ValueError("temperatures are required when repair is enabled")
-        # Rare path: rows whose retained set missed global winners (or whose i32
-        # cutoff collided) are rebuilt by folding the row tile by tile.
+        # Rebuild rows whose retained set missed global winners.
         topk_block = triton.next_power_of_2(top_k)
         _repair_row_kernel[(rows,)](
             repair_logits,
@@ -1587,21 +1547,14 @@ def _seed_flash_slice_kernel(
     tl.store(repair_flag + row, 1)
 
 
-_FLASH_SLICE_TOP_K = (128, 256)
+def flash_supported(device: torch.device) -> bool:
+    """Probe once per CUDA device, before including any FlashInfer trials."""
+    return device.type == "cuda" and _flash_topk_kernel(_device_index(device)) is not None
 
 
-def _flash_slice_rows_supported(rows: int) -> bool:
-    return FLASH_MAX_ROWS < rows <= _MAX_GRID_DIM_Y
-
-
-def warmup_flash_sliced(
-    device: torch.device, sliced_rows: Sequence[int], *, candidate_width: int, beam_width: int
-) -> None:
-    """Probe once at load even though sliced Decode needs no full logits buffer."""
-    # Scalar K is fixed. Only per-parent overrides can range up to the retained width.
-    eligible = candidate_width in _FLASH_SLICE_TOP_K or beam_width >= min(_FLASH_SLICE_TOP_K)
-    if eligible and any(map(_flash_slice_rows_supported, sliced_rows)):
-        _flash_topk_kernel(_device_index(device))
+def flash_slice_supported(rows: int, k: int) -> bool:
+    # The seed kernel uses a single power-of-two rank vector.
+    return 0 < rows <= _MAX_GRID_DIM_Y and k in (128, 256, 512, 1024)
 
 
 def _try_flash_slice(
@@ -1616,10 +1569,9 @@ def _try_flash_slice(
     width = logits.shape[1]
     start = tile_offset * LOCAL_TILE_SIZE
     if (
-        not _flash_slice_rows_supported(rows)
-        or top_k not in _FLASH_SLICE_TOP_K
+        not flash_slice_supported(rows, top_k)
+        or not flash_shape_supported(rows, width, top_k)
         or scratch.top_k != top_k
-        or width < top_k
         or start < 0
         or start + width > scratch.vocab_size
         or logits.shape[0] != rows
@@ -1662,6 +1614,7 @@ def stream_slice(
     tile_offset: int,
     first: bool | None = None,
     allow_inplace_flash: bool = False,
+    require_flash: bool = False,
 ) -> None:
     """Scan, merge and exactly repair one slice without host synchronization.
 
@@ -1681,6 +1634,8 @@ def stream_slice(
         and _try_flash_slice(logits, temperatures, top_k, scratch, rows, tile_offset)
     ):
         return
+    if first and require_flash:
+        raise FlashSelectionUnavailable("first slice fell back to i64")
     local_slice(
         logits,
         temperatures,
@@ -1690,7 +1645,7 @@ def stream_slice(
         tile_offset=tile_offset,
         prune=sliced_flash and not first,
     )
-    tiles, keep, candidates, _, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
+    tiles, keep, candidates, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
     slice_size = int(logits.shape[1])
     slice_tiles = -(-slice_size // LOCAL_TILE_SIZE)
     topk_block = triton.next_power_of_2(top_k)
@@ -1750,7 +1705,7 @@ def repair_fold(
     """Refold the flagged tiles of one re-scanned slice into the running set."""
 
     slice_size = int(logits_slice.shape[1])
-    tiles, _, _, _, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
+    tiles, _, _, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
     topk_block = triton.next_power_of_2(top_k)
     _repair_fold_kernel[(rows,)](
         logits_slice,
@@ -1788,7 +1743,7 @@ def repair_emit(
 ) -> None:
     """Emit every row the sliced repair pass rebuilt."""
 
-    tiles, _, _, _, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
+    tiles, _, _, _, _, _ = _local_slice_plan(scratch.vocab_size, top_k, scratch)
     topk_block = triton.next_power_of_2(top_k)
     _repair_emit_kernel[(rows,)](
         scratch.repair_running,
@@ -1810,6 +1765,173 @@ def repair_emit(
     )
 
 
+@triton.jit
+def _rescore_kernel(
+    logits,
+    ids,
+    logprobs,
+    valid,
+    partial_max,
+    partial_sum,
+    vocab_size,
+    logits_stride,
+    output_stride,
+    score_stride,
+    valid_stride,
+    top_k,
+    tiles,
+    BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
+    REFERENCE_KEEP: tl.constexpr,
+    INTERLEAVE_SEG: tl.constexpr,
+    REPAIRED: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    ranks = tl.arange(0, BLOCK)
+    index = row * output_stride + ranks
+    token = tl.load(ids + index, ranks < top_k, other=-1)
+    if REFERENCE_KEEP:
+        # With unique packed keys the reference repaired this row iff one
+        # tile contributed more than its retention cap to the exact winners.
+        if INTERLEAVE_SEG:
+            tile = (token // INTERLEAVE_SEG) % tiles
+        else:
+            tile = token // TILE
+        bins = tl.where((token >= 0) & (token < vocab_size), tile, SCAN_BLOCK)
+        counts = tl.histogram(bins, 2 * SCAN_BLOCK)
+        excess = (tl.arange(0, 2 * SCAN_BLOCK) < tiles) & (counts > REFERENCE_KEEP)
+        if (tl.sum(excess.to(tl.int32), axis=0) != 0) != REPAIRED:
+            return
+    offsets = tl.arange(0, SCAN_BLOCK)
+    maxima = tl.load(partial_max + row * tiles + offsets, offsets < tiles, other=-float("inf"))
+    sums = tl.load(partial_sum + row * tiles + offsets, offsets < tiles, other=0.0)
+    has_mass, denominator = _compute_denominator(maxima, sums)
+    live = tl.load(valid + row * valid_stride + ranks, ranks < top_k, other=False)
+    live = live & has_mass & (token >= 0) & (token < vocab_size)
+    value = tl.load(logits + row * logits_stride + token, live, other=-float("inf"))
+    score = value.to(tl.float32)
+    # Match the signed-zero canonicalization of pack_score_index.
+    score = tl.where(score == 0.0, 0.0, score)
+    tl.store(
+        logprobs + row * score_stride + ranks,
+        tl.where(live, score - denominator, -float("inf")),
+        ranks < top_k,
+    )
+
+
+def rescore_streaming_candidates(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    scratch: MCarryTopKScratch,
+    ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid: torch.Tensor,
+) -> None:
+    """Restore streaming arithmetic after exact, unit-temperature i64 selection.
+
+    The interleaved selector has already finished repairing all rows. Its
+    partial statistics may now be overwritten. Reuse the original contiguous
+    tiles and four-warp reductions, including for rows that needed no repair.
+    """
+    rows, vocab = logits.shape
+    tiles = -(-vocab // LOCAL_TILE_SIZE)
+    _flash_stats_kernel[(tiles, rows)](
+        logits,
+        temperatures,
+        None,
+        scratch.partial_max,
+        scratch.partial_sum,
+        vocab,
+        logits.stride(0),
+        0,
+        temperatures.numel(),
+        tiles,
+        BLOCK=LOCAL_TILE_SIZE,
+        TILE_MAJOR=True,
+        num_warps=4,
+    )
+    _rescore(logits, scratch, ids, logprobs, valid, tiles, 4)
+
+
+def _rescore(
+    logits: torch.Tensor,
+    scratch: MCarryTopKScratch,
+    ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid: torch.Tensor,
+    tiles: int,
+    warps: int,
+    reference_keep: int = 0,
+    interleave_seg: int = 0,
+) -> None:
+    rows, vocab = logits.shape
+    top_k = ids.shape[1]
+    _rescore_kernel[(rows,)](
+        logits,
+        ids,
+        logprobs,
+        valid,
+        scratch.partial_max,
+        scratch.partial_sum,
+        vocab,
+        logits.stride(0),
+        ids.stride(0),
+        logprobs.stride(0),
+        valid.stride(0),
+        top_k,
+        tiles,
+        BLOCK=triton.next_power_of_2(top_k),
+        SCAN_BLOCK=triton.next_power_of_2(tiles),
+        REFERENCE_KEEP=reference_keep,
+        INTERLEAVE_SEG=interleave_seg,
+        REPAIRED=warps == 4,
+        TILE=LOCAL_TILE_SIZE,
+        num_warps=warps,
+    )
+
+
+def full_selection_layout(vocab: int, k: int, limit: int) -> tuple[int, int, bool, int]:
+    """Describe unit-temperature half-precision local and final reductions."""
+    tiles, keep, candidates, _ = mcap_topk_tiling(vocab, k, limit)
+    segment = _resolved_interleave_seg(tiles, keep, k)
+    return (
+        keep,
+        segment,
+        _use_half_tile(segment, k, keep),
+        _final_warps(merge_chunk_width(k), candidates),
+    )
+
+
+def rescore_full_candidates(
+    logits: torch.Tensor,
+    scratch: MCarryTopKScratch,
+    ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid: torch.Tensor,
+    reference_keep: int,
+) -> None:
+    """Keep the original FP32 reduction tree when full-logits retention changes."""
+    vocab, k = scratch.vocab_size, scratch.top_k
+    ref, segment, half, warps = full_selection_layout(vocab, k, reference_keep)
+    keep, selected_segment, selected_half, selected_warps = full_selection_layout(
+        vocab, k, scratch.keep_limit
+    )
+    if (selected_segment, selected_half) != (segment, half):
+        raise ValueError("Incompatible local statistics for CUDA Beam selection")
+    tiles = -(-vocab // LOCAL_TILE_SIZE)
+    # Repaired rows always use four warps. An ordinary merge can use eight.
+    # With less retention, every reference repair is also a candidate repair.
+    # With more retention, every ordinary reference row remains ordinary.
+    if warps == 4:
+        if selected_warps != 4:
+            _rescore(logits, scratch, ids, logprobs, valid, tiles, 4)
+    elif selected_warps == 4 or keep < ref:
+        _rescore(logits, scratch, ids, logprobs, valid, tiles, 8, ref, segment)
+    else:
+        _rescore(logits, scratch, ids, logprobs, valid, tiles, 4, ref, segment)
+
+
 def slice_histogram(
     tokens: torch.Tensor, valid: torch.Tensor, cols: int, num_slices: int
 ) -> torch.Tensor:
@@ -1824,8 +1946,9 @@ __all__ = [
     "allocate_flash_logits",
     "allocate_mcap_topk_scratch",
     "finish",
-    "flash_logits_rows",
-    "flash_wide_logits_rows",
+    "flash_shape_supported",
+    "flash_slice_supported",
+    "flash_supported",
     "local_slice",
     "mcap_topk_tiling",
     "merge_chunk_width",

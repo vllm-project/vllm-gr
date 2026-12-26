@@ -13,15 +13,15 @@ from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_flash_wide_capacity() -> None:
-    assert mcap.flash_logits_rows(256, 8) == 256
-    assert mcap.flash_wide_logits_rows(176384, (1, 2, 4), range(1, 129)) == 0
-    assert mcap.flash_wide_logits_rows(176384, (1, 2, 4), range(1, 257)) == 1024
-    assert mcap.flash_wide_logits_rows(176384, (8,), (256,)) == 2048
-    assert mcap.flash_wide_logits_rows(176384, (1, 2, 4, 8), range(1, 769)) == 2048
-    assert mcap.flash_wide_logits_rows(262144, (1, 2, 4, 8), range(1, 257)) == 1536
-    assert mcap.flash_wide_logits_rows(524288, (1, 2, 4, 8), range(1, 257)) == 0
-    assert mcap.flash_wide_logits_rows(0, (1,), (1024,)) == 0
-    assert mcap.flash_wide_logits_rows(176384, (), range(1, 257)) == 0
+    # The full matrix shares projection storage, including shapes above the
+    # former 768 MiB limit. Device kernel indexing remains bounded.
+    assert mcap.flash_shape_supported(512, 176384, 256)
+    assert mcap.flash_shape_supported(4096, 176384, 1024)
+    assert mcap.flash_shape_supported(8192, 262144, 2048)
+    assert not mcap.flash_shape_supported(8192, 262145, 2048)
+    assert not mcap.flash_shape_supported(0, 176384, 128)
+    assert not mcap.flash_shape_supported(65536, 16384, 128)
+    assert not mcap.flash_shape_supported(1024, 512, 1024)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]

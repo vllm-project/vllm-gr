@@ -35,7 +35,7 @@ def _capture_batches(
     *,
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
-    log_radix_summary: bool = True,
+    log_selection_summary: bool = True,
 ) -> dict[int, str]:
     from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
         ensure_prefix_calibration,
@@ -45,23 +45,25 @@ def _capture_batches(
     # The probe needs the GPU to itself and degrades to no calibration on failure.
     ensure_prefix_calibration(worker)
     failures = {}
-    radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
+    selection_capture_rows: dict[tuple[int, int], bool] | None = (
+        {} if log_selection_summary else None
+    )
     for batch in batches:
         error = _capture_batch(
             worker,
             batch,
             hooks_type=hooks_type,
             allow_eager_fallback=allow_eager_fallback,
-            radix_capture_rows=radix_capture_rows,
+            selection_capture_rows=selection_capture_rows,
         )
         if error is not None:
             failures[batch] = error
-    if radix_capture_rows:
-        captured = sum(radix_capture_rows.values())
+    if selection_capture_rows:
+        captured = sum(selection_capture_rows.values())
         logger.info(
-            "Radix selection startup capture: captured_rows=%d, eager_rows=%d",
+            "Beam selection startup capture: captured_rows=%d, eager_rows=%d",
             captured,
-            len(radix_capture_rows) - captured,
+            len(selection_capture_rows) - captured,
         )
     return failures
 
@@ -72,7 +74,7 @@ def _capture_batch(
     *,
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
-    radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+    selection_capture_rows: dict[tuple[int, int], bool] | None = None,
 ) -> str | None:
     """Capture the explicit batch selected by the V2 entry point."""
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
@@ -160,15 +162,13 @@ def _capture_batch(
                 torch.accelerator.synchronize(worker.device)
                 fallback_error = error
             workspace = owner.beam.workspace
-            if workspace.radix_scratch is not None:
-                for runner in owner.beam.runners:
-                    if graph is not None and graph.ready:
-                        runner.capture_radix_selection()
-                    if radix_capture_rows is not None:
-                        row = runner.workspace_index
-                        # Batch sizes reuse workspace rows, and a larger batch
-                        # can successfully retry a previously refused capture.
-                        radix_capture_rows[id(workspace), row] = row in workspace.radix_graphs
+            for runner in owner.beam.runners:
+                if graph is not None and graph.ready:
+                    runner.capture_selection()
+                if selection_capture_rows is not None:
+                    row = runner.workspace_index
+                    # Larger batches can retry a previously refused row.
+                    selection_capture_rows[id(workspace), row] = row in workspace.selection_graphs
         finally:
             done = torch.Event()
             done.record()

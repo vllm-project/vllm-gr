@@ -172,6 +172,33 @@ def test_streaming_uses_shared_native_projection_guard(
             assert head.logits_dtype == (head_dtype or torch.bfloat16)
 
 
+def test_automatic_window_budget_preserves_reference_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.worker.cuda import streaming_constrained_head as streaming
+
+    vocab = 24576
+    backend = Mock(spec=CUDAConstraintBackend, projected_vocab_window=(0, vocab))
+    backend.candidate_capacity.return_value = 4
+    processor = SimpleNamespace(org_vocab_size=vocab, head_dtype=None)
+    weight = torch.empty((vocab, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(streaming, "eligible_head", lambda *a, **kw: (weight, processor))
+    monkeypatch.setattr(streaming, "get_vocab_slice", lambda processor: None)
+    pool = SimpleNamespace(constrained_budget=None)
+    worker = SimpleNamespace(
+        vllm_config=engine_config(head_slice="auto"), _beam_postprocess_workspaces=pool
+    )
+    for rows, cols in ((4, 0), (1024, 16384)):
+        minimum = rows * (cols * 2 + 16 if cols else vocab * 2)
+        for budget in (minimum, 2**30):
+            pool.constrained_budget = budget
+            head = StreamingConstrainedHead.for_worker(worker, backend, rows, 4)
+            assert (head.cols if head else 0) == cols
+        pool.constrained_budget = minimum - 1
+        with pytest.raises(ValueError, match=f"at least {minimum} bytes"):
+            StreamingConstrainedHead.for_worker(worker, backend, rows, 4)
+
+
 def test_direct_projection_requires_native_qwen3_method() -> None:
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
     from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM

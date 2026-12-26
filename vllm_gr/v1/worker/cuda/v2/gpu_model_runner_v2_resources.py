@@ -161,7 +161,7 @@ def close_v2_runtime(runner: Any) -> None:
     pool = getattr(runner, "_beam_postprocess_workspaces", None)
     if pool is not None:
         for key in pool.keys:
-            pool.require(key).radix_graphs.clear()
+            pool.require(key).selection_graphs.clear()
     for name in (
         "_gr_v2_runtime",
         "_gr_gpu_stage_runner",
@@ -223,7 +223,7 @@ def capture_multibatch_forward(
             batches,
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
-            log_radix_summary=not profile_only,
+            log_selection_summary=not profile_only,
         )
         runtime.startup_failures = failures
         runtime.capture_failed = len(failures) == len(batches)
