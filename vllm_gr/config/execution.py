@@ -75,14 +75,14 @@ def _validate_qwen35_prefill(config: Any) -> None:
         raise ValueError("Qwen3.5 prefill requires FP32 SSM state without ReplaySSM")
     deployment = gr.deployment
     if (
-        gr.beam_max_decode_steps != 1
+        not 1 <= gr.beam_max_decode_steps <= 8
         or deployment.beam_batch_sizes != (1,)
         or deployment.beam_width != (gr.beam_max_width,)
         or deployment.candidate_width != deployment.beam_width
         or configured_constraint_mode(gr) is not ConstraintMode.NONE
     ):
         raise ValueError(
-            "Qwen3.5 prefill requires beam_batch_sizes=[1], max_decode_steps=1, "
+            "Qwen3.5 prefill requires beam_batch_sizes=[1], max_decode_steps in [1, 8], "
             "fixed candidate_width=beam_width and constraint_mode='none'"
         )
     if cache.enable_prefix_caching or deployment.prefix_policy != "off" or gr.user_kv.enabled:

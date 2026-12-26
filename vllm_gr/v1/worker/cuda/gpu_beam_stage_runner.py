@@ -396,6 +396,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -490,6 +491,7 @@ class GPUBeamStageRunner:
             device=beam.state.device,
         )
         self.hooks: CudaStageHooks = hooks
+        self.onela: OneLABatch | None = None
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
         # Facts proven once per session by ``get_stage_runner``; every Decode
@@ -692,17 +694,21 @@ class GPUBeamStageRunner:
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
         groups = worker.kv_cache_config.kv_cache_groups
-        if len(groups) != 1:
+        if self.onela is not None:
+            block_size = self.onela.layout.block_size
+        elif len(groups) == 1:
+            block_size = groups[0].block_size
+        else:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
         if self.dynamic is not None:
             self.dynamic.activate(
-                BeamBatchExecutionView.from_stage_metadata(m).input_width, groups[0].block_size
+                BeamBatchExecutionView.from_stage_metadata(m).input_width, block_size
             )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].block_size,
+                block_size,
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -748,8 +754,10 @@ class GPUBeamStageRunner:
             num_heads=worker.model_config.get_num_attention_heads(worker.parallel_config),
             num_kv_heads=worker.model_config.get_num_kv_heads(worker.parallel_config),
         )
-        names = tuple(
-            name for group in worker.kv_cache_config.kv_cache_groups for name in group.layer_names
+        names = (
+            self.onela.layout.dense_layers
+            if self.onela is not None
+            else tuple(worker.kv_cache_config.kv_cache_groups[0].layer_names)
         )
         self.attention = dict.fromkeys(names, self.metadata)
         self.slot_mappings = dict.fromkeys(names, self.slots)
@@ -769,6 +777,10 @@ class GPUBeamStageRunner:
                 "Asynchronous scheduling device binding does not match the prepared dispatch"
             )
         bind_device_inputs(prepared, self)
+        if self.onela is not None:
+            self.onela.prepare(
+                self, entry.metadata.decode_step, entry.metadata.beam_params.max_tokens
+            )
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
@@ -1196,6 +1208,7 @@ class GPUBeamStageRunner:
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        self.onela = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1365,10 +1378,14 @@ def get_stage_runner(
             or not unconstrained
             or backend is not None
             or m.kind is not GRStageKind.PREFILL
-            or m.beam_params.max_tokens != 1
+            or m.beam_params.dynamic_beam_widths
+            or m.beam_params.per_parent_beam_widths
+            or not 1 <= m.beam_params.max_tokens <= 8
             or len(m.request_ids) != 1
         ):
-            raise ValueError("Hybrid GR requires single-request, single-step eager Prefill")
+            raise ValueError(
+                "Hybrid GR requires single-request eager Prefill and at most eight steps"
+            )
         dense_layers = hooks_type.hybrid_prefill_layers(worker)
     else:
         if len(groups) != 1:

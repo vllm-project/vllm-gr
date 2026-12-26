@@ -156,7 +156,7 @@ def test_qwen35_prefill_keeps_native_gdn_and_uses_dense_kv(qwen35_worker):
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("failure", ["multi_step", "gdn", "state_dtype", "dense"])
+@pytest.mark.parametrize("failure", ["gdn", "state_dtype", "dense"])
 def test_qwen35_rejects_invalid_prefill_before_admission(qwen35_worker, failure):
     worker = qwen35_worker
     layers = worker.compilation_config.static_forward_context
@@ -168,8 +168,8 @@ def test_qwen35_rejects_invalid_prefill_before_admission(qwen35_worker, failure)
         layer.kv_cache = (conv, state.bfloat16())
     elif failure == "dense":
         layers["model.layers.3.self_attn.attn"].impl = object()
-    scheduled = dispatch(metadata(n=2 if failure == "multi_step" else 1))
-    with pytest.raises(ValueError, match="single-step eager Prefill|Qwen3.5"):
+    scheduled = dispatch(metadata(n=1))
+    with pytest.raises(ValueError, match="Qwen3.5"):
         get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
     assert not hasattr(worker, "_beam_context")
     assert not getattr(worker, "_beam_sessions", {})

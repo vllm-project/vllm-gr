@@ -156,9 +156,15 @@ def _qwen35_scheduler(monkeypatch):
 @pytest.mark.l1
 def test_qwen35_prefill_rejects_unsupported_requests_before_registration(monkeypatch):
     scheduler = _qwen35_scheduler(monkeypatch)
-    for request in (make_multi_batch_request(1), make_batch_request(2)):
+    for request in (make_multi_batch_request(1), make_batch_request(9)):
         with pytest.raises(GRAdmissionError, match="single text prompt"):
             add_gr_session(scheduler, request)
+    from msgspec.structs import replace
+
+    request = make_batch_request(3)
+    varying = replace(request.beam_params, dynamic_beam_widths=(4, 2, 4))
+    with pytest.raises(GRAdmissionError, match="fixed Beam"):
+        add_gr_session(scheduler, replace(request, beam_params=varying))
     request = make_batch_request(1)
     request.items[0].request.mm_features = [object()]
     with pytest.raises(GRAdmissionError, match="multimodal"):

@@ -138,7 +138,7 @@ def test_reject_unsupported_runtime(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("field", "value", "error"),
     [
-        ("max_decode_steps", 2, "max_decode_steps"),
+        ("max_decode_steps", 9, "max_decode_steps"),
         ("beam_batch_sizes", [1, 2], "beam_batch_sizes"),
         ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),

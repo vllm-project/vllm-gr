@@ -244,12 +244,14 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def _qwen35_prefill_blocks(manager: Any, request_id: str, tokens: int, computed: int) -> int:
-    # Each group has its own block size and allocation policy. A one-token
-    # generation ends in Prefill, so the full prompt is the entire reservation.
+def _qwen35_prefill_blocks(
+    manager: Any, request_id: str, tokens: int, computed: int, lookahead: int
+) -> int:
+    # Each group has its own block size and allocation policy. Native pages
+    # reserve dense lookahead while GDN uses the actual prompt length.
     return manager.coordinator.get_num_blocks_to_allocate(
         request_id=request_id,
-        num_tokens=tokens,
+        num_tokens=tokens + lookahead,
         new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
         num_encoder_tokens=0,
         total_computed_tokens=computed,
@@ -283,7 +285,11 @@ def _first_prefill_cache_pins(
                 for group in manager.get_blocks(request_id).blocks:
                     held_block_ids.update(block.block_id for block in group if not block.is_null)
             new_blocks += _qwen35_prefill_blocks(
-                manager, request_id, request.num_prompt_tokens, request.num_computed_tokens
+                manager,
+                request_id,
+                request.num_prompt_tokens,
+                request.num_computed_tokens,
+                owner.max_decode_steps,
             )
             prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
             continue
@@ -678,8 +684,14 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     config = getattr(scheduler, "vllm_config", None)
     hybrid = is_qwen35_hybrid(config)
-    if hybrid and (len(request.items) != 1 or request.beam_params.max_tokens != 1):
-        raise GRAdmissionError("Qwen3.5 requires a single text prompt and one output token")
+    if hybrid and (
+        request.beam_params.dynamic_beam_widths or request.beam_params.per_parent_beam_widths
+    ):
+        raise GRAdmissionError("Qwen3.5 requires fixed Beam and candidate widths")
+    if hybrid and (len(request.items) != 1 or not 1 <= request.beam_params.max_tokens <= 8):
+        raise GRAdmissionError(
+            "Qwen3.5 requires a single text prompt and at most eight output tokens"
+        )
     user_kv = None
     try:
         for item in request.items:
@@ -742,7 +754,11 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
                 )
             if hybrid:
                 required_blocks += _qwen35_prefill_blocks(
-                    manager, engine_request.request_id, extent, 0
+                    manager,
+                    engine_request.request_id,
+                    len(engine_request.prompt_token_ids),
+                    0,
+                    request.beam_params.max_tokens - 1,
                 )
             else:
                 required_blocks += (extent + block_size - 1) // block_size

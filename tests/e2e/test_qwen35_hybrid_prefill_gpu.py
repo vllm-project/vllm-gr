@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def _run(model: str, width: int) -> None:
             beam_width=[width],
             candidate_width=[width],
             beam_batch_sizes=[1],
-            max_decode_steps=1,
+            max_decode_steps=8,
             constraint_mode="none",
             prefix_policy="off",
             prefill_graph_enabled=False,
@@ -71,7 +72,7 @@ def _run(model: str, width: int) -> None:
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
                 [{"prompt_token_ids": short}],
-                BeamSearchParams(beam_width=width, max_tokens=2, ignore_eos=True),
+                BeamSearchParams(beam_width=width, max_tokens=9, ignore_eos=True),
             )
         assert not llm.llm_engine.has_unfinished_requests()
         runs = []
@@ -114,6 +115,38 @@ def _run(model: str, width: int) -> None:
             assert scores == pytest.approx(expected.tolist(), abs=1e-5)
             runs.append((tokens, scores))
         assert runs[0] == runs[-1]
+        _check_replay(llm, width)
+
+
+def _check_replay(llm: Any, width: int) -> None:
+    from vllm_gr.sampling_params import BeamSearchParams
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+    # Cross the three-frame convolution window, then start afresh with
+    # the original prompt. Check that the previous request left no history.
+    runs = []
+    for steps, ids in ((3, [4, 5]), (8, list(range(128))), (3, [4, 5])):
+        params = BeamSearchParams(
+            beam_width=width, max_tokens=steps, temperature=1.0, ignore_eos=True
+        )
+        with patch.object(
+            OneLABatch, "finish", autospec=True, side_effect=OneLABatch.finish
+        ) as finish:
+            (result,) = llm.beam_search(
+                [{"prompt_token_ids": ids}], params, output_mode="full", use_tqdm=False
+            )
+        assert finish.call_count == steps - 1
+        assert not llm.llm_engine.has_unfinished_requests()
+        assert all(
+            s.tokens[:-steps] == ids and s.finish_reason == "length" for s in result.sequences
+        )
+        paths = [tuple(s.tokens[-steps:]) for s in result.sequences]
+        scores = [s.cum_logprob for s in result.sequences]
+        assert len(set(paths)) == len(paths) == width
+        assert all(math.isfinite(x) and x <= 0 for x in scores)
+        assert scores == sorted(scores, reverse=True)
+        runs.append((paths, scores))
+    assert runs[0] == runs[-1]
 
 
 @pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]

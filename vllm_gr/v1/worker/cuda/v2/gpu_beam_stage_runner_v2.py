@@ -255,10 +255,15 @@ class CudaStageHooksV2(CudaStageHooks):
             batch_descriptor=BatchDescriptor(num_tokens=input_ids.numel(), uniform=True),
             slot_mapping=slot_mappings,
         ):
-            return worker.model(
-                input_ids=input_ids,
-                positions=positions,
-            )
+            replay = getattr(getattr(worker, "_gr_gpu_stage_runner", None), "onela", None)
+            if replay is not None:
+                replay.bind()
+                if worker.model_config.uses_mrope:
+                    positions = positions.unsqueeze(0).expand(3, -1).contiguous()
+            hidden = worker.model(input_ids=input_ids, positions=positions)
+            if replay is not None:
+                replay.finish()
+            return hidden
 
     def prefill_logits(
         self, original: Callable[..., Any], scheduler_output: Any, *args: Any, **kwargs: Any
@@ -316,6 +321,15 @@ class CudaStageHooksV2(CudaStageHooks):
                 dtype=torch.long,
             )
             indices = indices[order]
+        if (
+            getattr(getattr(worker, "model_config", None), "is_hybrid", False)
+            and next(iter(stages.values())).beam_params.max_tokens > 1
+        ):
+            from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+            if tuple(native_ids) == tuple(request_ids):
+                order = torch.arange(len(request_ids), device=worker.device)
+            worker._gr_gpu_stage_runner.onela = OneLABatch(worker, state.attn_metadata, order)
         # Restore only the sampled rows. Native request/KV order remains intact.
         sample_hidden = state.hidden_states[indices]
         with gr_vocab_slice():
