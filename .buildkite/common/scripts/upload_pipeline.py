@@ -291,6 +291,10 @@ def _docs_only(paths: list[bytes]) -> bool:
     return bool(paths) and all(map(is_documentation, paths))
 
 
+def ready_e2e_label(label: str) -> str:
+    return f"Ready L3: {label}"
+
+
 def add_ready_e2e(steps: list[dict[str, Any]], platforms: set[str]) -> None:
     """Reuse the Merge commands, hardware and artifacts ahead of the summary barrier."""
     uploads = {step["key"]: step for step in steps if "key" in step}
@@ -323,7 +327,7 @@ def add_ready_e2e(steps: list[dict[str, Any]], platforms: set[str]) -> None:
             job["if"] += f" && !({nightly['if']})"
         job["depends_on"] = ready["depends_on"]
         job["key"] = f"ready-{key}"
-        job["label"] = f"Ready L3: {job['label']}"
+        job["label"] = ready_e2e_label(job["label"])
         extra.append(job)
     steps[barrier:barrier] = extra
 
