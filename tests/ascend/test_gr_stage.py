@@ -741,16 +741,27 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
             native.resolve_options(config)
 
 
-@pytest.mark.parametrize("enabled", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "hf_vocab_size,unpadded_size,output_size",
+    [(64, None, 128), (160, None, 128), (128, 96, 128), (128, 96, 96)],
+)
+@pytest.mark.parametrize("path", ["stage", "full", "fallback"])  # type: ignore[misc]
 def test_public_sid_stage_vocab_enables_native_selection(
-    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, enabled: bool
+    native: SimpleNamespace,
+    path: str,
+    hf_vocab_size: int,
+    unpadded_size: int | None,
+    output_size: int,
 ) -> None:
+    from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
     from vllm_gr.config.parser import gr_config_from_mapping
-    from vllm_gr.platforms.npu import beam_runner
-    from vllm_gr.platforms.npu.candidates import StageVocabulary
+    from vllm_gr.platforms.npu.candidates import select_sid_stage_candidates
 
     gr = gr_config_from_mapping(
         {
@@ -761,41 +772,70 @@ def test_public_sid_stage_vocab_enables_native_selection(
                 "worker_decision": True,
                 "constraint_mode": "none",
                 "sid_stage_vocab": True,
-                "npu_stage_lm_head": enabled,
+                "npu_stage_lm_head": path != "full",
             }
         }
     )
-    config = SimpleNamespace(additional_config={})
+    config = SimpleNamespace(additional_config={}, model_config=None)
     gr.write_to_vllm_config(config)
-    head = torch.nn.Linear(2, 16, bias=False)
-    processor = object.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
-    processor.scale, processor.soft_cap, processor.logits_as_input = 1.0, None, False
+    text_config = SimpleNamespace(vocab_size=128, unpadded_vocab_size=unpadded_size)
+    logical_size = unpadded_size or text_config.vocab_size
+    head: Any = torch.nn.Linear(128, 128, bias=False)
+    with torch.no_grad():
+        head.weight.copy_(torch.arange(128).view(-1, 1) / 4096)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    head.tp_size = 1
+    with set_current_vllm_config(config):
+        processor = LogitsProcessor(text_config.vocab_size, org_vocab_size=output_size)
     model = SimpleNamespace(lm_head=head, logits_processor=processor)
-    model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(model)
+    if path == "fallback":
+        model.compute_logits = lambda hidden: processor(head, hidden)
+    else:
+        model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(model)
     options = native.resolve_options(config, model=model)
-    assert options["stage_lm_head"] is enabled
-    ids = torch.arange(4)
-    vocab = StageVocabulary(16, 4, (ids, ids + 4, ids + 8))
-    monkeypatch.setattr(beam_runner, "build_sid_stage_vocab", lambda *args: vocab)
+    compact = path == "stage"
+    assert options["stage_lm_head"] is compact
+    last_id = logical_size - 1
+    tokens = {"<s_a_0>": 2, "<s_b_0>": 4, "<s_b_1>": last_id, "<s_c_0>": 8}
+    tokenizer = SimpleNamespace(get_vocab=lambda: tokens)
     runner = SimpleNamespace(
         get_model=lambda: model,
         vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace(vocab_size=16))
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(vocab_size=hf_vocab_size),
+                hf_text_config=text_config,
+                get_vocab_size=lambda: logical_size,
+            )
         ),
         device=torch.device("cpu"),
     )
-    execution = native.AscendBeamExecution(runner, gr, options, tokenizer=object())
-    assert execution.sid_vocab is vocab
+    execution = native.AscendBeamExecution(runner, gr, options, tokenizer=tokenizer)
+    vocab = execution.sid_vocab
+    hidden = torch.stack((torch.ones(128), -torch.ones(128)))
+    full = model.compute_logits(hidden)
+    assert full.shape == (2, output_size)
     project = execution._projection(1)
-    assert (execution.projection is not None) is enabled
-    if enabled:
-        hidden = torch.ones(2, 2)
-        torch.testing.assert_close(project(hidden), head(hidden)[:, 4:8])
-    else:
-        assert project is None
-    model.compute_logits = lambda hidden: head(hidden)
-    assert not native.resolve_options(config, model=model)["stage_lm_head"]
+    assert (project is not None) is compact
+    logits = project(hidden) if compact else full
+    family = full[:, [4, last_id]]
+    if compact:
+        torch.testing.assert_close(logits, family)
+    result = select_sid_stage_candidates(logits, torch.ones(2), 3, 1, vocab, compact_logits=compact)
+    assert vocab.full_vocab_size == output_size
+    assert result.token_ids.tolist() == [[last_id, 4, 0], [4, last_id, 0]]
+    assert result.valid_mask.tolist() == [[True, True, False]] * 2
+    expected = family.sort(descending=True).values.log_softmax(-1)
+    torch.testing.assert_close(result.logprobs[:, :2], expected)
+    assert torch.isneginf(result.logprobs[:, 2]).all()
+
+    for width in (logits.shape[1] - 1, logits.shape[1] + 1):
+        with pytest.raises(ValueError, match="SID logits"):
+            select_sid_stage_candidates(
+                torch.zeros(2, width), torch.ones(2), 3, 1, vocab, compact_logits=compact
+            )
+    tokens["<s_b_1>"] = logical_size
+    with pytest.raises(ValueError, match="invalid token ID"):
+        native.AscendBeamExecution(runner, gr, options, tokenizer=tokenizer)
 
 
 @pytest.mark.parametrize("backend", ["auto", "platform", "cpu", "cuda"])  # type: ignore[misc]
