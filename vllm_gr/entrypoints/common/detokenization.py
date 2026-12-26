@@ -18,14 +18,19 @@ Correctness guard (behavior probe): merely having a ``_tokenizer`` backend is
 not proof that bypassing the HuggingFace wrapper is byte-safe.  Since
 transformers v5 even legacy tokenizers (e.g. ``Qwen2Tokenizer``) subclass the
 tokenizers backend and report ``is_fast=True``, an ``isinstance`` check cannot
-distinguish them.  Such a legacy tokenizer's wrapper still augments
-added-token decoding: special ids such as ``<|im_start|>`` decode to their
-marker text through the wrapper but to an **empty string** through the raw
-Rust backend.  Skipping the wrapper there drops ChatML markers from the
-prompt prefix and silently corrupts downstream text slicing (evaluators slice
-``text[len(prompt):]``).  ``_rust_decode_verified`` therefore probes every
-*special* added token (plus a sample of regular ones) once per tokenizer and
-enables the Rust path only when both decoders agree.  ``skip_special_tokens``
+distinguish them.  Such a legacy tokenizer's wrapper can also retain added-token
+markers that the raw Rust backend skips by default.  Both the probe and the
+selected backend call must pass the same explicit ``skip_special_tokens`` flag:
+comparing a default call with an explicit ``False`` rejects a compatible
+backend, while using the default on the fast path can drop ChatML markers from
+the prompt prefix and silently corrupt downstream text slicing (evaluators
+slice ``text[len(prompt):]``).  Wrapper-specific added-token behavior can still
+differ under matching flags.  ``_rust_decode_verified`` therefore probes every
+*special* added token (alone, next to a regular id, and adjacent to every
+special id), plus a small sample of regular added tokens and their adjacent
+pairs, once per tokenizer and enables the Rust path only when both decoders
+agree.  Custom ``_decode`` implementations and probes that would exceed a fixed
+decode-call budget conservatively disable the raw path.  ``skip_special_tokens``
 defaults to ``False``, matching the no-kwarg call sites (and transformers v5's
 default), so ChatML markers in the prompt prefix are preserved and the prefix
 round-trips exactly.
@@ -45,20 +50,41 @@ __all__ = [
 # identically to the HuggingFace wrapper.
 _RUST_DECODE_VERIFIED: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
 
+# Cap the one-time verification probe so tokenizers with many added tokens do
+# not spend seconds in an O(n^2) pair sweep on the first decode call.
+_PROBE_DECODE_CALL_BUDGET = 8192
+_REGULAR_PROBE_SAMPLE = 32
+
 
 def _rust_backend(tokenizer):
     """Return the native ``tokenizers.Tokenizer`` if available, else None."""
     return getattr(tokenizer, "_tokenizer", None)
 
 
+def _has_standard_decode(tokenizer) -> bool:
+    """True iff ``tokenizer`` uses transformers' stock ``_decode`` method."""
+    try:
+        from transformers import PreTrainedTokenizerFast
+    except ImportError:
+        return False
+    standard = getattr(PreTrainedTokenizerFast, "_decode", None)
+    if standard is None or getattr(type(tokenizer), "_decode", None) is not standard:
+        return False
+    # Instance-level overrides shadow the class method without changing its type.
+    return "_decode" not in getattr(tokenizer, "__dict__", {})
+
+
 def _rust_decode_verified(tokenizer, backend) -> bool:
     """True iff the raw Rust backend decodes added tokens like the HF wrapper.
 
     Probed once per tokenizer instance (cached weakly).  Every *special*
-    added token is compared (these are exactly the ids whose handling can
-    diverge), plus a small sample of regular added tokens, under both
+    added token is compared alone, next to a regular token, and in every
+    adjacent special-token pair, plus a small sample of regular added tokens
+    and every ordered pair among that sample, under both
     ``skip_special_tokens`` values.  Wrapper cleanup can change multi-token
-    sequences, so it must be disabled before using the raw backend.
+    sequences, so it must be disabled before using the raw backend.  Custom
+    ``_decode`` implementations and probes that would exceed
+    ``_PROBE_DECODE_CALL_BUDGET`` conservatively disable the raw path.
     """
     # Check before the cached probe: this setting can change at runtime.
     if getattr(tokenizer, "clean_up_tokenization_spaces", False):
@@ -73,7 +99,7 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
 
     ok = False
     decoder = getattr(tokenizer, "added_tokens_decoder", None)
-    if decoder:
+    if decoder and _has_standard_decode(tokenizer):
         special_ids: list[int] = []
         regular_ids: list[int] = []
         for token_id, added_token in decoder.items():
@@ -81,18 +107,78 @@ def _rust_decode_verified(tokenizer, backend) -> bool:
                 special_ids.append(token_id)
             else:
                 regular_ids.append(token_id)
-        probe_ids = special_ids + regular_ids[:32]
+        regular_sample = regular_ids[:_REGULAR_PROBE_SAMPLE]
+        remaining = _PROBE_DECODE_CALL_BUDGET
+
+        def check(ids: list[int]) -> bool:
+            nonlocal remaining
+            for skip_special_tokens in (False, True):
+                if remaining <= 0:
+                    return False
+                remaining -= 1
+                if backend.decode(ids, skip_special_tokens=skip_special_tokens) != tokenizer.decode(
+                    ids, skip_special_tokens=skip_special_tokens
+                ):
+                    return False
+            return True
+
         ok = True
-        for token_id in probe_ids:
-            ids = [token_id]
-            if backend.decode(ids) != tokenizer.decode(ids, skip_special_tokens=False):
+        singleton_sequences = [[token_id] for token_id in special_ids + regular_sample]
+        if 2 * len(singleton_sequences) > remaining:
+            ok = False
+        else:
+            for ids in singleton_sequences:
+                if not check(ids):
+                    ok = False
+                    break
+
+        if ok and special_ids:
+            neighbor = regular_ids[0] if regular_ids else None
+            if neighbor is None:
+                try:
+                    vocab = tokenizer.get_vocab()
+                except (AttributeError, TypeError):
+                    vocab = None
+                if isinstance(vocab, dict):
+                    special_set = set(special_ids) | set(
+                        getattr(tokenizer, "all_special_ids", ()) or ()
+                    )
+                    neighbor = next(
+                        (token_id for token_id in vocab.values() if token_id not in special_set),
+                        None,
+                    )
+            neighbor_count = 2 * len(special_ids) if neighbor is not None else 0
+            if 2 * neighbor_count > remaining:
                 ok = False
-                break
-            if backend.decode(ids, skip_special_tokens=True) != tokenizer.decode(
-                ids, skip_special_tokens=True
-            ):
+            elif neighbor is not None:
+                for token_id in special_ids:
+                    if not check([neighbor, token_id]) or not check([token_id, neighbor]):
+                        ok = False
+                        break
+
+        if ok and special_ids:
+            if 2 * len(special_ids) ** 2 > remaining:
                 ok = False
-                break
+            else:
+                for left in special_ids:
+                    for right in special_ids:
+                        if not check([left, right]):
+                            ok = False
+                            break
+                    if not ok:
+                        break
+
+        if ok and regular_sample:
+            if 2 * len(regular_sample) ** 2 > remaining:
+                ok = False
+            else:
+                for left in regular_sample:
+                    for right in regular_sample:
+                        if not check([left, right]):
+                            ok = False
+                            break
+                    if not ok:
+                        break
 
     try:
         _RUST_DECODE_VERIFIED[tokenizer] = ok
@@ -133,7 +219,7 @@ def fast_decode(tokenizer, token_ids: Sequence[int], skip_special_tokens: bool =
     ):
         if skip_special_tokens:
             return backend.decode(ids, skip_special_tokens=True)
-        return backend.decode(ids)
+        return backend.decode(ids, skip_special_tokens=False)
     # Fast-tokenizer shortcut: ``PreTrainedTokenizerFast._decode`` is the
     # terminal implementation that ``decode`` dispatches to after its
     # ``to_py_obj`` conversion.  The inputs here are already plain Python
@@ -175,7 +261,7 @@ def fast_batch_decode(
     ):
         if skip_special_tokens:
             return backend.decode_batch(seqs, skip_special_tokens=True)
-        return backend.decode_batch(seqs)
+        return backend.decode_batch(seqs, skip_special_tokens=False)
     # Fast-tokenizer shortcut: ``batch_decode`` forwards to ``decode``'s
     # batched branch, which runs the recursive ``to_py_obj`` conversion over
     # the already-plain-``int`` sequences and then loops ``_decode`` per
