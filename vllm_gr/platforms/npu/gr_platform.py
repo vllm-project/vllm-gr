@@ -9,6 +9,7 @@ import os
 from collections.abc import Mapping
 from ctypes import c_float
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -21,6 +22,9 @@ from vllm_gr.platforms.interface import GRPlatform
 from .admission import candidate_capacity, validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
 from .runtime import check_runtime
+
+if TYPE_CHECKING:
+    from vllm_gr.ops.contracts import GROpsBundle
 
 OPTIONS_KEY = "ascend_gr"
 
@@ -210,6 +214,12 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         os.environ[key] = value
         self.worker_shutdown_timeout = int(value)
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
+
+    def get_ops_bundle(self) -> GROpsBundle:
+        """Return the lazy Ascend NPU operator bundle."""
+        from .ops.bundle import NpuOpsBundle
+
+        return NpuOpsBundle()
 
     def beam_kv_geometry(self, config):
         hf = config.model_config.hf_config

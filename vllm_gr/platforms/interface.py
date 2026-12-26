@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.platforms.interface import Platform
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.config import GRConfig
+    from vllm_gr.ops.contracts import GROpsBundle as GROpsBundle
+    from vllm_gr.ops.contracts import OpsBundleProvider as OpsBundleProvider
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
@@ -220,3 +222,15 @@ class UnspecifiedGRPlatform(GRPlatform):
     """Import and CLI support without an available GR execution platform."""
 
     device_type = "cpu"
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("GROpsBundle", "OpsBundleProvider"):
+        from vllm_gr.ops import contracts
+
+        return getattr(contracts, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"GROpsBundle", "OpsBundleProvider"})

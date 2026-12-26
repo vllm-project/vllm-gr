@@ -22,6 +22,10 @@ from .errors import AmbiguousBackendError, UnsupportedBackendError
 if TYPE_CHECKING:
     from vllm.platforms.interface import Platform
 
+    from vllm_gr.ops.contracts import GROpsBundle as GROpsBundle
+    from vllm_gr.ops.contracts import OpsBundleProvider as OpsBundleProvider
+    from vllm_gr.ops.contracts import OpsProbeReport
+
     from .interface import GRPlatform
 
 logger = logging.getLogger(__name__)
@@ -337,11 +341,47 @@ def fence_attention_selection_cache() -> None:
         logger.debug("Could not clear the native attention cache", exc_info=True)
 
 
+def resolve_ops_bundle(platform: Any | None = None) -> GROpsBundle | None:
+    """Resolve the ``GROpsBundle`` from ``platform`` or the current GR platform.
+
+    Returns ``None`` when no GR platform is active (for example
+    ``UnspecifiedGRPlatform``) or when the platform does not implement
+    :class:`~vllm_gr.ops.contracts.OpsBundleProvider`.
+    """
+    from vllm_gr.ops.contracts import OpsBundleProvider
+
+    target = platform
+    if target is None:
+        target = get_current_gr_platform(required=False)
+    if not isinstance(target, OpsBundleProvider):
+        return None
+    return target.get_ops_bundle()
+
+
+def probe_ops_report(platform: Any | None = None) -> OpsProbeReport | None:
+    """Probe the resolved ``GROpsBundle`` and return its ``OpsProbeReport``."""
+    from vllm_gr.ops.contracts import OpsProbeReport
+
+    bundle = resolve_ops_bundle(platform)
+    if bundle is None:
+        return None
+    report = bundle.probe()
+    return report if isinstance(report, OpsProbeReport) else None
+
+
 if TYPE_CHECKING:
     current_gr_platform: GRPlatform
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     if name == "current_gr_platform":
         return get_current_gr_platform(required=False)
+    if name in ("GROpsBundle", "OpsBundleProvider"):
+        from vllm_gr.ops import contracts
+
+        return getattr(contracts, name)
     raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"GROpsBundle", "OpsBundleProvider", "current_gr_platform"})
