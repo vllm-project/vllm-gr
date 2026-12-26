@@ -212,8 +212,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
 
     def beam_kv_geometry(self, config):
-        hf = config.model_config.hf_config
-        return hf.num_key_value_heads, hf.head_dim
+        model = config.model_config
+        return model.hf_config.num_key_value_heads, model.get_head_size()
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
         if device.type != "npu" or dtype not in (torch.float16, torch.bfloat16):
