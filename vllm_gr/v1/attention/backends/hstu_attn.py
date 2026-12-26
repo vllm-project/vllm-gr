@@ -248,7 +248,8 @@ class HSTUAttentionImpl(AttentionImpl):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("HSTU attention does not support fused output quantization")
         if attn_metadata is None:
-            raise RuntimeError("HSTU attention requires attention metadata")
+            # vLLM profiling dummy runs execute without attention metadata.
+            return output.fill_(0)
         state = get_hstu_attention_metadata(attn_metadata)
         if state is None:
             state = find_hstu_attention_metadata(attn_metadata)

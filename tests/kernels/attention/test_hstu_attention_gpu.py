@@ -3,6 +3,9 @@
 
 """Compare packed CUDA HSTU attention with per-request FP32 SiLU attention."""
 
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 import torch
 
@@ -18,8 +21,8 @@ _HEAD_DIM = 128
 _CANDIDATE = 3  # first candidate of request A in the folded layout
 
 
-def _reference(q, k, v):
-    outputs = []
+def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    outputs: list[torch.Tensor] = []
     # Folded lengths 5 and 3 include one user token. A target can see
     # all history and itself, but no other targets.
     for start, end, count in [(0, 5, 2), (5, 8, 1)]:
@@ -34,7 +37,7 @@ def _reference(q, k, v):
     return torch.cat(outputs)
 
 
-def _cuda_impl():
+def _cuda_impl() -> Any:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     from vllm.platforms.interface import DeviceCapability
@@ -56,14 +59,16 @@ def _cuda_impl():
     )
 
 
-def _ranking_metadata(device):
+def _ranking_metadata(device: str | torch.device) -> SimpleNamespace:
     _, meta = make_attached_metadata([4, 2], [2, 1], device=device)
     return meta
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_packed_attention(dtype):
+@pytest.mark.skipif(  # type: ignore[misc]
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+def test_packed_attention(dtype: torch.dtype) -> None:
     pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("requires CUDA BF16 support")
@@ -81,8 +86,10 @@ def test_packed_attention(dtype):
     torch.testing.assert_close(out.cpu().float(), expected, atol=tol, rtol=tol)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_candidate_isolation():
+@pytest.mark.skipif(  # type: ignore[misc]
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
+def test_candidate_isolation() -> None:
     """One candidate's K/V must not reach another row.
 
     Sample A folds to rows 0-4 (context, history, two candidates) and sample B
@@ -99,7 +106,7 @@ def test_candidate_isolation():
     reference = _reference(query.float(), key.float(), value.float())
     meta = _ranking_metadata("cuda")
 
-    def run(q, k, v):
+    def run(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         tensors = [x.cuda() for x in (q, k, v)]
         out = torch.full_like(tensors[0], float("nan"))
         assert impl.forward(None, *tensors, torch.empty(0, device="cuda"), meta, out) is out

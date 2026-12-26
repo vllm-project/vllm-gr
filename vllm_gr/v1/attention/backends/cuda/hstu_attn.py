@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 import torch
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -214,21 +212,12 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         device = query.device
         # FBGEMM dispatches on the current CUDA device, so validate the
         # capability of query.device and call the operator in its context.
-        context = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+        context = torch.accelerator.device_index(device.index if device.type == "cuda" else None)
         with context:
             capability = _cuda_capability(device)
             _validate_head_size(capability, self.head_size)
-            if (
-                capability is not None
-                and capability[0] == _SM100_MAJOR
-                and state.scaling_seqlen != state.max_seq_len
-            ):
-                raise NotImplementedError(
-                    "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
-                    "this batch requires a separate normalization divisor"
-                )
             _verify_hstu_head_size(device, query.dtype, self.head_size)
-            return hstu_attn_forward(
+            result = hstu_attn_forward(
                 query,
                 key,
                 value,
@@ -241,6 +230,15 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
                 None,
                 state.num_targets,
             )
+            if (
+                capability is not None
+                and capability[0] == _SM100_MAJOR
+                and state.scaling_seqlen != state.max_seq_len
+            ):
+                # FBGEMM's SM100 kernel ignores scaling_seqlen and divides by
+                # max_seqlen_q. Re-apply the divisor expected by the other paths.
+                result = result * (state.max_seq_len / state.scaling_seqlen)
+            return result
 
 
 class CudaHSTUAttentionBackend(HSTUAttentionBackend):

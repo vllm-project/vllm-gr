@@ -4,6 +4,7 @@
 """Host contracts for folded HSTU attention and the caller-owned output buffer."""
 
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -14,15 +15,15 @@ from tests.helpers.hstu_attention import make_hstu_impl
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture
-def backend():
+@pytest.fixture  # type: ignore[misc]
+def backend() -> Any:
     pytest.importorskip("vllm")
     from vllm_gr.v1.attention.backends import hstu_attn
 
     return hstu_attn
 
 
-def test_fold_and_publish(backend):
+def test_fold_and_publish(backend: Any) -> None:
     state = backend.build_hstu_attention_metadata(
         [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
     )
@@ -52,7 +53,7 @@ def test_fold_and_publish(backend):
     assert backend.find_hstu_attention_metadata(None) is None
 
 
-def test_fold_separates_scaling_seqlen(backend):
+def test_fold_separates_scaling_seqlen(backend: Any) -> None:
     state = backend.build_hstu_attention_metadata(
         [9, 9], [1, 7], context_len=1, device=torch.device("cpu")
     )
@@ -64,7 +65,7 @@ def test_fold_separates_scaling_seqlen(backend):
     assert state.max_num_targets == 7
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("lengths", "targets", "context_len"),
     [
         ([], [], 1),
@@ -75,14 +76,14 @@ def test_fold_separates_scaling_seqlen(backend):
         ([4], [2], -1),
     ],
 )
-def test_bad_layout(backend, lengths, targets, context_len):
+def test_bad_layout(backend: Any, lengths: list[int], targets: list[int], context_len: int) -> None:
     with pytest.raises(ValueError):
         backend.build_hstu_attention_metadata(
             lengths, targets, context_len=context_len, device=torch.device("cpu")
         )
 
 
-def test_attach_fanout_and_query_start_loc(backend):
+def test_attach_fanout_and_query_start_loc(backend: Any) -> None:
     state = backend.build_hstu_attention_metadata(
         [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
     )
@@ -99,11 +100,11 @@ def test_attach_fanout_and_query_start_loc(backend):
         backend.get_query_start_loc([NS()], 1)
 
 
-def _impl(backend, **overrides):
+def _impl(backend: Any, **overrides: Any) -> Any:
     return make_hstu_impl(backend.HSTUAttentionImpl, **overrides)
 
 
-@pytest.mark.parametrize(
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("options", "error"),
     [
         ({"attn_type": "encoder"}, NotImplementedError),
@@ -117,12 +118,14 @@ def _impl(backend, **overrides):
         ({"num_kv_heads": 3}, ValueError),
     ],
 )
-def test_invalid_attention_options(backend, options, error):
+def test_invalid_attention_options(
+    backend: Any, options: dict[str, Any], error: type[Exception]
+) -> None:
     with pytest.raises(error):
         _impl(backend, **options)
 
 
-def test_output_buffer_and_metadata(backend):
+def test_output_buffer_and_metadata(backend: Any) -> None:
     impl = _impl(backend)
     impl._forward_hstu_attention = Mock(return_value=torch.ones(8, 4, 128))
     q = torch.zeros(8, 4, 128)
@@ -134,8 +137,9 @@ def test_output_buffer_and_metadata(backend):
     )
     meta = NS()
     backend.attach_hstu_attention_metadata(meta, state)
-    with pytest.raises(RuntimeError, match="requires attention metadata"):
-        impl.forward(*args, None, out.fill_(-1))
+    assert impl.forward(*args, None, out.fill_(-1)) is out
+    assert not out.any()
+    impl._forward_hstu_attention.assert_not_called()
     with pytest.raises(RuntimeError, match="metadata is missing"):
         impl.forward(*args, NS(), out.fill_(-1))
     with pytest.raises(ValueError, match="output buffer"):

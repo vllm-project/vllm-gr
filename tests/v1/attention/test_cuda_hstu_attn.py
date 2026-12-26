@@ -7,14 +7,16 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+
 from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
 from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
 
-from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
-
 pytestmark = pytest.mark.cpu_test
+
+_ProbeCache = set[tuple[int | None, torch.dtype, int]]
 
 
 def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -65,8 +67,8 @@ class TestCudaHSTUDispatch:
         monkeypatch.setattr(cuda, "_verify_hstu_head_size", lambda *args: None)
 
     @pytest.fixture  # type: ignore[misc]
-    def probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> set:
-        cache: set = set()
+    def probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> _ProbeCache:
+        cache: _ProbeCache = set()
         monkeypatch.setattr(cuda, "_VERIFIED_HSTU_HEAD_SIZES", cache)
         return cache
 
@@ -167,17 +169,14 @@ class TestCudaHSTUDispatch:
         divisor = state.scaling_seqlen
         output = torch.empty_like(q)
         args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
-        if major == 10 and divisor != state.max_seq_len:
-            with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-                impl.forward(*args)
-            load_hstu.assert_not_called()
-            return
-
         # Exercise the registered custom op and record the arguments at the FBGEMM boundary.
         kernel = load_hstu.return_value
         kernel.return_value = torch.ones_like(q)
         assert impl.forward(*args) is output
-        torch.testing.assert_close(output, kernel.return_value)
+        expected = kernel.return_value
+        if major == 10 and divisor != state.max_seq_len:
+            expected = expected * (state.max_seq_len / divisor)
+        torch.testing.assert_close(output, expected)
         kernel.assert_called_once()
         kwargs = kernel.call_args.kwargs
         assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 10
@@ -192,7 +191,7 @@ class TestCudaHSTUDispatch:
         assert kwargs["rab"] is None and kwargs["has_drab"] is False
         assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
 
-    def test_invalid_packed_inputs(self, capability: Mock, load_hstu: Mock) -> None:
+    def test_missing_hstu_metadata(self, capability: Mock, load_hstu: Mock) -> None:
         impl = _impl()
         q = torch.zeros(20, 2, 64, dtype=torch.float16)
         layer = torch.nn.Identity()
@@ -200,12 +199,35 @@ class TestCudaHSTUDispatch:
         output = torch.empty_like(q)
         with pytest.raises(RuntimeError, match="metadata is missing"):
             impl.forward(layer, q, q, q, cache, SimpleNamespace(), output)
-        metadata = _metadata([1, 7], q.device)
-        with pytest.raises(ValueError, match="packed_tokens 20"):
-            impl.forward(layer, q, q[:-1], q[:-1], cache, metadata, output)
         load_hstu.assert_not_called()
 
-    def test_scaling_guard_uses_execution_device(
+    @pytest.mark.parametrize(  # type: ignore[misc]
+        ("q_rows", "k_rows", "v_rows"),
+        [
+            (19, 20, 20),
+            (20, 19, 20),
+            (20, 20, 19),
+        ],
+    )
+    def test_invalid_packed_inputs(
+        self,
+        capability: Mock,
+        load_hstu: Mock,
+        q_rows: int,
+        k_rows: int,
+        v_rows: int,
+    ) -> None:
+        impl = _impl()
+        metadata = _metadata([1, 7], torch.device("cpu"))
+        query = torch.zeros(q_rows, 2, 64, dtype=torch.float16)
+        key = torch.zeros(k_rows, 2, 64, dtype=torch.float16)
+        value = torch.zeros(v_rows, 2, 64, dtype=torch.float16)
+        output = torch.empty_like(query)
+        with pytest.raises(ValueError, match="packed_tokens 20"):
+            impl.forward(torch.nn.Identity(), query, key, value, torch.empty(0), metadata, output)
+        load_hstu.assert_not_called()
+
+    def test_sm100_rescaling_uses_execution_device(
         self,
         capability: Mock,
         load_hstu: Mock,
@@ -216,22 +238,55 @@ class TestCudaHSTUDispatch:
         capability.return_value = (10, 0)
         q = torch.zeros(20, 2, 64, dtype=torch.float16)
         metadata = _metadata([1, 7], q.device)
-        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, torch.empty_like(q))
-        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-            impl.forward(*args)
-        load_hstu.assert_not_called()
+        state = get_hstu_attention_metadata(metadata)
+        assert state is not None
+        output = torch.empty_like(q)
+        kernel = load_hstu.return_value
+        kernel.return_value = torch.ones_like(q)
+        assert (
+            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
+        )
+        torch.testing.assert_close(
+            output, kernel.return_value * (state.max_seq_len / state.scaling_seqlen)
+        )
+        kernel.assert_called_once()
 
         capability.return_value = (10, 0)
         impl = _impl(64)
         capability.return_value = (12, 0)
-        kernel = load_hstu.return_value
-        kernel.return_value = torch.ones_like(q)
+        kernel.reset_mock()
         output = torch.empty_like(q)
-        assert impl.forward(*args[:-1], output) is output
+        assert (
+            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
+        )
+        torch.testing.assert_close(output, kernel.return_value)
         kernel.assert_called_once()
 
+    def test_sm100_rescaling_for_mixed_candidate_counts(
+        self,
+        capability: Mock,
+        load_hstu: Mock,
+        skip_head_size_probe: None,
+    ) -> None:
+        state, metadata = make_attached_metadata([11, 11], [1, 10], device=torch.device("cpu"))
+        assert state.max_seq_len == 12
+        assert state.scaling_seqlen == 21
+        capability.return_value = (10, 0)
+        impl = _impl(64)
+        q = torch.zeros(state.packed_tokens, 2, 64, dtype=torch.float16)
+        output = torch.empty_like(q)
+        kernel = load_hstu.return_value
+        kernel.return_value = torch.ones_like(q)
+        assert (
+            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
+        )
+        torch.testing.assert_close(output, kernel.return_value * (12 / 21))
+        kernel.assert_called_once()
+        assert kernel.call_args.kwargs["max_seqlen_q"] == 12
+        assert kernel.call_args.kwargs["scaling_seqlen"] == 21
+
     def test_head_size_probe_rejects_compiled_out_size(
-        self, capability: Mock, load_hstu: Mock, probe_cache: set
+        self, capability: Mock, load_hstu: Mock, probe_cache: _ProbeCache
     ) -> None:
         capability.return_value = (8, 9)
         kernel = load_hstu.return_value
@@ -259,7 +314,7 @@ class TestCudaHSTUDispatch:
     def test_head_size_probe_accepts_nonzero_reference(
         self,
         load_hstu: Mock,
-        probe_cache: set,
+        probe_cache: _ProbeCache,
         dtype: torch.dtype,
         head_size: int,
     ) -> None:
@@ -273,7 +328,7 @@ class TestCudaHSTUDispatch:
         kernel.assert_called_once()
         assert bool(kernel.call_args.kwargs["q"].abs().max())
 
-    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: set) -> None:
+    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: _ProbeCache) -> None:
         kernel = load_hstu.return_value
         kernel.side_effect = lambda **kwargs: _probe_reference(
             kwargs["q"], kwargs["scaling_seqlen"]
@@ -311,10 +366,6 @@ def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], head_si
     divisor = state.scaling_seqlen
     output = torch.empty_like(q)
     args = (torch.nn.Identity(), q, k, v, q.new_empty(0), metadata, output)
-    if torch.cuda.get_device_capability()[0] == 10 and divisor != state.max_seq_len:
-        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-            impl.forward(*args)
-        return
     try:
         impl.forward(*args)
     except RuntimeError as exc:
