@@ -1,0 +1,26 @@
+{
+  "client_index": 2,
+  "current_wave": 5,
+  "threshold": 16,
+  "beam_width": 4,
+  "max_tokens": 3,
+  "items": [
+    {
+      "id": "session-0",
+      "tokens": [
+        1,
+        2,
+        3
+      ],
+      "trie_id": 7
+    },
+    {
+      "id": "session-0:1",
+      "tokens": [
+        4,
+        5
+      ],
+      "trie_id": 8
+    }
+  ]
+}
