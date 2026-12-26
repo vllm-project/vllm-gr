@@ -27,6 +27,7 @@ CONSTRAINT_TABLE_TENSOR_NAMES = (
 )
 MAX_CONSTRAINT_TABLE_BYTES = 512 * 1024 * 1024
 _VALIDATION_CHUNK_SIZE = 1024 * 1024
+_PAIR_KEY_CHUNK_SIZE = 64 * 1024
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 IntArray: TypeAlias = NDArray[np.signedinteger[Any]]
 
@@ -317,17 +318,27 @@ def _pair_keys_match(
     vocab_size: int,
     trie_id: int = 0,
 ) -> bool:
-    for token_value in first:
-        token_id = trie_row(trie_id, vocab_size, int(token_value))
-        begin = int(offsets[token_id])
-        end = int(offsets[token_id + 1])
-        base = token_id * vocab_size
-        for start in range(begin, end, _VALIDATION_CHUNK_SIZE):
-            stop = min(end, start + _VALIDATION_CHUNK_SIZE)
-            expected = values[start:stop].astype(np.int64)
-            expected += base
-            if not np.array_equal(expected, pair_keys[start:stop]):
-                return False
+    # Offsets cover one root, but its pair positions and keys are global.
+    row_base = trie_row(trie_id, vocab_size, 0)
+    pair_end = int(offsets[-1])
+    for start in range(int(offsets[0]), pair_end, _PAIR_KEY_CHUNK_SIZE):
+        stop = min(pair_end, start + _PAIR_KEY_CHUNK_SIZE)
+        first_row = offsets.searchsorted(start, side="right") - 1
+        last_row = offsets.searchsorted(stop - 1, side="right") - 1
+        lo = first.searchsorted(first_row)
+        hi = first.searchsorted(last_row, side="right")
+        # Active rows were checked against offsets. Each selected row spans
+        # at least one pair here, even when the vocabulary is very sparse.
+        rows = first[lo:hi].astype(np.int64)
+        begins = offsets[rows]
+        ends = offsets[rows + 1]
+        # A chunk boundary can land inside the first or last bucket.
+        begins[0] = start
+        ends[-1] = stop
+        expected = np.repeat((rows + row_base) * vocab_size, ends - begins)
+        expected += values[start:stop]
+        if not np.array_equal(expected, pair_keys[start:stop]):
+            return False
     return True
 
 
@@ -472,7 +483,7 @@ def validate_csr_tables(
             raise ValueError(
                 "first_token_ids must exactly match prefix1_offsets tokens with positive degree"
             )
-        if not _pair_keys_match(root_first, offsets1, values1, pair_keys, vocab_size, trie_id):
+        if not _pair_keys_match(root_first, root_rows, values1, pair_keys, vocab_size, trie_id):
             raise ValueError(
                 "prefix1_pair_keys must equal trie_id * vocab_size**2 + a_id * vocab_size + b_id"
             )
