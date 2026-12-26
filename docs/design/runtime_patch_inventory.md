@@ -96,7 +96,7 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/entrypoints/openai/serving_engine.py and protocol.py`
+Owner: `vllm_gr/entrypoints/openai/serving_engine.py, protocol.py, and beam_search_patch.py`
 
 Installer: `vllm_gr.entrypoints.openai.beam_search_patch.patch_beam_search and patch_sampling`
 
@@ -106,7 +106,8 @@ The serving frontend adapts native OpenAI-compatible Beam requests to
 grouped sessions. The startup verifier checks the Beam dispatch, Chat and
 Completion sampling bindings and the Completion `vllm_xargs` schema for
 integer lists. It also checks the preflight and both render wrappers used to
-count prompt rows before admission. An incomplete binding or mismatched schema triggers repair.
+count prompt rows before admission, as well as the admission-rejection and
+per-request stream-context wrappers. An incomplete binding or mismatched schema triggers repair.
 See the [HTTP Beam contract](../serving/completions.md).
 
 ### GR-PATCH-005 — EngineArgs Configuration Override
