@@ -12,7 +12,7 @@ from unittest.mock import Mock, call
 import msgspec
 import pytest
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -23,9 +23,11 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.helpers.gr_config import publish_test_limits, worker_config
+from tests.helpers.qwen35_kv import qwen35_groups
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
@@ -131,6 +133,78 @@ def _add_scheduled_session(scheduler, request):
     session = add_gr_session(scheduler, request)
     assert _admit_owner(scheduler) is session
     return session
+
+
+def _qwen35_scheduler(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_gr.v1.core.sched.beam_async_scheduler.is_qwen35_hybrid", lambda _: True
+    )
+    scheduler = _scheduler()
+    scheduler.max_num_active_reqs = 2
+    scheduler.kv_cache_manager = KVCacheManager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=4, kv_cache_tensors=[], kv_cache_groups=qwen35_groups()
+        ),
+        max_model_len=256,
+        scheduler_block_size=256,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    return scheduler
+
+
+@pytest.mark.l1
+def test_qwen35_prefill_rejects_unsupported_requests_before_registration(monkeypatch):
+    scheduler = _qwen35_scheduler(monkeypatch)
+    for request in (make_multi_batch_request(1), make_batch_request(2)):
+        with pytest.raises(GRAdmissionError, match="single text prompt"):
+            add_gr_session(scheduler, request)
+    request = make_batch_request(1)
+    request.items[0].request.mm_features = [object()]
+    with pytest.raises(GRAdmissionError, match="multimodal"):
+        add_gr_session(scheduler, request)
+    request = make_batch_request(1)
+    request.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: {}}
+    with pytest.raises(GRAdmissionError, match="user_kv"):
+        add_gr_session(scheduler, request)
+    # Two dense pages and two native GDN groups cannot fit three usable pages.
+    with pytest.raises(GRAdmissionError, match="total native KV capacity"):
+        add_gr_session(scheduler, make_batch_request(1, prompt_token_ids=list(range(17))))
+    scheduler.kv_cache_manager.enable_caching = True
+    with pytest.raises(GRAdmissionError, match="prefix caching"):
+        add_gr_session(scheduler, make_batch_request(1))
+    assert not getattr(scheduler, "_gr_v1_sessions", {})
+
+
+@pytest.mark.l1
+def test_qwen35_prefill_waits_for_all_groups_leases_all_and_publishes_only_dense(monkeypatch):
+    scheduler = _qwen35_scheduler(monkeypatch)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    native = scheduler.requests["session-0"]
+    native.num_computed_tokens = 0
+    session = _add_scheduled_session(scheduler, make_batch_request(1))
+    busy = pool.get_new_blocks(1)
+    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    pool.free_blocks(busy)
+    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+
+    groups = manager.coordinator.allocate_new_blocks(native.request_id, 3, 3)
+    blocks = [group[0] for group in groups]
+    scheduler.running = [native]
+    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    native.num_computed_tokens = 3
+    scheduled = _scheduler_output()
+    metadata = attach_gr_stage_metadata(scheduler, scheduled, session)
+    assert metadata.kv_blocks == ((blocks[1].block_id,),)
+    manager.free(native)
+    session.status = GRSessionStatus.ABORTED
+    assert all(block.ref_cnt == 1 for block in blocks)
+    setattr(scheduled, GR_STAGE_OUTPUT_ATTR, {session.session_id: metadata})
+    for _ in range(2):
+        update_gr_from_output(scheduler, session, scheduled, SimpleNamespace())
+        assert all(block.ref_cnt == 0 for block in blocks)
+        assert pool.get_num_free_blocks() == 3
 
 
 @pytest.mark.l1

@@ -130,7 +130,12 @@ def _create_beam_context(
         num_kv_heads=model_config.get_num_kv_heads(parallel_config),
         max_decode_steps=int(gr_cfg.beam_max_decode_steps),
         head_dim=model_config.get_head_size(),
-        num_layers=model_config.get_num_layers(parallel_config),
+        # Linear attention retains its native recurrent state, without a Beam pool.
+        num_layers=(
+            model_config.get_num_layers_by_block_type(parallel_config, "attention")
+            if getattr(model_config, "is_hybrid", False)
+            else model_config.get_num_layers(parallel_config)
+        ),
         device=runner.device,
         dtype=model_config.dtype,
         **context_options,

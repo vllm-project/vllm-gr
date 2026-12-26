@@ -35,6 +35,7 @@ from vllm.logger import init_logger
 
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+from vllm_gr.v1.beam.kv_layout import resolve_qwen35_layout
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     BeamRequestBinding,
@@ -57,6 +58,51 @@ class CudaStageHooksV2(CudaStageHooks):
     supports_transposed_head: ClassVar[bool] = True
     specialize_constraint_steps: ClassVar[bool] = True
 
+    @staticmethod
+    def hybrid_prefill_layers(worker: Any) -> tuple[str, ...]:
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention,
+            QwenGDNAttentionBackend,
+        )
+
+        from vllm_gr.models.qwen3_5 import is_qwen35_hybrid
+        from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+        if not is_qwen35_hybrid(worker.vllm_config):
+            raise ValueError("Hybrid GR Prefill requires Qwen3.5-0.8B in text-only mode")
+        layout = resolve_qwen35_layout(worker.kv_cache_config.kv_cache_groups)
+        layers = worker.compilation_config.static_forward_context
+        for name in layout.gdn_layers:
+            layer = layers.get(name)
+            if (
+                not isinstance(layer, QwenGatedDeltaNetAttention)
+                or layer.get_attn_backend() is not QwenGDNAttentionBackend
+                or len(layer.kv_cache) != 2
+            ):
+                raise ValueError(f"Qwen3.5 requires native GDN attention for {name}")
+            conv, state = layer.kv_cache
+            if (
+                conv.shape[1:] not in ((6144, 3), (3, 6144))
+                or state.shape != (conv.shape[0], 16, 128, 128)
+                or conv.dtype != torch.bfloat16
+                or state.dtype != torch.float32
+                or conv.device != worker.device
+                or state.device != worker.device
+            ):
+                raise ValueError(f"Unexpected Qwen3.5 GDN cache for {name}")
+        for name in layout.dense_layers:
+            layer = layers.get(name)
+            impl = getattr(layer, "impl", None)
+            if (
+                not isinstance(impl, CudaBeamAttentionImpl)
+                or (impl.num_heads, impl.num_kv_heads, impl.head_size) != (8, 2, 256)
+                or layer.kv_cache.shape[1:] != (2, layout.block_size, 512)
+                or layer.kv_cache.dtype != torch.bfloat16
+                or layer.kv_cache.device != worker.device
+            ):
+                raise ValueError(f"Unexpected Qwen3.5 CUDA Beam attention or cache for {name}")
+        return tuple(layout.dense_layers)
+
     def initialize_inputs(self, owner: GPUBeamStageRunner, rows: int) -> None:
         from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
             V2InputBuffers,
@@ -64,9 +110,12 @@ class CudaStageHooksV2(CudaStageHooks):
 
         worker, beam = self.worker, owner.beam
         groups = worker.kv_cache_config.kv_cache_groups
-        if len(groups) != 1:
+        if len(groups) == 1:
+            block_size = groups[0].block_size
+        elif worker.model_config.is_hybrid:
+            block_size = resolve_qwen35_layout(groups).block_size
+        else:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
-        block_size = groups[0].block_size
         runtime = get_v2_runtime(worker)
         inputs = runtime.inputs
         if inputs is None:
