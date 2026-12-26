@@ -55,8 +55,11 @@ ACCURACY_THRESHOLDS = ("PASS_AT_1_THRESHOLD", "PASS_AT_32_THRESHOLD", "RECALL_AT
 def detect_accelerator() -> tuple[str, str]:
     import torch
 
-    if torch.cuda.is_available():
+    target = os.environ.get("VLLM_GR_TARGET_DEVICE")
+    if target != "npu" and torch.cuda.is_available():
         return "gpu", torch.cuda.get_device_name()
+    if target == "cuda":
+        raise pytest.fail.Exception("OneRec Video-100 requires a visible CUDA device")
     try:
         import torch_npu
     except ModuleNotFoundError as exc:
