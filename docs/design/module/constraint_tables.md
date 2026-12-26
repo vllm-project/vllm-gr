@@ -2,7 +2,7 @@
 
 The [configuration guide](../../configuration/constraint_tables.md) covers
 building an artifact and choosing a Trie per prompt. The compiler, artifact
-loader and device backends share a three-stage table representation. Each stage
+loader and device backends share a three-stage representation for v1 and v2. Each stage
 restricts the next SID token to legal continuations of the prefix.
 
 ## Artifact layout
@@ -30,6 +30,48 @@ different catalogs. For a single-Trie file, the loader derives the root interval
 device operators reject `max_top_k > 256`. See the
 [table validation](../../../vllm_gr/constraints/table.py) and
 [safetensors reader and writer](../../../vllm_gr/constraints/artifact.py).
+
+## Fixed-depth Ascend Tries
+
+`constraint_trie_v1` stores a single lexicographically sorted, unique
+int32 `paths[N, D + 1]` tensor in safetensors. Each row contains a zero-based
+root ID and D vocabulary IDs. The string metadata fields are `format`, `depth`,
+`tokenizer_digest` and `vocab_size`. The loader checks the file digest,
+metadata, size, shape, ID ranges, root continuity and path ordering before
+constructing device tensors. Building the same paths in a different order
+or with duplicates produces identical bytes. A table change uses the normal
+version lease.
+
+The device-neutral `TrieLayout` builds D CSR levels. At each level a row represents a distinct
+`(root, prefix)`. Its children are sorted by token ID. An edge's ordinal
+in the level is its child's row index at the next level. This avoids packing
+the entire prefix and root into one integer. The Ascend backend rebases the
+levels per root and reuses host routing, startup probes and version leases.
+For the Trie path the loader releases the host layout after upload and before
+the readiness probe. Full-batch profiling uses a root with the largest
+branching factor at each step. If any level's maximum changes, the worker
+repeats this probe before publishing the replacement. A smaller maximum can
+increase the number of rows processed together and raise peak memory use.
+The worker checks one real path per root at every depth using the same
+readiness checks as the three-token backend.
+
+Each selection starts from the request's root and walks the surviving Beam
+history on device. When a parent is duplicated or reordered, its sequence
+already follows the same gather as the Beam scores and suffix KV. There is
+no additional mutable node cache to reorder. A dead prefix remains masked
+even when a valid child has ID zero.
+
+For a fourth selection after `[1, 3, 4]`, only the successors of that entire
+prefix within the selected root participate. The selector masks padded
+columns before passing their logits to the native candidate kernel, then
+maps the resulting local indices back to vocabulary IDs. Temperature scaling
+and normalization cover all legal candidates, including those beyond K.
+The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
+prefix tuples to check the CSR implementation independently.
+
+The native Ascend graph captures the model forward. The selector follows
+the current root and Beam history outside capture. A D-token catalog binds
+a suffix bank with D-1 steps, even if the runtime capacity is larger.
 
 ## Request routing
 

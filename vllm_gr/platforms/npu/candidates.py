@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 from vllm_gr.config import ConstraintBackendKind
 from vllm_gr.constraints import npu_routing
 from vllm_gr.constraints.backend import (
+    INVALID_LOGIT,
     BackendState,
     Capabilities,
     ConstraintBackendInfo,
@@ -31,6 +32,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.layout.csr3 import csr3_table_set
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
 
@@ -111,7 +113,7 @@ class StageVocabulary:
 
     full_vocab_size: int
     vocab_size: int
-    stage_token_ids: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    stage_token_ids: tuple[torch.Tensor, ...]
 
 
 def build_sid_stage_vocab(
@@ -232,8 +234,8 @@ class StageProjection:
         )
 
     def compute_logits(self, hidden_states: torch.Tensor, stage_index: int) -> torch.Tensor:
-        if stage_index not in (0, 1, 2):
-            raise ValueError("projection stage index must be 0, 1, or 2")
+        if not 0 <= stage_index < len(self.weights):
+            raise ValueError("projection stage index is outside the projection")
         logits = F.linear(
             hidden_states.to(dtype=self.dtype), self.weights[stage_index], self.biases[stage_index]
         )
@@ -365,27 +367,93 @@ def _resolve_constraint_op() -> ConstraintOp:
     return require_ops("rec_constrained_topk").rec_constrained_topk
 
 
+@dataclass(frozen=True, slots=True)
+class TrieStageVocabulary(StageVocabulary):
+    """Only logits use local columns. Prefixes and selected token IDs stay global."""
+
+    token_to_column: tuple[torch.Tensor, ...]
+
+
+def _narrow_levels(
+    levels: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...], step: int
+) -> bool:
+    return len(levels) in (3, 4) and all(
+        0 < cols.numel() <= 128 for _, _, cols in levels[: step + 1]
+    )
+
+
+def _supports_narrow_trie(
+    logits: torch.Tensor,
+    metadata: ConstraintMetadata,
+    levels: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
+) -> bool:
+    """Check only kernel limits. The common selector validates the tensor ABI."""
+    return (
+        logits.device.type == "npu"
+        and metadata.top_k <= MAX_CONSTRAINED_TOP_K
+        and logits.numel() < 2**31
+        and _narrow_levels(levels, metadata.current_step)
+    )
+
+
+def _select_trie(
+    logits: torch.Tensor,
+    metadata: ConstraintMetadata,
+    levels: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...],
+    projection: TrieStageVocabulary | None = None,
+) -> ConstraintOutput:
+    """Walk the parent-gathered prefix on one root's device tables."""
+    rows = logits.shape[0]
+    nodes = torch.zeros(rows, dtype=torch.int32, device=logits.device)
+    live = torch.ones(rows, dtype=torch.bool, device=logits.device)
+    for step in range(metadata.current_step + 1):
+        offsets, tokens, columns = levels[step]
+        indices = offsets.index_select(0, nodes)[:, None] + columns
+        valid = live[:, None] & (indices < offsets.index_select(0, nodes + 1)[:, None])
+        indices = indices.masked_fill(~valid, 0)
+        ids = tokens.index_select(0, indices.flatten()).view_as(indices)
+        if step == metadata.current_step:
+            children, legal = ids, valid
+            break
+        matches = valid & (ids == metadata.prefix_token_ids[:, step, None])
+        live = matches.any(dim=1)
+        nodes = indices.masked_fill(~matches, 0).amax(dim=1)
+        del matches, indices, valid, ids
+    # Normalize over every legal child. Padding gets the shared sentinel
+    # only after selection, so it never participates in the denominator.
+    columns = children
+    if projection is not None:
+        mapping = projection.token_to_column[metadata.current_step]
+        columns = mapping.index_select(0, children.flatten()).view_as(children)
+    values = logits.gather(1, columns.long()).masked_fill(~legal, -torch.inf)
+    selected = select_unconstrained_candidates(values, metadata.temperatures, metadata.top_k)
+    mask = selected.valid_mask
+    columns = selected.token_ids.masked_fill(~mask, 0)
+    return build_constraint_output(
+        children.gather(1, columns.long()).masked_fill(~mask, 0),
+        selected.logprobs.masked_fill(~mask, INVALID_LOGIT),
+        mask,
+        logits=logits,
+        top_k=metadata.top_k,
+    )
+
+
 class AscendConstraintBackend:
-    """Own canonical root tables and dispatch xllm's legal-set Top-K."""
+    """Own per-root tables, readiness and legal-set selection."""
 
     def __init__(
         self,
-        table: ConstraintTable,
+        table: ConstraintTable | TrieLayout,
         *,
         device: torch.device,
         max_top_k: int,
         max_rows: int,
         op: ConstraintOp | None = None,
         dtype: torch.dtype = torch.float32,
+        defer_readiness: bool = False,
     ) -> None:
         if not 1 <= max_top_k <= MAX_CONSTRAINED_TOP_K or max_rows < 1:
             raise ValueError("unsupported Ascend constraint capacity")
-        vocab = table.metadata.vocab_size
-        for root in range(table.metadata.trie_count):
-            last = (root + 1) * vocab - 1
-            if table.prefix1_offsets[last] != table.prefix1_offsets[last + 1]:
-                raise ValueError("xllm does not support an active prefix at vocab_size - 1")
-        self._op: ConstraintOp | None = op if op is not None else _resolve_constraint_op()
         device_bytes = 0
 
         def upload(array: NDArray[Any]) -> torch.Tensor:
@@ -394,20 +462,73 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
-        self._root_tables = tuple(
-            tuple(upload(array) for array in npu_trie_arrays(table, root))
-            for root in range(table.metadata.trie_count)
-        )
-
-        # The shared loader has no runner-specific plan options. Defer
-        # compact-table preparation until the pre-publication runner hook.
-        def build_stage_vocab() -> tuple[ConstraintStageVocabulary | None, int]:
-            return _build_constraint_stage_vocab(table, upload), device_bytes
-
+        self.enable_narrow_trie = False
+        self._chunk = max_rows
+        self._op: ConstraintOp | None = None
+        self._root_tables: tuple[tuple[torch.Tensor, ...], ...] = ()
+        self._trie_levels: list[tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...]] = []
         self._build_stage_vocab: (
-            Callable[[], tuple[ConstraintStageVocabulary | None, int]] | None
-        ) = build_stage_vocab
-        self._stage_vocab: ConstraintStageVocabulary | None = None
+            Callable[[], tuple[ConstraintStageVocabulary | TrieStageVocabulary | None, int]] | None
+        ) = None
+        # Legacy tables use a full-vocabulary probe at step zero.
+        self.profile_roots: tuple[int, ...] = (0,)
+        if isinstance(table, TrieLayout):
+            meta = table.meta
+            widest = max(meta.max_degrees)
+            self._chunk = min(max_rows, max(1, (1 << 20) // widest))
+            columns = upload(np.arange(widest, dtype=np.int32))
+            roots = [0] * meta.depth
+            for root in range(meta.trie_count):
+                levels = []
+                for step, (offsets, tokens) in enumerate(table.table_set(root)):
+                    degree = int(np.diff(offsets).max())
+                    if degree == meta.max_degrees[step]:
+                        roots[step] = root
+                    levels.append((upload(offsets), upload(tokens), columns[:degree]))
+                self._trie_levels.append(tuple(levels))
+            self.profile_roots = tuple(roots)
+
+            def build_trie_vocab() -> tuple[TrieStageVocabulary | None, int]:
+                # Prepare only the opted-in path. Do not retain the host layout.
+                vocab = meta.vocab_size
+                host_ids = []
+                for step in range(meta.depth):
+                    used = np.zeros(vocab, dtype=np.bool_)
+                    for root_levels in self._trie_levels:
+                        for chunk in root_levels[step][1].split(1 << 20):
+                            used[chunk.cpu().numpy()] = True
+                    host_ids.append(np.flatnonzero(used))
+                width = ((max(map(len, host_ids)) + 127) // 128) * 128
+                if width >= vocab:
+                    return None, device_bytes
+                maps = []
+                for ids in host_ids:
+                    mapping = np.zeros(vocab, dtype=np.int32)
+                    mapping[ids] = np.arange(len(ids), dtype=np.int32)
+                    maps.append(upload(mapping))
+                return TrieStageVocabulary(
+                    vocab, width, tuple(upload(ids) for ids in host_ids), tuple(maps)
+                ), device_bytes
+
+            self._build_stage_vocab = build_trie_vocab
+        else:
+            vocab = table.metadata.vocab_size
+            for root in range(table.metadata.trie_count):
+                last = (root + 1) * vocab - 1
+                if table.prefix1_offsets[last] != table.prefix1_offsets[last + 1]:
+                    raise ValueError("xllm does not support an active prefix at vocab_size - 1")
+            self._op = op if op is not None else _resolve_constraint_op()
+            self._root_tables = tuple(
+                tuple(upload(array) for array in npu_trie_arrays(table, root))
+                for root in range(table.metadata.trie_count)
+            )
+
+            # Only the existing three-stage operator accepts compact tables.
+            def build_stage_vocab() -> tuple[ConstraintStageVocabulary | None, int]:
+                return _build_constraint_stage_vocab(table, upload), device_bytes
+
+            self._build_stage_vocab = build_stage_vocab
+        self._stage_vocab: ConstraintStageVocabulary | TrieStageVocabulary | None = None
         self._stage_projection: StageProjection | None = None
         self._info = ConstraintBackendInfo(
             table_metadata=table.metadata,
@@ -416,7 +537,7 @@ class AscendConstraintBackend:
             max_rows=max_rows,
             host_memory_bytes=0,
             device_memory_bytes=device_bytes,
-            capabilities=Capabilities(fixed_output=True, host_routing=True),
+            capabilities=Capabilities(fixed_output=not self._trie_levels, host_routing=True),
         )
         self._state = BackendState.INITIALIZING
         self._device = device
@@ -426,11 +547,18 @@ class AscendConstraintBackend:
             for root in range(table.metadata.trie_count)
             for case in readiness_cases(table, max_top_k, root)
         )
-        try:
-            self._verify()
-        except BaseException:
-            self.close()
-            raise
+        if not defer_readiness:
+            try:
+                self.verify()
+            except BaseException:
+                self.close()
+                raise
+
+    def verify(self) -> None:
+        """Run the initial probe once, after the factory drops its host layout."""
+        if self._state is not BackendState.INITIALIZING:
+            raise RuntimeError("Ascend readiness requires an initializing backend")
+        self._verify()
         self._state = BackendState.READY
 
     def prepare_stage_vocab(self, enabled: bool) -> None:
@@ -476,7 +604,7 @@ class AscendConstraintBackend:
         return self._info
 
     @property
-    def stage_vocab(self) -> ConstraintStageVocabulary | None:
+    def stage_vocab(self) -> ConstraintStageVocabulary | TrieStageVocabulary | None:
         return self._stage_vocab
 
     @property
@@ -491,7 +619,20 @@ class AscendConstraintBackend:
             self._stage_projection.close()
         self._stage_projection = projection
 
-    def _active_stage_vocab(self, logits: torch.Tensor) -> ConstraintStageVocabulary | None:
+    def compact_probes(self) -> dict[tuple[int, bool], tuple[int, int]]:
+        """Map each (step, narrow) to the widest (degree, root) for that path."""
+        if not self.enable_narrow_trie or not self._trie_levels:
+            return {(step, False): (0, root) for step, root in enumerate(self.profile_roots)}
+        probes: dict[tuple[int, bool], tuple[int, int]] = {}
+        for root, levels in enumerate(self._trie_levels):
+            for step, (_, _, cols) in enumerate(levels):
+                key = (step, _narrow_levels(levels, step))
+                probes[key] = max(probes.get(key, (0, 0)), (cols.numel(), root))
+        return probes
+
+    def _active_stage_vocab(
+        self, logits: torch.Tensor
+    ) -> ConstraintStageVocabulary | TrieStageVocabulary | None:
         vocab = self._stage_vocab
         if vocab is not None and logits.ndim == 2 and logits.shape[1] == vocab.vocab_size:
             return vocab
@@ -500,10 +641,30 @@ class AscendConstraintBackend:
     def _invoke(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, root: int
     ) -> ConstraintOutput:
+        if self._trie_levels:
+            levels = self._trie_levels[root]
+            if logits.device != levels[0][0].device:
+                raise ValueError("Trie tables and logits must be on the same device")
+            compact = self._active_stage_vocab(logits)
+            assert compact is None or isinstance(compact, TrieStageVocabulary)
+            if (
+                self.enable_narrow_trie
+                and compact is not None
+                and _supports_narrow_trie(logits, metadata, levels)
+            ):
+                from .ops.narrow_trie import select_narrow_trie
+
+                return build_constraint_output(
+                    *select_narrow_trie(logits, metadata, levels, compact),
+                    logits=logits,
+                    top_k=metadata.top_k,
+                )
+            return _select_trie(logits, metadata, levels, compact)
         if self._op is None:
             raise RuntimeError("Ascend constraint backend is closed")
         tables = self._root_tables[root]
         stage_vocab = self._active_stage_vocab(logits)
+        assert stage_vocab is None or isinstance(stage_vocab, ConstraintStageVocabulary)
         prefix = metadata.prefix_token_ids
         op_tables = tables
         if stage_vocab is not None:
@@ -561,7 +722,8 @@ class AscendConstraintBackend:
         start = 0
         while start < len(roots):
             stop = start + 1
-            while stop < len(roots) and roots[stop] == roots[start]:
+            limit = min(len(roots), start + self._chunk)
+            while stop < limit and roots[stop] == roots[start]:
                 stop += 1
             temperatures = metadata.temperatures
             part = replace(
@@ -619,6 +781,8 @@ class AscendConstraintBackend:
             expected_logits_vocab_size=stage_vocab.vocab_size if stage_vocab is not None else None,
         )
         if self.info.table_metadata.trie_count == 1:
+            if logits.shape[0] > self._chunk:
+                return self._select_rows(logits, metadata, (0,) * logits.shape[0])
             return self._invoke(logits, metadata, 0)
         assert metadata.trie_ids is not None
         roots = tuple(metadata.trie_ids.to(device="cpu").tolist())
@@ -651,6 +815,7 @@ class AscendConstraintBackend:
             self._stage_projection.close()
             self._stage_projection = None
         self._root_tables = ()
+        self._trie_levels.clear()
         self._build_stage_vocab = None
         self._stage_vocab = None
         self._op = None

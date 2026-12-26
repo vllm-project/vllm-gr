@@ -218,8 +218,10 @@ Pass `per_parent_beam_widths=[4, 4, 4]` to consider four per parent.
 Dynamic schedules support one to three effective steps. Fixed-width
 unconstrained generation on Ascend supports up to six steps, subject to
 the model's KV reorder capacity.
-CUDA has no corresponding six-step limit. A constraint table requires exactly
-three effective steps on either device. Ascend SID-stage vocabulary execution
+CUDA has no corresponding six-step limit. The v1 and v2 constraint tables
+require exactly three effective steps. Native Ascend also supports
+[fixed-depth Tries](constraint_tables.md#fixed-depth-tries-on-native-ascend)
+with three to six levels and fixed widths. Ascend SID-stage vocabulary execution
 also supports at most three steps. See the [device compatibility guide](../user_guide/feature_compatibility.md)
 for related features.
 
@@ -378,6 +380,28 @@ On eligible models, `gr.npu_stage_lm_head` defaults to `true` and projects only
 the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
+
+### Optional Ascend SID fast paths
+
+Both worker options below default to `false`. For `constraint_trie_v1`,
+`enable_trie_projection` requests a compact LM head when `gr.npu_stage_lm_head`
+allows it and the model supports it. The separate `enable_sid_fastpaths`
+option leaves the projection choice unchanged.
+
+```python
+additional_config = {
+    "ascend_gr": {"enable_trie_projection": True, "enable_sid_fastpaths": True}
+}
+```
+
+For serving, pass the same object with
+`--additional-config '{"ascend_gr":{"enable_trie_projection":true,"enable_sid_fastpaths":true}}'`.
+Use `constraint_trie_v1`. Stage projection is required for the narrow selector.
+FP16 and BF16 FULL Decode graphs can bind attention outputs independently of
+the suffix layout. Shorter views require a constant beam width divisible by
+32 and a three- or four-stage schedule. Keep the default xLLM setting. Trie
+tables already use the standard Beam decision path.
+See the [execution and fallback rules](../design/feature/npu_decode_execution.md#sid-fast-paths).
 
 ### User-history KV residency
 

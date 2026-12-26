@@ -171,6 +171,18 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             from .ops import xattention
 
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
+            binding = None
+            appended = False
+            destination = None
+            step = attn_metadata.step_tensor
+            if step is not None:
+                from .sid_capture import active_decode
+
+                binding = active_decode()
+                if binding is not None and binding.metadata is attn_metadata:
+                    appended = binding.consume(layer.layer_name, query, key, value)
+                    if output.is_contiguous():
+                        destination = output.view_as(query)
             result = xattention.xattention_decode(
                 query,
                 key,
@@ -182,16 +194,15 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 suffix_v,
                 attn_metadata.decode_step,
                 self.scale,
-                **(
-                    {
-                        "step_tensor": attn_metadata.step_tensor,
-                        "beam_slots": attn_metadata.beam_slots,
-                    }
-                    if attn_metadata.step_tensor is not None
-                    else {}
-                ),
+                step_tensor=step,
+                beam_slots=attn_metadata.beam_slots if step is not None else None,
+                appended=appended,
+                out=destination,
             )
-            output.copy_(result)
+            if binding is not None and result is destination:
+                binding.hits.add("xattention_out")
+            else:
+                output.copy_(result)
             return output
         if attn_metadata is None:
             raise ValueError("Ascend attention requires ModelRunner metadata")

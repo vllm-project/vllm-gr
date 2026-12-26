@@ -82,6 +82,40 @@ infinity. A completely invalid row produces no valid candidates. Exact score tie
 prefer the smaller token ID. These guards make the candidate contract explicit;
 they do not imply bitwise parity across different model kernels or devices.
 
+### SID fast paths
+
+The [opt-in worker setting](../../configuration/README.md#optional-ascend-sid-fast-paths)
+allows independent optimizations. Keep it off for the reference run.
+
+* For a compact Trie of depth 3 or 4, the narrow selector walks the current
+  root's CSR levels. It sorts once when all visited degrees are at most 128
+  and top-k is at most 256. The existing selector handles other layouts.
+* FP16 and BF16 FULL Decode graphs use independent attention bindings. When
+  the compiler fuses QKV on A2 and the input covers whole row tiles, the
+  kernel can also write the current KV slot. Skip the separate append only
+  when the layer and all three result buffers match. Without QKV fusion the
+  regular append still runs. XAttention can write to a disjoint contiguous
+  output buffer in either case. Without the optional binding, keep the
+  allocating kernel and copy.
+* A three- or four-stage Trie with constant beam width can reuse one suffix
+  bank through shorter views. Gather and restore need complete 32-row tiles.
+  The two-slot gather uses 64 rows when the width is divisible by 64 and
+  32 rows otherwise. Unaligned widths retain the full bank. The xLLM decision
+  check excludes Trie tables regardless of the configured default.
+
+With P key and value planes and S slots, the final expansion reads from
+offset P in units of one history per plane. A band [lo, hi) is safe if S
+times hi does not exceed P plus (S-1) times lo. Tail histories temporarily
+use completed planes' free slots before the append. The next metadata object
+carries the correct view even on a graph miss. Variable-width requests keep
+the standard bank.
+
+These paths reuse the model's existing weight layouts. The graph paths
+exclude Static Kernel and SuperKernel. The graph status field
+`sid_decode` records capture hits on the full-capacity graph and the captured
+shorter lengths per shape. Use replay counters and a device trace to qualify
+actual execution. A capture hit alone does not prove a latency improvement.
+
 ### SID stage selection
 
 With [SID token families enabled](../../configuration/README.md#sid-token-families-without-a-catalog),
@@ -103,8 +137,19 @@ full heads with the same stage domain when checking correctness.
 
 ### Caller-owned XAttention output
 
-The attention layer supplies the destination tensor. The native backend
-copies the result returned by `x_attention` into that tensor.
+The attention layer supplies the destination tensor. By default the native
+backend copies the result returned by `x_attention` into that tensor. For
+[SID fast paths](#sid-fast-paths), build the optional output binding in the
+same environment as GR, after the xLLM operators and their Python binding:
+
+```bash
+python tools/npu/xattention_out/build.py --execute \
+    --xllm-ops-dir "$XLLM_OPS_DIR" --output-dir "$NEW_BUILD_DIR"
+export PYTHONPATH="$NEW_BUILD_DIR/lib:${PYTHONPATH:-}"
+```
+
+The native build checks the pinned Torch, torch-npu and vLLM versions.
+A missing or stale binding keeps the default copy path.
 
 ### Decode graph capture
 

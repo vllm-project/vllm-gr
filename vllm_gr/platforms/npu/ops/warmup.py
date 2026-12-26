@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import ConstraintOutput, HostRoots, SelectionRequest
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
@@ -75,24 +75,52 @@ def warmup_beam_ops(runner) -> None:
     runner.synchronize()
 
 
+def _projection_shape(backend):
+    projection = backend.stage_projection
+    if projection is None:
+        return None
+    # A root can switch kernels without changing the padded width or global degrees.
+    return projection.vocab_size, projection.dtype, backend.compact_probes()
+
+
+def profile_constraint_replacement(runner, backend) -> None:
+    """Probe changed selection shapes before publishing a replacement Trie."""
+    active = current_backend(runner.constraint_backend)
+    # Degrees determine scratch and row chunking. The union of child tokens
+    # independently determines the compact logits stride used by Triton.
+    if (
+        backend.info.table_metadata.max_degrees == active.info.table_metadata.max_degrees
+        and _projection_shape(backend) == _projection_shape(active)
+    ):
+        return
+    _profile_constraint_selection(runner, backend)
+    runner.synchronize()
+
+
 def _profile_constraint_selection(runner, backend) -> None:
     # Readiness only checks a few rows. A single root can hold the entire
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
     model = runner.vllm_config.model_config
     rows = backend.info.max_rows
-    prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+    depth = backend.info.table_metadata.depth
+    prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
-    metadata = ConstraintMetadata(prefixes, temperatures, 0, k)
     # Online Trie replacement can widen the projection or restore the full
     # LM head. Profile that upper bound as well as the active compact path.
-    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype)]
+    full = tuple(enumerate(backend.profile_roots))
+    shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype, full)]
     projection = backend.stage_projection
     if projection is not None:
-        shapes.append((projection.vocab_size, projection.dtype))
-    for vocab, dtype in shapes:
+        probes = tuple((step, root) for (step, _), (_, root) in backend.compact_probes().items())
+        shapes.append((projection.vocab_size, projection.dtype, probes))
+    for vocab, dtype, probes in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
-        backend.select_for_rows(logits, metadata, (0,) * rows)
+        for stage, root in probes:
+            backend.select_request(
+                logits,
+                SelectionRequest(prefixes, temperatures, stage, k, HostRoots((root,) * rows)),
+            )
         del logits
 
 

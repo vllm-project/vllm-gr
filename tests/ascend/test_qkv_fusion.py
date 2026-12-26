@@ -116,6 +116,67 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     torch.testing.assert_close(fused[2], v, atol=0, rtol=0)
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tokens,steps,q_heads,kv_heads",
+    [
+        (32, 1, 16, 8),
+        (128, 2, 16, 8),
+        (512, 3, 16, 8),
+        (33, 2, 16, 8),
+        (32, 2, 12, 4),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
+def test_sid_qkv_matches_outputs_and_only_writes_live_slot(
+    tokens: int, steps: int, q_heads: int, kv_heads: int, dtype: torch.dtype
+) -> None:
+    from types import SimpleNamespace
+
+    pytest.importorskip("torch_npu")
+    from vllm_gr.platforms.npu.runtime import is_a2_soc
+
+    if not torch.npu.is_available() or not is_a2_soc(torch.npu.get_soc_version()):
+        pytest.skip("Requires an Ascend A2 device")
+    from vllm_gr.platforms.npu.ops.qkv_kernel import fused_qkv_rmsnorm_rope
+    from vllm_gr.platforms.npu.sid_capture import DecodeBindings, bind_decode
+
+    torch.manual_seed(37)
+    x = torch.randn((tokens, (q_heads + 2 * kv_heads) * 128), device="npu", dtype=dtype)
+    qw, kw = x.new_empty(128).normal_(), x.new_empty(128).normal_()
+    cache = x.new_empty((512, 128)).normal_()
+    pos = torch.randint(0, 512, (tokens,), device="npu")
+    args = (x, qw, kw, cache, pos, q_heads * 128, kv_heads * 128, 1e-6)
+    expected = fused_qkv_rmsnorm_rope(*args)
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(layer_name="a"),
+        q_norm=SimpleNamespace(weight=qw),
+        k_norm=SimpleNamespace(weight=kw),
+    )
+    bank = x.new_full((2, 1, tokens, kv_heads, steps, 128), -91)
+    md = SimpleNamespace(
+        suffix_caches={"a": tuple(bank.unbind())},
+        step_tensor=torch.ones(1, device="npu", dtype=torch.int32),
+        beam_slots=torch.zeros(1, device="npu", dtype=torch.int32),
+    )
+    binding = DecodeBindings.from_model(SimpleNamespace(modules=lambda: [layer]), md)
+    for step in (0, *range(1, steps + 1), steps + 1):
+        md.step_tensor.fill_(step)
+        bank.fill_(-91)
+        with bind_decode(binding):
+            actual = fused_qkv_rmsnorm_rope(*args)
+        for left, right in zip(actual, expected, strict=True):
+            assert torch.equal(left, right)
+        # Odd sizes use the standard unbound path when a tile is incomplete.
+        assert binding.consume("a", *actual) == (tokens != 33)
+        reference = torch.full_like(bank, -91)
+        if tokens != 33 and 1 <= step <= steps:
+            for dst, src in zip(reference, expected[1:], strict=True):
+                dst[..., step - 1, :].copy_(src.view(1, tokens, kv_heads, 128))
+        assert torch.equal(bank, reference)
+
+
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
