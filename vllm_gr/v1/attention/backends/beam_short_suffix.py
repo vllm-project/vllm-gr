@@ -118,6 +118,25 @@ def _short_suffix_merge_kernel(
     )
 
 
+def supports_fa2_merge(
+    query: torch.Tensor,
+    output: torch.Tensor,
+    pool_key: torch.Tensor,
+    pool_value: torch.Tensor,
+) -> bool:
+    """Shared eligibility for the FA2-compatible Gluon kernel."""
+    heads, dim = query.shape[1:]
+    return (
+        query.is_cuda
+        and 1 <= pool_key.shape[3] <= 3
+        and dim in (64, 128, 256)
+        and heads % pool_key.shape[2] == 0
+        and heads // pool_key.shape[2] <= 16
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.dtype == output.dtype == pool_key.dtype == pool_value.dtype
+    )
+
+
 def merge_short_suffix_attention(
     output: torch.Tensor,
     query: torch.Tensor,
@@ -150,13 +169,8 @@ def merge_short_suffix_attention(
     assert pool_key.shape == pool_value.shape and pool_key.stride() == pool_value.stride()
     assert heads % pool_key.shape[2] == 0
 
-    if (
-        query.is_cuda
-        and steps <= 3
-        and dim in (64, 128, 256)
-        and heads // pool_key.shape[2] <= 16
-        and query.dtype in (torch.float16, torch.bfloat16)
-        and query.dtype == prefix_output.dtype == output.dtype == pool_key.dtype == pool_value.dtype
+    if query.dtype == prefix_output.dtype and supports_fa2_merge(
+        query, output, pool_key, pool_value
     ):
         # Gluon depends on NVIDIA-specific Triton APIs unavailable on NPU.
         from vllm_gr.v1.attention.backends.beam_short_suffix_fa2 import (
