@@ -22,11 +22,31 @@ and the winning tokens.
 
 ### Attention backend selection
 
-The native attention backend uses paged fused infer attention for Prefill.
-For each Beam Decode step, `cache_unshared_kv` appends new keys and values to
-the suffix bank. `x_attention` reads the shared paged prompt and each beam's
-suffix together. The operator binding checks the row count, KV geometry,
+For 128-wide heads, the native backend uses paged fused inference attention
+for Prefill. On each Decode step, `cache_unshared_kv` appends new keys and
+values to the suffix bank. `x_attention` reads the shared paged prompt and
+each beam's suffix together. The binding checks the row count, KV geometry,
 block table and Decode step before launching.
+
+For 256-wide Qwen3.5 heads, CANN FIA handles both phases. Each Decode step
+writes the new KV to the beam's suffix bank, gathers the shared prompt from
+the page table and masks other beams' suffixes. The worker reorders KV and
+GDN history using the same parent indices, including repeated parents.
+
+For Qwen3.5-35B-A3B with one request, fixed Beam 128 and two graph Decode
+steps, [incremental GDN](../../../vllm_gr/platforms/npu/qwen35/delta_decode.py)
+keeps the shared prompt matrix `S0` read-only. Decode 1 stores the factors
+of `S1 = exp(g) * S0 + u k^T` instead of a matrix per beam. Each pair of
+value heads shares a key head. The update vector and log decay stay in
+FP32. Decode 2 reconstructs only the selected parent's head on chip and
+rounds it to BF16 before applying the next recurrence. Both steps compute
+their current output before rounding the updated state. There is no third
+Decode, so the final matrix never needs to be written back.
+
+Separate graph pools keep the prompt and first-step factors alive across
+replays. The startup plan distinguishes incremental and full-state layouts.
+Convolution still needs a private window per child. Eager execution and
+other geometries keep the CANN state gather and in-place update.
 
 ### KV reorder
 
@@ -119,7 +139,9 @@ A graph owns a suffix KV bank for the configured Decode steps.
 FULL replay requires the exact request count and width, the captured bank,
 a prompt block table that fits, and a valid step. Equal row counts can still
 need different banks. For example, B=1/W=32 and B=2/W=16 use separate graphs.
-If a Beam step misses its graph, it can run eagerly.
+A missed graph can usually run eagerly. Qwen3.5 graph mode requires one
+exact Prefill bucket and a fixed Beam width. It rejects mismatches and
+does not switch to eager or PIECEWISE execution.
 [User-history KV](../../configuration/README.md#user-history-kv-residency)
 requires B=1, exact TND Prefill and FULL Decode. A missed required replay
 rejects the stage.
@@ -131,9 +153,15 @@ capture size, no LoRA adapters and no speculative decoding.
 
 ## Configuration
 
-See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits)
-for supported requests and [Beam decision settings](../../configuration/README.md#xllm-fixed-width-beam-decision)
-for the steps that can use xLLM selection after XAttention.
+Native Ascend selects the Decode implementation by head size. Worker
+readiness and graph status report `xllm` for 128-wide heads and `fia` for
+[Qwen3.5 MoE](../../user_guide/qwen35_ascend.md) with 256-wide heads.
+
+The [Beam decision setting](../../configuration/README.md#xllm-fixed-width-beam-decision)
+controls candidate selection independently of attention. Only XAttention
+supports grouped in-place KV reorder. Qwen3.5 uses `PackedSuffixKV.reorder_to`
+with the same parent indices as GDN state.
+See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
 
 ## Performance
 
@@ -166,6 +194,7 @@ separately with `bash tools/ci/run_npu_wheel_tests.sh -v`.
 | Component | Responsibility |
 | --- | --- |
 | [XAttention](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode and checks the Beam geometry. |
+| [Qwen3.5 attention](../../../vllm_gr/platforms/npu/qwen35/attention.py) | Runs FIA with a shared prompt and masks each beam's private suffix. |
 | [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
 | [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
 | [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |

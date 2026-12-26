@@ -42,9 +42,28 @@ _DEFAULT_FEATURES = ModelFeatures()
 _FEATURES = {
     "qwen3": ModelFeatures(preserve_bf16_rounding=True, fused_qkv=True),
     "qwen3_moe": ModelFeatures(fused_qkv=True, unquantized_moe=True),
+    # Qwen3.5 uses the native MoE method but not the 128-wide QKV fusion.
+    "qwen3_5_moe": ModelFeatures(unquantized_moe=True),
 }
 
 
 def model_features(model_type: str) -> ModelFeatures:
     """Pre-load choices only. Never authorize a logits bypass from config."""
     return _FEATURES.get(model_type, _DEFAULT_FEATURES)
+
+
+def is_qwen35_moe_text(model: Any) -> bool:
+    """Recognize the Qwen3.5 MoE wrapper with all media inputs disabled."""
+    hf = getattr(model, "hf_config", None)
+    text = getattr(model, "hf_text_config", hf)
+    mm = getattr(model, "multimodal_config", None)
+    # vLLM retains the wrapper flag even when media inputs are disabled.
+    return (
+        getattr(hf, "model_type", None) == "qwen3_5_moe"
+        and getattr(text, "model_type", None) == "qwen3_5_moe_text"
+        and not getattr(model, "is_encoder_decoder", False)
+        and mm is not None
+        and not mm.mm_encoder_only
+        and not mm.enable_mm_embeds
+        and all(mm.get_limit_per_prompt(kind) == 0 for kind in ("image", "video"))
+    )

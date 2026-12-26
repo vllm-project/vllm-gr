@@ -68,11 +68,13 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if any(
-        getattr(model, name, False)
-        for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
-    ):
-        raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
+    encoder = getattr(model, "is_encoder_decoder", False)
+    hybrid = getattr(model, "is_hybrid", False)
+    if encoder or hybrid or getattr(model, "is_multimodal_model", False):
+        from vllm_gr.v1.beam.admission import beam_limits
+
+        if encoder or not hybrid or not beam_limits(config).supports_hybrid_decoder:
+            raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
     dtype = getattr(model, "dtype", None)
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")

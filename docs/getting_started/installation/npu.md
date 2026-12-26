@@ -85,7 +85,7 @@ Expect `platform: ascend` and the native runtime versions. For an
 end-to-end check, set `ONEREC_MODEL` to the local OneRec checkpoint and
 run the [Ascend quickstart](../quickstart.md#ascend). Use complete Prefill,
 128-token KV blocks and a Beam configuration. Ordinary sampling requests
-are unsupported. The native backend uses XAttention for Beam Decode.
+are unsupported. OneRec uses XAttention for Beam Decode.
 
 ## Dependency checking on Ascend
 

@@ -38,6 +38,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_hybrid_decoder: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -58,6 +59,7 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_hybrid_decoder) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):

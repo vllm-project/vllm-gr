@@ -137,7 +137,10 @@ request hooks match the snapshot's platform class, not just its device type.
 [v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) owns `BeamLimits`
 and the portable admission checks used by frontends and EngineCore.
 [platforms/npu/gr_platform.py](../../../vllm_gr/platforms/npu/gr_platform.py)
-validates Ascend requests and supplies the local KV geometry.
+validates Ascend requests and supplies the local KV geometry. The
+`supports_hybrid_decoder` capability defaults to false. Native Ascend sets
+it only after validating the text-only Qwen3.5 MoE configuration for this
+engine. Remote frontends read the published capability without probing hardware.
 
 CUDA and Ascend construct their runners through `_make_model_runner()` after
 device initialization. CUDA constructs `CudaGRModelRunnerV2` for GR.
@@ -346,8 +349,9 @@ consumes GR Prefill and Decode metadata during eager execution and graph replay.
 
 CUDA dense-prefill selection lives in
 [attention/backends/cuda/beam_attn.py](../../../vllm_gr/v1/attention/backends/cuda/beam_attn.py).
-[Ascend Beam Decode](../../../vllm_gr/platforms/npu/ops/xattention.py)
-uses xLLM XAttention with shared paged prompt KV and per-beam suffix KV.
+[Ascend Beam Decode](../feature/npu_decode_execution.md#configuration)
+uses xLLM XAttention for 128-wide heads and CANN FIA for Qwen3.5's 256-wide
+heads. Both paths share prompt KV and maintain per-beam suffix KV.
 
 `BeamAttentionMetadata` contains shared batch geometry and Beam session state.
 Concrete builders construct their own metadata types on ordinary builds, graph
@@ -361,7 +365,7 @@ caches its scheduler results after those tensors are ready.
 Neither shared initialization nor shared routing reads a hardware name or
 requires a FlashAttention version. Concrete Impls implement the cache-write and
 attention hooks directly. CUDA checks its own kernel availability and resolves
-FlashAttention versions before capture. Ascend calls the native XAttention adapter directly.
+FlashAttention versions before capture. Ascend selects its Decode implementation by head size.
 A vendor can extend `BeamAttentionBackend` and supply its own native Impl and
 Builder, including a shared `BeamAttentionImpl` subclass when Beam routing is
 useful. A vendor can extend shared metadata and choose

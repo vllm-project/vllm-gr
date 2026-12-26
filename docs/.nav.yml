@@ -10,6 +10,7 @@ nav:
         - AMD ROCm: getting_started/installation/rocm.md
         - Ascend NPU: getting_started/installation/npu.md
     - OneRec model: models/onerec.md
+    - Qwen3.5 MoE on Ascend: user_guide/qwen35_ascend.md
     - Serving:
       - serving/README.md
     - Deployment & Operations:

@@ -15,11 +15,13 @@ import torch
 from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.models import is_qwen35_moe_text
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
 from .admission import candidate_capacity, validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
+from .qwen35 import config as qwen35_config
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"
@@ -91,6 +93,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
+        if is_qwen35_moe_text(getattr(config, "model_config", None)):
+            qwen35_config.validate_deployment(config, GRConfig.from_vllm_config(config))
 
     def validate_user_kv_startup(self, config) -> None:
         from .user_kv import validate_ascend_user_kv_startup
@@ -105,6 +109,9 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def validate_gr_request(self, config, request) -> None:
         if request is None:
             return  # Deployment capacity is validated by resolve_options.
+        gr = GRConfig.from_vllm_config(config)
+        if is_qwen35_moe_text(getattr(config, "model_config", None)):
+            qwen35_config.validate_request(config, gr, request)
         params = request.beam_params
         widths = params.per_parent_beam_widths
         if (
@@ -115,7 +122,6 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             raise GRDeviceRequestError(
                 "For fixed-width Prefill, candidate_width must equal beam_width"
             )
-        gr = GRConfig.from_vllm_config(config)
         table = runtime_constraint_table(gr)
         constrained = table is not None and table.enabled
         if not constrained:
@@ -155,11 +161,18 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             )
 
     def get_beam_limits(self, config):
+        model = config.model_config
+        hybrid = is_qwen35_moe_text(model)
+        if hybrid:
+            qwen35_config.validate_runtime(config, self.device_type, self.get_gr_worker_cls())
+        elif getattr(model, "is_hybrid", False):
+            raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
         heads, size = self.beam_kv_geometry(config)
         return replace(
             super().get_beam_limits(config),
             runner_generation="v2",
             retain_candidate_widths=True,
+            supports_hybrid_decoder=hybrid,
             max_decode_rows=config.scheduler_config.max_num_batched_tokens,
             local_kv_heads=heads,
             head_size=size,
@@ -212,7 +225,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
 
     def beam_kv_geometry(self, config):
-        hf = config.model_config.hf_config
+        model = config.model_config
+        hf = getattr(model, "hf_text_config", None) or model.hf_config
         return hf.num_key_value_heads, hf.head_dim
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):

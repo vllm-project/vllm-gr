@@ -8,6 +8,9 @@ Once your environment is ready, choose a guide for your task.
 [OneRec-1.7B](../models/onerec.md) generates ranked recommendation candidates
 on CUDA and Ascend NPU. A catalog can restrict which items it recommends.
 
+[Qwen3.5-35B-A3B](qwen35_ascend.md) supports single-prompt, text-only Beam
+Search with native Ascend operators and ACL graphs on one NPU.
+
 ## Inference and serving
 
 | I want to | Guide |

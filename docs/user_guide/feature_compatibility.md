@@ -14,6 +14,10 @@ has been validated and the features that remain unvalidated.
 The [native Ascend backend](../getting_started/installation/npu.md) supports
 single-rank Beam requests. Ordinary generation is unsupported.
 
+[Qwen3.5 MoE on Ascend](qwen35_ascend.md) supports one text prompt per
+request on a single Ascend 950 NPU. Graph replay requires a fixed Beam
+width across three SID stages.
+
 ## Support matrix
 
 | Feature | CUDA | ROCm | Ascend NPU | Details |
@@ -30,7 +34,7 @@ single-rank Beam requests. Ordinary generation is unsupported.
 | gRPC transport | Experimental, requires the `grpc` extra | Experimental and not validated in the ROCm guide | Experimental; Ascend-specific validation remains to be documented | [gRPC token inputs and CUDA example](../serving/grpc.md) |
 | Checkpoint updates on running instances | Drain the instance; requires gRPC and an admin listener | Not validated in the ROCm guide | Drain the instance; gRPC deployment validation remains undocumented | [Serving prerequisites](weight_update.md#serving-prerequisites) |
 | Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Not validated in the ROCm guide | Asynchronous Beam with a platform table. Active sessions retain their version. | [Serving prerequisites](weight_update.md#serving-prerequisites) |
-| NPU Decode | Not applicable | Not applicable | xLLM XAttention only | [Decode execution](../design/feature/npu_decode_execution.md) |
+| NPU Decode attention | Not applicable | Not applicable | xLLM XAttention for 128-wide heads, CANN fused inference attention (FIA) for Qwen3.5's 256-wide heads | [Attention backend selection](../design/feature/npu_decode_execution.md#attention-backend-selection) |
 | SID stage projection for catalog-free generation | Not applicable | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
 | Caller-owned XAttention output binding | Not applicable | Not applicable | The native path copies into the caller's output tensor | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 

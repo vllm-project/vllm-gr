@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from vllm_gr.models import is_qwen35_moe_text
+
 from .input_batch import (
     BULK_UPLOAD_MIN_ELEMENTS,
     HostVector,
@@ -20,6 +22,8 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .qwen35.config import validate_state_dtypes
+from .runtime import is_a2_soc
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -83,13 +87,21 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
-        ):
+        qwen35 = is_qwen35_moe_text(config)
+        supported = config.hf_config.model_type in ("qwen3", "qwen3_moe") or qwen35
+        if not supported or config.quantization is not None:
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 currently supports unquantized Qwen3 Dense, MoE and Qwen3.5 MoE text"
             )
+        if qwen35:
+            if is_a2_soc(torch.npu.get_soc_version()):
+                raise NotImplementedError(
+                    "Qwen3.5 MoE Beam requires Ascend 950 because CANN CausalConv1d "
+                    "does not support Atlas A2"
+                )
+            validate_state_dtypes(self.vllm_config)
+        elif getattr(config.hf_config, "head_dim", None) == 256:
+            raise NotImplementedError("256-wide Ascend attention requires Qwen3.5 MoE text")
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
 
@@ -118,6 +130,7 @@ class AscendModelRunner:
                 target_device.index,
             ):
                 raise ValueError("Ascend model loading requires the Worker device")
+        qwen35 = is_qwen35_moe_text(model_config)
         register_model_ops(model_config.hf_config.model_type)
         loader = get_model_loader(load_config)
         context = self.vllm_config.compilation_config.static_forward_context
@@ -137,9 +150,20 @@ class AscendModelRunner:
                         from .compilation import jit_model_construction
 
                         construction.enter_context(jit_model_construction(compilation))
-                    model = loader.create_model(
-                        vllm_config=self.vllm_config, model_config=model_config
-                    )
+                    if qwen35:
+                        from vllm.model_executor.model_loader.utils import (
+                            initialize_model,
+                        )
+
+                        from .qwen35.model import AscendQwen35MoeForCausalLM
+
+                        model = initialize_model(
+                            self.vllm_config, model_class=AscendQwen35MoeForCausalLM
+                        )
+                    else:
+                        model = loader.create_model(
+                            vllm_config=self.vllm_config, model_config=model_config
+                        )
                 loader.load_weights(model, model_config)
                 gc.collect()
                 torch.npu.empty_cache()
@@ -226,7 +250,12 @@ class AscendModelRunner:
         if not model.enforce_eager:
             from .acl_graph import AscendGraphManager
 
-            self.graph_manager = AscendGraphManager(self, gr, options)
+            if is_qwen35_moe_text(model):
+                from .qwen35.graph import Qwen35Graphs
+
+                self.graph_manager = Qwen35Graphs(self, gr, options)
+            else:
+                self.graph_manager = AscendGraphManager(self, gr, options)
         initialize_gr_attention(self)
 
     def capture_startup_graphs(self):
@@ -551,6 +580,11 @@ class AscendModelRunner:
                         "user_kv requires a live xllm Beam Decode FULL graph"
                     )
                 hidden = self._forward_hidden(input_ids, position_ids, metadata)
+            elif getattr(self.graph_manager, "prefill_tail", 0) and len(input_ids) > hidden.size(0):
+                # The exact-shape Qwen3.5 graph retains only the final prompt rows.
+                if tuple(logits_indices) != (len(input_ids) - 1,):
+                    raise ValueError("Tail capture requires just the last prompt logits")
+                hidden, indices = hidden[-1:], None
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (
                 self.get_model().compute_logits(selected)
@@ -662,10 +696,14 @@ class AscendModelRunner:
         for size in sizes:
             if type(size) is not int or not 1 <= size <= total:
                 raise ValueError(f"Unsupported Ascend compile size: {size}")
-        self._profile_tokens(total)
-        for size in sorted(set(sizes)):
-            if size != total:
-                self._profile_tokens(size)
+        try:
+            self._profile_tokens(total)
+            for size in sorted(set(sizes)):
+                if size != total:
+                    self._profile_tokens(size)
+        finally:
+            if is_qwen35_moe_text(config.model_config):
+                self.get_model().clear_gdn_state()
         if self.beam_execution is not None:
             from .ops.warmup import warmup_beam_ops
 
