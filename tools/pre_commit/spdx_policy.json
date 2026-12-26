@@ -30,7 +30,7 @@
       ],
       "source": "https://github.com/lightseekorg/smg"
     },
-    "vllm_gr/platforms/npu/ops/qkv_kernel.py": {
+    "vllm_gr/platforms/npu/backend/ops/triton/qkv_kernel.py": {
       "license": "Apache-2.0",
       "copyrights": [
         "Copyright contributors to the vLLM-GR project",

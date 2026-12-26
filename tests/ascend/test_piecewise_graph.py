@@ -14,7 +14,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor
 
-from vllm_gr.platforms.npu import piecewise_graph as pw
+from vllm_gr.platforms.npu.backend.graph import piecewise as pw
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

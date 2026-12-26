@@ -17,7 +17,7 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 BUILDKITE = REPO_ROOT / ".buildkite"
 CUDA = b"vllm_gr/ops/cuda/gr_prefill_inputs.py"
-NPU = b"vllm_gr/platforms/npu/ops/xattention.py"
+NPU = b"vllm_gr/platforms/npu/backend/ops/xllm/xattention.py"
 
 
 @pytest.fixture  # type: ignore[misc]

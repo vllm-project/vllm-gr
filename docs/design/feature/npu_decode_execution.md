@@ -42,7 +42,7 @@ copies the result back to the original bank so its address stays stable.
 If the width changes, it gathers directly into a bank sized for the new width.
 
 On [eligible intermediate steps](../../configuration/README.md#xllm-fixed-width-beam-decision),
-[`beam_search_group`](../../../vllm_gr/platforms/npu/ops/xllm_beam.py)
+[`beam_search_group`](../../../vllm_gr/platforms/npu/backend/ops/xllm/beam.py)
 groups winners by parent. The runner subtracts each request's row offset
 from both parent indices and cumulative child counts before passing them
 to `select_unshared_kv` for in-place reorder. Two winners with the same
@@ -108,7 +108,7 @@ copies the result returned by `x_attention` into that tensor.
 
 ### Decode graph capture
 
-The [native graph manager](../../../vllm_gr/platforms/npu/acl_graph.py)
+The [native graph manager](../../../vllm_gr/platforms/npu/backend/graph/manager.py)
 captures a FULL graph for each eligible combination of request count and
 input width. It uses the request counts in
 [`gr.beam_batch_sizes`](../../configuration/README.md#batch-sizes-and-token-budgets)
@@ -165,7 +165,7 @@ separately with `bash tools/ci/run_npu_wheel_tests.sh -v`.
 
 | Component | Responsibility |
 | --- | --- |
-| [XAttention](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode and checks the Beam geometry. |
-| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
-| [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
-| [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |
+| [xllm Decode](../../../vllm_gr/platforms/npu/backend/ops/xllm/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/backend/beam/runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
+| [Suffix KV bank](../../../vllm_gr/platforms/npu/backend/beam/state.py) | Holds Beam state and gathers parent suffix KV. |
+| [Ascend graph manager](../../../vllm_gr/platforms/npu/backend/graph/manager.py) | Owns graph resources and dispatches [Prefill](../../../vllm_gr/platforms/npu/backend/graph/prefill.py) and [Beam Decode](../../../vllm_gr/platforms/npu/backend/graph/decode.py) replay. |

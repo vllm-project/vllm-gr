@@ -28,17 +28,19 @@ def unexpected_platform_resolution():
     raise AssertionError("shared attention import must not resolve hardware")
 
 vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
-import vllm_gr.platforms.npu.ops
+import vllm_gr.platforms.npu.backend.ops
 import vllm_gr.v1.attention.backends.beam_attn
-import vllm_gr.platforms.npu.beam_state
-import vllm_gr.platforms.npu.candidates
+import vllm_gr.platforms.npu.backend.beam.state
+import vllm_gr.platforms.npu.backend.beam.candidates
+import vllm_gr.platforms.npu.backend.beam.constraints
+import vllm_gr.platforms.npu.backend.beam.projection
 
-assert "vllm_gr.platforms.npu.ops.beam_kernel" not in sys.modules
-assert "vllm_gr.platforms.npu.ops.candidate_topk" not in sys.modules
+assert "vllm_gr.platforms.npu.backend.ops.triton.beam_kernel" not in sys.modules
+assert "vllm_gr.platforms.npu.backend.ops.triton.candidate_topk" not in sys.modules
 assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
-assert "vllm_gr.platforms.npu.attention" not in sys.modules
+assert "vllm_gr.platforms.npu.backend.attention.backend" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
-assert "vllm_gr.platforms.npu.ops.xattention" not in sys.modules
+assert "vllm_gr.platforms.npu.backend.ops.xllm.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],

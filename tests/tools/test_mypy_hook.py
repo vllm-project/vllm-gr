@@ -42,7 +42,7 @@ def test_mypy_routes_production_files_at_any_depth() -> None:
         "vllm_gr/config/models.py",
         "vllm_gr/engine/arg_utils.py",
         "vllm_gr/v1/worker/types.pyi",
-        "vllm_gr/platforms/npu/ops/beam_kernel.py",
+        "vllm_gr/platforms/npu/backend/ops/triton/beam_kernel.py",
     ]
     groups = mypy_hook.group_files(
         [

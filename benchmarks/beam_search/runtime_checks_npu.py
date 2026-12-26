@@ -13,7 +13,7 @@ def runner_identity(worker: Any) -> dict[str, Any]:
     return {
         "runner": f"{cls.__module__}.{cls.__name__}",
         "native_v2": any(
-            base.__module__ == "vllm_gr.platforms.npu.model_runner"
+            base.__module__ == "vllm_gr.platforms.npu.backend.worker.model_runner"
             and base.__name__ == "AscendModelRunner"
             for base in cls.__mro__
         ),

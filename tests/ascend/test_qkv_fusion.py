@@ -42,7 +42,7 @@ def _cpu_reference(
 def test_fused_qkv_fake_contract() -> None:
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the fake implementation
+    import vllm_gr.platforms.npu.backend.compilation.qkv_fusion  # noqa: F401 - registers the fake implementation
 
     with FakeTensorMode():
         qkv = torch.empty((64, 4096), dtype=torch.bfloat16)
@@ -69,7 +69,7 @@ def test_fused_qkv_fake_contract() -> None:
 def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     import torch_npu
 
-    import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the real NPU operator
+    import vllm_gr.platforms.npu.backend.compilation.qkv_fusion  # noqa: F401 - registers the real NPU operator
 
     if not torch.npu.is_available():
         pytest.skip("NPU required")
@@ -131,7 +131,7 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
     from torch._inductor.pattern_matcher import PatternMatcherPass
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from vllm_gr.platforms.npu.qkv_fusion import (
+    from vllm_gr.platforms.npu.backend.compilation.qkv_fusion import (
         QkNormRopeFusionPass,
         _trace_qkv_pattern,
         apply_qkv_patterns,
@@ -202,7 +202,9 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
         # Missing Ascend Triton is only fatal when the real FX graph matches.
         fusion = object.__new__(QkNormRopeFusionPass)
         fusion.patterns = patterns
-        monkeypatch.setitem(sys.modules, "vllm_gr.platforms.npu.ops.qkv_kernel", None)
+        monkeypatch.setitem(
+            sys.modules, "vllm_gr.platforms.npu.backend.ops.triton.qkv_kernel", None
+        )
 
         other = _trace_qkv_pattern(interleaved, inputs)
         fusion(other.graph)

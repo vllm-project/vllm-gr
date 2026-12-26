@@ -63,8 +63,8 @@ def test_ascend_engine_cleanup_window(
 ) -> None:
     from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
-    from vllm_gr.platforms.npu import runtime, spawn_patch
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.backend.runtime import runtime, spawn_patch
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
     monkeypatch.setattr(runtime, "install_npu_allocator_compat", lambda: False)
     monkeypatch.setattr(spawn_patch, "apply_npu_spawn_patch", lambda: False)
@@ -132,8 +132,8 @@ def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, s
     from torch.fx import symbolic_trace
     from vllm.config import CompilationMode
 
-    from vllm_gr.platforms.npu import compilation
-    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
+    from vllm_gr.platforms.npu.backend.graph.manager import AscendGraphManager
 
     original = {signal.SIGTERM: Mock(), signal.SIGINT: Mock()}
     active = original.copy()
@@ -217,7 +217,7 @@ def test_compiler_preserves_shutdown_handlers(monkeypatch: pytest.MonkeyPatch, s
 
 
 def _deliver_signal_during_setup() -> None:
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     received: list[tuple[str, int]] = []
 
@@ -261,7 +261,7 @@ def test_signal_during_compiler_setup_is_not_replayed() -> None:
 
 @pytest.mark.l1  # type: ignore[misc]
 def test_compiler_leaves_unrelated_and_ignored_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     vendor = Mock()
     other = Mock()
@@ -284,7 +284,7 @@ def test_compiler_leaves_unrelated_and_ignored_handlers(monkeypatch: pytest.Monk
 def test_compiler_skips_signals_on_background_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     def compile_in_thread() -> None:
         with compilation._preserve_shutdown_handlers():
@@ -298,8 +298,8 @@ def test_compiler_skips_signals_on_background_threads(monkeypatch: pytest.Monkey
 @pytest.mark.l1  # type: ignore[misc]
 def test_shutdown_budget_follows_the_selected_npu_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.platforms.npu import runtime, spawn_patch
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.backend.runtime import runtime, spawn_patch
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
     class ExternalNPU(GRPlatform):  # type: ignore[misc]
         device_type = "npu"

@@ -29,8 +29,8 @@ from tests.helpers.result import read_json, write_json
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
-PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
+RUNNER = "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
+PLATFORM = "vllm_gr.platforms.npu.backend.platform.AscendPlatform"
 WORKER = {"runner": RUNNER, "device": "npu:0", "native_v2": True}
 
 
@@ -354,7 +354,7 @@ def test_reject_invalid_measurement(tmp_path: Path, recording: dict[str, Any], f
     if fault == "runner":
         raw["runtime"]["runner"] = "v1"
     elif fault == "platform":
-        raw["runtime"]["platform"] = "vllm_gr.platforms.npu.platform.OtherPlatform"
+        raw["runtime"]["platform"] = "vllm_gr.platforms.npu.backend.platform.OtherPlatform"
     elif fault == "device":
         raw["runtime"]["device"] = "Ascend910B4"
     elif fault == "batch":
@@ -419,7 +419,7 @@ def test_only_reviewed_device_calibrations(
         ({"worker_identities": []}, "identity per worker"),
         ({"worker_identities": [{**WORKER, "native_v2": False}]}, "Ascend V2 identity"),
         ({"worker_identities": [{**WORKER, "device": "cpu"}]}, "Ascend V2 identity"),
-        ({"platform": "vllm_gr.platforms.npu.platform.OtherPlatform"}, "native Ascend"),
+        ({"platform": "vllm_gr.platforms.npu.backend.platform.OtherPlatform"}, "native Ascend"),
         (
             {
                 "runner": "other.model_runner.AscendModelRunner",
@@ -573,13 +573,13 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     class AscendPlatform:
         pass
 
-    AscendPlatform.__module__ = "vllm_gr.platforms.npu.platform"
+    AscendPlatform.__module__ = "vllm_gr.platforms.npu.backend.platform"
     AscendPlatform.__qualname__ = "AscendPlatform"
 
     class AscendGRPlatform(AscendPlatform):
         pass
 
-    AscendGRPlatform.__module__ = "vllm_gr.platforms.npu.gr_platform"
+    AscendGRPlatform.__module__ = "vllm_gr.platforms.npu.gr.platform"
     AscendGRPlatform.__qualname__ = "AscendGRPlatform"
 
     native_platform = AscendPlatform()
@@ -632,7 +632,7 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     assert kwargs["gr"]["decode_graph_widths"] == [128]
     assert kwargs["gr"]["prefill_graph_enabled"] is False
     from vllm_gr.config import load_gr_config
-    from vllm_gr.platforms.npu.gr_platform import resolve_options
+    from vllm_gr.platforms.npu.gr.config import resolve_options
 
     native_config = load_gr_config(overrides=kwargs["gr"])
     vllm_config = SimpleNamespace(additional_config={})

@@ -37,7 +37,7 @@ callers, and consumers rather than changing every layer indiscriminately.
 | Public Python and CLI startup | `vllm_gr/entrypoints/llm.py`, `vllm_gr/entrypoints/cli/serve.py`, `vllm_gr/entrypoints/cli/serve_config.py`, `vllm_gr/engine/arg_utils.py` (`vllm_gr/engine/arg_utils_gr.py` is its compatibility import) |
 | Frontend/listener settings | `vllm_gr/entrypoints/grpc/serve.py`, `vllm_gr/entrypoints/serve/management.py`, applicable startup parser |
 | Device admission and backend plan | `vllm_gr/config/execution.py`, the platform implementations under `vllm_gr/platforms/`, applicable CUDA/Ascend services |
-| Worker binding and consumers | `vllm_gr/v1/worker/gr_context.py`, the CUDA worker (`vllm_gr/v1/worker/cuda/worker.py`) and Ascend worker (`vllm_gr/platforms/npu/worker.py`), the relevant runner, attention, or constraint implementation |
+| Worker binding and consumers | `vllm_gr/v1/worker/gr_context.py`, the CUDA worker (`vllm_gr/v1/worker/cuda/worker.py`) and Ascend worker (`vllm_gr/platforms/npu/backend/worker/worker.py`), the relevant runner, attention, or constraint implementation |
 
 Preserve these boundaries where applicable:
 

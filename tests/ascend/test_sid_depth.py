@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tests.ascend.sid_reference import SIDReference
-from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+from vllm_gr.platforms.npu.backend.beam.state import BeamState, advance_beams
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -75,7 +75,9 @@ def test_fixed_depth_beam_survivors(batch: int, depth: int, target: str) -> None
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("No usable Ascend NPU")
-        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+        from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+            BeamAdvanceWorkspace,
+        )
 
         workspace = BeamAdvanceWorkspace(batch, width, prefill_k, depth, torch.device(target))
     state: BeamState | None = None

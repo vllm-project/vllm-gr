@@ -36,7 +36,7 @@ from vllm_gr.config import gr_config_from_mapping
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+RUNNER = "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
 
 
 def test_ascend_recall_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

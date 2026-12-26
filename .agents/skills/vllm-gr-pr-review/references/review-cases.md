@@ -39,7 +39,7 @@ the paths available to the next Decode step.
 ## Multi-request KV offsets
 
 Suppose an intermediate NPU step localizes only the parent indices. In
-[`select_xllm_beams`](../../../../vllm_gr/platforms/npu/ops/xllm_beam.py),
+[`select_xllm_beams`](../../../../vllm_gr/platforms/npu/backend/ops/xllm/beam.py),
 inspect both inputs to `reorder_xllm_suffix` after `beam_search_group`.
 For two requests at synthetic width four, the second row starts at four.
 

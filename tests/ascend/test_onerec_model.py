@@ -49,8 +49,8 @@ def test_onerec_prefix_cache_and_explicit_decode(monkeypatch: pytest.MonkeyPatch
     )
     from vllm.v1.request import Request
 
-    from vllm_gr.platforms.npu.attention import AscendAttentionMetadata
-    from vllm_gr.platforms.npu.worker import AscendWorker
+    from vllm_gr.platforms.npu.backend.attention.metadata import AscendAttentionMetadata
+    from vllm_gr.platforms.npu.backend.worker.worker import AscendWorker
 
     config = EngineArgs(
         model=model_path,

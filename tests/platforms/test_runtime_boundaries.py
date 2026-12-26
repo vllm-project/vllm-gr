@@ -3,6 +3,9 @@
 """Keep device and model selection outside shared scheduling and worker lifecycles."""
 
 import ast
+import subprocess
+import sys
+from importlib.util import resolve_name
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -72,10 +75,47 @@ def test_model_features_do_not_name_backends() -> None:
             assert field.split("_")[0] not in _VENDORS
 
 
+def test_native_ascend_backend_does_not_import_gr_adapter() -> None:
+    backend = _ROOT / "platforms" / "npu" / "backend"
+    adapter = "vllm_gr.platforms.npu.gr"
+    violations = []
+    for path in backend.rglob("*.py"):
+        package = ".".join(path.parent.relative_to(_ROOT.parent).parts)
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                base = resolve_name("." * node.level + (node.module or ""), package)
+                names = [f"{base}.{alias.name}" for alias in node.names]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                if name == adapter or name.startswith(adapter + "."):
+                    violations.append(f"{path.relative_to(_ROOT)}:{node.lineno}: {name}")
+    assert not violations, violations
+
+
+def test_native_ascend_runners_import_without_gr_adapter() -> None:
+    # A fresh interpreter avoids reusing modules imported by earlier tests.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["vllm_gr.platforms.npu.gr"] = None
+from vllm_gr.platforms.npu.backend.worker import model_runner, async_output
+from vllm_gr.platforms.npu.backend.beam import runner
+""",
+        ],
+        check=True,
+    )
+
+
 def test_native_ascend_owns_model_admission() -> None:
     import torch
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
 
     model = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None, dtype=torch.bfloat16)
     config: Any = SimpleNamespace(model_config=model)

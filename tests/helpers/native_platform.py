@@ -21,7 +21,7 @@ def native_platform(enum: str, device: str) -> Platform:
 
         return RocmGRPlatform.native_platform_type()
     if enum == "OOT" and device == "npu":
-        from vllm_gr.platforms.npu.platform import AscendPlatform
+        from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
         return AscendPlatform()
     native = VendorNative()

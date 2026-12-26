@@ -25,11 +25,15 @@ def test_qwen3_moe_native_weight_reload(tmp_path: Path, monkeypatch: pytest.Monk
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.utils.network_utils import get_distributed_init_method, get_open_port
 
-    from vllm_gr.platforms.npu.attention import AscendAttentionMetadata
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-    from vllm_gr.platforms.npu.candidates import StageProjection, StageVocabulary
-    from vllm_gr.platforms.npu.ops.layers import AscendRotaryEmbedding
-    from vllm_gr.platforms.npu.worker import AscendWorker
+    from vllm_gr.platforms.npu.backend.attention.metadata import AscendAttentionMetadata
+    from vllm_gr.platforms.npu.backend.beam.projection import (
+        StageProjection,
+        StageVocabulary,
+    )
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.ops.layers import AscendRotaryEmbedding
+    from vllm_gr.platforms.npu.backend.worker.worker import AscendWorker
+    from vllm_gr.platforms.npu.gr import output as gr_output
 
     # Same local one-layer geometry as the real tiny-MoE Beam fixture. Both
     # checkpoints are ordinary HF checkpoints, never dummy-weight loads.
@@ -104,7 +108,9 @@ def test_qwen3_moe_native_weight_reload(tmp_path: Path, monkeypatch: pytest.Monk
                 for start in (1, 5, 9)
             ),
         )
-        execution = AscendBeamExecution(runner, SimpleNamespace(beam_sid_stage_vocab=False), {})
+        execution = AscendBeamExecution(
+            runner, SimpleNamespace(beam_sid_stage_vocab=False), {}, output_handler=gr_output
+        )
         execution.stage_lm_head = True
         execution.sid_vocab = vocab
         execution.projection = StageProjection.from_model(native_model, vocab)

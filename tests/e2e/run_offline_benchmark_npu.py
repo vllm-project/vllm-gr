@@ -680,7 +680,7 @@ def measure_request_diagnostic(
     calibrated on Ascend 910B1. Treat the split as indicative.
     """
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
 
     npu = _get_npu()
     has_decode = int(params.max_tokens) > 3

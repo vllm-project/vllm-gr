@@ -94,7 +94,7 @@ the Tries.
 Stage vocabulary is optional. `_build_constraint_stage_vocab` returns `None` when it
 cannot shrink the vocabulary, and the backend falls back to full-vocabulary
 selection when the active logits width does not match the stage vocabulary.
-The [NPU backend](../../../vllm_gr/platforms/npu/candidates.py) receives one
+The [NPU backend](../../../vllm_gr/platforms/npu/backend/beam/constraints.py) receives one
 host Trie ID per physical row in `select_for_rows`, avoiding a device readback.
 With compact logits, it groups separated runs of the same Trie into one
 `rec_constrained_topk` call and restores the original row order in the result.
@@ -148,5 +148,5 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Table validation](../../../vllm_gr/constraints/table.py) | Tensor shapes, offsets, pair keys and limits. |
 | [Artifact I/O](../../../vllm_gr/constraints/artifact.py) | Reads and writes single- and multi-Trie safetensors. |
 | [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) | CUDA lookup, slicing and selection. |
-| [Ascend candidates](../../../vllm_gr/platforms/npu/candidates.py) | Per-Trie views, rebasing, stage vocabulary and row routing. |
+| [Ascend candidates](../../../vllm_gr/platforms/npu/backend/beam/constraints.py) | Per-Trie views, rebasing, stage vocabulary and row routing. |
 | [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) | Host-table selection and the shared scoring contract. |

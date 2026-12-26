@@ -409,7 +409,7 @@ def test_remote_limits_do_not_invoke_another_platform_on_same_device(
 ) -> None:
     import vllm_gr.platforms
     from tests.helpers.gr_config import publish_test_limits
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
     from vllm_gr.v1.beam import admission as beam_requests
 
     native = config()

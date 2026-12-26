@@ -6,7 +6,7 @@ rank matching, and the free-memory check.
 
 ## Resolved plan
 
-After model load, the [Worker](../../../vllm_gr/platforms/npu/worker.py)
+After model load, the [Worker](../../../vllm_gr/platforms/npu/backend/worker/worker.py)
 adds the native backend identity, requested memory, runtime suffix
 reservation, postprocessing workspace size and resolved graph plan to
 vLLM's configuration fingerprint. This separates native plans from plans

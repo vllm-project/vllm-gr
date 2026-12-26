@@ -107,8 +107,8 @@ python -m pytest "${selection[@]}"
 
 ### Packed KV reorder without Ascend
 
-Suppose a change touches both [native suffix reorder paths](../../../vllm_gr/platforms/npu/beam_runner.py).
-For [`PackedSuffixKV.reorder_to`](../../../vllm_gr/platforms/npu/beam_state.py),
+Suppose a change touches both [native suffix reorder paths](../../../vllm_gr/platforms/npu/backend/beam/runner.py).
+For [`PackedSuffixKV.reorder_to`](../../../vllm_gr/platforms/npu/backend/beam/state.py),
 the [CPU test](../../../tests/ascend/test_beam_state.py) checks each child's
 keys and values against its own request's parent row.
 
@@ -126,7 +126,7 @@ in-place reordering across four requests with duplicate parents.
 python -m pytest "${selection[@]}"
 ```
 
-This bypasses [`reorder_xllm_suffix`](../../../vllm_gr/platforms/npu/ops/xllm_beam.py).
+This bypasses [`reorder_xllm_suffix`](../../../vllm_gr/platforms/npu/backend/ops/xllm/beam.py).
 Run the [real operator test](../../../tests/ascend/test_xllm_beam.py) on a
 prepared NPU. If you cannot attempt it, report `not-run` and provide the
 following steps. If pytest skips it, report the reason shown by `-rs`.

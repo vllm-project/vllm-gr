@@ -186,8 +186,8 @@ def test_installed_onerec_gr_runtime(
     record_property("engine_core_worker_runtime", json.dumps(worker, sort_keys=True))
     assert worker["pid"] != driver["pid"]
     assert worker["process"] == "EngineCore"
-    assert worker["worker"] == "vllm_gr.platforms.npu.worker.AscendWorker"
-    assert worker["runner"] == "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+    assert worker["worker"] == "vllm_gr.platforms.npu.backend.worker.worker.AscendWorker"
+    assert worker["runner"] == "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
     assert worker["device"].startswith("npu")
     assert worker["gr_bound"]
     assert worker["v2_model_runner_env"] == "1"

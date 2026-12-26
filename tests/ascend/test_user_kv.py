@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_gr.platforms.npu.user_kv import load_ascend_user_kv_graph_policy
+from vllm_gr.platforms.npu.gr.user_kv import load_ascend_user_kv_graph_policy
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

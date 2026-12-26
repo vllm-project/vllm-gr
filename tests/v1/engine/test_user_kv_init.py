@@ -27,7 +27,7 @@ from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
 from vllm_gr.platforms.interface import GRPlatform, UnspecifiedGRPlatform
-from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 from vllm_gr.v1.engine import worker_readiness
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache

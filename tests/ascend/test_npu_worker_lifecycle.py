@@ -56,8 +56,8 @@ def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     from vllm.utils.network_utils import get_distributed_init_method, get_open_port
     from vllm.v1.worker.workspace import is_workspace_manager_initialized
 
-    from vllm_gr.platforms.npu.platform import AscendPlatform
-    from vllm_gr.platforms.npu.worker import AscendWorker
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.worker.worker import AscendWorker
 
     assert isinstance(current_platform, AscendPlatform)
     Qwen3Config(
@@ -90,7 +90,10 @@ def test_native_worker_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             enable_chunked_prefill=False,
         ),
     )
-    assert config.parallel_config.worker_cls == "vllm_gr.platforms.npu.worker.AscendWorker"
+    assert (
+        config.parallel_config.worker_cls
+        == "vllm_gr.platforms.npu.backend.worker.worker.AscendWorker"
+    )
     worker = AscendWorker(
         config,
         local_rank=0,

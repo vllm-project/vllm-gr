@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.beam_state import PackedSuffixKV, advance_beams
+from vllm_gr.platforms.npu.backend.beam.state import PackedSuffixKV, advance_beams
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 

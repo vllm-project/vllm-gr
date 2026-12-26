@@ -122,7 +122,7 @@ def test_runner_identity_accepts_native_and_gr_runners_without_silent_fallback(
     "classes",
     [
         [],
-        ["vllm_gr.platforms.npu.model_runner.AscendModelRunner"],
+        ["vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"],
         ["unrelated.CudaGRModelRunnerV2"],
         ["vllm_gr.v1.worker.cuda.v2.model_runner.UnknownRunner"],
         [

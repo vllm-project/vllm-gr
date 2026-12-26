@@ -28,7 +28,7 @@ from tests.helpers.beam_requests import make_batch_request, make_multi_batch_req
 from tests.helpers.gr_config import publish_test_limits, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
-from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
+from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,

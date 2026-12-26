@@ -158,7 +158,7 @@ SHADOW_PATHS = {
         b"tests/kernels/test_rec_constrained_topk_gpu.py",
     },
     "npu": {
-        b"vllm_gr/platforms/npu/ops/xattention.py",
+        b"vllm_gr/platforms/npu/backend/ops/xllm/xattention.py",
         b"tests/ascend/test_npu_xattention.py",
         b"tests/ascend/test_npu_attention.py",
         b"tests/ascend/test_qkv_fusion.py",

@@ -21,9 +21,9 @@ from vllm.v1.worker import startup_plan
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
-from vllm_gr.platforms.npu import worker
-from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
-from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+from vllm_gr.platforms.npu.backend.graph.manager import AscendGraphManager
+from vllm_gr.platforms.npu.backend.worker import worker
+from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 MIB = 1 << 20

@@ -48,7 +48,7 @@ def test_platform(device: str | None) -> GRPlatform:
     if device == "cuda":
         return CudaGRPlatform()
     if device == "npu":
-        from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+        from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
         return AscendGRPlatform()
 

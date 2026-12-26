@@ -101,7 +101,7 @@ rows. See [Ascend Decode execution](npu_decode_execution.md).
 EngineCore delivers the terminal result after issued stages drain and the
 worker confirms release for the matching session and owner generation. On
 Ascend, final sampling starts the device-to-host copy. When the consumer calls
-[`get_output()`](../../../vllm_gr/platforms/npu/async_output.py), it waits for
+[`get_output()`](../../../vllm_gr/platforms/npu/backend/worker/async_output.py), it waits for
 the copy event, formats the result, releases the session and sets
 `resources_released` in the receipt. If stages have drained but the worker
 still owns resources, the scheduler issues a zero-token cleanup and waits for
@@ -144,7 +144,7 @@ and graph execution.
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
 | [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
-| [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples a pending stage. |
+| [Ascend Beam runner](../../../vllm_gr/platforms/npu/backend/beam/runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
 admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows

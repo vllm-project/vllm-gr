@@ -143,7 +143,7 @@ The device determines which version of that Trie it sees.
 
 - CUDA resolves the current table at lookup time. A later lookup in the
   same request can see the new version.
-- On Ascend, the [Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py)
+- On Ascend, the [Beam runner](../../../vllm_gr/platforms/npu/backend/beam/runner.py)
   acquires the current table at Prefill and uses that version's table and
   projection for every Decode step.
   It releases that version after device work drains. Sessions starting

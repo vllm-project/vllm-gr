@@ -11,7 +11,7 @@ reuses the fused attention parameters captured for every layer.
 
 A capture shape `(T, B)` reserves `T` token slots for exactly `B` requests, so
 each request gets `T / B` slots. The
-[Ascend V2 graph manager](../../../vllm_gr/platforms/npu/acl_graph.py)
+[Ascend V2 graph manager](../../../vllm_gr/platforms/npu/backend/graph/manager.py)
 selects the smallest captured BSND shape that satisfies both conditions:
 
 - `B` equals the batch's request count. A `(512, 4)` capture cannot serve two
@@ -99,7 +99,7 @@ exercise User-history KV on a real device with OneRec.
 
 | File | Responsibility |
 | --- | --- |
-| [Native graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Selects shapes, captures buffers and compacts replay output. |
-| [Ascend model runner](../../../vllm_gr/platforms/npu/model_runner.py) | Runs Prefill and enforces the replay policy for User-history KV. |
+| [Prefill graphs](../../../vllm_gr/platforms/npu/backend/graph/prefill.py) | Selects shapes, captures buffers and compacts replay output. |
+| [Ascend model runner](../../../vllm_gr/platforms/npu/backend/worker/model_runner.py) | Runs Prefill and enforces the replay policy for User-history KV. |
 | [Packaged configuration](../../../vllm_gr/config/default_config.yaml) | Defines Prefill buckets and BSND settings. |
 | [Ascend Decode execution](npu_decode_execution.md) | Describes how beams consume the prompt pages after Prefill. |

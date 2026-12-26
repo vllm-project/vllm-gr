@@ -288,9 +288,9 @@ must stay valid across native weight reload.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/spawn_patch.py`
+Owner: `vllm_gr/platforms/npu/backend/runtime/spawn_patch.py`
 
-Installer: `vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch`
+Installer: `vllm_gr.platforms.npu.backend.runtime.spawn_patch.apply_npu_spawn_patch`
 
 Risk: `medium`; process roles: `main`, `engine_core`
 
@@ -302,9 +302,9 @@ native Worker initialization.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/runtime.py`
+Owner: `vllm_gr/platforms/npu/backend/runtime/runtime.py`
 
-Installer: `vllm_gr.platforms.npu.runtime.install_npu_allocator_compat`
+Installer: `vllm_gr.platforms.npu.backend.runtime.runtime.install_npu_allocator_compat`
 
 The independent Ascend integration routes native Torch accelerator cache
 cleanup to `torch.npu.empty_cache()` for the NPU allocator only. Other devices
@@ -334,9 +334,9 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/compilation.py`
+Owner: `vllm_gr/platforms/npu/backend/compilation/compiler.py`
 
-Installer: `vllm_gr.platforms.npu.compilation.jit_model_construction`
+Installer: `vllm_gr.platforms.npu.backend.compilation.compiler.jit_model_construction`
 
 Only in `VLLM_COMPILE` mode with the Ascend compiler, the wrapper disables AOT during
 native model construction for the selected

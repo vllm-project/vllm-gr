@@ -62,8 +62,8 @@ outside token execution.
 
 [GRPlatform](../../../vllm_gr/platforms/interface.py) extends vLLM's `Platform`.
 [CudaGRPlatform](../../../vllm_gr/platforms/cuda/platform.py) also inherits the
-concrete native `CudaPlatform`. [AscendGRPlatform](../../../vllm_gr/platforms/npu/gr_platform.py)
-inherits the [native AscendPlatform](../../../vllm_gr/platforms/npu/platform.py)
+concrete native `CudaPlatform`. [AscendGRPlatform](../../../vllm_gr/platforms/npu/gr/platform.py)
+inherits the [native AscendPlatform](../../../vllm_gr/platforms/npu/backend/platform.py)
 shipped in the GR wheel.
 [RocmGRPlatform](../../../vllm_gr/platforms/rocm/platform.py) inherits the native
 `RocmPlatform`. ROCm tensors use CUDA placement, so it reuses the CUDA Worker,
@@ -136,13 +136,13 @@ request hooks match the snapshot's platform class, not just its device type.
 
 [v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) owns `BeamLimits`
 and the portable admission checks used by frontends and EngineCore.
-[platforms/npu/gr_platform.py](../../../vllm_gr/platforms/npu/gr_platform.py)
+[platforms/npu/gr/platform.py](../../../vllm_gr/platforms/npu/gr/platform.py)
 validates Ascend requests and supplies the local KV geometry.
 
 CUDA and Ascend construct their runners through `_make_model_runner()` after
 device initialization. CUDA constructs `CudaGRModelRunnerV2` for GR.
-[AscendWorker](../../../vllm_gr/platforms/npu/worker.py) initializes the NPU
-and constructs [AscendModelRunner](../../../vllm_gr/platforms/npu/model_runner.py).
+[AscendWorker](../../../vllm_gr/platforms/npu/backend/worker/worker.py) initializes the NPU
+and constructs [AscendModelRunner](../../../vllm_gr/platforms/npu/backend/worker/model_runner.py).
 It owns the native KV budget and asks the runner to capture the serving graphs.
 See [ModelRunner selection](../../configuration/README.md#modelrunner-selection)
 for startup settings.
@@ -306,8 +306,8 @@ to release device resources. Set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to
 override that window. A positive request timeout keeps its original deadline.
 
 During native Ascend compilation, importing `npugraph_ex` can replace the
-EngineCore SIGTERM and SIGINT handlers. [AscendCompiler](../../../vllm_gr/platforms/npu/compilation.py)
-and the [Static Kernel loader](../../../vllm_gr/platforms/npu/acl_graph.py)
+EngineCore SIGTERM and SIGINT handlers. [AscendCompiler](../../../vllm_gr/platforms/npu/backend/compilation/compiler.py)
+and the [Static Kernel loader](../../../vllm_gr/platforms/npu/backend/graph/manager.py)
 share a main-thread guard. It restores a saved handler only if the compiler's
 own callback is still installed. The compiler keeps its `atexit` cleanup.
 A signal already consumed during import cannot be replayed.
@@ -318,7 +318,7 @@ and [TorchAir #4124](https://gitcode.com/Ascend/torchair/merge_requests/4124).
 Remove the guard once the supported torch-npu runtime preserves the caller's
 handlers and shutdown tests pass without it.
 
-[platforms/npu/spawn_patch.py](../../../vllm_gr/platforms/npu/spawn_patch.py)
+[platforms/npu/backend/runtime/spawn_patch.py](../../../vllm_gr/platforms/npu/backend/runtime/spawn_patch.py)
 extends vLLM's multiprocessing check to force `spawn` when the parent has
 already initialized NPU. The hook updates both the native helper and its
 executor binding. See the
@@ -341,12 +341,12 @@ versus ordinary attention routing. Its hooks delegate cache views, cache
 writes, row selection, and attention calls to the concrete implementation.
 Concrete Impls import their own kernels.
 
-The [native Ascend attention implementation](../../../vllm_gr/platforms/npu/attention.py)
+The [native Ascend attention implementation](../../../vllm_gr/platforms/npu/backend/attention/backend.py)
 consumes GR Prefill and Decode metadata during eager execution and graph replay.
 
 CUDA dense-prefill selection lives in
 [attention/backends/cuda/beam_attn.py](../../../vllm_gr/v1/attention/backends/cuda/beam_attn.py).
-[Ascend Beam Decode](../../../vllm_gr/platforms/npu/ops/xattention.py)
+[Ascend Beam Decode](../../../vllm_gr/platforms/npu/backend/ops/xllm/xattention.py)
 uses xLLM XAttention with shared paged prompt KV and per-beam suffix KV.
 
 `BeamAttentionMetadata` contains shared batch geometry and Beam session state.

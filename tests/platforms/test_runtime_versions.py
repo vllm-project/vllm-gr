@@ -11,7 +11,7 @@ import pytest
 from tests.helpers.native_platform import native_platform
 from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.platforms.compat import check_vllm_runtime, require_runtime_version
-from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
 
 class _FakeAscendPlatform(AscendGRPlatform.native_platform_type):  # type: ignore[misc]
@@ -27,7 +27,7 @@ def test_environment_checks_only_vllm_on_non_npu() -> None:
         mock.patch(
             "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.36.0"}
         ) as check_versions,
-        mock.patch("vllm_gr.platforms.npu.gr_platform.check_runtime") as check_ascend,
+        mock.patch("vllm_gr.platforms.npu.gr.platform.check_runtime") as check_ascend,
     ):
         assert get_current_gr_platform().check_environment() == {
             "vllm": "0.36.0",

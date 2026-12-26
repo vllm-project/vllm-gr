@@ -19,9 +19,13 @@ from vllm_gr.ops.onerec_decode import (
     _beam_search_rec_final_select_torch,
     _select_unshared_kv_torch,
 )
-from vllm_gr.platforms.npu.beam_state import BeamState, PackedSuffixKV, advance_beams
-from vllm_gr.platforms.npu.ops import xllm
-from vllm_gr.platforms.npu.ops.xllm_beam import (
+from vllm_gr.platforms.npu.backend.beam.state import (
+    BeamState,
+    PackedSuffixKV,
+    advance_beams,
+)
+from vllm_gr.platforms.npu.backend.ops.xllm import loader as xllm
+from vllm_gr.platforms.npu.backend.ops.xllm.beam import (
     reorder_xllm_suffix,
     select_xllm_beams,
     supports_xllm_beam,

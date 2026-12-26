@@ -16,7 +16,15 @@ INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "scenario", ["legacy-parent-absent", "dependency-absent", "preloaded-runner", "native-ascend"]
+    "scenario",
+    [
+        "legacy-parent-absent",
+        "dependency-absent",
+        "preloaded-runner",
+        "native-ascend",
+        "native-ascend-flat",
+        "native-ascend-missing-dependency",
+    ],
 )
 def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
     checkout = tmp_path / "checkout"
@@ -34,6 +42,8 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
         "from vllm_gr.v1.beam.beam_decision import run_beam_decision_candidates\n"
         "assert run_beam_decision_candidates() == 'legacy'\n"
     )
+    native = scenario.startswith("native-ascend")
+    broken = scenario == "native-ascend-missing-dependency"
     if scenario == "preloaded-runner":
         files["vllm_gr/v1/worker/__init__.py"] = ""
         files["vllm_gr/v1/worker/npu/__init__.py"] = ""
@@ -48,15 +58,19 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
             "import sitecustomize\n"
             "assert runner.run_beam_decision_candidates() == 'legacy'\n"
         )
-    elif scenario == "native-ascend":
+    elif native:
         files["vllm_gr/platforms/__init__.py"] = "def npu_platform_plugin(): return 'native'\n"
         files["vllm_gr/platforms/npu/__init__.py"] = ""
-        files["vllm_gr/platforms/npu/beam_runner.py"] = (
+        flat = scenario == "native-ascend-flat"
+        beam = "beam_runner" if flat else "backend.beam.runner"
+        model = "model_runner" if flat else "backend.worker.model_runner"
+        files[f"vllm_gr/platforms/npu/{beam.replace('.', '/')}.py"] = (
             "def advance_beams(): return 'gather'\ndef select_xllm_beams(): return 'xllm'\n"
         )
-        files["vllm_gr/platforms/npu/model_runner.py"] = """
+        model_path = f"vllm_gr/platforms/npu/{model.replace('.', '/')}.py"
+        files[model_path] = f"""
 from types import SimpleNamespace
-from . import beam_runner
+import vllm_gr.platforms.npu.{beam} as beam_runner
 
 class AscendModelRunner:
     def execute_model(self, scheduler_output):
@@ -67,17 +81,20 @@ class AscendModelRunner:
         return beam_runner.select_xllm_beams() if fused else beam_runner.advance_beams()
     def shutdown(self): pass
 """
-        invoke = """
+        invoke = f"""
 import sitecustomize, sys
 from types import SimpleNamespace
-from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+from vllm_gr.platforms.npu.{model} import AscendModelRunner
 assert 'vllm_gr.v1.beam.beam_decision' not in sys.modules
 runner = AscendModelRunner()
 for kind, fused in [('prefill', False), ('decode', False), ('decode', True)]:
-    runner.execute_model(SimpleNamespace(gr_stage_metadata={'session': SimpleNamespace(kind=kind)}))
+    runner.execute_model(SimpleNamespace(gr_stage_metadata={{'session': SimpleNamespace(kind=kind)}}))
     assert runner.sample_tokens(fused) == ('xllm' if fused else 'gather')
 runner.shutdown()
 """
+        if broken:
+            files[model_path] = "import missing_timing_probe_dependency\n"
+            invoke = "import sitecustomize\n"
     elif scenario == "dependency-absent":
         files["vllm_gr/v1/beam/decision.py"] = "import missing_timing_probe_dependency\n"
     for name, source in files.items():
@@ -99,18 +116,26 @@ runner.shutdown()
             "VLLM_GR_LIGHTWEIGHT_TIMING": "1",
             "VLLM_GR_LIGHTWEIGHT_TIMING_DIR": str(output),
         },
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
     )
+    if broken:
+        assert completed.returncode != 0
+        assert (
+            "ModuleNotFoundError: No module named 'missing_timing_probe_dependency'"
+            in completed.stderr
+        )
+        return
+    assert completed.returncode == 0, completed.stderr
     assert not completed.stderr
     receipt = output / f"cpu-timing-{int(completed.stdout)}.json"
     if scenario == "dependency-absent":
         assert not receipt.exists()
     else:
         timing = json.loads(receipt.read_text(encoding="utf-8"))
-        if scenario == "native-ascend":
+        if native:
             for name in ("execute_model", "sample_tokens", "beam_worker_decision"):
                 assert timing["metrics"][name]["count"] == 2
         else:

@@ -20,8 +20,8 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 def test_platform_uses_native_compilation_without_acl_graph() -> None:
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
-    from vllm_gr.platforms.npu import compilation
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -52,26 +52,10 @@ def test_platform_uses_native_compilation_without_acl_graph() -> None:
     assert AscendPlatform.get_pass_manager_cls() == compilation.PASS_MANAGER_PATH
 
 
-def test_non_eager_native_defaults_to_piecewise() -> None:
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
-
-    from vllm_gr.platforms.npu.platform import AscendPlatform
-
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(enforce_eager=False),
-        compilation_config=CompilationConfig(),
-    )
-    AscendPlatform.apply_config_platform_defaults(config)
-    assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
-    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-    assert AscendPlatform.support_static_graph_mode()
-    assert AscendPlatform.get_static_graph_wrapper_cls().endswith("AscendPiecewiseGraphWrapper")
-
-
 def test_native_defaults_preserve_explicit_graph_mode() -> None:
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=False),
@@ -84,13 +68,29 @@ def test_native_defaults_preserve_explicit_graph_mode() -> None:
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
 
 
-def test_piecewise_platform_preserves_native_attention_splitting() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend",
+    [
+        pytest.param("", id="default"),
+        pytest.param("vllm_gr.platforms.npu.compilation.AscendCompiler", id="previous"),
+        pytest.param(
+            "vllm_gr.platforms.npu.backend.compilation.compiler.AscendCompiler", id="current"
+        ),
+        pytest.param("external.AscendCompiler", id="unrelated"),
+    ],
+)
+def test_non_eager_native_defaults_to_piecewise(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
-    from vllm_gr.platforms.npu import compilation
-    from vllm_gr.platforms.npu.platform import AscendPlatform
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
+    from vllm_gr.platforms.npu.backend.platform import AscendPlatform
 
+    # CompilationConfig resolves an empty backend through the active platform.
+    monkeypatch.setattr("vllm.config.compilation.current_platform", AscendPlatform())
     config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
@@ -103,21 +103,25 @@ def test_piecewise_platform_preserves_native_attention_splitting() -> None:
         ),
         cache_config=SimpleNamespace(user_specified_block_size=False, block_size=128),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
-        compilation_config=CompilationConfig(
-            mode=CompilationMode.VLLM_COMPILE,
-            cudagraph_mode=CUDAGraphMode.PIECEWISE,
-            use_inductor_graph_partition=False,
-        ),
+        compilation_config=CompilationConfig(backend=backend, use_inductor_graph_partition=False),
     )
-    # vLLM selects the platform backend after validating the initial config.
-    config.compilation_config.backend = AscendPlatform.get_compile_backend()
+    AscendPlatform.apply_config_platform_defaults(config)
+    assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    if backend == "external.AscendCompiler":
+        with pytest.raises(ValueError, match="requires the Ascend compiler"):
+            AscendPlatform.check_and_update_config(config)
+        return
     AscendPlatform.check_and_update_config(config)
+    assert config.compilation_config.backend == compilation.COMPILER_PATH
+    assert AscendPlatform.support_static_graph_mode()
+    assert AscendPlatform.get_static_graph_wrapper_cls().endswith("AscendPiecewiseGraphWrapper")
     assert config.compilation_config.is_attention_compiled_piecewise()
     assert set(compilation.SPLITTING_OPS).issubset(config.compilation_config.splitting_ops)
 
 
 def test_static_and_super_kernel_options_are_opt_in() -> None:
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     config = SimpleNamespace(
         additional_config={},
@@ -158,7 +162,7 @@ def test_jit_only_applies_to_vllm_compiled_modules(monkeypatch: pytest.MonkeyPat
     from vllm.compilation import wrapper
     from vllm.config import CompilationMode
 
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     class Wrapped(torch.nn.Module, wrapper.TorchCompileWithNoGuardsWrapper):  # type: ignore[misc]
         def __init__(self, config: Any) -> None:
@@ -206,7 +210,7 @@ def test_compiler_keeps_live_inputs_without_disk_artifacts(
 ) -> None:
     from vllm.config.utils import Range
 
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     class Model(torch.nn.Module):  # type: ignore[misc]
         def __init__(self) -> None:
@@ -236,7 +240,7 @@ def test_compiler_keeps_live_inputs_without_disk_artifacts(
 
 
 def test_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(__version__="2.10.0.post7"))
     monkeypatch.setitem(
@@ -253,7 +257,7 @@ def test_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_profile_run_warms_max_and_explicit_compile_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.config import CompilationMode
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.backend.worker.model_runner import AscendModelRunner
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=32),
@@ -283,7 +287,7 @@ def test_fixed_compile_range_preserves_concrete_fake_tensor_geometry() -> None:
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
     from vllm.config.utils import Range
 
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
 
     source = FakeTensorMode(shape_env=ShapeEnv())
     with source:
@@ -312,9 +316,10 @@ def test_post_grad_manager_accepts_vendor_hook_contract(vendor: list[Any]) -> No
     from vllm.compilation.passes.inductor_pass import pass_context
     from vllm.config.utils import Range
 
-    from vllm_gr.platforms.npu import compilation
+    from vllm_gr.platforms.npu.backend.compilation import compiler as compilation
+    from vllm_gr.platforms.npu.backend.compilation.pass_manager import AscendPassManager
 
-    manager = compilation.AscendPassManager()
+    manager = AscendPassManager()
     graph = symbolic_trace(lambda x: x + 1)
     observed = []
 

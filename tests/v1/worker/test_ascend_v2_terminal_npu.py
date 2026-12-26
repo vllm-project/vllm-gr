@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.platforms.npu.async_output import format_terminal
-from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
-from vllm_gr.platforms.npu.beam_state import BeamState
+from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+from vllm_gr.platforms.npu.backend.beam.state import BeamState
+from vllm_gr.platforms.npu.gr.output import format_terminal
 from vllm_gr.v1.beam.batch_contracts import BeamBatchResult
 
 
@@ -105,11 +105,13 @@ def test_npu_single_step_filters_candidates_before_return_limit(
         valid_mask[:, 0] = False
     elif case == "all_invalid":
         scores[-1] = torch.tensor([float("nan"), float("inf")], device=device)
-    from vllm_gr.platforms.npu.beam_state import advance_beams
+    from vllm_gr.platforms.npu.backend.beam.state import advance_beams
 
     workspace = None
     if device == "npu":
-        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+        from vllm_gr.platforms.npu.backend.ops.triton.beam_kernel import (
+            BeamAdvanceWorkspace,
+        )
 
         workspace = BeamAdvanceWorkspace(batch_size, 2, 2, 1, torch.device(device))
     state, _ = advance_beams(

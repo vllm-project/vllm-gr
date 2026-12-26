@@ -241,8 +241,8 @@ patches:
 - id: GR-PATCH-016
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/npu/spawn_patch.py
-  installer: vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch
+  owner: vllm_gr/platforms/npu/backend/runtime/spawn_patch.py
+  installer: vllm_gr.platforms.npu.backend.runtime.spawn_patch.apply_npu_spawn_patch
   activation: AscendGRPlatform.prepare_gr_engine installs or repairs spawn protection before worker startup
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings
@@ -257,8 +257,8 @@ patches:
 - id: GR-PATCH-024
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/npu/runtime.py
-  installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
+  owner: vllm_gr/platforms/npu/backend/runtime/runtime.py
+  installer: vllm_gr.platforms.npu.backend.runtime.runtime.install_npu_allocator_compat
   activation: AscendGRPlatform.prepare_gr_engine and AscendWorker.init_device install the device-scoped
     allocator hook. The retired V1 batch reorder hook with the same historical ID is unrelated.
   validator_or_test:
@@ -293,8 +293,8 @@ patches:
 - id: GR-PATCH-026
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/npu/compilation.py
-  installer: vllm_gr.platforms.npu.compilation.jit_model_construction
+  owner: vllm_gr/platforms/npu/backend/compilation/compiler.py
+  installer: vllm_gr.platforms.npu.backend.compilation.compiler.jit_model_construction
   activation: Only while the native Ascend runner creates a model in VLLM_COMPILE mode with the Ascend compiler.
   validator_or_test:
   - tests/ascend/test_compilation.py::test_jit_only_applies_to_vllm_compiled_modules

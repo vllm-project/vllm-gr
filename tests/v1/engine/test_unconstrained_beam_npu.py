@@ -21,7 +21,9 @@ from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
 from vllm_gr.constraints.backend import (
     ConstraintOutput,
 )
-from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
+from vllm_gr.platforms.npu.backend.beam.candidates import (
+    select_unconstrained_candidates,
+)
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchItem,
@@ -295,7 +297,7 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
     from dataclasses import asdict
 
     from vllm_gr.config import GRConfig
-    from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
     from vllm_gr.v1.beam.admission import beam_limits
     from vllm_gr.v1.engine.beam_admission import validate_gr_device_config
 

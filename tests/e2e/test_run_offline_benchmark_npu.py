@@ -334,7 +334,7 @@ def test_v2_diagnostic_and_drain(generated_steps: int, monkeypatch: pytest.Monke
 
     for module, member, value in [
         ("vllm_gr.entrypoints.beam_search.client", "BeamSearchClient", Client),
-        ("vllm_gr.platforms.npu.beam_runner", "AscendBeamExecution", Runner),
+        ("vllm_gr.platforms.npu.backend.beam.runner", "AscendBeamExecution", Runner),
     ]:
         monkeypatch.setitem(sys.modules, module, SimpleNamespace(**{member: value}))
     state: list[str] = []
@@ -635,15 +635,19 @@ def test_matrix_requires_v2_before_download(
 
 def test_verified_runner_uses_native_ascend_v2() -> None:
     other = type("AscendModelRunner", (), {"__module__": "other.model_runner"})
-    gr = type("AscendModelRunner", (), {"__module__": "vllm_gr.platforms.npu.model_runner"})
+    gr = type(
+        "AscendModelRunner", (), {"__module__": "vllm_gr.platforms.npu.backend.worker.model_runner"}
+    )
     info = driver.runner_identity(
         SimpleNamespace(worker=SimpleNamespace(model_runner=gr(), device="npu:0"))
     )
     llm = SimpleNamespace(collective_rpc=Mock(return_value=[info]))
-    assert driver.verify_npu_runner(llm) == ["vllm_gr.platforms.npu.model_runner.AscendModelRunner"]
+    assert driver.verify_npu_runner(llm) == [
+        "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
+    ]
     assert driver.verify_npu_workers(llm) == [
         {
-            "runner": "vllm_gr.platforms.npu.model_runner.AscendModelRunner",
+            "runner": "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner",
             "device": "npu:0",
             "native_v2": True,
         }
@@ -803,7 +807,7 @@ def test_graph_stats_preserve_measured_window(
     monkeypatch.setattr(
         driver,
         "verify_npu_runner",
-        Mock(return_value=["vllm_gr.platforms.npu.model_runner.AscendModelRunner"]),
+        Mock(return_value=["vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"]),
     )
     monkeypatch.setattr(driver, "make_prompt", Mock(return_value=[1] * 128))
     monkeypatch.setattr(driver, "build_v1_constraint_config", Mock(return_value=({}, {})))

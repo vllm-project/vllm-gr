@@ -24,7 +24,7 @@ from vllm_gr.constraints.validity import (
     valid_mask_from_counts,
 )
 from vllm_gr.ops.rec_constrained_topk import rec_constrained_topk_torch
-from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
+from vllm_gr.platforms.npu.backend.beam.constraints import AscendConstraintBackend
 
 
 def _config(path: Path, digest: str, **overrides: object) -> ConstraintTableSpec:
@@ -82,7 +82,7 @@ def test_top_k_limit_fails_before_artifact_io(
 ) -> None:
     device = torch.device("cuda")
     if backend is ConstraintBackendKind.PLATFORM:
-        from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+        from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
         monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", AscendGRPlatform)
         device = Mock(spec=torch.device, type="npu")

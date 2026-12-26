@@ -73,7 +73,7 @@ def test_native_engine_args_example(
     platform = get_current_gr_platform()
     expected_worker = {
         "cuda": "vllm_gr.v1.worker.cuda.worker.CudaGRWorker",
-        "npu": "vllm_gr.platforms.npu.worker.AscendWorker",
+        "npu": "vllm_gr.platforms.npu.backend.worker.worker.AscendWorker",
     }[current_platform.device_type]
     assert platform.get_gr_worker_cls() == expected_worker
     assert config.parallel_config.worker_cls == expected_worker

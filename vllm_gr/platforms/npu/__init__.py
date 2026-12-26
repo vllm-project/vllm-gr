@@ -25,7 +25,7 @@ def register() -> str | None:
     import torch
 
     if torch.npu.device_count() > 0:
-        return "vllm_gr.platforms.npu.platform.AscendPlatform"
+        return "vllm_gr.platforms.npu.backend.platform.AscendPlatform"
     return None
 
 

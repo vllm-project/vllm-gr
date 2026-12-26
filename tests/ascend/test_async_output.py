@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,13 +17,16 @@ import torch
 
 def _execution(device: str) -> tuple[Any, list[bool]]:
     pytest.importorskip("vllm")
-    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.backend.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.gr import output
 
     sync = []
     runner = SimpleNamespace(
         device=torch.device(device), requests={}, synchronize=lambda: sync.append(True)
     )
-    return AscendBeamExecution(runner, SimpleNamespace(beam_sid_stage_vocab=False), {}), sync
+    return AscendBeamExecution(
+        runner, SimpleNamespace(beam_sid_stage_vocab=False), {}, output_handler=output
+    ), sync
 
 
 def _enqueue(
@@ -33,7 +37,7 @@ def _enqueue(
     offset: int = 0,
     include_parents: bool = True,
 ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.backend.beam.state import BeamState
     from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
     from vllm_gr.v1.beam.dispatch import GRDeviceStateRef
     from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
@@ -157,6 +161,8 @@ def test_retirement_drains_async_owner_once(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_failed_async_event_does_not_report_release(monkeypatch: pytest.MonkeyPatch) -> None:
     execution, sync = _execution("cpu")
+    complete = Mock(wraps=execution._complete_terminal)
+    monkeypatch.setattr(execution, "_complete_terminal", complete)
 
     def fail() -> None:
         raise RuntimeError("injected D2H event failure")
@@ -167,9 +173,11 @@ def test_failed_async_event_does_not_report_release(monkeypatch: pytest.MonkeyPa
         lambda packed: (packed.clone(), SimpleNamespace(synchronize=fail)),
     )
     pending, *_ = _enqueue(execution)
-    with pytest.raises(RuntimeError, match="D2H event failure"):
-        pending.get_output()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="D2H event failure"):
+            pending.get_output()
     assert execution._failed and execution._terminal_pending is pending
+    complete.assert_not_called()
     assert execution.session is not None and execution.runner.requests
     assert pending._source is not None and not sync
     assert not hasattr(pending._model_output, "gr_worker_results")
@@ -178,9 +186,9 @@ def test_failed_async_event_does_not_report_release(monkeypatch: pytest.MonkeyPa
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu import async_output
-
     execution, sync = _execution("cpu")
+    complete = Mock(wraps=execution._complete_terminal)
+    monkeypatch.setattr(execution, "_complete_terminal", complete)
     waited = []
     monkeypatch.setattr(
         execution,
@@ -191,10 +199,12 @@ def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPa
     def fail(*args: Any) -> None:
         raise ValueError("injected host conversion failure")
 
-    monkeypatch.setattr(async_output, "format_terminal", fail)
+    monkeypatch.setattr(execution.output_handler, "format_terminal", fail)
     pending, *_ = _enqueue(execution)
-    with pytest.raises(ValueError, match="host conversion failure"):
-        pending.get_output()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="host conversion failure"):
+            pending.get_output()
+    complete.assert_called_once_with(pending)
     assert waited == [True] and not sync
     assert not hasattr(pending._model_output, "gr_worker_results")
     execution.assert_drained()

@@ -79,10 +79,11 @@ def npu_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
     if current_platform.device_type == "npu" and any(
-        (cls.__module__, cls.__qualname__) == ("vllm_gr.platforms.npu.platform", "AscendPlatform")
+        (cls.__module__, cls.__qualname__)
+        == ("vllm_gr.platforms.npu.backend.platform", "AscendPlatform")
         for cls in type(current_platform).__mro__
     ):
-        return "vllm_gr.platforms.npu.gr_platform.AscendGRPlatform"
+        return "vllm_gr.platforms.npu.gr.platform.AscendGRPlatform"
     return None
 
 
