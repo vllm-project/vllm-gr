@@ -23,7 +23,13 @@ from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRWorkerResult
 
 
 def attach_stage_receipt(
-    output, metadata, terminal=None, *, resources_released=False, rejected=False
+    output,
+    metadata,
+    terminal=None,
+    *,
+    resources_released=False,
+    rejected=False,
+    correction_pending=False,
 ):
     receipt = GRWorkerResult(
         metadata.session_id,
@@ -35,6 +41,7 @@ def attach_stage_receipt(
         terminal,
         resources_released,
         metadata.owner_generation,
+        correction_pending=correction_pending,
     )
     setattr(output, GR_WORKER_RESULT_ATTR, {metadata.session_id: receipt})
     return output
@@ -127,6 +134,7 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
 
     def __init__(self, owner, output, metadata, request_ids, steps, source, payload, event):
         self.owner = owner
+        self.terminal_success = False
         self.metadata = metadata
         self.request_ids = request_ids
         self.steps = steps
@@ -162,12 +170,17 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
                     terminal = format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
+                    self.terminal_success = terminal.failure is None
                 finally:
                     # The copy event fences serving-stream work and D2H. Even
                     # a host conversion failure can release the device owner.
-                    self.owner._complete_terminal(self)
+                    correction_pending = self.owner._complete_terminal(self)
                 self._output = attach_stage_receipt(
-                    self._model_output, self.metadata, terminal, resources_released=True
+                    self._model_output,
+                    self.metadata,
+                    terminal,
+                    resources_released=True,
+                    correction_pending=correction_pending,
                 )
                 return self._output
             except BaseException as error:

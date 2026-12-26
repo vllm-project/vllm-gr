@@ -20,6 +20,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .user_kv import supports_repeat_source
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -72,6 +73,7 @@ class AscendModelRunner:
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
         self.graph_manager: AscendGraphManager | None = None
+        self._startup_repeat_routes: tuple[tuple[int, int, int], ...] | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -298,9 +300,22 @@ class AscendModelRunner:
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
+        # The scheduler reads the startup policy once. Snapshot it before the
+        # first reload retires the captures, even if no routes qualified.
+        qualified = getattr(graphs, "repeat_shapes", ())
+        if self._startup_repeat_routes is None:
+            groups = getattr(graphs, "repeat_groups", {})
+            self._startup_repeat_routes = tuple(
+                (full, query, groups.get((full, query), full)) for full, query in qualified
+            )
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            # Projection plans are qualified against real weights at capture.
+            if not (
+                qualified
+                or options.get("enable_static_kernel")
+                or options.get("enable_super_kernel")
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
@@ -323,6 +338,17 @@ class AscendModelRunner:
                     assert graphs is not None
                     graphs.close()
                 self.capture_startup_graphs()
+                # Keeping each member compatible with its startup anchor
+                # preserves all pairs even when groups merge or re-anchor.
+                if any(
+                    self.graph_manager is None
+                    or (full, query) not in self.graph_manager.repeat_shapes
+                    or not supports_repeat_source(
+                        self.graph_manager.repeat_groups, full, query, anchor
+                    )
+                    for full, query, anchor in self._startup_repeat_routes
+                ):
+                    raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
         except BaseException:
             if graphs is not None and signature is not None:
                 graphs.close()
@@ -605,6 +631,8 @@ class AscendModelRunner:
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
         user_kv_prefill: tuple[int, int] | None = None,
+        user_kv_repeat: bool = False,
+        user_kv_repeat_source: tuple[int, int, int] | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -650,14 +678,61 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
+        original_rows = batch.block_tables
+        private = ()
+        pending_delta = None
+        fill = None
+        if user_kv_repeat and user_kv_repeat_source is not None and user_kv_prefill is not None:
+            cached, full = user_kv_prefill
+            source = user_kv_repeat_source[1]
+            if source != full:
+                graphs = self.graph_manager
+                if graphs is None:
+                    raise UserKVGraphReplayRejected("Missing repeat graph manager")
+                group = graphs.repeat_groups.get((full, full - cached))
+                origin = graphs.repeat_groups.get((source, source - cached))
+                if group is None or origin is None:
+                    raise UserKVGraphReplayRejected("Unqualified repeat history shape")
+                if origin != group:
+                    if len(scheduler_output.scheduled_new_reqs) != 1:
+                        raise UserKVGraphReplayRejected("A correction requires one new request")
+                    deltas = graphs.repeat_deltas
+                    batch, private, pending_delta = deltas.prepare(
+                        cache,
+                        batch,
+                        scheduler_output.scheduled_new_reqs[0],
+                        user_kv_repeat_source,
+                        group,
+                        cached,
+                    )
+                    # A single-request miss replaces the suffix with a full
+                    # Prefill. Upload the last-token index of the new batch.
+                    logits_indices = batch.logits_indices
+                    # Both a hit and an unencodable history have no pending
+                    # fill. Only a hit runs the suffix graph.
+                    user_kv_repeat = batch.query_start_loc[-1] != full
+                    if (
+                        pending_delta is not None
+                        and cache.device.type == "npu"
+                        and self.beam_execution is not None
+                    ):
+                        fill = deltas.stage(cache, pending_delta)
+                        self.beam_execution.pending_fill = fill
         tokens, positions, indices, slots, block_table = self._upload_batch(batch, logits_indices)
         if prepare_prefix_table is not None:
             # The native Prefill table maps the same complete prompt pages
             # that the following Beam Decode consumes.
-            prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
+            if private:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table, private)
+            else:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table)
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
+        if user_kv_repeat:
+            if user_kv_prefill_tokens is None or not user_kv_prefill or not user_kv_prefill[0]:
+                raise UserKVGraphReplayRejected("Missing repeated user history")
+            metadata.user_kv_repeat = True
         logits = self._forward(
             tokens,
             positions,
@@ -667,6 +742,10 @@ class AscendModelRunner:
             logits_projection=logits_projection,
             user_kv_prefill_tokens=user_kv_prefill_tokens,
         )
+        if fill is not None:
+            fill.start()
+        elif pending_delta is not None:
+            deltas.remember(cache, pending_delta)
         self.requests = states
         return EagerStepOutput(req_ids, logits)
 

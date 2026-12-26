@@ -542,7 +542,9 @@ def _drain_resources(scheduler: Any, session: GRSessionState) -> None:
         _release_owner(scheduler, session)
 
 
-def _release_owner(scheduler: Any, session: GRSessionState) -> None:
+def _release_owner(
+    scheduler: Any, session: GRSessionState, *, accept_correction: bool = False
+) -> None:
     if session.user_kv is not None:
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
@@ -556,6 +558,14 @@ def _release_owner(scheduler: Any, session: GRSessionState) -> None:
     if getattr(scheduler, "_gr_owner", None) == session.session_id:
         scheduler._gr_owner = None
     _progress(scheduler)
+    # A failed control RPC must not strand an already finished owner or keep
+    # its native history leased. The worker only holds the packed correction.
+    dispatch_id = session._correction_dispatch_id
+    if dispatch_id is not None:
+        session._correction_dispatch_id = None
+        scheduler._gr_settle_correction(
+            session.session_id, session.owner_generation, dispatch_id, accept_correction
+        )
 
 
 def attach_gr_retirement(scheduler: Any, output: Any) -> None:
@@ -848,6 +858,16 @@ def attach_gr_stage_metadata(
         )
     kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
     user_kv = session.user_kv
+    repeat_source = user_kv.repeat_source if user_kv is not None else None
+    if (
+        user_kv is not None
+        and repeat_source is not None
+        and (
+            user_kv.prompt_length != native_requests[0].num_prompt_tokens
+            or not 0 < user_kv.computed_tokens <= repeat_source[1]
+        )
+    ):
+        raise RuntimeError("user_kv repeat source disagrees with the scheduled prompt")
     if user_kv is not None and kind is GRStageKind.PREFILL:
         if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
             native_requests[0].num_prompt_tokens - user_kv.computed_tokens
@@ -913,6 +933,8 @@ def attach_gr_stage_metadata(
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
+        user_kv_repeat=repeat_source is not None,
+        user_kv_repeat_source=repeat_source,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1
@@ -992,6 +1014,18 @@ def _read_worker_payload(
         ):
             raise _GRWorkerProtocolError("Worker returned a pre-dispatch Prefill budget rejection")
 
+    if type(worker_result.correction_pending) is not bool or (
+        worker_result.correction_pending
+        and not (
+            metadata.user_kv_repeat
+            and metadata.is_last_stage
+            and worker_result.resources_released
+            and worker_result.finished
+            and terminal_result is not None
+            and terminal_result.failure is None
+        )
+    ):
+        raise _GRWorkerProtocolError("Invalid pending correction receipt")
     produced = worker_result.produced_token_count
     worker_finished = worker_result.finished
     if worker_result.resources_released and not worker_finished:
@@ -1051,12 +1085,19 @@ def update_gr_from_output(
     if session.status in _DRAINING_STATUSES:
         # Cancellation and the first terminal result win over queued successors.
         _drain_resources(scheduler, session)
+        if worker_result.correction_pending:
+            scheduler._gr_settle_correction(
+                session.session_id, session.owner_generation, metadata.dispatch_id, False
+            )
         return _stage_completion(session, metadata.stage_index, model_output)
+    if worker_result.correction_pending:
+        session._correction_dispatch_id = metadata.dispatch_id
 
     user_kv = session.user_kv
     if (
         user_kv is not None
         and user_kv.ref.operation == "populate"
+        and user_kv.source is None
         and metadata.kind is GRStageKind.PREFILL
         and produced == 1
         and (terminal_result is None or terminal_result.failure is None)
@@ -1179,13 +1220,13 @@ def publish_user_kv_history(
     )
 
 
-def _close_gr_session(scheduler: Any, session: GRSessionState) -> None:
+def _close_gr_session(scheduler: Any, session: GRSessionState, *, accept_correction: bool) -> None:
     if session._terminal_emitted:
         return
     session._terminal_emitted = True
     session.terminal_result_pending = False
     session.status = GRSessionStatus.FINISHED
-    _release_owner(scheduler, session)
+    _release_owner(scheduler, session, accept_correction=accept_correction)
 
 
 def finish_gr_session(

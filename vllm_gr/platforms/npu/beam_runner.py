@@ -164,6 +164,9 @@ class AscendBeamExecution:
         tokenizer=None,
     ):
         self.runner = runner
+        self._private_prefix = ()
+        self.pending_fill = None
+        self._unconfirmed = None
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
@@ -212,6 +215,7 @@ class AscendBeamExecution:
             self.session is not None
             or self.pending is not None
             or self._terminal_pending is not None
+            or self._unconfirmed is not None
         ):
             raise RuntimeError("Weight reload requires a drained GR session")
 
@@ -389,6 +393,8 @@ class AscendBeamExecution:
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
             # failed first stage is still retired by this owner generation.
+            # A missing or malformed receipt can never authorize a late fill.
+            self._unconfirmed = None
             self.session = session
             self.owner_generation = metadata.owner_generation
             self.request_ids = view.request_ids
@@ -417,6 +423,8 @@ class AscendBeamExecution:
                         if cached_tokens is not None
                         else None
                     ),
+                    user_kv_repeat=metadata.user_kv_repeat,
+                    user_kv_repeat_source=metadata.user_kv_repeat_source,
                 )
                 logits, use_xllm = result.logits, False
             else:
@@ -476,7 +484,8 @@ class AscendBeamExecution:
         self._prefix_lens = device_tail[1 : 1 + batch]
         self._decode_positions = packed[:num_positions].split(rows)
 
-    def _prepare_prefix_table(self, req_ids, rows, table):
+    def _prepare_prefix_table(self, req_ids, rows, table, private=()):
+        self._private_prefix = private
         # Native Prefill uses its own scheduled order. Reuse the same device
         # table directly when it matches the immutable logical Beam order.
         if req_ids == self.request_ids:
@@ -493,8 +502,10 @@ class AscendBeamExecution:
         if rows != self._prompt_block_rows:
             # Native KV updates may change physical prompt blocks.
             max_blocks = max(map(len, rows))
+            private = getattr(self, "_private_prefix", ())
+            effective = (private + rows[0][len(private) :],) if private else rows
             self._decode_block_table = torch.tensor(
-                [row + (0,) * (max_blocks - len(row)) for row in rows],
+                [row + (0,) * (max_blocks - len(row)) for row in effective],
                 dtype=torch.int32,
                 device=self.runner.device,
             )
@@ -729,6 +740,10 @@ class AscendBeamExecution:
 
     def _terminal(self, metadata, view, output):
         packed, steps = self._pack_terminal(metadata)
+        # Delay the payload allocation until the last stage has consumed all
+        # Decode workspaces. The normal terminal fence covers the packing.
+        if self.pending_fill is not None:
+            self.pending_fill.finish()
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
         self._terminal_source = packed
@@ -744,9 +759,32 @@ class AscendBeamExecution:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
+            fill = self.pending_fill if output.terminal_success and not self._failed else None
             self._release_after_fence()
+            if fill is None:
+                return False
+            if fill.entry is None:
+                # Count an over-budget fill locally. There is nothing to settle.
+                fill.store.publish(fill.key, None)
+                return False
+            # Keep just the packed result, not the private pages or kernel
+            # workspace. Formatting a valid result does not prove acceptance.
+            m = output.metadata
+            owner = (m.session_id, m.owner_generation, m.dispatch_id)
+            self._unconfirmed = (owner, fill.store, fill.key, fill.entry)
+            return True
         finally:
+            # A concurrent retire must drain this owner until release is done.
             self._terminal_pending = None
+
+    def settle_correction(self, session_id, generation, dispatch_id, success):
+        pending = self._unconfirmed
+        if pending is None or pending[0] != (session_id, generation, dispatch_id):
+            return
+        self._unconfirmed = None
+        if success:
+            _, store, key, entry = pending
+            store.publish(key, entry)
 
     def _release(self):
         # Fence device consumers before returning native request, suffix, or
@@ -759,6 +797,8 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        self.pending_fill = None
+        self._private_prefix = ()
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -803,6 +843,11 @@ class AscendBeamExecution:
                 if self.pending is not None and not self._failed:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
+            if self._unconfirmed is not None and self._unconfirmed[0][:2] == (
+                metadata.session_id,
+                metadata.owner_generation,
+            ):
+                self._unconfirmed = None
             self.last_retirement = metadata
         output = GRModelRunnerOutput.logical()
         setattr(
@@ -824,6 +869,7 @@ class AscendBeamExecution:
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        self._unconfirmed = None
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

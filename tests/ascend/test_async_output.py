@@ -201,6 +201,90 @@ def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPa
     assert pending._source is None
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "outcome", ["success", "cancelled", "format_error", "no_valid_beams"]
+)
+def test_pending_fill_waits_for_scheduler_acceptance(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from vllm_gr.platforms.npu import async_output
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
+
+    execution, sync = _execution("cpu")
+    events: list[str] = []
+    store = RepeatDeltas(200, 0, 1)
+    resident = SimpleNamespace(nbytes=80, shared=0)
+    replacement = SimpleNamespace(nbytes=160, shared=0)
+    store.publish("old", resident)
+    before = store.status()
+    execution.pending_fill = SimpleNamespace(
+        finish=lambda: events.append("finish"),
+        store=store,
+        key="new",
+        entry=replacement,
+    )
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (
+            packed.clone(),
+            SimpleNamespace(synchronize=lambda: events.append("event")),
+        ),
+    )
+    output, *_ = _enqueue(execution)
+    assert events == ["finish"]
+    release = execution._release_after_fence
+
+    def checked_release() -> None:
+        assert execution._terminal_pending is output
+        release()
+
+    monkeypatch.setattr(execution, "_release_after_fence", checked_release)
+    if outcome == "format_error":
+
+        def fail(*args: Any) -> None:
+            raise ValueError("format failed")
+
+        monkeypatch.setattr(async_output, "format_terminal", fail)
+        with pytest.raises(ValueError, match="format failed"):
+            output.get_output()
+        assert events == ["finish", "event"]
+    elif outcome == "no_valid_beams":
+        output._payload[..., -1].zero_()
+        output.get_output()
+        assert not output.terminal_success and events == ["finish", "event"]
+    else:
+        result = output.get_output()
+        assert output.get_output() is result
+        assert result.gr_worker_results["batch"].correction_pending
+        assert events == ["finish", "event"]
+        for wrong in (("other", 1, 2), ("batch", 2, 2), ("batch", 1, 3)):
+            execution.settle_correction(*wrong, True)
+        assert store.status() == before and store.entries == {"old": resident}
+        execution.settle_correction("batch", 1, 2, outcome == "success")
+    # Duplicate or out-of-order acknowledgements must not resurrect a cancelled fill.
+    execution.settle_correction("batch", 1, 2, True)
+    if outcome == "success":
+        assert store.entries == {"new": replacement}
+        assert (store.fills, store.evictions, store.nbytes) == (2, 1, 160)
+    else:
+        assert store.status() == before and store.entries == {"old": resident}
+    execution.assert_drained()
+    assert execution._terminal_pending is None
+    assert execution.pending_fill is None and not sync
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_retirement_fences_and_discards_incomplete_fill() -> None:
+    execution, sync = _execution("cpu")
+    execution.pending_fill = object()
+    execution._release()
+    assert sync == [True] and execution.pending_fill is None
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_real_npu_pinned_copy_event_and_slot_reuse() -> None:

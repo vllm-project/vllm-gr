@@ -81,6 +81,7 @@ class PrefillGraph:
     workspaces: dict = field(default_factory=dict)
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
+    repeat_planned: bool = False
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -267,8 +268,29 @@ class AscendGraphManager:
         # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
         # are private to graph padding and never visible to the scheduler.
         self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
+        from .repeat_delta import RepeatDeltas
+
+        budget = gr.user_kv.repeat_delta_budget_mib * 1024**2
+        delta_pages = 0
+        if budget:
+            delta_pages = max(
+                (
+                    (full - query) // 128
+                    for full, query in gr.user_kv.repeat_prefill_shapes
+                    if full in self.buckets
+                    and query in self.buckets
+                    and full <= self.max_kvlen
+                    and (full - query) % 128 == 0
+                ),
+                default=0,
+            )
+        self.repeat_deltas = RepeatDeltas(budget, self.extra_blocks, delta_pages)
+        self.extra_blocks += delta_pages
         self.decode = {}
         self.prefill = {}
+        self.repeat_shapes: set[tuple[int, int]] = set()
+        self.repeat_groups: dict[tuple[int, int], int] = {}
+        self.repeat_buckets: dict[tuple[int, int], int] = {}
         self.pool = None
         self.capture_stream = None
         self.update_stream = None
@@ -326,6 +348,8 @@ class AscendGraphManager:
             "steps": self.steps,
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
+            "repeat_prefill_shapes": sorted(self.gr.user_kv.repeat_prefill_shapes),
+            "repeat_delta_budget": self.repeat_deltas.budget if self.repeat_deltas.pages else 0,
             "options": self.options,
         }
 
@@ -365,6 +389,7 @@ class AscendGraphManager:
         )
         # Decode-only profiling needs a dummy page, but persistent KV does not.
         scratch = self.extra_blocks * group.page_size_bytes
+        scratch += self.repeat_deltas.reserved_bytes(first.spec.page_size_bytes, len(configs))
         layers = self.runner.vllm_config.compilation_config.static_forward_context
         # Keep temporary bindings alive until close() has synchronized the device.
         restore = self._profile_cache_restore = ExitStack()
@@ -400,6 +425,7 @@ class AscendGraphManager:
             raise RuntimeError("Ascend graph capture requires persistent KV")
         with _cleanup_on_graph_error(self.close):
             self._capture_graphs()
+            self.repeat_deltas.warmup(self.runner.kv_cache)
         self.captured = True
         return bool(self.decode or self.prefill or self.piecewise)
 
@@ -419,6 +445,80 @@ class AscendGraphManager:
             self._capture_prefill(
                 "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
             )
+        # A graph can share histories only with a compatible cold computation.
+        # Compare against one representative per prefix, never every pair.
+        anchors: dict[int, int] = {}
+        for full, query in sorted(self.gr.user_kv.repeat_prefill_shapes):
+            prefix = full - query
+            anchor = self._capture_repeat(full, query, shared_workspaces, anchors.get(prefix))
+            if anchor is not None:
+                anchors.setdefault(prefix, anchor)
+                self.repeat_groups[full, query] = anchor
+                self.repeat_shapes.add((full, query))
+        if self.gr.user_kv.repeat_prefill_shapes:
+            self._release_unused_repeat_graphs(shared_workspaces)
+
+    def _release_unused_repeat_graphs(self, shared_workspaces):
+        # Several short queries can try the same padded graph. Decide which
+        # entries to retire only after every shape has had a chance to use it.
+        live = {
+            ("repeat", rows, full - query + rows)
+            for (full, query), rows in self.repeat_buckets.items()
+        }
+        unused = [key for key in self.prefill if key[0] == "repeat" and key not in live]
+        if not unused:
+            return
+        # Qualification may still be reading the graph's outputs or scratch.
+        self.runner.synchronize()
+        for key in unused:
+            entry = self.prefill[key]
+            if entry.graph is not None:
+                entry.graph.reset()
+            del self.prefill[key]
+
+        # The capture pool can also retain scratch used only by failed probes.
+        bound = {id(ws) for entry in self.prefill.values() for ws in entry.workspaces.values()}
+        shared_workspaces[:] = [ws for ws in shared_workspaces if id(ws) in bound]
+
+    def _capture_repeat(self, full, query, shared_workspaces, anchor):
+        from .repeat_prefill import RepeatProjections, qualify_repeat_graph
+
+        cache = self.runner.kv_cache
+        if (
+            full not in self.buckets
+            or query not in self.buckets
+            or (full - query) % cache.block_size
+            or full > self.max_kvlen
+            or self.runner.vllm_config.model_config.dtype != torch.bfloat16
+        ):
+            return
+        # A very short query can select a different attention kernel. Try a
+        # shared 64-row graph within the final page. Its padding is private.
+        prefix = full - query
+        pad = (
+            query < 64 <= cache.block_size and 64 in self.buckets and prefix + 64 <= self.max_kvlen
+        )
+        for capacity in (64, query) if pad else (query,):
+            length = prefix + capacity
+            key = ("repeat", capacity, length)
+            entry = self.prefill.get(key)
+            if entry is None:
+                mode = RepeatProjections(length, capacity)
+                with mode:
+                    self._capture_prefill(
+                        "TND", capacity, 1, shared_workspaces=shared_workspaces, repeat_full=length
+                    )
+                entry = self.prefill[key]
+                entry.repeat_planned = bool(mode.plans)
+            # Short queries may revisit the same padded graph. A capture that
+            # saw no projections must stay ineligible on every visit.
+            if not entry.repeat_planned:
+                continue
+            group = qualify_repeat_graph(self, full, query, entry, anchor)
+            if group is not None:
+                self.repeat_buckets[full, query] = capacity
+                return group
+        return None
 
     def _capture_piecewise_decode(self):
         if self.piecewise_shape is None:
@@ -467,7 +567,7 @@ class AscendGraphManager:
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
         with torch.npu.stream(self.capture_stream):
-            self._warm_capture(forward)
+            self.repeat_deltas.warm_with_model(self.runner.kv_cache, self._warm_capture, forward)
             self.capture_stream.synchronize()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
@@ -558,7 +658,7 @@ class AscendGraphManager:
         self.decode[(batch, width)] = entry
         self._capture(entry, metadata)
 
-    def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None):
+    def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None, repeat_full=None):
         cache = self.runner.kv_cache
         scratch_base = cache.num_blocks * cache.block_size
         scratch_slots = torch.arange(
@@ -601,7 +701,12 @@ class AscendGraphManager:
             self.runner._mask(),
             graph_prefill=entry,
         )
-        self.prefill[(layout, total, batch if layout == "BSND" else 0)] = entry
+        key = (
+            ("repeat", total, repeat_full)
+            if repeat_full
+            else (layout, total, batch if layout == "BSND" else 0)
+        )
+        self.prefill[key] = entry
         self._capture(entry, metadata)
         if layout == "BSND":
             entry.compact = torch.empty_like(entry.output)
@@ -698,7 +803,16 @@ class AscendGraphManager:
         for bucket in buckets:
             if bucket < total:
                 continue
-            entry = self.prefill.get(("TND", bucket, 0))
+            repeat = getattr(metadata, "user_kv_repeat", False)
+            if repeat and (user_kv_prefill_tokens, bucket) not in self.repeat_shapes:
+                self.misses += 1
+                return None
+            if repeat:
+                bucket = self.repeat_buckets[user_kv_prefill_tokens, total]
+                key = ("repeat", bucket, user_kv_prefill_tokens - total + bucket)
+            else:
+                key = ("TND", bucket, 0)
+            entry = self.prefill.get(key)
             if entry is None or not entry.ready or batch > self.max_batch:
                 continue
             q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket)
@@ -744,6 +858,8 @@ class AscendGraphManager:
                 raise
             entry.graph.replay()
             self.replays["TND"] += 1
+            if repeat:
+                self.replays["repeat"] = self.replays.get("repeat", 0) + 1
             self.last_prefill_replay = ("TND", bucket)
             return entry.output[:total]
         self.misses += 1
@@ -804,6 +920,15 @@ class AscendGraphManager:
             "decode_mode": "xllm",
             "prefill_shapes": prefill_shapes,
             "gr_prefill_captures": sorted(tnd_bounds),
+            "user_kv_repeat_shapes": sorted(self.repeat_shapes),
+            "user_kv_delta": self.repeat_deltas.status(),
+            "user_kv_delta_enabled": bool(self.repeat_deltas.pages),
+            "user_kv_repeat_buckets": sorted(
+                (full, query, rows) for (full, query), rows in self.repeat_buckets.items()
+            ),
+            "user_kv_repeat_groups": sorted(
+                (full, query, anchor) for (full, query), anchor in self.repeat_groups.items()
+            ),
             "gr_prefill_kv_bounds": {
                 f"{bucket}:{batch}": bound for (bucket, batch), bound in tnd_bounds.items()
             },
@@ -848,6 +973,10 @@ class AscendGraphManager:
             self.piecewise = None
             self.decode.clear()
             self.prefill.clear()
+            self.repeat_shapes.clear()
+            self.repeat_groups.clear()
+            self.repeat_buckets.clear()
+            self.repeat_deltas.clear()
             self.pool = self.capture_stream = self.update_stream = None
             self.captured = False
             self._static_kernel_initialized = False
