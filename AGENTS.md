@@ -12,6 +12,8 @@ Verify the imported runtime before relying on a checkout.
 - For setup and PR workflow, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - For an author's pre-submission check, use the [GR precheck skill](.agents/skills/vllm-gr-precheck/SKILL.md).
 - For PR review or re-review, use the [GR review skill](.agents/skills/vllm-gr-pr-review/SKILL.md).
+- To investigate a failed CI job, check for duplicates or draft a bug report,
+  use the [GR CI inspection skill](.agents/skills/vllm-gr-ci-inspection/SKILL.md).
 - Before changing runtime behavior, use [development navigation](docs/contributing/development.md)
   to find the owning code and read the relevant linked contract.
 - For configuration implementation changes, use the
