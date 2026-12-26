@@ -493,7 +493,7 @@ class GPUBeamStageRunner:
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
         # Facts proven once per session by ``get_stage_runner``; every Decode
-        # admission of this session re-uses them instead of re-deriving them.
+        # admission of this session reuses them instead of re-deriving them.
         self._dispatch_session: GRDispatchSession | None = None
         self._validated_dispatch: (
             tuple[Any, tuple[GRStageMetadata, ...], GRDispatchSession] | None
@@ -1350,31 +1350,46 @@ def get_stage_runner(
         )
     if (
         worker.model_config.is_encoder_decoder
-        or worker.model_config.is_hybrid
         or worker.supports_mm_inputs
         or getattr(worker, "lora_config", None) is not None
         or getattr(worker.vllm_config, "kv_transfer_config", None) is not None
     ):
         raise ValueError("persistent GR requires a text decoder without LoRA or KV transfer")
-    if len(worker.kv_cache_config.kv_cache_groups) != 1:
-        raise ValueError("persistent GR requires one uniform KV group")
     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
 
+    groups = worker.kv_cache_config.kv_cache_groups
+    if worker.model_config.is_hybrid:
+        if (
+            for_startup_capture
+            or not worker.model_config.enforce_eager
+            or not unconstrained
+            or backend is not None
+            or m.kind is not GRStageKind.PREFILL
+            or m.beam_params.max_tokens != 1
+            or len(m.request_ids) != 1
+        ):
+            raise ValueError("Hybrid GR requires single-request, single-step eager Prefill")
+        dense_layers = hooks_type.hybrid_prefill_layers(worker)
+    else:
+        if len(groups) != 1:
+            raise ValueError("persistent GR requires one uniform KV group")
+        dense_layers = groups[0].layer_names
     layers = worker.compilation_config.static_forward_context
-    for group in worker.kv_cache_config.kv_cache_groups:
-        for name in group.layer_names:
-            impl = getattr(layers.get(name), "impl", None)
-            if not isinstance(impl, BeamAttentionImpl):
-                raise ValueError(  # noqa: TRY004
-                    "persistent GR requires Beam Attention on every KV layer"
-                )
-            # Packed beam queries do not preserve sliding-window positions
-            # across the prefix/suffix split. No window is stored as (-1, -1).
-            if impl.sliding_window != (-1, -1):
-                raise ValueError(
-                    "persistent GR split attention does not support sliding-window attention: "
-                    f"{name} (window={impl.sliding_window})"
-                )
+    for pool_index, name in enumerate(dense_layers):
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, BeamAttentionImpl):
+            raise ValueError(  # noqa: TRY004
+                "persistent GR requires Beam Attention on every KV layer"
+            )
+        # Packed beam queries do not preserve sliding-window positions
+        # across the prefix/suffix split. No window is stored as (-1, -1).
+        if impl.sliding_window != (-1, -1):
+            raise ValueError(
+                "persistent GR split attention does not support sliding-window attention: "
+                f"{name} (window={impl.sliding_window})"
+            )
+        if worker.model_config.is_hybrid:
+            layers[name]._beam_pool_index = pool_index
     head_size = worker.model_config.get_head_size()
     if (
         head_size <= 0
