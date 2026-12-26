@@ -10,6 +10,12 @@ import random
 from pathlib import Path
 
 
+def sample_input_ids(seed: int, length: int, start: int, end: int) -> list[int]:
+    """Generate a single reproducible prompt from [start, end)."""
+    rng = random.Random(seed)
+    return [rng.randrange(start, end) for _ in range(length)]
+
+
 def build_workload(args: argparse.Namespace) -> list[dict]:
     """Sample input IDs with replacement; the interval is [start, end)."""
     config = json.loads((Path(args.model_dir) / "config.json").read_text(encoding="utf-8"))
@@ -26,10 +32,9 @@ def build_workload(args: argparse.Namespace) -> list[dict]:
     rows = []
     for request in range(args.requests):
         # Independent streams preserve existing requests when their count grows.
-        rng = random.Random(args.seed + request)
-        ids = [
-            rng.randrange(args.token_id_start, args.token_id_end) for _ in range(args.context_len)
-        ]
+        ids = sample_input_ids(
+            args.seed + request, args.context_len, args.token_id_start, args.token_id_end
+        )
         rows.append(
             {
                 "request_id": f"request-{request}",
