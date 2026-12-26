@@ -11,7 +11,10 @@ import triton
 import triton.language as tl
 
 from vllm_gr.config.models import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
+from vllm_gr.ops.cuda.kernel_tuning import TUNED_CONFIG_DIR, cuda_device_name
 from vllm_gr.ops.cuda.topk_sort_key import unpack_score
+from vllm_gr.ops.tuning import TunableKernel, get_kernel_config, load_kernel_configs
+from vllm_gr.ops.tuning.kernel_config import KernelConfig, Shape
 
 # Triton JIT functions intentionally use its untyped DSL values.
 # mypy: disable-error-code="misc,no-untyped-def"
@@ -451,20 +454,22 @@ def _beam_selection_tiling(
     beam_width: int,
     candidate_width: int,
     selection_width: int,
+    tile_size: int = LOCAL_TILE_SIZE,
 ) -> tuple[int, int]:
     """Return ``(list_count, local_block)`` for the hierarchical Top-K.
 
     ``local_block`` is the width of one local list, so it must be at least
     ``selection_width``: ``_local_beam_topk_kernel`` writes
     ``selection_width`` slots into each stride-``selection_width`` list, and a
-    narrower list would leave the remaining slots untouched.  ``LOCAL_TILE_SIZE``
-    is therefore only the *minimum* list width — a selection wider than it (a
-    beam width above 256) widens the list instead of silently truncating.
+    narrower list would leave the remaining slots untouched.  ``tile_size``
+    (``LOCAL_TILE_SIZE`` unless tuned) is therefore only the *minimum* list
+    width — a selection wider than it (a beam width above 256) widens the list
+    instead of silently truncating.
     Both call sites (allocation and launch) use this one definition so the
     prewarmed scratch and the kernel grid can never disagree.
     """
     candidate_count = beam_width * candidate_width
-    tile_capacity = triton.next_power_of_2(max(LOCAL_TILE_SIZE, selection_width))
+    tile_capacity = triton.next_power_of_2(max(tile_size, selection_width))
     # ``max(..., selection_width)`` keeps the invariant when there are fewer
     # candidates than winners (a step-0 bootstrap with K < W): the lanes past
     # ``candidate_count`` still get written, as ``-inf``/``-1``, instead of
@@ -474,11 +479,96 @@ def _beam_selection_tiling(
     return list_count, local_block
 
 
+# Widest local list or merge a tuned config may request.
+_MAX_TUNED_BLOCK = 4096
+_TUNED_NUM_WARPS = (1, 2, 4, 8, 16, 32)
+
+
+def _shape_widths(shape: Shape) -> tuple[int, int, int]:
+    return int(shape["W"]), int(shape["K"]), int(shape["S"])
+
+
+def _default_beam_topk_config(shape: Shape) -> dict[str, int]:
+    """Today's launch heuristics for the hierarchical Top-K."""
+
+    beam_width, candidate_width, selection_width = _shape_widths(shape)
+    _, local_block = _beam_selection_tiling(beam_width, candidate_width, selection_width)
+    # Merge several lists per level while keeping one CTA's candidate set
+    # bounded at 2048 lanes: 8-way for a 256-wide selection, 4-way at 512,
+    # binary at 1024.  Fewer levels means fewer launches and fewer full passes
+    # over the survivor set.
+    fan_in = max(2, min(8, 2048 // triton.next_power_of_2(selection_width)))
+    merge_block = triton.next_power_of_2(fan_in * selection_width)
+    return {
+        "LOCAL_TILE_SIZE": LOCAL_TILE_SIZE,
+        # A wider selection (a beam width above 256) makes one local list span
+        # more than 256 lanes; add a tier so the per-thread register load of
+        # the in-block sort does not explode.  Widths <= 256 are unchanged.
+        "local_num_warps": 16 if local_block >= 1024 else (8 if local_block >= 128 else 4),
+        "fan_in": fan_in,
+        # Same tier rationale as the local list: one merge spans
+        # ``fan_in * selection_width`` lanes, i.e. 1024 at a beam width of
+        # 512 and 2048 at 1024.  Widths <= 256 are unchanged.
+        "merge_num_warps": 16 if merge_block >= 1024 else (8 if merge_block >= 256 else 4),
+    }
+
+
+def _validate_beam_topk_config(config: KernelConfig, shape: Shape) -> None:
+    beam_width, candidate_width, selection_width = _shape_widths(shape)
+    tile_size = config["LOCAL_TILE_SIZE"]
+    if tile_size < 1 or tile_size & (tile_size - 1):
+        raise ValueError("LOCAL_TILE_SIZE must be a power of two")
+    for name in ("local_num_warps", "merge_num_warps"):
+        if config[name] not in _TUNED_NUM_WARPS:
+            raise ValueError(f"{name} must be one of {_TUNED_NUM_WARPS}")
+    if config["fan_in"] < 2:
+        raise ValueError("fan_in must be at least 2")
+    _, local_block = _beam_selection_tiling(beam_width, candidate_width, selection_width, tile_size)
+    merge_block = triton.next_power_of_2(config["fan_in"] * selection_width)
+    if max(local_block, merge_block) > _MAX_TUNED_BLOCK:
+        raise ValueError(f"local and merge blocks must not exceed {_MAX_TUNED_BLOCK}")
+
+
+BEAM_TOPK = TunableKernel(
+    name="beam_topk",
+    spec_version=1,
+    params=("LOCAL_TILE_SIZE", "local_num_warps", "fan_in", "merge_num_warps"),
+    default=_default_beam_topk_config,
+    validate=_validate_beam_topk_config,
+    table_dir=TUNED_CONFIG_DIR,
+)
+
+
+def _beam_topk_config(
+    device: torch.device,
+    kernel_batch: int,
+    beam_width: int,
+    candidate_width: int,
+    selection_width: int,
+) -> KernelConfig:
+    shape: dict[str, int | str] = {
+        "W": beam_width,
+        "K": candidate_width,
+        "S": selection_width,
+        "dtype": "fp32",
+    }
+    if device.type != "cuda":
+        return BEAM_TOPK.default(shape)
+    return get_kernel_config(BEAM_TOPK, cuda_device_name(device), kernel_batch, **shape)
+
+
 def beam_selection_scratch_slots(
     beam_width: int,
     candidate_width: int,
     selection_width: int,
+    device: torch.device | None = None,
 ) -> int:
+    """Return the scratch row width for the hierarchical Top-K.
+
+    With a CUDA ``device`` the width covers every tuned config of the shape on
+    that device, so one allocation serves every kernel batch size.
+    """
+
     # The tiling uses integer bit arithmetic (``next_power_of_2``), so a float
     # width would otherwise fail deep inside it with an opaque operand error.
     for name, value in (
@@ -490,7 +580,21 @@ def beam_selection_scratch_slots(
             raise TypeError(f"{name} must be an int")
     if min(beam_width, candidate_width, selection_width) <= 0:
         raise ValueError("beam, candidate, and selection widths must be positive")
-    list_count, _ = _beam_selection_tiling(beam_width, candidate_width, selection_width)
+    tile_sizes = {LOCAL_TILE_SIZE}
+    if device is not None and device.type == "cuda":
+        tuned = load_kernel_configs(
+            BEAM_TOPK,
+            cuda_device_name(device),
+            W=beam_width,
+            K=candidate_width,
+            S=selection_width,
+            dtype="fp32",
+        )
+        tile_sizes.update(config["LOCAL_TILE_SIZE"] for config in tuned.values())
+    list_count = max(
+        _beam_selection_tiling(beam_width, candidate_width, selection_width, tile_size)[0]
+        for tile_size in tile_sizes
+    )
     return list_count * selection_width
 
 
@@ -503,7 +607,9 @@ def allocate_beam_selection_scratch(
 ) -> BeamSelectionScratch:
     """Allocate convenience scratch; graph/runtime code should retain it."""
 
-    slots = beam_selection_scratch_slots(beam_width, candidate_width, selection_width)
+    slots = beam_selection_scratch_slots(
+        beam_width, candidate_width, selection_width, torch.device(device)
+    )
     return BeamSelectionScratch(
         local_scores=torch.empty((batch_size, slots), dtype=torch.float32, device=device),
         local_flat_indices=torch.empty((batch_size, slots), dtype=torch.int32, device=device),
@@ -629,8 +735,17 @@ def _hierarchical_topk_out(
     scratch: BeamSelectionScratch,
     *,
     mask_invalid_indices: bool = False,
+    config: KernelConfig | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    list_count, local_block = _beam_selection_tiling(beam_width, candidate_width, selection_width)
+    # ``config`` overrides the tuned lookup; the offline tuner passes each
+    # validated candidate through here so it times the production launch.
+    if config is None:
+        config = _beam_topk_config(
+            cumulative_logprobs.device, batch_size, beam_width, candidate_width, selection_width
+        )
+    list_count, local_block = _beam_selection_tiling(
+        beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
+    )
     required_slots = list_count * selection_width
     scratch_stride = _validate_scratch(
         scratch,
@@ -657,20 +772,13 @@ def _hierarchical_topk_out(
         # (bitonic Top-K) instead of sorting every lane.  0 keeps the plain
         # sort for the square W == K case.
         SELECT_BLOCK=select_block if select_block < local_block else 0,
-        # A wider selection (a beam width above 256) makes one local list span
-        # more than 256 lanes; add a tier so the per-thread register load of
-        # the in-block sort does not explode.  Widths <= 256 are unchanged.
-        num_warps=16 if local_block >= 1024 else (8 if local_block >= 128 else 4),
+        num_warps=config["local_num_warps"],
     )
     input_scores = scratch.local_scores
     input_indices = scratch.local_flat_indices
     output_scores = scratch.merge_scores
     output_indices = scratch.merge_flat_indices
-    # Merge several lists per level while keeping one CTA's candidate set
-    # bounded at 2048 lanes: 8-way for a 256-wide selection, 4-way at 512,
-    # binary at 1024.  Fewer levels means fewer launches and fewer full passes
-    # over the survivor set.
-    fan_in = max(2, min(8, 2048 // select_block))
+    fan_in = config["fan_in"]
     merge_block = triton.next_power_of_2(fan_in * selection_width)
     while list_count > 1:
         next_count = (list_count + fan_in - 1) // fan_in
@@ -684,10 +792,7 @@ def _hierarchical_topk_out(
             scratch_stride,
             BLOCK=merge_block,
             FAN_IN=fan_in,
-            # Same tier rationale as the local list: one merge spans
-            # ``fan_in * selection_width`` lanes, i.e. 1024 at a beam width of
-            # 512 and 2048 at 1024.  Widths <= 256 are unchanged.
-            num_warps=16 if merge_block >= 1024 else (8 if merge_block >= 256 else 4),
+            num_warps=config["merge_num_warps"],
         )
         input_scores, output_scores = output_scores, input_scores
         input_indices, output_indices = output_indices, input_indices
