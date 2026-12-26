@@ -84,6 +84,7 @@ gr:
   # GPU: CUDA graphs and vocabulary projection
   adapter_cache_enabled: false             # Cache adapters by B to avoid recapture for dynamic widths. Fixed-width Decode inputs are worker-owned.
   enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
+  enable_sid_exclusions: false             # Accept per-request excluded_sids (CUDA).
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
   unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.
                                            # Unconstrained, unquantized FP16/BF16 Qwen3 only; TP=PP=1 and no LoRA.

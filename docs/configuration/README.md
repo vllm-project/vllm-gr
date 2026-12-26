@@ -194,6 +194,7 @@ setting.
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
+| `gr.enable_sid_exclusions` | `true` accepts per-request `excluded_sids` on CUDA; see [Constraint tables](constraint_tables.md#excluding-sids-per-prompt). Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
 With both width lists set to `null`, native Ascend uses `gr.beam_max_width`

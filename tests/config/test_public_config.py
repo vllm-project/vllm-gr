@@ -295,47 +295,44 @@ def test_worker_uses_driver_paths_and_frozen_deployment(
     assert GRConfig.from_vllm_config(worker) == config
 
 
+_OPT_INS = ["enable_radix_topk", "enable_sid_exclusions"]
+
+
+@pytest.mark.parametrize("key", _OPT_INS)  # type: ignore[misc]
 @pytest.mark.parametrize("enabled", [False, True])  # type: ignore[misc]
-def test_radix_topk_round_trips_through_public_and_worker_config(
-    enabled: bool, tmp_path: Path
+def test_opt_in_flags_round_trip_through_public_and_worker_config(
+    key: str, enabled: bool, tmp_path: Path
 ) -> None:
     config = gr_config_from_mapping(
-        {
-            "gr": {
-                "beam_width": [8, 8, 8],
-                "candidate_width": [8, 8, 8],
-                "enable_radix_topk": enabled,
-            }
-        }
+        {"gr": {"beam_width": [8, 8, 8], "candidate_width": [8, 8, 8], key: enabled}}
     )
-    assert config.enable_radix_topk is enabled
+    assert getattr(config, key) is enabled
     encoded = gr_config_to_mapping(config)
     encoded_gr = encoded["gr"]
     assert isinstance(encoded_gr, dict)
-    assert encoded_gr["enable_radix_topk"] is enabled
+    assert encoded_gr[key] is enabled
     assert gr_config_from_mapping(encoded) == config
 
-    document = tmp_path / "radix.yaml"
-    document.write_text(
-        "gr:\n  enable_radix_topk: " + str(enabled).lower() + "\n", encoding="utf-8"
-    )
-    assert load_gr_config(document).enable_radix_topk is enabled
+    document = tmp_path / "opt_in.yaml"
+    document.write_text(f"gr:\n  {key}: {str(enabled).lower()}\n", encoding="utf-8")
+    assert getattr(load_gr_config(document), key) is enabled
 
     driver_config = SimpleNamespace(additional_config={})
-    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk is False
+    assert getattr(GRConfig.from_vllm_config(driver_config), key) is False
     config.write_to_vllm_config(driver_config)
     snapshot = json.loads(json.dumps(driver_config.additional_config))
     assert GRConfig.from_vllm_config(SimpleNamespace(additional_config=snapshot)) == config
     GRConfig().write_to_vllm_config(driver_config)
-    assert GRConfig.from_vllm_config(driver_config).enable_radix_topk is False
+    assert getattr(GRConfig.from_vllm_config(driver_config), key) is False
 
 
+@pytest.mark.parametrize("key", _OPT_INS)  # type: ignore[misc]
 @pytest.mark.parametrize("invalid", [None, 1, "true"])  # type: ignore[misc]
-def test_radix_topk_rejects_non_boolean_config(invalid: object) -> None:
-    with pytest.raises(TypeError, match=r"gr\.enable_radix_topk must be a boolean"):
-        gr_config_from_mapping({"gr": {"enable_radix_topk": invalid}})
-    with pytest.raises(TypeError, match=r"gr\.enable_radix_topk must be a boolean"):
-        GRConfig(enable_radix_topk=invalid)
+def test_opt_in_flags_reject_non_boolean_config(key: str, invalid: object) -> None:
+    with pytest.raises(TypeError, match=rf"gr\.{key} must be a boolean"):
+        gr_config_from_mapping({"gr": {key: invalid}})
+    with pytest.raises(TypeError, match=rf"gr\.{key} must be a boolean"):
+        GRConfig(**{key: invalid})
 
 
 @pytest.mark.parametrize("key", ["execution_mode", "dynamic_beam_widths", "per_parent_beam_widths"])  # type: ignore[misc]
