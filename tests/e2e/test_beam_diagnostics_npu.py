@@ -3,10 +3,7 @@
 # mypy: disable-error-code="misc"
 """CPU-only checks for the opt-in E2E diagnostic observer."""
 
-import ast
 import json
-from collections.abc import Mapping
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,38 +11,28 @@ import pytest
 import torch
 
 from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
+from tests.helpers.onerec_npu import (
+    assert_exact_prefill,
+    comparison_prompts,
+    graph_test_settings,
+)
 
 
-@pytest.fixture
-def prefill_case_helpers() -> dict[str, Any]:
-    # Exercise the pure case policy without importing NPU runtime dependencies.
-    source = Path(__file__).with_name("test_onerec_public_api_npu.py")
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    names = {
-        "_padded_prefill_requested",
-        "_graph_test_settings",
-        "_comparison_prompts",
-        "_assert_exact_prefill",
-    }
-    nodes: list[ast.stmt] = [
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    namespace: dict[str, Any] = {"Any": Any, "Mapping": Mapping}
-    namespace["_prompt_tokens"] = lambda tokenizer, length: list(range(1000 - length, 1000))
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
-    return namespace
+def test_exact_prefill_inputs_and_opt_in_padding() -> None:
+    tokens = list(range(160))
 
+    class Tokenizer:
+        def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+            assert not add_special_tokens
+            return [10] if text == "\n" else tokens
 
-def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str, Any]) -> None:
-    helpers = prefill_case_helpers
-    prompts = helpers["_comparison_prompts"](None, exact_prefill=True)
-    assert [len(prompt) + 1 for prompt in prompts] == [128, 128]
-    assert prompts[0] != prompts[1]
-    legacy = helpers["_comparison_prompts"](None, exact_prefill=False)
-    assert [len(prompt) + 1 for prompt in legacy] == [129, 161]
-    settings = helpers["_graph_test_settings"]
-    assert settings({}) == {"prefill_token_buckets": [128, 5 * (32 + 1), 256]}
-    assert settings({"VLLM_GR_TEST_PADDED_PREFILL": "1"}) == {
+    tokenizer = Tokenizer()
+    prompts = comparison_prompts(tokenizer, exact_prefill=True)
+    assert prompts == [tokens[-127:], tokens[1:128]]
+    legacy = comparison_prompts(tokenizer, exact_prefill=False)
+    assert legacy == [tokens[-128:], tokens]
+    assert graph_test_settings({}) == {"prefill_token_buckets": [128, 5 * (32 + 1), 256]}
+    assert graph_test_settings({"VLLM_GR_TEST_PADDED_PREFILL": "1"}) == {
         "prefill_token_buckets": [384],
     }
 
@@ -81,19 +68,19 @@ def _exact_prefill_event(batch_size: int, total: int) -> dict[str, Any]:
 )
 @pytest.mark.parametrize(("batch_size", "total"), [(1, 128), (2, 256)])
 def test_exact_prefill_requires_real_replay(
-    prefill_case_helpers: dict[str, Any],
     mutation: dict[str, Any] | None,
     batch_size: int,
     total: int,
 ) -> None:
     prefill = _exact_prefill_event(batch_size, total)
-    check = prefill_case_helpers["_assert_exact_prefill"]
     if mutation:
         with pytest.raises(AssertionError):
-            check(dict(prefill, **mutation), "invalid control", batch_size=batch_size)
+            assert_exact_prefill(
+                dict(prefill, **mutation), "invalid control", batch_size=batch_size
+            )
     else:
-        check(prefill, "compiled exact bucket", batch_size=batch_size)
-        check(
+        assert_exact_prefill(prefill, "compiled exact bucket", batch_size=batch_size)
+        assert_exact_prefill(
             dict(
                 prefill,
                 enforce_eager=True,
@@ -113,13 +100,11 @@ def test_exact_prefill_requires_real_replay(
     [{"positions_shape": [129]}, {"prefill_layout": "BSND"}],
     ids=["trailing-position", "bsnd-at-same-capacity"],
 )
-def test_exact_prefill_rejects_mismatched_metadata(
-    prefill_case_helpers: dict[str, Any], mutation: dict[str, Any]
-) -> None:
+def test_exact_prefill_rejects_mismatched_metadata(mutation: dict[str, Any]) -> None:
     prefill = _exact_prefill_event(1, 128)
     prefill.update(mutation)
     with pytest.raises(AssertionError):
-        prefill_case_helpers["_assert_exact_prefill"](prefill, "invalid metadata", batch_size=1)
+        assert_exact_prefill(prefill, "invalid metadata", batch_size=1)
 
 
 @pytest.mark.parametrize(

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="no-untyped-call,no-any-return"
-"""OneRec prompts, constraint artifacts and public-output checks for NPU E2E tests."""
+"""OneRec prompts, prefill checks, constraint artifacts and public outputs for NPU tests."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from itertools import product
 from pathlib import Path
 from typing import Any, cast
@@ -21,12 +22,53 @@ END_TOKEN = "<|sid_end|>"
 
 def prompt_tokens(tokenizer: Any, length: int) -> list[int]:
     source_path = TESTS_DIR / "resources/single_one_rec_prompt.txt"
-    source = tokenizer.encode(source_path.read_text(), add_special_tokens=False)
+    source = tokenizer.encode(source_path.read_text(encoding="utf-8"), add_special_tokens=False)
     newline = tokenizer.encode("\n", add_special_tokens=False)
     assert len(newline) == 1
     if len(source) >= length:
         return [int(token) for token in source[-length:]]
     return [int(newline[0])] * (length - len(source)) + [int(token) for token in source]
+
+
+def padded_prefill_requested(env: Mapping[str, str]) -> bool:
+    return env.get("VLLM_GR_TEST_PADDED_PREFILL") == "1"
+
+
+def graph_test_settings(env: Mapping[str, str]) -> dict[str, list[int]]:
+    if padded_prefill_requested(env):
+        return {"prefill_token_buckets": [384]}
+    # B=5 now fits the Prefill graph batch limit. Match eager's five 32-token
+    # prompts plus one SID begin token each, without padding 165 tokens to 256.
+    return {"prefill_token_buckets": [128, 165, 256]}
+
+
+def comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]]:
+    if not exact_prefill:
+        return [prompt_tokens(tokenizer, length) for length in (128, 160)]
+    # The public API appends one SID begin token to each distinct 127-token prompt.
+    prompts = [prompt_tokens(tokenizer, 127), prompt_tokens(tokenizer, 159)[:127]]
+    assert all(len(prompt) == 127 for prompt in prompts)
+    assert prompts[0] != prompts[1], "exact-bucket coverage needs distinct prompts"
+    return prompts
+
+
+def assert_exact_prefill(prefill: dict[str, Any], label: str, *, batch_size: int) -> None:
+    total = 128 * batch_size
+    assert prefill["actual_tokens"] == prefill["padded_tokens"] == total, label
+    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [total], label
+    assert prefill["attention"]["query_start_loc"] == list(range(0, total + 1, 128)), label
+    assert prefill["attention"]["seq_lens"] == [128] * batch_size, label
+    replay = prefill["gr_prefill_replay_delta"]
+    if prefill["enforce_eager"]:
+        assert prefill["runtime_mode"] == "NONE", label
+        assert not replay, label
+    else:
+        assert prefill["runtime_mode"] == "FULL", label
+        assert prefill["prefill_layout"] == "TND", f"{label}: expected TND Prefill replay"
+        assert replay == {str(total): 1}, f"{label}: expected exact Prefill replay, got {replay}"
+    print(
+        f"NPU exact Prefill: {label}; actual={total}; bucket={total}; replay={replay}", flush=True
+    )
 
 
 def build_constraint_artifact(

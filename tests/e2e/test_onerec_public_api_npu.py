@@ -21,7 +21,6 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
@@ -35,9 +34,15 @@ from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
 from tests.helpers.onerec_npu import BEGIN_TOKEN as _BEGIN_TOKEN
 from tests.helpers.onerec_npu import END_TOKEN as _END_TOKEN
 from tests.helpers.onerec_npu import assert_batch_equal as _assert_batch_equal
+from tests.helpers.onerec_npu import assert_exact_prefill as _assert_exact_prefill
 from tests.helpers.onerec_npu import assert_public_outputs as _assert_public_outputs
 from tests.helpers.onerec_npu import (
     build_constraint_artifact as _build_constraint_artifact,
+)
+from tests.helpers.onerec_npu import comparison_prompts as _comparison_prompts
+from tests.helpers.onerec_npu import graph_test_settings as _graph_test_settings
+from tests.helpers.onerec_npu import (
+    padded_prefill_requested as _padded_prefill_requested,
 )
 from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
 from tests.helpers.paths import REPO_ROOT
@@ -51,48 +56,6 @@ require_npu(allow_module_level=True)
 pytestmark = pytest.mark.npu_test
 
 _GRAPH_TEST_WORKER = "tests.e2e.test_onerec_public_api_npu.OneRecNPUGraphTestWorkerExtension"
-
-
-def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
-    return env.get("VLLM_GR_TEST_PADDED_PREFILL") == "1"
-
-
-def _graph_test_settings(env: Mapping[str, str]) -> dict[str, list[int]]:
-    if _padded_prefill_requested(env):
-        return {"prefill_token_buckets": [384]}
-    # B=5 now fits the Prefill graph batch limit. Match eager's five 32-token
-    # prompts plus one SID begin token each, without padding 165 tokens to 256.
-    return {"prefill_token_buckets": [128, 165, 256]}
-
-
-def _comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int]]:
-    if not exact_prefill:
-        return [_prompt_tokens(tokenizer, length) for length in (128, 160)]
-    # Keep different content at equal lengths, rather than testing duplicates
-    # only. The public API appends one SID begin token to each raw prompt.
-    prompts = [_prompt_tokens(tokenizer, 127), _prompt_tokens(tokenizer, 159)[:127]]
-    assert all(len(prompt) == 127 for prompt in prompts)
-    assert prompts[0] != prompts[1], "exact-bucket coverage needs distinct prompts"
-    return prompts
-
-
-def _assert_exact_prefill(prefill: dict[str, Any], label: str, *, batch_size: int) -> None:
-    total = 128 * batch_size
-    assert prefill["actual_tokens"] == prefill["padded_tokens"] == total, label
-    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [total], label
-    assert prefill["attention"]["query_start_loc"] == list(range(0, total + 1, 128)), label
-    assert prefill["attention"]["seq_lens"] == [128] * batch_size, label
-    replay = prefill["gr_prefill_replay_delta"]
-    if prefill["enforce_eager"]:
-        assert prefill["runtime_mode"] == "NONE", label
-        assert not replay, label
-    else:
-        assert prefill["runtime_mode"] == "FULL", label
-        assert prefill["prefill_layout"] == "TND", f"{label}: expected TND Prefill replay"
-        assert replay == {str(total): 1}, f"{label}: expected exact Prefill replay, got {replay}"
-    print(
-        f"NPU exact Prefill: {label}; actual={total}; bucket={total}; replay={replay}", flush=True
-    )
 
 
 def _beam_params(steps: int) -> BeamSearchParams:
