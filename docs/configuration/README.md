@@ -428,6 +428,9 @@ or restore one that was already evicted. A later request can restore an evicted
 history from the configured external store or
 recompute it.
 
+The startup argument log redacts the configured `hot_users` list while the
+engine still receives it.
+
 A successful reuse request for a hot UID can also publish complete history pages
 back into the local HBM directory when no local history was available. This
 local retention is best-effort: a capacity failure does not fail inference. Hot
@@ -438,6 +441,11 @@ request, and this feature neither creates nor deletes its snapshots. Without an
 external store, the feature still manages local HBM priority and normal
 cold-first eviction, but an evicted history must be recomputed by its next
 request.
+
+An automatically retained hit falls back to full Prefill when its suffix capture
+is unavailable and the full capture is valid. Explicitly populated histories
+still require their exact capture. Automatic retention never replaces an
+existing resident version; only `populate` publishes a replacement version.
 
 ## Constraint table
 

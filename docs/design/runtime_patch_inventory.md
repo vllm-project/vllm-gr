@@ -15,6 +15,8 @@ For vLLM 0.36.0rc0, native Ascend uses the empty-device build and the GR
 platform plugin. `AscendGRPlatform.prepare_gr_engine` installs GR-PATCH-016
 and GR-PATCH-024. `AscendWorker.init_device` also ensures allocator cleanup
 is installed. GR-PATCH-026 runs only during native Ascend model construction.
+GR-PATCH-027 redacts configured hot-user IDs from the frontend startup argument
+log.
 GR-PATCH-019, GR-PATCH-021 and GR-PATCH-023 are retired.
 
 Verify ownership with `tests/contract/test_upstream_patch_contracts.py`.
@@ -350,6 +352,23 @@ callable. The initializer is restored even if construction fails. Remove this
 hook once vLLM offers an equivalent backend option before initialization.
 
 Risk: `high`; process roles: `worker`
+
+### GR-PATCH-027 — Startup Argument Redaction
+
+Scope: `core`; backend ID: `null`
+
+Owner: `vllm_gr/engine/startup.py`
+
+Installer: `vllm_gr.engine.startup.install_startup_arg_redaction`
+
+`prepare_engine_settings` wraps vLLM's startup argument redactor before native
+`EngineArgs` are built and logged. The wrapper copies only the containers on the path
+to `additional_config.vllm_gr.gr.user_kv.hot_users`, replaces that list in the log view with `***`,
+and leaves the engine configuration and every other argument untouched. Remove this
+compatibility hook when vLLM redacts nested `additional_config` fields itself or GR
+settings provide a log-safe representation of `hot_users`.
+
+Risk: `medium`; process roles: `main`, `api_server`
 
 ## Retired patches
 

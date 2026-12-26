@@ -308,6 +308,25 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-027
+  scope: core
+  backend_id: null
+  owner: vllm_gr/engine/startup.py
+  installer: vllm_gr.engine.startup.install_startup_arg_redaction
+  activation: prepare_engine_settings wraps vLLM's startup argument redactor before native
+    EngineArgs are built and logged. Only additional_config.vllm_gr.gr.user_kv.hot_users is
+    replaced in the log copy; the live EngineArgs snapshot and all other fields are unchanged.
+  validator_or_test:
+  - vllm_gr.engine.startup.validate_startup_arg_redaction
+  - tests/engine/test_gr_config.py::test_hot_user_ids_are_redacted_from_startup_log
+  process_roles:
+  - main
+  - api_server
+  target: vllm.entrypoints.common.startup.redact_sensitive_args
+  risk: medium
+  contract: startup-log-redaction
+  removal_condition: vLLM redacts nested additional_config fields by default or GR settings expose a
+    log-safe representation of hot_users
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

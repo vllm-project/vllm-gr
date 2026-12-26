@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
 
 import msgspec
@@ -33,10 +33,12 @@ def _make_directory(
     *,
     max_users: int = 1,
     max_blocks: int = 1,
+    num_gpu_blocks: int = 8,
+    graph_policy: UserKVGraphPolicy | None = None,
 ) -> tuple[UserKVCache, SimpleNamespace]:
     empty = KVCacheBlocks(([],))
     manager = SimpleNamespace(
-        block_pool=BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2),
+        block_pool=BlockPool(num_gpu_blocks=num_gpu_blocks, enable_caching=True, hash_block_size=2),
         empty_kv_cache_blocks=empty,
         create_kv_cache_blocks=KVCacheBlocks,
         live_blocks=empty,
@@ -46,9 +48,24 @@ def _make_directory(
         cast(KVCacheManager, manager),
         UserKVConfig(True, "test", max_users, max_blocks, hot_users=hot_users),
         2,
-        Mock(spec=UserKVGraphPolicy),
+        Mock(spec=UserKVGraphPolicy) if graph_policy is None else graph_policy,
     )
     return cache, manager
+
+
+class _BoundsGraphPolicy:
+    def __init__(self, prefill_bounds: dict[int, int]) -> None:
+        self.prefill_bounds = prefill_bounds
+
+    def validate_decode_width(self, width: int) -> None:
+        pass
+
+    def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
+        if self.prefill_bounds.get(query_tokens, 0) < kv_tokens:
+            raise ValueError(
+                f"user_kv requires an exact TND Prefill capture for Q={query_tokens}, "
+                f"KV={kv_tokens}"
+            )
 
 
 @pytest.fixture
@@ -352,3 +369,135 @@ def test_user_kv_should_auto_retain_only_hot_reuse_misses() -> None:
     cache.plan_prefill(hit, 3)
     assert hit.source is not None
     assert not cache.should_auto_retain(hit)
+
+
+def test_user_kv_auto_retain_falls_back_to_full_prefill_without_suffix_capture() -> None:
+    policy = _BoundsGraphPolicy({3: 3})
+    cache, manager = _make_directory(("a",), graph_policy=policy)
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+
+    (history,) = pool.get_new_blocks(1)
+    state = _stage_history(cache, manager, request, reuse, [history])
+    assert state.source is None
+    assert cache.should_auto_retain(state)
+    state.auto_retain = True
+    pool.free_blocks((history,))
+    assert cache.publish(state)
+
+    second = cache.admit(request, reuse.to_wire(), 4)
+    cache.plan_prefill(second, 3)
+    assert second.source is None
+    assert second.computed_tokens == 0
+    assert not cache.should_auto_retain(second)
+
+    policy.prefill_bounds[1] = 3
+    third = cache.admit(request, reuse.to_wire(), 4)
+    cache.plan_prefill(third, 3)
+    assert third.source is not None
+    assert third.computed_tokens == 2
+
+
+def test_user_kv_explicit_populate_still_requires_its_suffix_capture() -> None:
+    cache, manager = _make_directory(("a",), graph_policy=_BoundsGraphPolicy({3: 3}))
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v1", 2, digest, "populate")
+
+    (history,) = pool.get_new_blocks(1)
+    state = _stage_history(cache, manager, request, populate, [history])
+    pool.free_blocks((history,))
+    assert cache.publish(state)
+
+    reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+    hit = cache.admit(request, reuse.to_wire(), 4)
+    with pytest.raises(ValueError, match="Q=1, KV=3"):
+        cache.plan_prefill(hit, 3)
+
+
+def test_user_kv_auto_retain_does_not_replace_a_resident_version() -> None:
+    cache, manager = _make_directory(("a",), max_users=2, max_blocks=2)
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v2", 2, digest, "populate")
+
+    (version_two,) = pool.get_new_blocks(1)
+    state = _stage_history(cache, manager, request, populate, [version_two])
+    pool.free_blocks((version_two,))
+    assert cache.publish(state)
+
+    late_reuse = UserKVRef("a", "v1", 2, digest, "reuse")
+    miss = cache.admit(request, late_reuse.to_wire(), 4)
+    cache.plan_prefill(miss, 3)
+    assert miss.source is None
+    assert not cache.should_auto_retain(miss)
+
+    (late_block,) = pool.get_new_blocks(1)
+    staged = _stage_history(cache, manager, request, late_reuse, [late_block])
+    staged.auto_retain = True
+    pool.free_blocks((late_block,))
+    assert not cache.publish(staged)
+    cache.release(staged)
+
+    hit = cache.admit(request, UserKVRef("a", "v2", 2, digest, "reuse").to_wire(), 4)
+    cache.plan_prefill(hit, 3)
+    assert hit.source is not None
+    assert hit.computed_tokens == 2
+    assert next(iter(cache._entries.values())).ref.history_version == "v2"
+
+
+def test_user_kv_hot_eviction_does_not_rescan_directory_for_each_victim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_count = 4096
+    users = tuple(f"user-{index}" for index in range(user_count))
+    cache, manager = _make_directory(
+        users,
+        max_users=user_count,
+        max_blocks=user_count,
+        num_gpu_blocks=user_count,
+    )
+    pool = manager.block_pool
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    for uid in users:
+        (block,) = pool.get_new_blocks(1)
+        state = _stage_history(
+            cache, manager, request, UserKVRef(uid, "v1", 2, digest, "populate"), [block]
+        )
+        pool.free_blocks((block,))
+        assert cache.publish(state)
+
+    calls = 0
+    original_idle = cache._idle
+
+    def counted_idle(history: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        return original_idle(history)
+
+    monkeypatch.setattr(cache, "_idle", counted_idle)
+    for _ in range(64):
+        assert cache.evict_idle()
+    assert calls == 64
+
+    borrowed_key = next(iter(cache._hot_keys))
+    borrowed = cache._entries[borrowed_key]
+    pool.touch(borrowed.blocks)
+    calls = 0
+    assert cache.evict_idle()
+    assert calls == 2
+    assert borrowed_key in cache._entries
+    assert borrowed.blocks[0].ref_cnt == 2
+
+    source_key = list(cache._hot_keys)[1]
+    source = cache._entries[source_key]
+    calls = 0
+    assert cache.evict_idle(source)
+    assert calls == 2
+    assert source_key in cache._entries
+    assert source.blocks[0].ref_cnt == 1

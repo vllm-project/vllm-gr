@@ -5,7 +5,7 @@
 import argparse
 import os
 from collections.abc import Iterator, Mapping
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any
 
 
@@ -159,4 +159,72 @@ def prepare_engine_settings(
         or None,
     )
     values["additional_config"] = {**additional, GR_CONFIG_KEY: gr_config_to_mapping(cfg)}
+    install_startup_arg_redaction()
     return values, host, port
+
+
+def _redact_gr_hot_users(args: dict[str, Any]) -> dict[str, Any]:
+    """Hide configured hot-user IDs from vLLM's non-default argument log."""
+    from vllm_gr.config.parser import GR_CONFIG_KEY
+
+    additional = args.get("additional_config")
+    if not isinstance(additional, Mapping):
+        return args
+    gr_mapping = additional.get(GR_CONFIG_KEY)
+    if not isinstance(gr_mapping, Mapping):
+        return args
+    gr = gr_mapping.get("gr")
+    if not isinstance(gr, Mapping):
+        return args
+    user_kv = gr.get("user_kv")
+    if not isinstance(user_kv, Mapping) or user_kv.get("hot_users") is None:
+        return args
+
+    redacted_additional = dict(additional)
+    redacted_gr_mapping = dict(gr_mapping)
+    redacted_gr = dict(gr)
+    redacted_user_kv = dict(user_kv)
+    redacted_user_kv["hot_users"] = "***"
+    redacted_gr["user_kv"] = redacted_user_kv
+    redacted_gr_mapping["gr"] = redacted_gr
+    redacted_additional[GR_CONFIG_KEY] = redacted_gr_mapping
+    return {**args, "additional_config": redacted_additional}
+
+
+def install_startup_arg_redaction() -> None:
+    """Redact hot-user IDs when vLLM logs non-default startup arguments."""
+    try:
+        from vllm.entrypoints.common import startup as upstream_startup
+    except ImportError:
+        return
+
+    original = getattr(upstream_startup, "redact_sensitive_args", None)
+    if original is None or getattr(original, "_vllm_gr_redacts_hot_users", False):
+        return
+
+    @wraps(original)
+    def redact_sensitive_args(args: dict[str, Any]) -> dict[str, Any]:
+        return _redact_gr_hot_users(original(args))
+
+    redact_sensitive_args._vllm_gr_redacts_hot_users = True  # type: ignore[attr-defined]
+    upstream_startup.redact_sensitive_args = redact_sensitive_args
+
+
+def validate_startup_arg_redaction() -> str | None:
+    try:
+        from vllm.entrypoints.common import startup as upstream_startup
+    except ImportError:
+        return None
+
+    redact = getattr(upstream_startup, "redact_sensitive_args", None)
+    if redact is None:
+        return None
+    if not getattr(redact, "_vllm_gr_redacts_hot_users", False):
+        return "vllm-gr startup hot-user argument redaction is not installed"
+    from vllm_gr.config.parser import GR_CONFIG_KEY
+
+    sentinel = "vllm-gr-hot-user-redaction-probe"
+    sample = {"additional_config": {GR_CONFIG_KEY: {"gr": {"user_kv": {"hot_users": [sentinel]}}}}}
+    if sentinel in repr(redact(sample)):
+        return "vllm-gr startup hot-user argument redaction left the configured IDs visible"
+    return None
