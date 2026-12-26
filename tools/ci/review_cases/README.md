@@ -29,8 +29,10 @@ python tools/ci/prepare_review_case.py 1046 --output "$work/1046"
 If a commit is missing, run the printed `git fetch` command for those exact
 SHAs and retry. Never substitute a branch or the latest PR head. The tool checks
 the merge base and file count, then exports `git diff -M50% --binary base...head`
-without checking out or running candidate code. The binary patch for 1060
-includes the JPEG. No network or device access is needed with local objects.
+without checking out or running candidate code. It ignores `GIT_DIFF_OPTS`
+and pins three context lines, zero inter-hunk context and the Myers algorithm
+with the indent heuristic. The binary patch for 1060 includes the JPEG.
+No network or device access is needed with local objects.
 
 - Give each maintainer a fresh copy of the case with a blank `annotation.md`.
   Its hashes identify the exact `input/evidence.json` and `input/change.diff`.
@@ -67,7 +69,7 @@ later revisions and merge outcomes.
 
 `revision` preserves the reported test target, including abbreviated SHAs,
 older runs and unknowns. `other_ci` summarizes selected job and commit statuses
-on the head by the cutoff. Build success alone says nothing about device
-coverage. `artifacts` lists material unavailable in this packet. An omitted
-artifact may still exist. These summaries do not independently reproduce the
-reported results.
+on the head by the cutoff, including Jenkins reports posted as PR comments.
+Build success alone says nothing about device coverage. `artifacts` lists
+material unavailable in this packet. An omitted artifact may still exist.
+These summaries do not independently reproduce the reported results.

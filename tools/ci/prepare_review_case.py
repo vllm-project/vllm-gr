@@ -52,12 +52,12 @@ def load_case(pr: int) -> dict[str, Any]:
 
 
 def read_patch(repo: Path, base: str, head: str, changed_files: int) -> bytes:
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    # GIT_DIFF_OPTS can override even an explicit --unified on the command line.
+    env.pop("GIT_DIFF_OPTS", None)
+
     def git(*args: str) -> bytes:
-        return subprocess.check_output(
-            ["git", "--no-replace-objects", *args],
-            cwd=repo,
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
-        )
+        return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=repo, env=env)
 
     try:
         ancestor = git("merge-base", base, head).decode().strip()
@@ -72,7 +72,18 @@ def read_patch(repo: Path, base: str, head: str, changed_files: int) -> bytes:
     span = f"{base}...{head}"
     if git(*diff, "--name-only", "-z", span).count(b"\0") != changed_files:
         raise ValueError("Changed file count differs from the frozen snapshot")
-    return git(*diff, "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", span)
+    return git(
+        *diff,
+        "--binary",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--unified=3",
+        "--inter-hunk-context=0",
+        "--diff-algorithm=myers",
+        "--indent-heuristic",
+        span,
+    )
 
 
 def prepare(pr: int, output: Path, repo: Path) -> None:

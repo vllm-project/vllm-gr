@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -57,7 +58,7 @@ def test_reject_private_labels_late_evidence_and_moving_refs(
         cases.load_case(918)
 
 
-def test_read_pinned_binary_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _init_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
     # Keep the temporary commits independent of the invoking hook's index and config.
     for name in list(os.environ):
         if name.startswith("GIT_"):
@@ -65,14 +66,19 @@ def test_read_pinned_binary_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
-    def git(*args: str) -> str:
+    def run(*args: str) -> str:
         return subprocess.check_output(
             ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
             cwd=tmp_path,
             text=True,
         ).strip()
 
-    git("init", "-q", "--template=")
+    run("init", "-q", "--template=")
+    return run
+
+
+def test_read_pinned_binary_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git = _init_git(tmp_path, monkeypatch)
     git("commit", "--no-gpg-sign", "--allow-empty", "-qm", "base")
     base = git("rev-parse", "HEAD")
     asset = tmp_path / "asset"
@@ -87,6 +93,40 @@ def test_read_pinned_binary_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         cases.read_patch(tmp_path, base, head, 2)
     with pytest.raises(ValueError, match="merge base"):
         cases.read_patch(tmp_path, head, base, 1)
+
+
+def test_text_patch_is_stable_and_reconstructs_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = _init_git(tmp_path, monkeypatch)
+    source = tmp_path / "example.txt"
+    lines = [f"line {i}\n" for i in range(20)]
+    source.write_text("".join(lines))
+    git("add", source.name)
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    # Two interior insertions can silently land at EOF with a zero-context patch.
+    lines.insert(15, "second\n")
+    lines.insert(4, "first\n")
+    source.write_text("".join(lines))
+    git("commit", "-qam", "head")
+    head = git("rev-parse", "HEAD")
+
+    git("config", "diff.context", "3")
+    expected = cases.read_patch(tmp_path, base, head, 1)
+    git("config", "diff.context", "0")
+    assert cases.read_patch(tmp_path, base, head, 1) == expected
+    git("config", "diff.interHunkContext", "20")
+    git("config", "diff.algorithm", "histogram")
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=0")
+    patch = cases.read_patch(tmp_path, base, head, 1)
+    assert patch == expected
+
+    (tmp_path / "change.diff").write_bytes(patch)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "replay.index"))
+    git("read-tree", base)
+    git("apply", "--cached", "change.diff")
+    assert git("write-tree") == git("rev-parse", f"{head}^{{tree}}")
 
 
 def test_prepare_keeps_private_labels_separate(

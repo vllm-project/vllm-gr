@@ -10,7 +10,7 @@
     "conclusion": "success",
     "tested_merge": "3d899744c4e2695c1c93e80eacee2251e155034c"
   },
-  "other_ci": "Buildkite 186 reported success on the head. The status does not specify which tests ran.",
+  "other_ci": "Buildkite 186 reported success on the head. The status does not specify which tests ran. Jenkins GPU build 1263 on 895c5312 reported failures in the Decode benchmark and benchmark blocking gate (issuecomment-7459439716, 2026-12-06T14:57:58Z). The report did not identify the cause.",
   "artifacts": "The git patch contains the JPEG change. The source PNG and jsQR output are not included.",
   "author_evidence": [
     {

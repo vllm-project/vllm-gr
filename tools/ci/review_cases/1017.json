@@ -10,7 +10,7 @@
     "conclusion": "success",
     "tested_merge": "c122521f20507608cc8def7c621350ed3ecae967"
   },
-  "other_ci": "Archive job 146099507713 succeeded. Run 47506919612 had completed 3.12 CUDA and NPU and 3.13 CPU builds successfully. The 3.13 CUDA build was still open. Buildkite 181 was pending.",
+  "other_ci": "Archive job 146099507713 succeeded. Run 47506919612 had completed 3.12 CUDA and NPU and 3.13 CPU builds successfully. The 3.13 CUDA build was still open. Buildkite 181 was pending. Jenkins GPU build 1257 on a0abbc60 reported failures in the Decode benchmark and benchmark blocking gate (issuecomment-7436844713, 2026-12-05T10:59:00Z). The report did not identify the cause.",
   "artifacts": "Raw NSYS traces, individual ABBA timings and per-beam outputs are not included.",
   "author_evidence": [
     {

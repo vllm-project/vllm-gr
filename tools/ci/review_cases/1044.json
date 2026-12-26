@@ -77,13 +77,13 @@
       "source": "issuecomment-7450996422",
       "updated_utc": "2026-12-06T03:47:48Z",
       "revision": "ee018d7ab825",
-      "observation": "Strict L1-L4 rerun with slow tests enabled. H20-3e job 22827 covered L1-L3. Job 22828 recorded 2,816 L4 passes, 25 skips and two missing-baseline failures. Ascend 910B1 L4 recorded 289 passes and 37 skips. Video-100 offline/HTTP SID Recall@32 matched within each device (4.31508% H20-3e, 3.15397% 910B1)."
+      "observation": "Strict L1-L4 rerun with slow tests enabled. H20-3e job 22827 covered L1-L3. Job 22828 recorded 2,816 L4 passes, 25 skips and two failures after measurement because H20-3e baselines were missing. Ascend 910B1 L4 recorded 289 passes and 37 skips. H20-3e SID Recall@32 on 1,000 samples per task was 3.752103% for Video, 7.345595% for Ad, 2.464683% for Label Cond, 21.252183% for Interactive and 6.663611% for Product. Video-100 offline/HTTP SID Recall@32 matched within each device (4.31508% H20-3e, 3.15397% 910B1)."
     },
     {
       "source": "issuecomment-7469124555",
       "updated_utc": "2026-12-07T01:42:26Z",
       "revision": "5521169a vs ee018d7ab825",
-      "observation": "vLLM 0.30.0 with PyTorch 2.13.0 vs 0.34.0 with 2.14.0. H20-3e OneRec-1.7B cc4d0b5b, unconstrained width 32, batch 4, temperature 0. Across 130,259 paired samples (26 prompts truncated), five task SID Recall@32 deltas ranged from -0.041667 to -0.003382 percentage points."
+      "observation": "vLLM 0.30.0 with PyTorch 2.13.0 vs 0.34.0 with 2.14.0. Both runs used H20-3e, CUDA ModelRunner V2, BF16 OneRec-1.7B cc4d0b5b, unconstrained Beam, beam and candidate widths of 32, batch 4 and temperature 0. Inputs and ground truth matched across 130,259 samples, including 26 left-truncated Interactive prompts. SID Recall@32 from baseline to PR (sample count, delta in percentage points) was 6.715744% to 6.681152% for Product (27,910, -0.034592), 2.799390% to 2.784121% for Video (38,781, -0.015269), 7.524999% to 7.521617% for Ad (27,677, -0.003382), 1.889680% to 1.881778% for Label Cond (34,891, -0.007902) and 20.513056% to 20.471389% for Interactive (1,000, -0.041667)."
     },
     {
       "source": "issuecomment-7488330150",
