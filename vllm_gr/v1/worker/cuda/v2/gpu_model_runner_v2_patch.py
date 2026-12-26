@@ -21,6 +21,7 @@ from vllm_gr.v1.worker import gr_execution, gr_gc
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as v2_resources
 from vllm_gr.v1.worker.gr_context import (
     _get_gr_config,
+    runner_logits_dtype,
 )
 from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_EXECUTE_PATCH_MARKER,
@@ -71,10 +72,7 @@ def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
 
     if backend.info.backend is ConstraintBackendKind.CUDA:
         configure_vocab_slice(runner, backend)
-        backend.warmup_stage_topk(runner.model_config.dtype)
-        head_dtype = getattr(runner.model_config, "head_dtype", None)
-        if head_dtype is not None and head_dtype != runner.model_config.dtype:
-            backend.warmup_stage_topk(head_dtype)
+        backend.warmup_stage_topk(runner_logits_dtype(runner))
 
 
 def make_patched_execute_model_v2(

@@ -126,7 +126,7 @@
     "tests/constraints/test_constraint_selection_gpu.py::test_canonical_worker_enables_vocab_slice_before_first_forward": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_backend_scores_over_full_window_not_candidate_set": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_readiness_select_and_close": "l2",
-    "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_rejects_fp32_logits_before_upload": "l2",
+    "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_rejects_fp64_logits_before_upload": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_loader_rejects_unsupported_table_degree_before_upload": "l2",
     "tests/constraints/test_constraint_selection_gpu.py::test_cuda_readiness_failure_closes_unpublished_backend": "l2",
     "tests/constraints/test_constraint_table_compiler.py::test_arrays_are_read_only": "l1",

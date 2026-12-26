@@ -6,7 +6,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from vllm_gr.config.models import GRConfig
+from vllm_gr.config.models import (
+    ConstraintMode,
+    GRAttentionBackend,
+    GRConfig,
+    configured_constraint_mode,
+)
+from vllm_gr.models.qwen3_5 import is_qwen35_hybrid
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -43,6 +49,52 @@ def validate_gr_core_backend(config: Any) -> None:
         )
 
 
+def _validate_qwen35_prefill(config: Any) -> None:
+    from vllm_gr.platforms import get_current_gr_platform
+
+    gr = require_beam_config(config)
+    if (
+        config.device_config.device_type != "cuda"
+        or get_current_gr_platform().backend_id != "cuda"
+        or getattr(config, "use_v2_model_runner", True) is False
+        or gr.attention_backend is not GRAttentionBackend.CUSTOM
+    ):
+        raise ValueError("Qwen3.5 prefill requires CUDA V2 with CUSTOM attention")
+    model = config.model_config
+    if not model.enforce_eager or str(model.dtype) != "torch.bfloat16":
+        raise ValueError("Qwen3.5 prefill requires enforce_eager=True and BF16")
+    cache = config.cache_config
+    if config.scheduler_config.disable_hybrid_kv_cache_manager is not False:
+        raise ValueError("Qwen3.5 prefill requires the hybrid KV cache manager")
+    if any(
+        getattr(cache, name, "auto") not in ("auto", "bfloat16")
+        for name in ("cache_dtype", "mamba_cache_dtype")
+    ):
+        raise ValueError("Qwen3.5 prefill requires BF16 attention and convolution caches")
+    if cache.mamba_ssm_cache_dtype != "float32" or getattr(cache, "use_replayssm", False):
+        raise ValueError("Qwen3.5 prefill requires FP32 SSM state without ReplaySSM")
+    deployment = gr.deployment
+    table = configured_constraint_mode(gr) is ConstraintMode.TABLE
+    if (
+        not 1 <= gr.beam_max_decode_steps <= 8
+        or deployment.beam_batch_sizes != (1,)
+        or deployment.beam_width != (gr.beam_max_width,) * (3 if table else 1)
+        or deployment.candidate_width != deployment.beam_width
+    ):
+        raise ValueError(
+            "Qwen3.5 prefill requires beam_batch_sizes=[1], max_decode_steps in [1, 8], "
+            "fixed candidate_width=beam_width with three entries for a constraint table"
+        )
+    if cache.enable_prefix_caching or deployment.prefix_policy != "off" or gr.user_kv.enabled:
+        raise ValueError("Qwen3.5 prefill does not support prefix caching or User KV")
+    if (
+        gr.beam_graph_enabled
+        or deployment.prefill_graph_enabled
+        or deployment.dense_prefill != "off"
+    ):
+        raise ValueError("Qwen3.5 prefill does not support graphs or dense prefill")
+
+
 def validate_gr_execution_runtime(config: Any) -> None:
     """Validate runtime capabilities after the persistent protocol is admitted."""
     if not config.scheduler_config.async_scheduling:
@@ -68,7 +120,9 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if any(
+    if is_qwen35_hybrid(config):
+        _validate_qwen35_prefill(config)
+    elif any(
         getattr(model, name, False)
         for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
     ):

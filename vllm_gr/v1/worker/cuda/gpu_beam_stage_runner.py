@@ -396,6 +396,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -490,10 +491,11 @@ class GPUBeamStageRunner:
             device=beam.state.device,
         )
         self.hooks: CudaStageHooks = hooks
+        self.onela: OneLABatch | None = None
         self.previous: GRStageMetadata | None = None
         self.pending: tuple[BeamDispatchExecution, int] | None = None
         # Facts proven once per session by ``get_stage_runner``; every Decode
-        # admission of this session re-uses them instead of re-deriving them.
+        # admission of this session reuses them instead of re-deriving them.
         self._dispatch_session: GRDispatchSession | None = None
         self._validated_dispatch: (
             tuple[Any, tuple[GRStageMetadata, ...], GRDispatchSession] | None
@@ -692,17 +694,21 @@ class GPUBeamStageRunner:
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
         worker = self.worker
         groups = worker.kv_cache_config.kv_cache_groups
-        if len(groups) != 1:
+        if self.onela is not None:
+            block_size = self.onela.layout.block_size
+        elif len(groups) == 1:
+            block_size = groups[0].block_size
+        else:
             raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
         if self.dynamic is not None:
             self.dynamic.activate(
-                BeamBatchExecutionView.from_stage_metadata(m).input_width, groups[0].block_size
+                BeamBatchExecutionView.from_stage_metadata(m).input_width, block_size
             )
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].block_size,
+                block_size,
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -748,8 +754,10 @@ class GPUBeamStageRunner:
             num_heads=worker.model_config.get_num_attention_heads(worker.parallel_config),
             num_kv_heads=worker.model_config.get_num_kv_heads(worker.parallel_config),
         )
-        names = tuple(
-            name for group in worker.kv_cache_config.kv_cache_groups for name in group.layer_names
+        names = (
+            self.onela.layout.dense_layers
+            if self.onela is not None
+            else tuple(worker.kv_cache_config.kv_cache_groups[0].layer_names)
         )
         self.attention = dict.fromkeys(names, self.metadata)
         self.slot_mappings = dict.fromkeys(names, self.slots)
@@ -769,6 +777,10 @@ class GPUBeamStageRunner:
                 "Asynchronous scheduling device binding does not match the prepared dispatch"
             )
         bind_device_inputs(prepared, self)
+        if self.onela is not None:
+            self.onela.prepare(
+                self, entry.metadata.decode_step, entry.metadata.beam_params.max_tokens
+            )
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
@@ -1196,6 +1208,7 @@ class GPUBeamStageRunner:
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        self.onela = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1293,7 +1306,7 @@ def get_stage_runner(
     stages = validate_dispatch(scheduler_output, session=dispatch_session)
     (m,) = stages
     from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
-    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.gr_context import _get_gr_config, runner_logits_dtype
 
     cfg = _get_gr_config(worker)
     capacity = GRExecutionCapacity(cfg.beam_max_width)
@@ -1350,31 +1363,49 @@ def get_stage_runner(
         )
     if (
         worker.model_config.is_encoder_decoder
-        or worker.model_config.is_hybrid
         or worker.supports_mm_inputs
         or getattr(worker, "lora_config", None) is not None
         or getattr(worker.vllm_config, "kv_transfer_config", None) is not None
     ):
         raise ValueError("persistent GR requires a text decoder without LoRA or KV transfer")
-    if len(worker.kv_cache_config.kv_cache_groups) != 1:
-        raise ValueError("persistent GR requires one uniform KV group")
     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
 
+    groups = worker.kv_cache_config.kv_cache_groups
+    if worker.model_config.is_hybrid:
+        if (
+            for_startup_capture
+            or not worker.model_config.enforce_eager
+            or (not unconstrained and m.beam_params.max_tokens != 3)
+            or m.kind is not GRStageKind.PREFILL
+            or m.beam_params.dynamic_beam_widths
+            or m.beam_params.per_parent_beam_widths
+            or not 1 <= m.beam_params.max_tokens <= 8
+            or len(m.request_ids) != 1
+        ):
+            raise ValueError(
+                "Hybrid GR requires single-request eager Prefill and at most eight steps"
+            )
+        dense_layers = hooks_type.hybrid_prefill_layers(worker)
+    else:
+        if len(groups) != 1:
+            raise ValueError("persistent GR requires one uniform KV group")
+        dense_layers = groups[0].layer_names
     layers = worker.compilation_config.static_forward_context
-    for group in worker.kv_cache_config.kv_cache_groups:
-        for name in group.layer_names:
-            impl = getattr(layers.get(name), "impl", None)
-            if not isinstance(impl, BeamAttentionImpl):
-                raise ValueError(  # noqa: TRY004
-                    "persistent GR requires Beam Attention on every KV layer"
-                )
-            # Packed beam queries do not preserve sliding-window positions
-            # across the prefix/suffix split. No window is stored as (-1, -1).
-            if impl.sliding_window != (-1, -1):
-                raise ValueError(
-                    "persistent GR split attention does not support sliding-window attention: "
-                    f"{name} (window={impl.sliding_window})"
-                )
+    for pool_index, name in enumerate(dense_layers):
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, BeamAttentionImpl):
+            raise ValueError(  # noqa: TRY004
+                "persistent GR requires Beam Attention on every KV layer"
+            )
+        # Packed beam queries do not preserve sliding-window positions
+        # across the prefix/suffix split. No window is stored as (-1, -1).
+        if impl.sliding_window != (-1, -1):
+            raise ValueError(
+                "persistent GR split attention does not support sliding-window attention: "
+                f"{name} (window={impl.sliding_window})"
+            )
+        if worker.model_config.is_hybrid:
+            layers[name]._beam_pool_index = pool_index
     head_size = worker.model_config.get_head_size()
     if (
         head_size <= 0
@@ -1391,7 +1422,9 @@ def get_stage_runner(
     if getattr(worker, "_beam_sessions", {}):
         raise ValueError("another Beam session owns the Worker")
     workspace = worker._beam_postprocess_workspaces.require(
-        BeamPostprocessWorkspaceKey(cfg.beam_max_width, candidate_width, worker.model_config.dtype)
+        BeamPostprocessWorkspaceKey(
+            cfg.beam_max_width, candidate_width, runner_logits_dtype(worker)
+        )
     )
     view = BeamBatchExecutionView.from_stage_metadata(m)
     trie_count = current.info.table_metadata.trie_count if current is not None else 1
