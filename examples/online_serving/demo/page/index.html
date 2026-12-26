@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Recommendation demo</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="column">
+        <div id="stores" class="row"></div>
+        <p id="badge" class="soft"></p>
+
+        <div id="help" class="row">
+          <details id="about">
+            <summary class="pill">What is this?</summary>
+            <p>This page shows what a recommendation model would show a shopper.</p>
+            <dl>
+              <dt>The shelf</dt>
+              <dd>What the shopper bought, oldest first. Tap a product to leave it out.</dd>
+              <dt>The list</dt>
+              <dd>What the model recommends next, best first. It changes with the shelf.</dd>
+              <dt><span class="mark">new</span> <span class="mark">&uarr; 2</span> <span class="mark">&darr; 1</span></dt>
+              <dd>New in the list, or moved up or down, since your last change.</dd>
+              <dt class="rule">Only products in the store</dt>
+              <dd class="rule">
+                The model writes product codes, and vLLM-GR allows only codes that exist. Switch it
+                off to see what the model writes without that rule.
+              </dd>
+              <dt id="about-source"></dt>
+              <dd id="about-answers"></dd>
+            </dl>
+          </details>
+          <div id="links" class="row"></div>
+        </div>
+
+        <div class="row apart">
+          <div>
+            <h1>A shopper bought these</h1>
+            <p id="hint" class="soft"></p>
+          </div>
+          <div class="row">
+            <button id="another" class="pill">Another shopper</button>
+            <button id="clear" class="pill" hidden>Empty the shelf</button>
+            <button id="edit" class="pill" aria-pressed="false">Edit the shelf</button>
+          </div>
+        </div>
+
+        <div id="shelf">
+          <ol id="history"></ol>
+        </div>
+
+        <div id="adder" hidden>
+          <input id="search" type="search" aria-label="Search products" autocomplete="off">
+          <p id="found" class="soft"></p>
+          <ol id="picks"></ol>
+        </div>
+      </div>
+    </header>
+
+    <main class="column">
+      <div class="row apart">
+        <h2>What the model would show next</h2>
+        <label id="rule" class="rule">
+          <input id="table" type="checkbox" checked> Only products in the store
+        </label>
+      </div>
+      <p id="message" class="soft" role="status"></p>
+      <ol id="list"></ol>
+      <div class="row apart">
+        <button id="next" class="pill">What did they really buy next?</button>
+        <label><input id="showSeen" type="checkbox"> Also show what they already bought</label>
+      </div>
+      <div id="bought-next" role="status" hidden></div>
+      <div id="stock" class="row" hidden></div>
+    </main>
+
+    <footer class="column">
+      <details>
+        <summary>For engineers: the exact request, answer and time</summary>
+        <div class="row">
+          <button id="download" class="pill">Download</button>
+          <span id="time" class="soft"></span>
+        </div>
+        <pre id="raw"></pre>
+      </details>
+      <p class="soft">The number is a place in the list, not a probability. <span id="credit"></span></p>
+    </footer>
+  </body>
+</html>
