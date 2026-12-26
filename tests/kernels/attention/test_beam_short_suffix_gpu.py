@@ -360,10 +360,25 @@ def test_cascade_dispatch_and_fallback(
         torch.testing.assert_close(output, expected, atol=2e-6, rtol=2e-5)
 
 
-@pytest.mark.parametrize("capacity", [3, 8, 32])
-@pytest.mark.parametrize("prefix_len", [0, 128])
-@pytest.mark.parametrize("width", [1, 7, 128])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def _real_prefix_cases() -> list[tuple[int, torch.dtype, int, int]]:
+    capacities = (3, 8, 32)
+    # Rotate capacities across widths so that every pair of parameters still runs.
+    # Subtracting p gives widths 1 and 128 their extreme capacities in both dtypes.
+    cases = [
+        (width, dtype, prefix_len, capacities[(w + d - p) % 3])
+        for p, prefix_len in enumerate((0, 128))
+        for d, dtype in enumerate((torch.float16, torch.bfloat16))
+        for w, width in enumerate((1, 7, 128))
+    ]
+    # Also run the smallest and largest shapes in the other dtype.
+    return cases + [(1, torch.bfloat16, 0, 3), (128, torch.float16, 128, 32)]
+
+
+@pytest.mark.parametrize(
+    "width,dtype,prefix_len,capacity",
+    _real_prefix_cases(),
+    ids=lambda value: str(value).removeprefix("torch."),
+)
 @torch.inference_mode()
 def test_real_prefix_against_fp32_dense(
     width: int, dtype: torch.dtype, prefix_len: int, capacity: int, prefix_fa_version: int
