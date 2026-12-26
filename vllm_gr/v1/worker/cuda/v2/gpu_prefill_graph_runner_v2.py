@@ -20,6 +20,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
+    CreateForwardFn,
+    CudaGraphManager,
     ModelCudaGraphManager,
 )
 
@@ -169,7 +171,30 @@ class PrefillCapturePlan:
         return result
 
 
-class GRPrefillCudaGraphManager(ModelCudaGraphManager):
+class _SharedStreamCapture(CudaGraphManager):
+    """Pass one stream to vLLM's graph_capture for all sub-plans sharing a pool."""
+
+    def capture(
+        self,
+        create_forward_fn: CreateForwardFn,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        # Native capture records context.stream even if a FULL shape is refused.
+        # On the first call, let graph_capture create a stream for a default-stream
+        # caller. It also orders the capture stream after the caller's work.
+        if stream is None:
+            stream = self.capture_stream
+        if stream is None:
+            current = torch.cuda.current_stream(self.device)
+            if current != torch.cuda.default_stream(self.device):
+                stream = current
+        super().capture(create_forward_fn, progress_bar_desc, stream=stream)
+
+
+# vLLM 0.34's ModelCudaGraphManager builds the forward factory and calls
+# super().capture without a stream. Interpose only on this manager's MRO.
+class GRPrefillCudaGraphManager(ModelCudaGraphManager, _SharedStreamCapture):
     """Instance-local plan/dispatch adapter; capture mechanics remain native."""
 
     def __init__(self, runner: Any, plan: PrefillCapturePlan) -> None:
@@ -241,6 +266,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 self._capture_descs = {CUDAGraphMode.PIECEWISE: piecewise}
                 with fresh_prefill_capture():
                     super().capture(*args, **kwargs)
+                torch.accelerator.synchronize(self.device)
                 self._successful.update(piecewise)
             full = plan.get(CUDAGraphMode.FULL, [])
             if self._max_full_descs_to_capture is not None:

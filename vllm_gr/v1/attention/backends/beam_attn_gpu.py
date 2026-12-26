@@ -40,7 +40,11 @@ cache_unshared_kv = write_eager_step
 if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import (
         flash_attn_supports_sinks,
-        flash_attn_varlen_func,
+    )
+    from vllm.v1.attention.backends.fa_utils import (
+        flash_attn_varlen_func as _native_varlen,
+    )
+    from vllm.v1.attention.backends.fa_utils import (
         reshape_and_cache_flash,
     )
     from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
@@ -52,7 +56,7 @@ else:
     ) -> NoReturn:
         raise RuntimeError("BeamAttentionBackend requires FlashAttention varlen support")
 
-    flash_attn_varlen_func = _flash_attn_varlen_unavailable
+    _native_varlen = _flash_attn_varlen_unavailable
     reshape_and_cache_flash = _flash_attn_varlen_unavailable
     merge_attn_states = _flash_attn_varlen_unavailable
     flash_attn_supports_sinks = _flash_attn_varlen_unavailable
@@ -70,6 +74,64 @@ class FlashAttnOps:
     varlen: Callable[..., Any]
     #: vLLM's CUDA FA2 packs single-query GQA heads in the LSE of a non-paged call.
     swaps_single_query_gqa_lse: bool = True
+
+
+# Keep other options, including real key offsets, under native validation.
+_PAGED_FA2_ARGS = frozenset(
+    "q k v cu_seqlens_q max_seqlen_q seqused_k max_seqlen_k softmax_scale causal "
+    "alibi_slopes window_size block_table softcap return_softmax_lse fa_version "
+    "scheduler_metadata num_splits s_aux".split()
+)
+
+
+def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:
+    # vLLM 0.34 requires seqused_k for paged KV and rejects an explicit
+    # cu_seqlens_k alongside it. Its FA2 wrapper passes uninitialized offsets
+    # to split-KV, so supply the documented zeros at the operator boundary.
+    if (
+        args
+        or kwargs.get("fa_version") != 2
+        or kwargs.get("block_table") is None
+        or kwargs.get("seqused_k") is None
+        or kwargs.get("s_aux") is not None
+        or kwargs.get("num_splits", 0) > 1
+        or not _PAGED_FA2_ARGS.issuperset(kwargs)
+    ):
+        return _native_varlen(*args, **kwargs)
+
+    from vllm.vllm_flash_attn.flash_attn_interface import maybe_contiguous
+
+    cu_q = kwargs["cu_seqlens_q"]
+    window = kwargs.get("window_size")
+    left, right = (-1, -1) if window is None else window
+    scale = kwargs.get("softmax_scale")
+    if scale is None:
+        scale = kwargs["q"].shape[-1] ** -0.5
+    out, lse = torch.ops._vllm_fa2_C.varlen_fwd(
+        maybe_contiguous(kwargs["q"]),
+        maybe_contiguous(kwargs["k"]),
+        maybe_contiguous(kwargs["v"]),
+        None,  # out
+        cu_q,
+        torch.zeros_like(cu_q),
+        kwargs["seqused_k"],
+        None,  # leftpad_k
+        kwargs["block_table"],
+        kwargs.get("alibi_slopes"),
+        kwargs["max_seqlen_q"],
+        kwargs["max_seqlen_k"],
+        0.0,  # dropout_p
+        scale,
+        False,  # zero_tensors
+        kwargs.get("causal", False),
+        left,
+        right,
+        kwargs.get("softcap", 0.0),
+        False,  # return_softmax
+        kwargs.get("num_splits", 0),
+        None,  # generator
+    )
+    return (out, lse) if kwargs.get("return_softmax_lse") else out
 
 
 def _vllm_flash_varlen(*args: Any, **kwargs: Any) -> Any:

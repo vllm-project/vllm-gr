@@ -155,6 +155,57 @@ def test_forward_routes_both_prefill_entries_without_changing_decode(
         assert calls[0]["prefill_flash_attn_version"] == 3
 
 
+@pytest.mark.l1
+def test_paged_fa2_initializes_dummy_key_offsets(
+    monkeypatch: pytest.MonkeyPatch, flash_backend: ModuleType
+) -> None:
+    cu_q = torch.tensor([0, 2, 3], dtype=torch.int32)
+    lengths = torch.tensor([5, 7], dtype=torch.int32)
+    table = torch.tensor([[0], [1]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        query_start_loc=cu_q,
+        seq_lens=lengths,
+        block_table_tensor=table,
+        max_query_len=2,
+        max_seq_len=7,
+    )
+    query = torch.ones(3, 2, 8)
+    cache = torch.ones(2, 16, 1, 8)
+    output = torch.zeros_like(query)
+    lse = torch.zeros(2, 3)
+
+    def varlen_fwd(*args: Any) -> Any:
+        assert args[4] is cu_q and args[6] is lengths and args[8] is table
+        torch.testing.assert_close(args[5], torch.zeros_like(cu_q))
+        assert args[10:12] == (2, 7)
+        assert args[16:18] == (-1, -1)
+        return args[0], lse
+
+    monkeypatch.setattr(flash_backend, "maybe_contiguous", lambda x: x, raising=False)
+    monkeypatch.setattr(torch.ops._vllm_fa2_C, "varlen_fwd", varlen_fwd, raising=False)
+    beam_attn_gpu.prefill_attention(output, query, cache, cache, metadata, None, 0.125, 0.0, 2)
+    torch.testing.assert_close(output, query)
+
+    paged = dict(
+        q=query,
+        k=cache,
+        v=cache,
+        cu_seqlens_q=cu_q,
+        seqused_k=lengths,
+        block_table=table,
+        max_seqlen_q=2,
+        max_seqlen_k=7,
+        fa_version=2,
+    )
+    result, stats = beam_attn_gpu.VLLM_FLASH_ATTN.varlen(**paged, return_softmax_lse=True)
+    assert result is query and stats is lse
+
+    monkeypatch.setattr(beam_attn_gpu, "_native_varlen", lambda **kwargs: kwargs)
+    native = beam_attn_gpu.VLLM_FLASH_ATTN.varlen(**paged, mask_mod=True)
+    assert native["mask_mod"] is True
+    assert beam_attn_gpu.VLLM_FLASH_ATTN.varlen(**paged, cu_seqlens_k=cu_q)["cu_seqlens_k"] is cu_q
+
+
 @pytest.mark.parametrize("q_len", [1, 8])
 def test_mixed_cascade_keeps_prefix_suffix_on_fa2(
     monkeypatch: pytest.MonkeyPatch,

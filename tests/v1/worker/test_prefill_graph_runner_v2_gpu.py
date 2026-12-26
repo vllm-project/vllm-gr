@@ -465,6 +465,27 @@ def test_piecewise_failure_is_not_published(
     assert not manager._successful and not manager._graphs_captured
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_piecewise_sync_failure_aborts_before_full_capture(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed = fake_capture(monkeypatch)
+    manager = make_manager(runner, piecewise=True)
+
+    def fail_sync(*args: Any) -> None:
+        assert not manager._successful
+        raise RuntimeError("PIECEWISE synchronization failed")
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", fail_sync)
+    with pytest.raises(RuntimeError, match="PIECEWISE synchronization failed"):
+        manager.capture()
+
+    assert observed == [(Mode.PIECEWISE, size) for size in (512, 128, 16, 1)]
+    assert not manager._successful
+    assert not manager._graphs_captured
+    assert not manager._capture_finished
+
+
 def test_full_capture_failure_and_dispatch_use_exact_request_count(
     runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -548,7 +569,7 @@ def test_failed_cuda_health_check_aborts(
         raise RuntimeError("device unhealthy")
 
     monkeypatch.setattr(torch.accelerator, "synchronize", unhealthy)
-    manager = make_manager(runner)
+    manager = make_manager(runner, piecewise=False)
     with pytest.raises(RuntimeError, match="device unhealthy"):
         manager.capture()
     assert not manager._graphs_captured

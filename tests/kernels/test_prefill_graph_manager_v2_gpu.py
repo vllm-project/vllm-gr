@@ -40,8 +40,9 @@ from vllm_gr.v1.worker.model_runner_patch import make_load_model_with_constraint
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 @pytest.mark.parametrize("fail_full", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("use_default_stream", [False, True])  # type: ignore[misc]
 def test_native_capture_replay_fixed_output_and_piecewise_recovery(
-    monkeypatch: pytest.MonkeyPatch, fail_full: bool | str
+    monkeypatch: pytest.MonkeyPatch, fail_full: bool | str, use_default_stream: bool
 ) -> None:
     gc.collect()
     config = VllmConfig(
@@ -68,12 +69,14 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
         native, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)
     )
     monkeypatch.setattr(native, "is_global_first_rank", lambda: False)
+    capture_streams: list[torch.cuda.Stream] = []
 
     @contextmanager
     def graph_capture(
         device: torch.device, stream: torch.cuda.Stream | None = None
     ) -> Iterator[SimpleNamespace]:
         stream = stream or torch.cuda.Stream(device=device)
+        capture_streams.append(stream)
         current = torch.cuda.current_stream(device)
         stream.wait_stream(current)
         with torch.cuda.stream(stream):
@@ -126,6 +129,8 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
             self.partition = CUDAGraphWrapper(self.compute, config, Mode.PIECEWISE)
 
         def compute(self, x: torch.Tensor) -> torch.Tensor:
+            if torch.cuda.is_current_stream_capturing():
+                assert torch.cuda.current_stream(device) == capture_streams[-1]
             return (x[:, None] + self.offset).expand(-1, 4).contiguous()
 
         def forward(
@@ -152,7 +157,10 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
     partition = model.partition
 
     state = SimpleNamespace(prepare_dummy_inputs=lambda *args: {})
-    with torch.inference_mode():
+    default = torch.cuda.default_stream(device)
+    caller = default if use_default_stream else torch.cuda.Stream(device=device)
+    caller.wait_stream(torch.cuda.current_stream(device))
+    with torch.inference_mode(), torch.cuda.stream(caller):
         if fail_full == "invalidated":
             with pytest.raises(RuntimeError, match="previous error during capture"):
                 manager.capture(model, state, inputs, None, None, [], None, pp_handler=None)
@@ -160,6 +168,11 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
             return
         manager.capture(model, state, inputs, None, None, [], None, pp_handler=None)
         address = manager.hidden_states.data_ptr()
+        assert torch.cuda.current_stream(device) == caller
+        assert manager.capture_stream != default
+        if not use_default_stream:
+            assert manager.capture_stream == caller
+        assert capture_streams == [manager.capture_stream] * 5  # One PW and four FULL.
         assert manager.hidden_states.shape == (256, 4)
         assert len(partition.concrete_cudagraph_entries) == 4
         assert all(
@@ -212,11 +225,13 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
         assert not reloaded._capture_finished and not reloaded._graphs_captured
         assert not reloaded._successful and not reloaded.full_capture_failures
         assert not any(reloaded.dispatch_counts.values())
+        capture_streams.clear()
         with reloaded.prefill_scope(SimpleNamespace(num_scheduled_tokens={"r": 128})):
             assert reloaded.dispatch(1, 128, None).cg_mode == Mode.NONE
 
         reloaded.capture(runner.model, state, inputs, None, None, [], None, pp_handler=None)
         assert reloaded.hidden_states is not old_storage
+        assert capture_streams == [reloaded.capture_stream] * 5
         assert reloaded.hidden_states.data_ptr() != old_storage.data_ptr()
         assert not reloaded.full_capture_failures
         assert all(reloaded.graphs[desc] is not graph for desc, graph in old_graphs.items())
@@ -348,7 +363,7 @@ def test_real_cuda_invalidation_is_fatal_in_isolated_process() -> None:
                 "import pytest; "
                 "from tests.kernels.test_prefill_graph_manager_v2_gpu import "
                 "test_native_capture_replay_fixed_output_and_piecewise_recovery as run; "
-                "run(pytest.MonkeyPatch(), 'invalidated')"
+                "run(pytest.MonkeyPatch(), 'invalidated', use_default_stream=True)"
             ),
         ],
         env=dict(os.environ),
