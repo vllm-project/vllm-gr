@@ -168,6 +168,72 @@ This changes how the compiler traces all vLLM IR operations in this engine,
 including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
 inherit vLLM defaults unless they explicitly set this option.
 
+## Qwen3.5-0.8B text Beam search on CUDA
+
+Use one CUDA device and the dense Qwen3.5-0.8B checkpoint. This path runs
+the native eighteen Gated DeltaNet (GDN) layers and six full-attention layers
+in eager mode. Each request supplies one text prompt and returns the top
+`width` sequences. Choose one to eight output tokens at fixed width.
+Keep the hybrid cache manager enabled and disable prefix caching explicitly.
+The complete prompt must fit in one scheduling iteration.
+
+```python
+from vllm_gr.entrypoints.gr import GRLLM
+from vllm_gr.sampling_params import BeamSearchParams
+
+model = "/models/Qwen3.5-0.8B"
+width = 20
+with GRLLM(
+    model=model,
+    language_model_only=True,
+    dtype="bfloat16",
+    mamba_ssm_cache_dtype="float32",
+    enforce_eager=True,
+    async_scheduling=True,
+    enable_prefix_caching=False,
+    enable_chunked_prefill=False,
+    disable_hybrid_kv_cache_manager=False,
+    attention_config={"backend": "CUSTOM"},
+    max_num_seqs=1,
+    max_num_batched_tokens=512,
+    max_model_len=512,
+    kv_cache_memory_bytes=1024**3,
+    gr=dict(
+        beam_width=[width],
+        candidate_width=[width],
+        beam_batch_sizes=[1],
+        max_decode_steps=8,
+        constraint_mode="none",
+        prefix_policy="off",
+        prefill_graph_enabled=False,
+        beam_graph_enabled=False,
+        worker_decision=True,
+    ),
+) as llm:
+    params = BeamSearchParams(
+        beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True
+    )
+    (result,) = llm.beam_search(
+        [{"prompt_token_ids": [4, 5]}], params, output_mode="full"
+    )
+    print([(s.tokens[-3:], s.cum_logprob) for s in result.sequences])
+```
+
+Prefill selects the first token. For longer generations, OneLA copies
+the native FP32 recurrent state and three BF16 convolution frames once per
+prompt (18.63 MiB across 18 layers). Decode follows Beam parent IDs to replay
+updates in order, sharing the read-only snapshots between siblings. Each
+retained update takes 28,736 bytes per layer per input beam, including raw
+convolution input, decay, key and delta. The last step needs no new record,
+so a request for N tokens reserves at most `N - 2` steps of history for `N >= 2`.
+These estimates exclude the native cache, dense KV and temporary buffers.
+
+The wrapper runs with `language_model_only=True`. Multimodal input, MoE,
+quantization, User KV, constraint tables and graph replay are unsupported.
+Use `VLLM_GR_QWEN35_MODEL` to point the
+[CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
+at a local checkpoint.
+
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
