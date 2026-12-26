@@ -74,8 +74,12 @@ changing only `--claim-evidence` to `8` gives 91/100.
   cannot inspect (unassessed). Seek verification of the existing records first.
   Otherwise use a numeric rating with `--unverified-claims some` or `all` if
   checks remain incomplete. Both cap credit at 7 and `all` makes it provisional.
+  Choose one status for the entire review. Combining `some` and `all` is an error.
 - Use `--blocker correctness` for a confirmed reachable P0/P1 regression
   (zero correctness) or `--blocker other` for another unresolved P0/P1.
+  If both apply, pass both flags in either order. The JSON `blockers` list
+  records each type once. The single `blocker` field gives `correctness`
+  priority whenever present.
 - The [V2 calculation](https://github.com/InferMatrixLab/InferMatrixCopilot/blob/32484c8ded832f3d6d0cace9ce01dda726ac89c9/src/infermatrix_copilot/review_scoring.py)
   rounds ten times the weighted mean once, halves up. For redundant comments
   introduced in the diff, supply `--redundant-comment 'path:line reason'` once.

@@ -66,6 +66,8 @@ def test_same_total_different_actions(capsys: pytest.CaptureFixture[str]) -> Non
     waiting = score(capsys, claim_evidence="inaccessible")
     assert supported["total"] == missing["total"] == waiting["total"] == 80
     assert supported["advice"] == "request review"
+    assert supported["blocker"] is None and supported["blockers"] == []
+    assert supported["unverified_claims"] is None
     assert missing["ratings"]["claim_evidence"] == 0
     assert not missing["provisional"]
     assert missing["advice"].startswith("supply")
@@ -75,11 +77,24 @@ def test_same_total_different_actions(capsys: pytest.CaptureFixture[str]) -> Non
 
 def test_unverified_claims(capsys: pytest.CaptureFixture[str]) -> None:
     some = score(capsys, "--unverified-claims", "some")
+    assert some["unverified_claims"] == "some"
     assert some["ratings"]["claim_evidence"] == 7
     assert some["total"] == 94 and not some["provisional"]
     assert some["advice"] != "request review"
     none = score(capsys, "--unverified-claims", "all", claim_evidence="3")
     assert none["total"] == 86 and none["provisional"]
+
+
+@pytest.mark.parametrize("first,second", [("some", "all"), ("all", "some")])  # type: ignore[misc]
+def test_conflicting_unverified_claims(
+    capsys: pytest.CaptureFixture[str], first: str, second: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        score(capsys, "--unverified-claims", first, f"--unverified-claims={second}")
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "--unverified-claims cannot be both" in output.err
 
 
 def test_blockers_are_independent_of_total(capsys: pytest.CaptureFixture[str]) -> None:
@@ -88,6 +103,24 @@ def test_blockers_are_independent_of_total(capsys: pytest.CaptureFixture[str]) -
     assert defect["ratings"]["correctness"] == 0 and defect["total"] == 65
     assert other["total"] == 100
     assert defect["advice"] == other["advice"] == "resolve P0/P1"
+
+
+def test_blocker_order_does_not_change_score(capsys: pytest.CaptureFixture[str]) -> None:
+    result = score(capsys, "--blocker", "correctness", "--blocker", "other")
+    assert result == score(capsys, "--blocker", "other", "--blocker", "correctness")
+    assert result["ratings"]["correctness"] == 0
+    assert result["total"] == result["upper_bound"] == 65
+    assert result["advice"] == "resolve P0/P1"
+    assert result["blocker"] == "correctness"
+    assert result["blockers"] == ["correctness", "other"]
+
+
+def test_repeated_identical_flags_are_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
+    flags = ("--blocker", "other", "--unverified-claims", "all")
+    single = score(capsys, *flags)
+    assert score(capsys, *flags, *flags) == single
+    assert single["blocker"] == "other" and single["blockers"] == ["other"]
+    assert single["unverified_claims"] == "all" and single["provisional"]
 
 
 def test_comment_deduction(capsys: pytest.CaptureFixture[str]) -> None:

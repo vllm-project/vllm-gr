@@ -9,6 +9,7 @@ import string
 
 WEIGHTS = {"scope": 15, "correctness": 35, "validation": 25, "claim_evidence": 20, "simplicity": 5}
 RATINGS = [str(n) for n in range(11)] + ["N/A", "unassessed"]
+BLOCKER_PRIORITY = ("correctness", "other")
 
 
 def commit_sha(value: str) -> str:
@@ -51,7 +52,8 @@ def calculate(args: argparse.Namespace) -> dict[str, object]:
         if args.unverified_claims == "all":
             reasons.append("no claim verified")
 
-    if args.blocker == "correctness":
+    blockers = [kind for kind in BLOCKER_PRIORITY if kind in (args.blocker or ())]
+    if "correctness" in blockers:
         ratings["correctness"] = 0
 
     weight = points = pending = 0
@@ -79,7 +81,7 @@ def calculate(args: argparse.Namespace) -> dict[str, object]:
 
     score, penalty = total(points, simplicity)
     upper, _ = total(points + 10 * pending, 10 if simplicity == "unassessed" else simplicity)
-    if args.blocker:
+    if blockers:
         advice = "resolve P0/P1"
     elif ratings["claim_evidence"] == 0:
         advice = "supply matching evidence or revise the claim"
@@ -97,7 +99,8 @@ def calculate(args: argparse.Namespace) -> dict[str, object]:
         "ratings": ratings,
         "claim_evidence_input": evidence,
         "unverified_claims": args.unverified_claims,
-        "blocker": args.blocker,
+        "blocker": blockers[0] if blockers else None,
+        "blockers": blockers,
         "redundant_comment": args.redundant_comment,
         "applicable_weight": weight,
         "comment_penalty": penalty,
@@ -119,15 +122,27 @@ def main(argv: list[str] | None = None) -> None:
             choices = RATINGS + ["missing", "wrong-run", "inaccessible"]
         parser.add_argument("--" + key.replace("_", "-"), required=True, choices=choices)
     parser.add_argument(
-        "--unverified-claims", choices=["some", "all"], help="Cap numeric credit at 7"
+        "--unverified-claims",
+        action="append",
+        choices=["some", "all"],
+        help="Choose one status for all claims. Cap numeric credit at 7",
     )
-    parser.add_argument("--blocker", choices=["correctness", "other"], help="Unresolved P0/P1")
+    parser.add_argument(
+        "--blocker",
+        action="append",
+        choices=BLOCKER_PRIORITY,
+        help="Unresolved P0/P1. Repeat for multiple blocker types",
+    )
     parser.add_argument(
         "--redundant-comment", type=comment_citation, metavar="CITATION", help="path:line reason"
     )
     parser.add_argument("--stale", action="store_true", help="The reviewed snapshot has changed")
     parser.add_argument("--incomplete-diff", action="store_true", help="Material changes unread")
     args = parser.parse_args(argv)
+    if args.unverified_claims:
+        if len(set(args.unverified_claims)) > 1:
+            parser.error("--unverified-claims cannot be both 'some' and 'all'")
+        args.unverified_claims = args.unverified_claims[0]
     try:
         result = calculate(args)
     except ValueError as exc:
