@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm.inputs import EngineInput
@@ -13,11 +14,14 @@ if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
     from vllm.sampling_params import BeamSearchParams
 
+    from vllm_gr.entrypoints.beam_search.protocol import ExcludedSids, SidList
+
 _ADMISSION_REJECTION_PATCH_MARKER = "_vllm_gr_admission_rejection_patch"
 _CLIENT_REQUEST_ID_PATCH_MARKER = "_vllm_gr_client_request_id_patch"
 _SUBMIT_REQUEST_ID_PATCH_MARKER = "_vllm_gr_submit_request_id_patch"
-_COMPLETION_TRIE_IDS: ContextVar[Iterator[int] | None] = ContextVar(
-    "completion_trie_ids", default=None
+# Per-prompt (trie_id, excluded_sids) records a split completion hands to its prompts.
+_COMPLETION_PROMPTS: ContextVar[Iterator[tuple[int | None, SidList | None]] | None] = ContextVar(
+    "completion_prompts", default=None
 )
 _BEAM_PREFLIGHT_COUNT: ContextVar[int | None] = ContextVar("gr_beam_preflight_count", default=None)
 _BEAM_PREFLIGHT_PATCH_MARKER = "_vllm_gr_beam_render_admission"
@@ -35,6 +39,7 @@ def beam_search_dispatch(
     data_parallel_rank: int | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
+    excluded_sids: ExcludedSids | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Route upstream OpenAI Beam calls exclusively to GR V1.
 
@@ -44,14 +49,19 @@ def beam_search_dispatch(
     """
     # Capture at generator creation, not iteration: upstream may consume the
     # per-prompt generators concurrently or after returning a streaming response.
-    selectors = _COMPLETION_TRIE_IDS.get()
-    if trie_ids is None and selectors is not None:
-        trie_ids = [next(selectors)]
+    records = _COMPLETION_PROMPTS.get()
+    if trie_ids is None and excluded_sids is None and records is not None:
+        record = next(records, None)
+        if record is None:
+            raise RuntimeError("the completion fallback made more Beam calls than prompts")
+        trie_id, sids = record
+        trie_ids = None if trie_id is None else [trie_id]
+        excluded_sids = None if sids is None else [sids]
     from vllm_gr.config.execution import require_beam_config
     from vllm_gr.entrypoints.openai.serving_engine import beam_search
 
     require_beam_config(getattr(self.engine_client, "vllm_config", None))
-    trie_kwargs = {} if trie_ids is None else {"trie_ids": trie_ids}
+    extra = {"trie_ids": trie_ids, "excluded_sids": excluded_sids}
     return beam_search(
         self,
         prompt=prompt,
@@ -62,7 +72,7 @@ def beam_search_dispatch(
         session_id=session_id,
         priority=priority,
         data_parallel_rank=data_parallel_rank,
-        **trie_kwargs,
+        **{name: value for name, value in extra.items() if value is not None},
     )
 
 
@@ -225,21 +235,62 @@ def patch_client_request_id():
 
 
 def _completion_xargs_annotation():
-    from pydantic import StrictInt
+    from typing import Annotated
 
-    return dict[str, str | int | float | list[StrictInt]] | None
+    from pydantic import AfterValidator
+
+    return (
+        Annotated[
+            dict[str, str | int | float | list[Any] | None],
+            AfterValidator(_upstream_values_except_excluded_sids),
+        ]
+        | None
+    )
+
+
+@functools.cache
+def _upstream_xargs_value():
+    from pydantic import StrictInt, TypeAdapter
+
+    return TypeAdapter(str | int | float | list[StrictInt])
+
+
+def _upstream_values_except_excluded_sids(xargs: dict[str, Any]) -> dict[str, Any]:
+    """Hold every key but excluded_sids to the scalar or integer-list form."""
+    from pydantic import ValidationError
+
+    for key, value in xargs.items():
+        if key == "excluded_sids":
+            continue
+        try:
+            xargs[key] = _upstream_xargs_value().validate_python(value)
+        except ValidationError:
+            raise ValueError(
+                f"vllm_xargs.{key} must be a string, a number or a list of integers"
+            ) from None
+    return xargs
 
 
 def patch_sampling() -> None:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 
-    from vllm_gr.entrypoints.openai.protocol import to_beam_search_params
+    from vllm_gr.entrypoints.openai.protocol import (
+        refusing_chat_excluded_sids,
+        to_beam_search_params,
+    )
 
     ChatCompletionRequest.to_beam_search_params = to_beam_search_params
     CompletionRequest.to_beam_search_params = to_beam_search_params
-    # Upstream xargs only accepts scalars; the GR completion extension also
-    # carries per-input selectors and per-stage widths as integer lists.
+    # Chat takes no excluded_sids, with or without Beam.
+    ChatCompletionRequest.to_sampling_params = refusing_chat_excluded_sids(
+        ChatCompletionRequest.to_sampling_params
+    )
+    # Upstream xargs takes scalars and flat lists of them; GR narrows lists
+    # to integers (per-input selectors and per-stage widths) and lets
+    # excluded_sids nest one list per prompt (or be null, read as absent).
+    # The code reading excluded_sids checks its elements, so a bad entry gets
+    # one message naming it.
     CompletionRequest.model_fields["vllm_xargs"].annotation = _completion_xargs_annotation()
     CompletionRequest.model_rebuild(force=True)
 
@@ -248,11 +299,16 @@ def validate_sampling_patch() -> str | None:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 
-    from vllm_gr.entrypoints.openai.protocol import to_beam_search_params
+    from vllm_gr.entrypoints.openai.protocol import (
+        refuses_chat_excluded_sids,
+        to_beam_search_params,
+    )
 
     for request_type in (ChatCompletionRequest, CompletionRequest):
         if getattr(request_type, "to_beam_search_params", None) is not to_beam_search_params:
             return f"{request_type.__name__}.to_beam_search_params is not installed"
+    if not refuses_chat_excluded_sids(ChatCompletionRequest.to_sampling_params):
+        return "ChatCompletionRequest.to_sampling_params does not refuse excluded_sids"
     field = CompletionRequest.model_fields.get("vllm_xargs")
     if field is None or field.annotation != _completion_xargs_annotation():
         return "CompletionRequest.vllm_xargs does not accept the GR list-valued extensions"

@@ -310,6 +310,7 @@ import sys
 import vllm_gr.v1.beam
 assert 'torch' not in sys.modules
 import vllm_gr.v1.beam.cpu_reference
+import vllm_gr.v1.beam.sid_exclusions
 assert 'torch' not in sys.modules
 """
     completed = subprocess.run(
