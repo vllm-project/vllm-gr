@@ -62,34 +62,104 @@ def test_fused_qkv_fake_contract() -> None:
         assert q.device == k.device == v.device == qkv.device
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_qkv_tile_boundaries() -> None:
+    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    def tile(tokens: int, cores: int = 64) -> int:
+        result: int = _tile_rows(ASCEND_950_SOC, tokens, cores, 2048, 1024, 2)
+        return result
+
+    assert tile(0) == 0
+    # Short inputs target two thirds of the available cores.
+    assert (tile(42), tile(43), tile(85), tile(86)) == (1, 2, 2, 3)
+    assert (tile(32, 48), tile(33, 48)) == (1, 2)
+    # One full wave, a partial last wave, and the long-input threshold.
+    assert (tile(384), tile(385)) == (6, 4)
+    assert (tile(512), tile(513)) == (4, 3)
+    assert (tile(1472), tile(1473)) == (4, 6)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_qkv_tile_fallback() -> None:
+    from vllm_gr.platforms.npu.ops.qkv_kernel import _tile_rows
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    for soc in (220, 225):
+        assert _tile_rows(soc, 128, 48, 2048, 1024, 2) == 0
+    # A wider projection uses all cores. Oversized rows use the original loop.
+    assert _tile_rows(ASCEND_950_SOC, 128, 64, 4096, 1024, 1) == 2
+    assert _tile_rows(ASCEND_950_SOC, 128, 64, 16384, 8192, 1) == 0
+    # Narrow projections must not switch back to the per-core loop when
+    # adding one token changes the number of waves or the size of the tail.
+    for q, kv, original in ((512, 256, 11), (384, 128, 15), (128, 128, 32)):
+        for tokens in (1024, 1025, 1472, 1473, 2048, 2049, 3073):
+            tile = _tile_rows(ASCEND_950_SOC, tokens, 64, q, kv, original)
+            assert 1 <= tile <= 8
+            assert (tokens - 1) // (64 * tile) == (tokens - 1) // (64 * 8)
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])  # type: ignore[misc]
-@pytest.mark.parametrize("tokens", [1, 64, 514, 640])  # type: ignore[misc]
-def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tokens,shared_positions,q_heads,kv_heads",
+    [
+        (1, False, 16, 8),
+        (64, False, 16, 8),
+        (128, True, 16, 8),
+        (192, True, 16, 8),
+        (257, False, 16, 8),
+        (385, True, 16, 8),
+        (512, True, 16, 8),
+        (513, False, 16, 8),
+        (514, False, 16, 8),
+        (640, False, 16, 8),
+        (1473, False, 16, 8),
+        (4097, True, 16, 8),
+        (1025, False, 4, 2),
+        (2049, True, 3, 1),
+        (65, False, 64, 16),
+        (1, False, 64, 32),
+        (65, False, 128, 32),
+        (1, False, 128, 64),
+    ],
+)
+def test_fused_qkv_geometry(
+    dtype: torch.dtype, tokens: int, shared_positions: bool, q_heads: int, kv_heads: int
+) -> None:
     import torch_npu
 
     import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the real NPU operator
-    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC, is_a2_soc
 
     if not torch.npu.is_available():
         pytest.skip("NPU required")
+    if q_heads == 128 and is_a2_soc(torch.npu.get_soc_version()):
+        pytest.skip("The 128-query-head fallback cases exceed the A2 unified buffer")
     torch.manual_seed(0)
     device = torch.device("npu")
-    q_size, kv_size, eps = 2048, 1024, 1e-6
+    q_size, kv_size, eps = q_heads * 128, kv_heads * 128, 1e-6
     qkv = torch.randn((tokens, q_size + 2 * kv_size), dtype=dtype, device=device)
     q_weight = torch.randn((128,), dtype=dtype, device=device)
     k_weight = torch.randn_like(q_weight)
     # Actual RoPE-style cache, not random independent cos/sin values.
     phase = torch.randn((1024, 64), dtype=torch.float32)
     cache = torch.cat((phase.cos(), phase.sin()), dim=-1).to(device=device, dtype=dtype)
-    positions = torch.randint(0, cache.shape[0], (tokens,), dtype=torch.long, device=device)
+    if shared_positions:
+        # Also exercise tiles spanning two beam groups with different positions.
+        positions = torch.arange(tokens, device=device, dtype=torch.long) // 128
+    else:
+        positions = torch.randint(0, cache.shape[0], (tokens,), dtype=torch.long, device=device)
     fused = torch.ops.vllm.gr_ascend_qkv_rmsnorm_rope(
         qkv, q_weight, k_weight, cache, positions, q_size, kv_size, eps
     )
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
-    q = torch_npu.npu_rms_norm(q.view(tokens, 16, 128), q_weight, eps)[0].view(q.shape)
-    k = torch_npu.npu_rms_norm(k.view(tokens, 8, 128), k_weight, eps)[0].view(k.shape)
+    q = torch_npu.npu_rms_norm(q.view(tokens, q_heads, 128), q_weight, eps)[0].view(q.shape)
+    k = torch_npu.npu_rms_norm(k.view(tokens, kv_heads, 128), k_weight, eps)[0].view(k.shape)
     q_ref, k_ref = torch_npu.npu_mrope(
         positions,
         q.contiguous(),
