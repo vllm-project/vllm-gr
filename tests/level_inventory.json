@@ -883,6 +883,26 @@
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_multi_layer_and_slot": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_returns_false_off_cuda": "l2",
     "tests/kernels/test_select_unshared_kv_fused_gpu.py::test_fused_shrink_beam_count": "l2",
+    "tests/kernels/test_sid_exclusions_gpu.py::test_real_ops_match_oracle": {
+      "default": "l4",
+      "rules": [
+        {
+          "level": "l2",
+          "when": {
+            "all": [
+              {
+                "eq": 128,
+                "ref": "params.top_k"
+              },
+              {
+                "eq": "per_row",
+                "ref": "params.temperature"
+              }
+            ]
+          }
+        }
+      ]
+    },
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_all_batches_capture_at_startup_and_reuse_storage": "l2",
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_model_reload_retries_a_refused_decode_shape": "l2",
     "tests/kernels/test_v2_multibatch_graphs_gpu.py::test_runtime_recapture_refusal_preserves_live_request": "l2",

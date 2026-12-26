@@ -25,6 +25,7 @@ from vllm.v1.engine import EngineCoreRequest
 from vllm_gr.config import (
     MAX_BEAM_WIDTH,
     MAX_CANDIDATE_WIDTH,
+    MAX_EXCLUDED_SIDS_PER_PROMPT,
     SUPPORTED_BEAM_BATCH_SIZES,
 )
 from vllm_gr.config.beam_widths import (
@@ -32,6 +33,7 @@ from vllm_gr.config.beam_widths import (
     final_retained_width,
     per_parent_width_error,
 )
+from vllm_gr.v1.beam.sid_exclusions import check_canonical_sids
 
 BEAM_BATCH_PROTOCOL_VERSION = 2
 DEFAULT_CONSTRAINT_RESOURCE_ID = "default"
@@ -105,6 +107,29 @@ def to_int64_tokens(
     return tokens
 
 
+def _validate_excluded_sids(value: object, index: int) -> None:
+    """Check that one item's ``excluded_sids`` rows are canonical (see ``sid_exclusions``).
+
+    The SID width and the vocabulary bound depend on the model; platform admission checks them.
+    """
+    if value is None:
+        return
+    label = f"items[{index}].excluded_sids"
+    # Exact type: a masked array can hide a negative token from min().
+    if type(value) is not np.ndarray:
+        _fail(f"{label} must be an int32 ndarray or None")
+    if value.dtype != np.int32 or value.ndim != 2:
+        _fail(f"{label} must be a 2-D int32 array")
+    if not value.flags.c_contiguous:
+        _fail(f"{label} must be C-contiguous")
+    if not 1 <= value.shape[0] <= MAX_EXCLUDED_SIDS_PER_PROMPT:
+        _fail(f"{label} must contain between 1 and {MAX_EXCLUDED_SIDS_PER_PROMPT} rows")
+    try:
+        check_canonical_sids(value)
+    except ValueError as error:
+        _fail(f"{label} {error}")
+
+
 class BeamBatchItem(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -115,6 +140,8 @@ class BeamBatchItem(
     item_index: int
     request: BeamEngineCoreRequest
     trie_id: int = 0
+    # Trailing field, no protocol bump: canonical SID rows this prompt must not return.
+    excluded_sids: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         # Existing frontend/native input processors may still produce lists.
@@ -547,6 +574,7 @@ def validate_beam_batch_request(request: BeamBatchRequest) -> None:
             _fail("item.request must be an EngineCoreRequest")
         if type(item.trie_id) is not int or item.trie_id < 0:
             _fail("item.trie_id must be a non-negative integer")
+        _validate_excluded_sids(item.excluded_sids, expected_index)
         request_id = _non_empty_string(
             f"items[{expected_index}].request.request_id",
             item.request.request_id,

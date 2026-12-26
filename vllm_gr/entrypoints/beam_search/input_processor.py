@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 from copy import copy
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -15,11 +17,17 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils import random_uuid
 from vllm.v1.engine import EngineCoreRequest
 
-from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config import (
+    MAX_EXCLUDED_SIDS_PER_PROMPT,
+    GRConfig,
+    resolve_candidate_width,
+)
 from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.entrypoints.beam_search.boundary_tokens import boundary_token_id
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
 from vllm_gr.entrypoints.beam_search.protocol import (
+    ExcludedSids,
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
@@ -28,6 +36,7 @@ from vllm_gr.entrypoints.beam_search.request_params import (
 )
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
 from vllm_gr.v1.beam.admission import (
+    SID_EXCLUSIONS_UNAVAILABLE,
     beam_limits,
     validate_dynamic_width_support,
     validate_frontend_constraint_mode,
@@ -40,6 +49,11 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamOutputOptions,
     to_int64_tokens,
+)
+from vllm_gr.v1.beam.sid_exclusions import (
+    SID_TOKEN_LIMIT,
+    canonical_sids,
+    check_canonical_sids,
 )
 
 
@@ -222,6 +236,105 @@ def _validate_request(request: BeamBatchRequest, vllm_config: Any) -> None:
         )
 
 
+_BOOLS = frozenset((bool, np.bool_))
+
+
+def _bad_sid(value: Any, label: str, sid_length: int) -> str:
+    """Name the first malformed SID (or token) in a list that failed to convert."""
+    if not isinstance(value, (list, tuple)):
+        return (
+            f"{label} must be a list of {sid_length}-token SIDs or an int32 [n, {sid_length}] array"
+        )
+    for position, sid in enumerate(value):
+        where = f"{label}[{position}]"
+        if not isinstance(sid, (list, tuple)):
+            if isinstance(sid, (int, np.integer)):  # one flat SID where a list of them belongs
+                return (
+                    f"{where} must be a list of {sid_length} tokens; excluded_sids holds one list "
+                    "of SIDs per prompt, so wrap this prompt's SIDs in a list"
+                )
+            return f"{where} must be a list of {sid_length} tokens"
+        if len(sid) != sid_length:
+            tokens = "1 token" if len(sid) == 1 else f"{len(sid)} tokens"
+            return f"{where} has {tokens}; each SID needs {sid_length}"
+        for token in sid:
+            if type(token) in _BOOLS or not isinstance(token, (int, np.integer)):
+                return f"{where} has a {type(token).__name__} token; tokens must be integers"
+            if not 0 <= token < SID_TOKEN_LIMIT:
+                return f"{where} has a token outside [0, {SID_TOKEN_LIMIT})"
+    # Mixed signed and uint64 tokens promote to float64.
+    return (
+        f"{label} could not be converted to an int32 [n, {sid_length}] array; "
+        "use Python ints or one integer dtype"
+    )
+
+
+def normalize_excluded_sids(
+    value: Any,
+    *,
+    prompt_index: int,
+    supported: bool = True,
+    sid_length: int = CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+) -> np.ndarray | None:
+    """Return one prompt's SIDs as canonical rows (see ``canonical_sids``), or None.
+
+    ``sid_length`` is the number of tokens in one of the model's SIDs. It defaults to the
+    constraint table depth, which is 3 for every table format today.
+
+    The platform capability and the entry count as sent are checked before any conversion.
+    """
+    label = f"excluded_sids[{prompt_index}]"
+    if value is None or (isinstance(value, (list, tuple)) and not value):
+        return None
+    if isinstance(value, np.ndarray):
+        if value.shape == (0, sid_length):
+            return None
+        if value.ndim != 2 or value.shape[1] != sid_length or value.dtype.kind not in "iu":
+            raise BeamSearchRequestError(
+                f"{label} must be an integer array of shape [n, {sid_length}], "
+                f"got {value.dtype} {list(value.shape)}"
+            )
+    elif not isinstance(value, (list, tuple)):
+        raise BeamSearchRequestError(_bad_sid(value, label, sid_length))
+    if not supported:
+        raise BeamSearchRequestError(SID_EXCLUSIONS_UNAVAILABLE)
+    if len(value) > MAX_EXCLUDED_SIDS_PER_PROMPT:
+        raise BeamSearchRequestError(
+            f"{label} has {len(value)} entries; at most "
+            f"{MAX_EXCLUDED_SIDS_PER_PROMPT:,} entries per prompt are allowed"
+        )
+    # Exact type: subclasses such as masked arrays become plain arrays below.
+    if type(value) is np.ndarray and value.dtype == np.int32 and value.flags.c_contiguous:
+        with suppress(ValueError):  # not canonical: the general path names the problem
+            check_canonical_sids(value)
+            return value.copy()
+    # Row shapes first, so a malformed list never builds a large array.
+    if not isinstance(value, np.ndarray) and any(
+        isinstance(sid, (list, tuple)) and len(sid) != sid_length for sid in value
+    ):
+        raise BeamSearchRequestError(_bad_sid(value, label, sid_length))
+    try:
+        rows = np.asarray(value)
+    except ValueError:
+        rows = None  # ragged lists; _bad_sid names the entry
+    if rows is None or rows.ndim != 2 or rows.shape[1] != sid_length or rows.dtype.kind not in "iu":
+        raise BeamSearchRequestError(_bad_sid(value, label, sid_length))
+    # A bool converts to 0 or 1, so a list needs a type scan only when such a token is present.
+    if (
+        not isinstance(value, np.ndarray)
+        and (rows <= 1).any()
+        and _BOOLS.intersection(map(type, chain.from_iterable(value)))
+    ):
+        raise BeamSearchRequestError(_bad_sid(value, label, sid_length))
+    try:
+        return canonical_sids(rows)
+    except ValueError:
+        position = int(((rows < 0) | (rows >= SID_TOKEN_LIMIT)).any(axis=1).argmax())
+        raise BeamSearchRequestError(
+            f"{label}[{position}] has a token outside [0, {SID_TOKEN_LIMIT})"
+        ) from None
+
+
 def _create_batch_request(
     *,
     session_id: str,
@@ -229,7 +342,18 @@ def _create_batch_request(
     params: Any,
     vllm_config: Any,
     trie_ids: list[int] | tuple[int, ...] | None = None,
+    excluded_sids: ExcludedSids | None = None,
 ) -> BeamBatchRequest:
+    if isinstance(excluded_sids, np.ndarray):
+        raise BeamSearchRequestError(
+            "excluded_sids must be a list with one entry per prompt, "
+            f"not an array of shape {list(excluded_sids.shape)}"
+        )
+    if excluded_sids is not None and (
+        not isinstance(excluded_sids, (list, tuple)) or len(excluded_sids) != len(engine_requests)
+    ):
+        raise BeamSearchRequestError("excluded_sids must contain one entry per prompt")
+    supported = excluded_sids is None or beam_limits(vllm_config).supports_sid_exclusions
     if trie_ids is None:
         trie_ids = (0,) * len(engine_requests)
     if (
@@ -310,7 +434,18 @@ def _create_batch_request(
         protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
         batch_id=session_id,
         items=tuple(
-            BeamBatchItem(item_index=index, request=request, trie_id=trie_ids[index])
+            BeamBatchItem(
+                item_index=index,
+                request=request,
+                trie_id=trie_ids[index],
+                excluded_sids=(
+                    None
+                    if excluded_sids is None
+                    else normalize_excluded_sids(
+                        excluded_sids[index], prompt_index=index, supported=supported
+                    )
+                ),
+            )
             for index, request in enumerate(engine_requests)
         ),
         beam_params=batch_params,
@@ -389,6 +524,7 @@ class BeamSearchInputProcessor:
             params=params,
             vllm_config=self.engine.vllm_config,
             trie_ids=call.trie_ids,
+            excluded_sids=call.excluded_sids,
         )
         self.boundary_token_ids = (begin_token_id, end_token_id)
         self.original_prompt_token_ids = (
@@ -444,6 +580,7 @@ class BeamSearchInputProcessor:
             params=params,
             vllm_config=self.engine.vllm_config,
             trie_ids=call.trie_ids,
+            excluded_sids=call.excluded_sids,
         )
         self.boundary_token_ids = (begin_token_id, end_token_id)
         return request
