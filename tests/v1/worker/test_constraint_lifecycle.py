@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -103,6 +104,35 @@ def test_runner_vocab_size_prefers_upstream_api() -> None:
         )
     )
     assert _runner_vocab_size(runner) == 32000
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("head_dtype", [None, torch.float32])  # type: ignore[misc]
+def test_cuda_trie_reload_checks_the_projection_dtype(
+    tmp_path: Path, head_dtype: torch.dtype | None
+) -> None:
+    from vllm_gr.v1.worker.hot_update import versioned_constraint_table
+
+    runner = _runner()
+    runner.device = torch.device("cuda")
+    runner.model_config.dtype = torch.bfloat16
+    runner.model_config.head_dtype = head_dtype
+    initial = _Backend()
+    initial.info.max_rows = 4
+    initial.info.table_metadata = SimpleNamespace(trie_count=1)
+    replacement = _Backend()
+    replacement.info.table_metadata = initial.info.table_metadata
+
+    def load_backend(config: ConstraintTableSpec, **kwargs: Any) -> _Backend:
+        assert kwargs["dtype"] == (head_dtype or torch.bfloat16)
+        return replacement
+
+    runner.constraint_backend = versioned_constraint_table(
+        runner, initial, load_backend=load_backend
+    )
+    path = tmp_path / "replacement.safetensors"
+    path.write_bytes(b"replacement")
+    assert runner.constraint_backend.reload(str(path), "new") is replacement
 
 
 @pytest.mark.parametrize("max_batch", [1, 4])  # type: ignore[misc]

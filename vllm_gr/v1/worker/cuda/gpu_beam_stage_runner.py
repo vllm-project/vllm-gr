@@ -1306,7 +1306,7 @@ def get_stage_runner(
     stages = validate_dispatch(scheduler_output, session=dispatch_session)
     (m,) = stages
     from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
-    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.gr_context import _get_gr_config, runner_logits_dtype
 
     cfg = _get_gr_config(worker)
     capacity = GRExecutionCapacity(cfg.beam_max_width)
@@ -1375,8 +1375,7 @@ def get_stage_runner(
         if (
             for_startup_capture
             or not worker.model_config.enforce_eager
-            or not unconstrained
-            or backend is not None
+            or (not unconstrained and m.beam_params.max_tokens != 3)
             or m.kind is not GRStageKind.PREFILL
             or m.beam_params.dynamic_beam_widths
             or m.beam_params.per_parent_beam_widths
@@ -1423,7 +1422,9 @@ def get_stage_runner(
     if getattr(worker, "_beam_sessions", {}):
         raise ValueError("another Beam session owns the Worker")
     workspace = worker._beam_postprocess_workspaces.require(
-        BeamPostprocessWorkspaceKey(cfg.beam_max_width, candidate_width, worker.model_config.dtype)
+        BeamPostprocessWorkspaceKey(
+            cfg.beam_max_width, candidate_width, runner_logits_dtype(worker)
+        )
     )
     view = BeamBatchExecutionView.from_stage_metadata(m)
     trie_count = current.info.table_metadata.trie_count if current is not None else 1

@@ -229,7 +229,18 @@ so a request for N tokens reserves at most `N - 2` steps of history for `N >= 2`
 These estimates exclude the native cache, dense KV and temporary buffers.
 
 The wrapper runs with `language_model_only=True`. Multimodal input, MoE,
-quantization, User KV, constraint tables and graph replay are unsupported.
+quantization, User KV and graph replay are unsupported.
+
+For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
+configure `constraint_table` with the model tokenizer and artifact digests,
+and use `beam_width=[width] * 3`, `candidate_width=[width] * 3` and
+`max_decode_steps=3`. Each request must generate three tokens. Only legal
+children can be selected. Scores normalize over the full projected vocabulary
+window, including tokens outside the legal set.
+
+Pass `hf_overrides={"head_dtype": "float32"}` to `GRLLM` to request FP32
+projection output with BF16 weights. This preserves precision through the
+projection and selection. It can change rankings near a tie.
 Use `VLLM_GR_QWEN35_MODEL` to point the
 [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
 at a local checkpoint.

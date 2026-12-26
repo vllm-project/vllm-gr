@@ -8,12 +8,43 @@ import math
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
+
+
+def _options(model: str, width: int) -> dict[str, Any]:
+    return dict(
+        model=model,
+        language_model_only=True,
+        dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        enforce_eager=True,
+        async_scheduling=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        disable_hybrid_kv_cache_manager=False,
+        attention_config={"backend": "CUSTOM"},
+        max_num_seqs=1,
+        max_num_batched_tokens=512,
+        max_model_len=512,
+        kv_cache_memory_bytes=1024**3,
+        gr=dict(
+            beam_width=[width],
+            candidate_width=[width],
+            beam_batch_sizes=[1],
+            max_decode_steps=8,
+            constraint_mode="none",
+            prefix_policy="off",
+            prefill_graph_enabled=False,
+            beam_graph_enabled=False,
+            worker_decision=True,
+        ),
+    )
 
 
 def _run(model: str, width: int) -> None:
@@ -41,33 +72,7 @@ def _run(model: str, width: int) -> None:
     params = BeamSearchParams(
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
-    with GRLLM(
-        model=model,
-        language_model_only=True,
-        dtype="bfloat16",
-        mamba_ssm_cache_dtype="float32",
-        enforce_eager=True,
-        async_scheduling=True,
-        enable_prefix_caching=False,
-        enable_chunked_prefill=False,
-        disable_hybrid_kv_cache_manager=False,
-        attention_config={"backend": "CUSTOM"},
-        max_num_seqs=1,
-        max_num_batched_tokens=512,
-        max_model_len=512,
-        kv_cache_memory_bytes=1024**3,
-        gr=dict(
-            beam_width=[width],
-            candidate_width=[width],
-            beam_batch_sizes=[1],
-            max_decode_steps=8,
-            constraint_mode="none",
-            prefix_policy="off",
-            prefill_graph_enabled=False,
-            beam_graph_enabled=False,
-            worker_decision=True,
-        ),
-    ) as llm:
+    with GRLLM(**_options(model, width)) as llm:
         short = [4, 5]
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
@@ -149,9 +154,81 @@ def _check_replay(llm: Any, width: int) -> None:
     assert runs[0] == runs[-1]
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]
+def _check_table(model: str, work: Path) -> None:
+    """Build a real three-level table and rescore every legal child of the retained parents."""
+    from itertools import product
+
+    import torch
+    from transformers import AutoConfig, AutoTokenizer
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_gr.constraints.artifact import save_constraint_table_artifact
+    from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
+    from vllm_gr.constraints.json_compiler import compile_relations_json
+    from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+    from vllm_gr.entrypoints.gr import GRLLM
+    from vllm_gr.sampling_params import BeamSearchParams
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    vocab = AutoConfig.from_pretrained(model).text_config.vocab_size
+    values = (range(15, 35), range(15, 19), range(19, 23))
+    triples = [tokenizer.convert_ids_to_tokens(list(t)) for t in product(*values)]
+    digest = compute_tokenizer_digest(tokenizer)
+    table = ConstraintTableArtifactCompiler(tokenizer, vocab, tokenizer_digest=digest).compile(
+        compile_relations_json(triples)
+    )
+    artifact = work / "table.safetensors"
+    checksum = save_constraint_table_artifact(table, artifact)
+    width = 4
+    options = _options(model, width)
+    options["gr"].update(
+        constraint_mode="table",
+        constraint_table=dict(
+            backend="cuda",
+            max_top_k=width,
+            format="constraint_table_v1",
+            path=str(artifact),
+            digests={"artifact": checksum, "tokenizer": digest},
+        ),
+        beam_width=[width] * 3,
+        candidate_width=[width] * 3,
+        max_decode_steps=3,
+    )
+    forward = LogitsProcessor.forward
+    logits: list[torch.Tensor] = []
+
+    def observe(*args: Any, **kwargs: Any) -> Any:
+        result = forward(*args, **kwargs)
+        assert result.dtype == torch.float32
+        logits.append(result.detach().clone())
+        return result
+
+    params = BeamSearchParams(beam_width=width, max_tokens=3, temperature=1.0, ignore_eos=True)
+    with GRLLM(**options, hf_overrides={"head_dtype": "float32"}) as llm:
+        with patch.object(LogitsProcessor, "forward", observe):
+            (output,) = llm.beam_search(
+                [{"prompt_token_ids": [4, 5]}], params, output_mode="full", use_tqdm=False
+            )
+    # The normalizer spans the whole [15, 35) projection window at each step.
+    beams: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
+    for scores, allowed in zip(logits, values, strict=True):
+        assert scores.shape == (len(beams), 20)
+        logprobs = scores.log_softmax(-1).tolist()
+        children = [
+            (path + (token,), score + logprobs[i][token - 15])
+            for i, (path, score) in enumerate(beams)
+            for token in allowed
+        ]
+        beams = sorted(children, key=lambda x: -x[1])[:width]
+    assert [tuple(s.tokens[-3:]) for s in output.sequences] == [path for path, _ in beams]
+    assert [s.cum_logprob for s in output.sequences] == pytest.approx(
+        [score for _, score in beams], abs=1e-5
+    )
+
+
+@pytest.mark.parametrize("width", [1, 4, 20, "table"], ids=["1", "4", "20", "fp32-table"])  # type: ignore[misc]
 @pytest.mark.timeout(600)  # type: ignore[misc]
-def test_qwen35_hybrid_prefill(width: int) -> None:
+def test_qwen35_hybrid_prefill(width: int | str) -> None:
     model = os.environ.get("VLLM_GR_QWEN35_MODEL", "")
     if not model:
         pytest.skip("Set VLLM_GR_QWEN35_MODEL to the local Qwen3.5-0.8B checkpoint")
@@ -165,4 +242,10 @@ def test_qwen35_hybrid_prefill(width: int) -> None:
 
 
 if __name__ == "__main__":
-    _run(sys.argv[1], int(sys.argv[2]))
+    if sys.argv[2] == "table":
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            _check_table(sys.argv[1], Path(directory))
+    else:
+        _run(sys.argv[1], int(sys.argv[2]))

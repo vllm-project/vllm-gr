@@ -356,6 +356,7 @@ def test_shared_flash_workspace_skips_a_different_head_dtype(
     monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
     workspace_support.initialize_beam_postprocess_workspaces(_flash_runner(head_dtype=head_dtype))
     assert allocate.call_args.kwargs["flash_logits_rows"] == rows
+    assert allocate.call_args.kwargs["logits_dtype"] == (head_dtype or torch.bfloat16)
 
 
 def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
