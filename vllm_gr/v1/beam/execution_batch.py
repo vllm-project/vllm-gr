@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import chain, repeat
 from typing import Literal, NoReturn, TypeGuard, TypeVar, cast
 
 from vllm_gr.config.beam_widths import stage_candidate_width
@@ -81,8 +82,6 @@ class BeamBatchExecutionView:
     # Candidates per beam row (columns), independent of ``beam_width`` (rows).
     # None keeps the pre-decoupling behaviour, K == beam_width.
     candidate_width: int | None = None
-    row_request_indices: tuple[int, ...] = field(init=False)
-    row_beam_indices: tuple[int, ...] = field(init=False)
     prompt_token_offsets: tuple[int, ...] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -169,27 +168,15 @@ class BeamBatchExecutionView:
         if self.kind == "prefill":
             if self.stage_index != 0 or self.decode_step is not None:
                 _fail("Prefill requires stage_index=0 and decode_step=None")
-            rows_per_request = 1
         elif self.kind == "decode":
             expected_step = self.stage_index - 1
             if self.stage_index == 0 or self.decode_step != expected_step:
                 _fail("Decode requires stage_index>0 and decode_step=stage_index-1")
             if not self.produces_output:
                 _fail("Decode must produce output")
-            rows_per_request = self.input_width
         else:
             _fail(f"kind must be 'prefill' or 'decode', got {self.kind!r}")
 
-        request_rows = tuple(
-            request_index
-            for request_index in range(len(self.request_ids))
-            for _ in range(rows_per_request)
-        )
-        beam_rows = tuple(
-            beam_index for _ in self.request_ids for beam_index in range(rows_per_request)
-        )
-        object.__setattr__(self, "row_request_indices", request_rows)
-        object.__setattr__(self, "row_beam_indices", beam_rows)
         object.__setattr__(self, "prompt_token_offsets", tuple(offsets))
 
     @classmethod
@@ -277,11 +264,19 @@ class BeamBatchExecutionView:
 
     @property
     def num_execution_rows(self) -> int:
-        return len(self.row_request_indices)
+        return self.batch_size * self.rows_per_request
+
+    @property
+    def row_request_indices(self) -> tuple[int, ...]:
+        return self.expand_per_request(range(self.batch_size))
+
+    @property
+    def row_beam_indices(self) -> tuple[int, ...]:
+        return tuple(range(self.rows_per_request)) * self.batch_size
 
     @property
     def row_request_ids(self) -> tuple[str, ...]:
-        return tuple(self.request_ids[index] for index in self.row_request_indices)
+        return self.expand_per_request(self.request_ids)
 
     def physical_row(self, request_index: int, beam_index: int = 0) -> int:
         """Return the request-major physical row for a logical Beam row."""
@@ -296,7 +291,7 @@ class BeamBatchExecutionView:
 
         if not _is_int(physical_row) or not 0 <= physical_row < self.num_execution_rows:
             _fail(f"physical_row must be in [0, {self.num_execution_rows}), got {physical_row!r}")
-        return self.row_request_indices[physical_row], self.row_beam_indices[physical_row]
+        return divmod(physical_row, self.rows_per_request)
 
     def rows_for_request(self, request_index: int) -> range:
         """Return the contiguous physical rows owned by one logical request."""
@@ -310,7 +305,8 @@ class BeamBatchExecutionView:
 
         if len(values) != self.batch_size:
             _fail(f"{name} must contain one value per request")
-        return tuple(value for value in values for _ in range(self.rows_per_request))
+        width = self.rows_per_request
+        return tuple(chain.from_iterable(repeat(value, width) for value in values))
 
     def validate_request_order(self, request_ids: Sequence[str]) -> None:
         """Reject a scheduler/runner view that split, mixed, or reordered the batch."""
@@ -354,17 +350,20 @@ class BeamBatchExecutionView:
 
         if self.kind != "decode":
             _fail("parent rows are only defined for Decode")
-        if len(parent_rows) != self.batch_size * self.output_width:
+        output_width = self.output_width
+        if len(parent_rows) != self.batch_size * output_width:
             _fail("parent_rows must contain one parent per output Beam row")
+        input_width = self.rows_per_request
+        num_execution_rows = self.num_execution_rows
         local: list[int] = []
         for child_row, parent_row in enumerate(parent_rows):
-            if not _is_int(parent_row) or not 0 <= parent_row < self.num_execution_rows:
+            if not _is_int(parent_row) or not 0 <= parent_row < num_execution_rows:
                 _fail(f"parent_rows[{child_row}] is outside the Decode row range")
-            child_request = child_row // self.output_width
-            parent_request = self.row_request_indices[parent_row]
+            child_request = child_row // output_width
+            parent_request, parent_beam = divmod(parent_row, input_width)
             if parent_request != child_request:
                 _fail(f"parent_rows[{child_row}] crosses a logical request boundary")
-            local.append(self.row_beam_indices[parent_row])
+            local.append(parent_beam)
         return tuple(local)
 
     def _request_index(self, request_index: int) -> int:
