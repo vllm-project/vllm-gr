@@ -626,9 +626,13 @@ def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatc
     from vllm_gr.platforms.npu.ops import xllm
 
     table = _table()
-    for binding in (None, SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
+    monkeypatch.setattr(xllm, "custom_ops", lambda: None)
+    monkeypatch.setattr(xllm, "has_op", lambda name: False)
+    with pytest.raises(RuntimeError, match="requires the ops-rec"):
+        AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
+    for binding in (SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
         monkeypatch.setattr(xllm, "custom_ops", Mock(return_value=binding))
-        with pytest.raises(RuntimeError, match="custom_ops_lib"):
+        with pytest.raises(RuntimeError, match="does not register rec_constrained_topk"):
             AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
 
 
@@ -642,6 +646,7 @@ def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> No
 
     op = Mock(side_effect=reference)
     monkeypatch.setattr(xllm, "custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op))
+    monkeypatch.setattr(xllm, "has_op", lambda name: name == "rec_constrained_topk")
     table = _table()
     backend = AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
     try:

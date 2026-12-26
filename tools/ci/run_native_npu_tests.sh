@@ -16,7 +16,21 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 # This is a prepared native NPU image, not a legacy vendor runtime.
 # Do not select physical devices here: CI provides device visibility.
-python3 -c 'import importlib.util; import torch, torch_npu, custom_ops_lib; assert importlib.util.find_spec("vllm_ascend") is None; assert torch.npu.is_available()'
+# Importing ops_rec succeeds without an operator when its loader selects a
+# chip family that the image does not carry, so the required operators are
+# resolved explicitly.
+python3 - <<'PY'
+import importlib.util
+
+import torch
+import torch_npu
+import ops_rec
+from vllm_gr.platforms.npu.ops.xllm import REQUIRED_OPS, require_ops
+
+assert importlib.util.find_spec("vllm_ascend") is None
+assert torch.npu.is_available()
+require_ops(*REQUIRED_OPS)
+PY
 runtime_spec=$(mktemp)
 if ! python3 tools/ci/resolve_runtime.py resolve --device npu --output "$runtime_spec"; then
     rm -f "$runtime_spec"

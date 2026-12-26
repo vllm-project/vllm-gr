@@ -30,6 +30,9 @@ class LoadConfig:
 def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     events = []
     state = SimpleNamespace(distributed=False, workspace=False)
+    # The image's build target must not leak into host contract tests; the
+    # cases that exercise it set it explicitly.
+    monkeypatch.delenv("OPS_REC_BUILT_SOC", raising=False)
 
     def module(name: str, **attrs: Any) -> Any:
         result = ModuleType(name)
@@ -666,8 +669,37 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     native.distributed.init_distributed_environment.assert_not_called()
 
 
-def test_runtime_accepts_ascend_950_soc(native: SimpleNamespace) -> None:
-    native.npu.get_soc_version.return_value = 260
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("built_soc", "soc", "accepted"),
+    [
+        ("ascend910b", 220, True),
+        ("ascend910b", 260, False),
+        ("ascend950", 260, True),
+        ("ascend950", 220, False),
+    ],
+)
+def test_runtime_checks_soc_against_the_image_build_target(
+    native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    built_soc: str,
+    soc: int,
+    accepted: bool,
+) -> None:
+    monkeypatch.setenv("OPS_REC_BUILT_SOC", built_soc)
+    native.npu.get_soc_version.return_value = soc
+    assert native.runtime.is_a2_soc(soc) is (soc == 220)
+    if accepted:
+        native.runtime.check_device()
+        return
+    with pytest.raises(RuntimeError, match=f"built for {built_soc} but the bound SoC is {soc}"):
+        native.runtime.check_device()
+
+
+@pytest.mark.parametrize("soc", [220, 260])  # type: ignore[misc]
+def test_runtime_accepts_either_soc_without_a_build_target(
+    native: SimpleNamespace, soc: int
+) -> None:
+    native.npu.get_soc_version.return_value = soc
     native.runtime.check_device()
 
 

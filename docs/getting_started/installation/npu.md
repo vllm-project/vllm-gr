@@ -19,8 +19,8 @@ empty-device runtime. Native Ascend does not load the vLLM-Ascend provider.
 
 The [runtime constraints](../../../docker/ascend/runtime-constraints.txt)
 pin the Python packages. The build installs Triton 3.6.0 followed by
-Triton-Ascend 3.6.0.post2 and provides the xLLM CANN operators and
-`custom_ops_lib` binding.
+Triton-Ascend 3.6.0.post2 and installs the ops-rec wheel providing the six
+fused Beam operators on `torch.ops.ops_rec`.
 
 Torch 2.14 requires C++20 for extensions that include its headers.
 The image applies a [Torch launcher patch](../../../docker/ascend/triton-torch-cxx20.patch)
@@ -46,7 +46,28 @@ dispatch patch and installs the checkout in `/opt/vllm-gr`.
 
 If the runtime and operators above are already available, install GR from
 the repository root. The Python package alone cannot provision CANN,
-the host driver or the xLLM operators.
+the host driver or the ops-rec operators. Run
+`bash tools/npu/install_ops_rec.sh` to build and verify the ops-rec wheel on
+an Ascend host. The script records the source revision of the wheel it built
+and the chip variant it was built for, and rebuilds the wheel when either
+differs from the current build. Each pinned revision gets its own checkout
+under `third_party/`; a checkout passed with `OPS_REC_DIR` must already
+contain the pinned revision. Then load the installed package environment in
+the shell that launches workers:
+
+```bash
+source tools/npu/ops_rec_env.sh && load_ops_rec_env
+```
+
+The chained command stops when the helper file is missing and also works in
+shells running with `set -u`. Confirm that the operator paths are loaded:
+
+```bash
+case ":${ASCEND_CUSTOM_OPP_PATH:-}:" in
+  *":$(ops_rec_package_dir)/opp/"*) echo "ops-rec operators are loaded" ;;
+  *) echo "ops-rec operators are missing from ASCEND_CUSTOM_OPP_PATH" >&2 ;;
+esac
+```
 
 ```bash
 export VLLM_GR_TARGET_DEVICE=npu

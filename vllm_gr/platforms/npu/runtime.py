@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Compatibility checks for the first independent Ascend runtime stack."""
 
+import os
 from functools import wraps
 
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.npu.soc import is_supported_soc
+from vllm_gr.platforms.npu.soc import is_a2_soc, is_supported_soc
 
 
 def check_runtime() -> dict[str, str]:
@@ -42,6 +43,11 @@ def check_device() -> None:
     soc = torch.npu.get_soc_version()
     if not is_supported_soc(soc):
         raise RuntimeError(f"The native Ascend backend does not support SoC {soc}")
+    built_soc = os.environ.get("OPS_REC_BUILT_SOC")
+    if (built_soc == "ascend910b" and not is_a2_soc(soc)) or (
+        built_soc == "ascend950" and soc != 260
+    ):
+        raise RuntimeError(f"The image was built for {built_soc} but the bound SoC is {soc}")
 
 
 def install_npu_allocator_compat() -> bool:

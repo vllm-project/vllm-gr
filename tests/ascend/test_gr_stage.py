@@ -210,7 +210,7 @@ def test_platform_limits_and_eager_stage_receipts(
     assert platform.requires_beam_only
 
     calls = []
-    ops: Any = ModuleType("custom_ops_lib")
+    ops: Any = ModuleType("ops_rec_fake")
 
     def write(
         pool_k: torch.Tensor,
@@ -244,7 +244,10 @@ def test_platform_limits_and_eager_stage_receipts(
 
     ops.cache_unshared_kv = write
     ops.x_attention = xattention
-    monkeypatch.setitem(__import__("sys").modules, "custom_ops_lib", ops)
+    from vllm_gr.platforms.npu.ops import xllm
+
+    monkeypatch.setattr(xllm, "custom_ops", lambda: ops)
+    monkeypatch.setattr(xllm, "has_op", lambda name: callable(getattr(ops, name, None)))
     monkeypatch.setitem(__import__("sys").modules, "torch_npu", None)
 
     runner = v.AscendModelRunner(config, torch.device("cpu"))
@@ -972,25 +975,43 @@ def test_warmup_preserves_growing_beam_schedule_under_row_budget() -> None:
     assert (4, (32, 64, 64), candidates) in shapes
 
 
-def test_xllm_loader_preloads_only_if_binding_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.platforms.npu.ops import xllm
+def test_ops_rec_trace_logs_only_real_dispatches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
 
-    binding = ModuleType("custom_ops_lib")
-    binding.x_attention = lambda: None  # type: ignore[attr-defined]
-    preloads: list[bool] = []
+    from vllm_gr.platforms.npu.ops import ops_rec_loader as loader
 
-    def import_binding(name: str) -> ModuleType:
-        assert name == "custom_ops_lib"
-        if not preloads:
-            raise ImportError("missing shared library")
-        return binding
+    namespace = SimpleNamespace(
+        cache_unshared_kv=lambda *args: None,
+        x_attention=lambda *args: None,
+    )
+    logger = Mock()
+    monkeypatch.setattr(loader, "_namespace", lambda: namespace)
+    monkeypatch.setattr(loader, "_CACHED", loader.OpsRecOperators())
+    monkeypatch.setattr(loader, "_PROBED", True)
+    monkeypatch.setattr(loader, "_RESOLVED", {})
+    monkeypatch.setattr(loader, "_TRACED", set())
+    monkeypatch.setattr(loader, "_LOGGER", logger)
+    monkeypatch.setenv("VLLM_GR_OPS_REC_TRACE", "1")
 
-    monkeypatch.setattr(xllm, "import_module", import_binding)
-    monkeypatch.setattr(xllm, "load_xllm_ops", lambda: preloads.append(True))
-    assert xllm.require_ops("x_attention") is binding
-    assert xllm.has_op("x_attention")
-    assert not xllm.has_op("missing_op")
-    assert preloads == [True]
+    assert loader.has_op("cache_unshared_kv")
+    assert loader.has_op("x_attention")
+    assert not loader.has_op("select_unshared_kv")
+    logger.info.assert_not_called()
+
+    ops = loader.custom_ops()
+    assert ops is not None
+    # A backend resolves an operator once and keeps the callable, so the trace
+    # waits for its first call instead of firing at the lookup.
+    cached = ops.cache_unshared_kv
+    logger.info.assert_not_called()
+    args = (object(),) * 9
+    ops.x_attention(*args)
+    ops.x_attention(*args)
+    cached()
+    assert [call.args for call in logger.info.call_args_list] == [
+        ("ops-rec dispatch -> torch.ops.ops_rec.%s", "x_attention"),
+        ("ops-rec dispatch -> torch.ops.ops_rec.%s", "cache_unshared_kv"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1115,15 +1136,3 @@ def test_mixed_legacy_beam_data_rejected_before_dispatch(native: SimpleNamespace
     finally:
         execution.close()
         wrapper.close()
-
-
-def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing-binding probe must not see an installed or cached binding."""
-    import sys
-
-    from vllm_gr.platforms.npu.ops import xllm
-
-    monkeypatch.setitem(sys.modules, "custom_ops_lib", None)
-    monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)
-    assert xllm.custom_ops() is None
-    assert xllm.has_op("rec_constrained_topk") is False

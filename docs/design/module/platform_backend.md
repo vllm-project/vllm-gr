@@ -347,7 +347,7 @@ consumes GR Prefill and Decode metadata during eager execution and graph replay.
 CUDA dense-prefill selection lives in
 [attention/backends/cuda/beam_attn.py](../../../vllm_gr/v1/attention/backends/cuda/beam_attn.py).
 [Ascend Beam Decode](../../../vllm_gr/platforms/npu/ops/xattention.py)
-uses xLLM XAttention with shared paged prompt KV and per-beam suffix KV.
+uses the ops-rec XAttention operator with shared paged prompt KV and per-beam suffix KV.
 
 `BeamAttentionMetadata` contains shared batch geometry and Beam session state.
 Concrete builders construct their own metadata types on ordinary builds, graph
