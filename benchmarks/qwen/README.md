@@ -155,3 +155,60 @@ Each measured round records the original request latencies and interpolates
 p50 and p95 linearly across its sorted samples. The top-level percentile
 medians are medians across measured rounds. Warmup and profiler runs are
 excluded.
+
+## Qwen3.5 Beam correctness reference
+
+Use a local Qwen3.5-0.8B safetensors snapshot with its tokenizer and a
+Transformers version that supports Qwen3.5. From the repository root, run
+the following command with a new output path.
+
+```bash
+python -m benchmarks.qwen.beam_reference \
+  --model-dir /path/to/Qwen3.5-0.8B --device cpu \
+  --prompt-ids 4 5 --beam-width 2 --steps 3 --output reference.json
+```
+
+The reference runs a separate Transformers forward pass on the full prompt
+and each surviving suffix with caching disabled. It feeds the resulting
+candidates to the NumPy Beam selector. This checks small fixed-width cases
+independently of the GR scheduler, shared state and CUDA kernels. It does
+not enable hybrid models in the GR engine or measure serving latency.
+
+By default all vocabulary tokens are eligible. For a three-step SID search,
+add `--table /path/to/table.safetensors` using a single-Trie
+`constraint_table_v1` artifact built with the same tokenizer. When comparing
+to a sliced LM head, also pass `--slice-head`. This limits the log-softmax
+denominator to the continuous window spanning all three levels, including
+ineligible tokens inside that window. The model still computes full logits.
+The reference computes log-softmax in FP64 so that small probabilities
+across a large vocabulary contribute to each parent's denominator. It rounds
+selected log probabilities to FP32 before accumulating beam scores in FP32.
+
+For strict path comparisons, choose inputs with clear gaps between logits
+at each parent's Top-K cutoff and between cumulative scores at the global
+beam cutoff and in the final ranking.
+
+At the first divergence, check for an exact tie at the per-parent cutoff.
+With equal logits for legal IDs `[1, 3]` and width 1, the reference and the
+CUDA constrained Top-K kernel keep ID 1 because it comes first in the table.
+A backend without deterministic tie-breaking may keep ID 3 at the same
+score, changing all later prefixes.
+
+Even when both implementations select the same token IDs for each parent,
+rounding differences between CUDA's FP32 logsumexp and the reference's
+FP64 log-softmax can reverse close rankings across parents. Before
+investigating recurrent state or the KV cache, compare the gap in
+`cumulative_logprob` with the scoring differences between implementations.
+
+- If only the final order differs, compare the paths that swapped ranks.
+- If different paths survive at beam width `W`, compare ranks `W` and
+  `W + 1` before pruning. The trace only records survivors, so you may
+  need to recompute the discarded path's score.
+
+The output records input IDs, file digests, model dtype and search settings.
+Each list in `trace` contains only live paths, with zero-based `parent` indices
+into the previous list (the prompt is row zero initially). Compare intermediate
+rows in parent-grouped execution order and final rows in score order. Check
+each token path, incremental `logprob` and FP32 `cumulative_logprob`. The
+per-parent candidate count equals the beam width. Temperature and length
+penalty are one, and EOS does not end a path early.
