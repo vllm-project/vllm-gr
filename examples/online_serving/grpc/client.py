@@ -14,7 +14,7 @@ from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2 as pb
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2_grpc as rpc
 
 
-def generate(stub, rows, *, width=4, max_new_tokens=3):
+def generate(stub, rows, *, width=4, max_new_tokens=3, binary_beam_output=False):
     batch_id = uuid.uuid4().hex
     requests = []
     for index, row in enumerate(rows):
@@ -35,7 +35,9 @@ def generate(stub, rows, *, width=4, max_new_tokens=3):
             )
         )
     response = stub.GenerateBatch(
-        pb.BatchGenerateRequest(batch_id=batch_id, requests=requests),
+        pb.BatchGenerateRequest(
+            batch_id=batch_id, requests=requests, binary_beam_output=binary_beam_output
+        ),
         timeout=120,
     )
     if response.batch_id != batch_id or len(response.items) != len(requests):
@@ -44,6 +46,22 @@ def generate(stub, rows, *, width=4, max_new_tokens=3):
     for index, item in enumerate(response.items):
         if item.request_id != requests[index].request_id:
             raise ValueError("response item order changed")
+        # The server can fall back to offsets independently for each input.
+        if item.HasField("binary_beams"):
+            columns = item.binary_beams
+            count, steps = columns.count, columns.steps
+            if (
+                not 1 <= count <= width
+                or steps == 0
+                or steps != max_new_tokens
+                or len(columns.output_ids_i32_le) != count * steps * 4
+                or len(columns.cumulative_logprobs_f32_le) != count * 4
+            ):
+                raise ValueError("incomplete binary beam output")
+            ids = np.frombuffer(columns.output_ids_i32_le, dtype="<i4")
+            scores = np.frombuffer(columns.cumulative_logprobs_f32_le, dtype="<f4")
+            items.append(dict(token_ids=ids.reshape(count, steps).tolist(), scores=scores.tolist()))
+            continue
         beams = item.beams
         flat, offsets = list(beams.output_ids), list(beams.output_offsets)
         count = len(offsets) - 1
@@ -72,6 +90,9 @@ def main():
         description="Send a OneRec prompt or random token IDs for a tiny-model smoke test."
     )
     parser.add_argument("--address", default="127.0.0.1:50051")
+    parser.add_argument(
+        "--binary-beam-output", action="store_true", help="Request binary columns where available"
+    )
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--tokens", type=int, default=4)
     parser.add_argument("--vocab-size", type=int, default=128)
@@ -101,7 +122,11 @@ def main():
         )
     with grpc.insecure_channel(args.address) as channel:
         result = generate(
-            rpc.VllmEngineStub(channel), rows, width=args.width, max_new_tokens=args.max_new_tokens
+            rpc.VllmEngineStub(channel),
+            rows,
+            width=args.width,
+            max_new_tokens=args.max_new_tokens,
+            binary_beam_output=args.binary_beam_output,
         )
     if args.model:
         result["choices"] = [

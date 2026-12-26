@@ -59,7 +59,9 @@ defines field types and optional metadata.
 
 ## Binary Beam results
 
-Decode each batch item using the fields the server returned.
+Request packed output with the example client's `--binary-beam-output` flag.
+This changes the wire format only. Read each item using the fields returned
+by the server.
 
 | Fields | Representation |
 | --- | --- |
