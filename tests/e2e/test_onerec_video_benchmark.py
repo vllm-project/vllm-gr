@@ -19,7 +19,6 @@ from typing import Any, cast
 import pytest
 
 from tests.helpers.baseline import get_baseline_path, select_hardware_baseline
-from tests.helpers.datasets import download_datasets
 from tests.helpers.paths import REPO_ROOT
 from tools.ci.read_benchmark_metrics import (
     ACCURACY_KEYS,
@@ -199,17 +198,11 @@ def run_module(module: str, *args: str) -> None:
     subprocess.run([sys.executable, "-m", module, *args], cwd=REPO_ROOT, check=True)
 
 
-def test_onerec_video_benchmark() -> None:
-    model_path = os.environ.get("VLLM_GR_TEST_MODEL")
-    model = "OpenOneRec/OneRec-1.7B"
-    if model_path:
-        local_model = Path(model_path).resolve()
-        assert (local_model / "config.json").is_file(), f"Model config missing in {local_model}"
-        model = str(local_model)
-
+def test_onerec_video_benchmark(request: pytest.FixtureRequest) -> None:
     device, accelerator = detect_accelerator()
     policy = resolve_device_baseline(device, accelerator)
-    dataset = download_datasets()
+    model = str(request.getfixturevalue("onerec_model"))
+    dataset: Path = request.getfixturevalue("onerec_dataset")
     backend = "npu" if device == "npu" else "cuda"
     accuracy_mode = policy["ACCURACY_FAILURE_MODE"]
     accuracy_gates = [float(policy[key]) for key in ACCURACY_THRESHOLDS]

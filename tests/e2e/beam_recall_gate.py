@@ -18,7 +18,6 @@ from benchmarks.beam_search import compare_recall_baseline
 from benchmarks.beam_search.compare_recall_baseline import write_summary
 from benchmarks.beam_search.recall_diagnostics import effective_attention
 from tests.helpers.baseline import read_baseline
-from tests.helpers.datasets import download_datasets
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import write_json
 from tools.ci import cuda_devices
@@ -86,46 +85,17 @@ def _run_logged(command: list[str], env: dict[str, str], log: Path) -> None:
         raise subprocess.CalledProcessError(status, command)
 
 
-def _prepare_inputs(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
-    dataset = download_datasets()
-    triples = {}
-    for mapping in ("sid2pid", "sid2iid"):
-        catalog = tmp_path / f"{mapping}_catalog.json"
-        subprocess.run(
-            [
-                sys.executable,
-                "benchmarks/open_one_rec/tools/convert_catalog.py",
-                "--dataset-path",
-                str(dataset),
-                "--mapping-file",
-                f"{mapping}.json",
-                "--output-path",
-                str(catalog),
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "tools/constraints/build_constraint_triples.py",
-                "--catalog",
-                str(catalog),
-                "--output",
-                str(tmp_path / f"{mapping}_triples.json"),
-                "--begin",
-                "<|sid_begin|>",
-                "--end",
-                "<|sid_end|>",
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-        )
-        triples[mapping] = tmp_path / f"{mapping}_triples.json"
-    return dataset, triples
+def _prepare_inputs(request: pytest.FixtureRequest) -> tuple[Path, dict[str, Path]]:
+    # Request the session fixtures only after the gate and baseline checks.
+    dataset: Path = request.getfixturevalue("onerec_dataset")
+    pid: Path = request.getfixturevalue("onerec_pid_constraints")
+    iid: Path = request.getfixturevalue("onerec_iid_constraints")
+    return dataset, {"sid2pid": pid / "triples.json", "sid2iid": iid / "triples.json"}
 
 
-def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
+def run_recall(
+    tmp_path: Path, *, device: Literal["cuda", "npu"], request: pytest.FixtureRequest
+) -> None:
     if not (output := os.environ.get("V1_RECALL_OUTPUT_DIR", "")):
         pytest.skip("Set V1_RECALL_OUTPUT_DIR to opt in to the Beam Search Recall benchmark")
     npu = device == "npu"
@@ -167,7 +137,7 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
     from huggingface_hub import snapshot_download
 
     model_path = snapshot_download(repo_id=model, revision=revision)
-    dataset, triples = _prepare_inputs(tmp_path)
+    dataset, triples = _prepare_inputs(request)
     # Compiled constraint tables stay in pytest's temporary directory, outside
     # the uploaded results tree.
     output_dir.mkdir(parents=True, exist_ok=True)
