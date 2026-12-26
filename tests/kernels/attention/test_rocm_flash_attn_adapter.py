@@ -7,6 +7,11 @@ import math
 import pytest
 import torch
 
+from tests.helpers.attention_reference import (
+    dense_attention_reference,
+    gather_paged_kv_reference,
+)
+
 pytestmark = [pytest.mark.gpu_test, pytest.mark.l2]
 
 
@@ -16,14 +21,6 @@ def _require_rocm_flash_attn() -> None:
     if not torch.cuda.is_available() or not current_platform.is_rocm():
         pytest.skip("requires a ROCm GPU")
     pytest.importorskip("flash_attn")
-
-
-def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
-    group = q.shape[1] // k.shape[1]
-    k = k.float().repeat_interleave(group, 1)
-    v = v.float().repeat_interleave(group, 1)
-    scores = torch.einsum("qhd,khd->hqk", q.float(), k) * scale
-    return torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
 
 
 @pytest.mark.parametrize("prefix_lens", [(200, 37), (128, 1)])  # type: ignore[misc]
@@ -111,16 +108,16 @@ def test_rocm_cascade_matches_full_attention(prefix_lens: tuple[int, int]) -> No
     merge_attn_states(out, prefix_out, prefix_lse, suffix_out, suffix_lse)
 
     for request, length in enumerate(prefix_lens):
-        table = block_table[request, : math.ceil(length / block)].long()
-        prefix_k = key_cache[table].reshape(-1, kv_heads, dim)[:length]
-        prefix_v = value_cache[table].reshape(-1, kv_heads, dim)[:length]
+        prefix_k = gather_paged_kv_reference(key_cache, block_table[request], length)
+        prefix_v = gather_paged_kv_reference(value_cache, block_table[request], length)
         for beam in range(beams):
             row = request * beams + beam
             own = slice(row * steps, (row + 1) * steps)
-            expected = _reference(
+            expected, _ = dense_attention_reference(
                 query[row : row + 1],
                 torch.cat([prefix_k, suffix_k[own]]),
                 torch.cat([prefix_v, suffix_v[own]]),
-                scale,
+                scale=scale,
+                causal=False,
             )
             torch.testing.assert_close(out[row : row + 1].float(), expected, atol=2e-2, rtol=2e-2)

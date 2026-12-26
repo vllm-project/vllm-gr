@@ -16,8 +16,8 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from torch.nn import functional as F
 
+from tests.helpers.attention_reference import dense_attention_reference
 from vllm_gr.platforms.npu.input_batch import RequestState, prepare_input_batch
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -459,18 +459,8 @@ def test_runner_collects_only_owned_layer_configs(native_attention: SimpleNamesp
 
 
 def oracle(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    q_len = q.shape[0]
-    seq_len = k.shape[0]
-    q = q.transpose(0, 1).unsqueeze(0).float()
-    ratio = q.shape[1] // k.shape[1]
-    k = k.transpose(0, 1).unsqueeze(0).repeat_interleave(ratio, 1).float()
-    v = v.transpose(0, 1).unsqueeze(0).repeat_interleave(ratio, 1).float()
-    allowed = torch.arange(seq_len)[None, :] <= torch.arange(seq_len - q_len, seq_len)[:, None]
-    return (
-        F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, scale=128**-0.5)
-        .squeeze(0)
-        .transpose(0, 1)
-    )
+    expected, _ = dense_attention_reference(q, k, v, scale=128**-0.5)
+    return expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]

@@ -23,6 +23,11 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache
 
+from tests.helpers.attention_reference import (
+    dense_attention_reference,
+    gather_paged_kv_reference,
+    segmented_attention_reference,
+)
 from tests.kernels.attention.cascade_beam_attn_cases import (
     GPU_CASCADE_CASES,
     GPU_PARAM_NAMES,
@@ -72,49 +77,10 @@ DTYPES = [torch.float16, torch.bfloat16]
 
 
 def run_reference_attention(inputs: BeamAttnInputs) -> torch.Tensor:
-    dense_k = []
-    dense_v = []
-    seqlens_k = []
-    seqlens_q = []
-
-    for _, b_uncached, beam_k, beam_v in iter_beam_segments(inputs):
-        dense_k.append(beam_k)
-        dense_v.append(beam_v)
-        seqlens_k.append(beam_k.shape[0])
-        seqlens_q.append(b_uncached)
-
-    k_tensor = torch.cat(dense_k, dim=0)
-    v_tensor = torch.cat(dense_v, dim=0)
-
-    cu_seqlens_k = (
-        torch.tensor([0] + seqlens_k, dtype=torch.int32, device=inputs.query.device)
-        .cumsum(dim=0)
-        .to(torch.int32)
+    """Evaluate independent beam histories without materializing the whole batch."""
+    return segmented_attention_reference(
+        inputs.query, iter_beam_segments(inputs), scale=inputs.scale, soft_cap=inputs.soft_cap
     )
-    cu_seqlens_q = (
-        torch.tensor([0] + seqlens_q, dtype=torch.int32, device=inputs.query.device)
-        .cumsum(dim=0)
-        .to(torch.int32)
-    )
-
-    output = torch.zeros_like(inputs.query)
-    flash_attn_varlen_func(
-        q=inputs.query[: cu_seqlens_q[-1]],
-        k=k_tensor,
-        v=v_tensor,
-        out=output[: cu_seqlens_q[-1]],
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max(seqlens_q),
-        max_seqlen_k=max(seqlens_k),
-        softmax_scale=inputs.scale,
-        causal=True,
-        window_size=(-1, -1),
-        softcap=inputs.soft_cap,
-        fa_version=inputs.fa_version,
-    )
-    torch.accelerator.synchronize()
-    return output
 
 
 # Every case and head layout runs every dtype, soft cap and FA version; batch, beam,
@@ -313,6 +279,8 @@ def test_native_kv_layout_prefill(layout: KVCacheLayout, dtype: torch.dtype) -> 
     layer = SimpleNamespace(_k_scale=scale, _v_scale=scale)
     output = torch.empty_like(query)
     impl.forward(layer, query, key[15:], value[15:], cache, metadata, output=output)
+    # Keep the low-precision native-layout parity check: an FP32 mathematical
+    # oracle can round to a different BF16 value at this test's tight tolerance.
     reference = flash_attn_varlen_func(
         q=query,
         k=key,
@@ -410,11 +378,8 @@ def test_native_kv_layout_incremental_pool(layout: KVCacheLayout, dtype: torch.d
         # Independent dense FP32 attention over prefix plus each beam's suffix.
         dense_k = torch.cat((prefix_k.expand(width, -1, -1, -1), suffix_k[:, : step + 1]), 1)
         dense_v = torch.cat((prefix_v.expand(width, -1, -1, -1), suffix_v[:, : step + 1]), 1)
-        dense_k = dense_k.float().repeat_interleave(2, dim=2)
-        dense_v = dense_v.float().repeat_interleave(2, dim=2)
-        scores = torch.einsum("bhd,bthd->bht", query.float(), dense_k) * impl.scale
-        reference = torch.einsum("bht,bthd->bhd", scores.softmax(-1), dense_v)
-        torch.testing.assert_close(output.float(), reference, atol=1e-3, rtol=1e-3)
+        reference, _ = dense_attention_reference(query[:, None], dense_k, dense_v, scale=impl.scale)
+        torch.testing.assert_close(output.float(), reference[:, 0], atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(
             context.pools[1].unshared_key[slot, :, :, step], suffix_k[:, step]
         )
@@ -494,8 +459,8 @@ def test_incremental_forward_append_reorder_matches_dense(
                 forward()
         torch.cuda.current_stream().wait_stream(capture_stream)
 
-    prefix_k = inputs.key_cache[inputs.block_tables[0].long()].flatten(0, 1)[:19]
-    prefix_v = inputs.value_cache[inputs.block_tables[0].long()].flatten(0, 1)[:19]
+    prefix_k = gather_paged_kv_reference(inputs.key_cache, inputs.block_tables[0], 19)
+    prefix_v = gather_paged_kv_reference(inputs.value_cache, inputs.block_tables[0], 19)
     history_k = key.new_empty(width, 0, kv_heads, dim)
     history_v = value.new_empty(width, 0, kv_heads, dim)
     parents = torch.tensor([1, 1, 3, 0], device="cuda", dtype=torch.long)
@@ -516,12 +481,11 @@ def test_incremental_forward_append_reorder_matches_dense(
             forward()
         dense_k = torch.cat((prefix_k[None].expand(width, -1, -1, -1), history_k), dim=1)
         dense_v = torch.cat((prefix_v[None].expand(width, -1, -1, -1), history_v), dim=1)
-        dense_k = dense_k.float().repeat_interleave(heads // kv_heads, dim=2)
-        dense_v = dense_v.float().repeat_interleave(heads // kv_heads, dim=2)
-        weights = torch.einsum("whd,wlhd->whl", query.float(), dense_k) * inputs.scale
-        expected = torch.einsum("whl,wlhd->whd", weights.softmax(-1), dense_v)
+        expected, _ = dense_attention_reference(
+            query[:, None], dense_k, dense_v, scale=inputs.scale
+        )
         tolerance = 4e-3 if dtype == torch.bfloat16 else 5e-4
-        torch.testing.assert_close(output.float(), expected, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(output.float(), expected[:, 0], atol=tolerance, rtol=tolerance)
         torch.testing.assert_close(kv_cache, saved_prefix, atol=0, rtol=0)
         if step + 1 < steps:
             session.step_complete(parents)

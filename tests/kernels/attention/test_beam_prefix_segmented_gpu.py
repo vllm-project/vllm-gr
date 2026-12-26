@@ -6,6 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.attention_reference import (
+    dense_attention_reference,
+    gather_paged_kv_reference,
+)
 from vllm_gr.v1.attention.backends.beam_attn_gpu import prefix_attention
 from vllm_gr.v1.attention.backends.beam_prefix_policy import PrefixPlan
 
@@ -57,15 +61,16 @@ def test_ragged_prefix_empty_tail_and_graph_replay(version, splits, segments):
                 assert torch.count_nonzero(state.out[begin:end]) == 0
                 assert torch.isneginf(state.lse[:, begin:end]).all()
                 continue
-            keys = k[table[b].long()].flatten(0, 1)[:length].float().repeat_interleave(2, 1)
-            values = v[table[b].long()].flatten(0, 1)[:length].float().repeat_interleave(2, 1)
-            score = torch.einsum("qhd,khd->qhk", q[begin:end].float(), keys) * dim**-0.5
-            expected = torch.einsum("qhk,khd->qhd", score.softmax(-1), values)
+            keys = gather_paged_kv_reference(k, table[b], length)
+            values = gather_paged_kv_reference(v, table[b], length)
+            expected, expected_lse = dense_attention_reference(
+                q[begin:end], keys, values, scale=dim**-0.5, causal=False
+            )
             torch.testing.assert_close(
                 state.out[begin:end].float(), expected, atol=0.015, rtol=0.02
             )
             torch.testing.assert_close(
-                state.lse[:, begin:end], score.logsumexp(-1).T, atol=0.003, rtol=0.002
+                state.lse[:, begin:end], expected_lse, atol=0.003, rtol=0.002
             )
 
     check(run(), [0, 1, 4, 6], [0, 19, 129])
@@ -124,16 +129,16 @@ def test_segmented_prefix_and_fused_suffix_graph():
         )
 
     def check(prefix_len, suffix_len):
-        pk = k.flatten(0, 1)[:prefix_len].float().repeat_interleave(2, 1)
-        pv = v.flatten(0, 1)[:prefix_len].float().repeat_interleave(2, 1)
-        sk = suffix_k[0, :, :, :suffix_len].float().repeat_interleave(2, 1)
-        sv = suffix_v[0, :, :, :suffix_len].float().repeat_interleave(2, 1)
-        ps = torch.einsum("qhd,khd->qhk", q.float(), pk) * dim**-0.5
-        ss = torch.einsum("qhd,qhkd->qhk", q.float(), sk) * dim**-0.5
-        weights = torch.cat((ps, ss), -1).softmax(-1)
-        expected = torch.einsum("qhk,khd->qhd", weights[:, :, :prefix_len], pv)
-        expected += torch.einsum("qhk,qhkd->qhd", weights[:, :, prefix_len:], sv)
-        torch.testing.assert_close(output.float(), expected, atol=0.015, rtol=0.02)
+        pk = gather_paged_kv_reference(k, meta.prefix_block_table[0], prefix_len)
+        pv = gather_paged_kv_reference(v, meta.prefix_block_table[0], prefix_len)
+        sk = suffix_k[0, :, :, :suffix_len].transpose(1, 2)
+        sv = suffix_v[0, :, :, :suffix_len].transpose(1, 2)
+        dense_k = torch.cat((pk[None].expand(width, -1, -1, -1), sk), dim=1)
+        dense_v = torch.cat((pv[None].expand(width, -1, -1, -1), sv), dim=1)
+        expected, _ = dense_attention_reference(
+            q[:, None], dense_k, dense_v, scale=dim**-0.5, causal=False
+        )
+        torch.testing.assert_close(output.float(), expected[:, 0], atol=0.015, rtol=0.02)
 
     run()
     check(129, 2)

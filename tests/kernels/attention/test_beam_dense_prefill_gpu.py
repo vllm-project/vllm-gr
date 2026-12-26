@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.attention_reference import dense_attention_reference
 from vllm_gr.v1.attention.backends import beam_attn_gpu
 from vllm_gr.v1.attention.backends.beam_attn_gpu import prefill_attention
 
@@ -72,18 +73,9 @@ def _case(query_lengths, context_lengths=None, padding=0):
         seq_lens_cpu=kv_lengths,
     )
     expected = torch.empty(total, HEADS, DIM, device="cuda", dtype=torch.float32)
-    for b, (q_len, c_len) in enumerate(zip(query_lengths, context_lengths)):
-        query = q[starts[b] : starts[b + 1]].float()
-        keys = full_k[b].float().repeat_interleave(HEADS // KV_HEADS, 1)
-        values = full_v[b].float().repeat_interleave(HEADS // KV_HEADS, 1)
-        score = torch.einsum("qhd,khd->hqk", query, keys) * SCALE
-        # Query i sits at absolute position c_len + i.
-        visible = torch.arange(c_len + q_len, device="cuda")[None, :] <= (
-            c_len + torch.arange(q_len, device="cuda")[:, None]
-        )
-        score = score.masked_fill(~visible, float("-inf"))
-        expected[starts[b] : starts[b + 1]] = torch.einsum(
-            "hqk,khd->qhd", score.softmax(-1), values
+    for b in range(len(query_lengths)):
+        expected[starts[b] : starts[b + 1]], _ = dense_attention_reference(
+            q[starts[b] : starts[b + 1]], full_k[b], full_v[b], scale=SCALE
         )
     return q, k, v, key_cache, value_cache, meta, expected
 

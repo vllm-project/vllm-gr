@@ -11,6 +11,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.attention_reference import (
+    gather_paged_kv_reference,
+)
+from tests.helpers.attention_reference import (
+    short_suffix_attention_reference as reference,
+)
+
 Case = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -63,46 +70,6 @@ def make_case(
     active = torch.arange(width, device="cuda") % 3 != 1
 
     return query, key, value, pk, pv, active
-
-
-def reference(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    pk: torch.Tensor,
-    pv: torch.Tensor,
-    step: int,
-    active: torch.Tensor,
-    slot: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Materialize full prefix+suffix attention in FP32, without FlashAttention."""
-    width, heads, dim = query.shape
-    group = heads // key.shape[2]
-
-    q = query.float()
-    pkey, pval = pk.float().repeat_interleave(group, 1), pv.float().repeat_interleave(group, 1)
-    ps = torch.einsum("bhd,thd->bht", q, pkey) * dim**-0.5
-    if pk.shape[0]:
-        lse = torch.logsumexp(ps, -1)
-        prefix = torch.einsum("bht,thd->bhd", ps.softmax(-1), pval)
-    else:
-        lse = torch.full((width, heads), -float("inf"), device="cuda")
-        prefix = torch.zeros_like(q)
-
-    extent = max(step + 1, 1)
-    k = key[slot, :width, :, :extent].float().repeat_interleave(group, 1)
-    v = value[slot, :width, :, :extent].float().repeat_interleave(group, 1)
-    live = active & (step >= 0)
-    k = torch.where(live[:, None, None, None], k, 0)
-    v = torch.where(live[:, None, None, None], v, 0)
-
-    ss = torch.einsum("bhd,bhtd->bht", q, k) * dim**-0.5
-    scores = torch.cat((ps, ss), -1)
-    weights = scores.softmax(-1)
-    dense = torch.einsum("bht,thd->bhd", weights[..., : pk.shape[0]], pval)
-    dense += torch.einsum("bht,bhtd->bhd", weights[..., pk.shape[0] :], v)
-
-    return prefix, lse.T.contiguous(), dense
 
 
 def launch(
@@ -447,8 +414,8 @@ def test_multi_request_prefix_state_and_graph(
     key_cache = torch.randn(24, 16, kv_heads, dim, device="cuda", dtype=q.dtype)
     value_cache = torch.randn_like(key_cache)
     table = torch.randperm(24, device="cuda", dtype=torch.int32).reshape(batch, 8)
-    prefix_k = key_cache[table.long()].flatten(1, 2)
-    prefix_v = value_cache[table.long()].flatten(1, 2)
+    prefix_k = torch.stack([gather_paged_kv_reference(key_cache, row, 128) for row in table])
+    prefix_v = torch.stack([gather_paged_kv_reference(value_cache, row, 128) for row in table])
     lengths = torch.tensor([32, 37, 125], dtype=torch.int32, device="cuda")
     cu_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * width
     step = torch.zeros(1, dtype=torch.int32, device="cuda")

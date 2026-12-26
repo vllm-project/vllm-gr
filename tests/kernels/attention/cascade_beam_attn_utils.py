@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from tests.helpers.attention_reference import gather_paged_kv_reference
+
 # Re-exported for the NPU test and the benchmark, which import them from here.
 from tests.kernels.attention.cascade_beam_attn_cases import NPU_CASES as NPU_CASES
 from tests.kernels.attention.cascade_beam_attn_cases import NUM_HEADS as NUM_HEADS
@@ -137,9 +139,9 @@ def iter_beam_segments(
 ) -> Iterator[tuple[int, int, torch.Tensor, torch.Tensor]]:
     """Concatenate each beam's dense history without using production layout helpers."""
     for request in range(inputs.batch_size):
-        blocks = inputs.block_tables[request].long()
-        prefix_k = inputs.key_cache[blocks].flatten(0, 1)[: inputs.shared_tokens_len]
-        prefix_v = inputs.value_cache[blocks].flatten(0, 1)[: inputs.shared_tokens_len]
+        blocks = inputs.block_tables[request]
+        prefix_k = gather_paged_kv_reference(inputs.key_cache, blocks, inputs.shared_tokens_len)
+        prefix_v = gather_paged_kv_reference(inputs.value_cache, blocks, inputs.shared_tokens_len)
         for beam in range(inputs.beam_width):
             yield (
                 request * inputs.beam_width + beam,

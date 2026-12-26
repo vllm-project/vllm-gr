@@ -15,6 +15,11 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
     pytest.importorskip("torch_npu")
     import torch
 
+    from tests.helpers.attention_reference import (
+        dense_attention_reference,
+        gather_paged_kv_reference,
+    )
+
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
     from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
@@ -80,17 +85,16 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
             h[:, :, :, step] = current.reshape(batch, width, kv_heads, dim)
         golden = []
         for i in range(batch):
-            prefix = [p[table[i].long()].reshape(-1, kv_heads, dim)[: lengths[i]] for p in paged]
+            prefix = [gather_paged_kv_reference(p, table[i], int(lengths[i])) for p in paged]
             for j in range(width):
                 kv = [
                     torch.cat((p, h[i, j, :, : step + 1].transpose(0, 1)), dim=0)
-                    .repeat_interleave(heads // kv_heads, dim=1)
-                    .float()
                     for p, h in zip(prefix, cpu_history)
                 ]
-                query = q[i * width + j].float()
-                scores = torch.einsum("hd,thd->ht", query, kv[0]) * scale
-                golden.append(torch.einsum("ht,thd->hd", scores.softmax(-1), kv[1]))
+                expected, _ = dense_attention_reference(
+                    q[i * width + j : i * width + j + 1], kv[0], kv[1], scale=scale
+                )
+                golden.append(expected[0])
         torch.testing.assert_close(actual.float(), torch.stack(golden), atol=0.025, rtol=0.025)
         for actual_bank, expected in zip(banks, cpu_history):
             torch.testing.assert_close(actual_bank.cpu(), expected, atol=0, rtol=0)

@@ -16,7 +16,8 @@ def test_paged_attention_matches_causal_oracle(
     monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_ascend")
     pytest.importorskip("torch_npu")
     import torch
-    import torch.nn.functional as F
+
+    from tests.helpers.attention_reference import dense_attention_reference
 
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
@@ -54,18 +55,7 @@ def test_paged_attention_matches_causal_oracle(
             metadata,
             torch.empty_like(x),
         )
-        allowed = torch.arange(end)[None, :] <= torch.arange(start, end)[:, None]
-        expected = (
-            F.scaled_dot_product_attention(
-                q[start:end].transpose(0, 1).unsqueeze(0).float(),
-                k[:end].transpose(0, 1).repeat_interleave(2, 0).unsqueeze(0).float(),
-                v[:end].transpose(0, 1).repeat_interleave(2, 0).unsqueeze(0).float(),
-                attn_mask=allowed,
-                scale=128**-0.5,
-            )
-            .squeeze(0)
-            .transpose(0, 1)
-        )
+        expected, _ = dense_attention_reference(q[start:end], k[:end], v[:end], scale=128**-0.5)
         torch.testing.assert_close(out.cpu().float(), expected, atol=0.02, rtol=0.02)
         return out.cpu()
 
