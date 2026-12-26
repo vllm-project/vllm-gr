@@ -84,5 +84,8 @@ and distinguish proposed checks from results you observed.
 If no regression is supported, report `No findings.` List material validation
 gaps separately, including what remains unverified and how to check it.
 For a re-review, also give the current disposition of prior findings.
+Only when the user requests a score, append the
+[advisory V2 score](references/review-score.md) after the findings and gaps.
+
 Deliver the review in chat by default. Post to the PR only when the user
 requests publication.
