@@ -34,6 +34,7 @@ from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
+    EMPTIED_PROMPT_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
     BeamBatchOutput,
@@ -68,6 +69,28 @@ def _trie_config(device: str) -> SimpleNamespace:
     )
     publish_test_limits(config, device)
     return config
+
+
+def _exclusion_config(*, enabled: bool = True) -> SimpleNamespace:
+    """A CUDA table deployment, with the limits its EngineCore publishes."""
+    from tests.entrypoints.beam_search.test_beam_search_input_processor import (
+        _canonical_gr_config,
+    )
+
+    gr = _canonical_gr_config(backend="cuda")
+    gr["gr"]["enable_sid_exclusions"] = enabled
+    config = SimpleNamespace(
+        additional_config={"vllm_gr": gr},
+        device_config=SimpleNamespace(device="cuda"),
+        model_config=SimpleNamespace(get_vocab_size=lambda: 128),
+    )
+    publish_test_limits(config, "cuda")
+    return config
+
+
+def _pack_sids(*sids: tuple[int, int, int]) -> bytes:
+    packed: bytes = np.asarray(sids, dtype="<i4").tobytes()
+    return packed
 
 
 def engine(width: int = 2) -> SimpleNamespace:
@@ -756,6 +779,92 @@ def test_trie_selection_over_grpc(binary: bool, method: str, device: str) -> Non
     asyncio.run(run())
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("enabled", [False, True])  # type: ignore[misc]
+def test_server_info_gives_the_sid_length_when_lists_are_applied(enabled: bool) -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, _, _):
+            backend.vllm_config = _exclusion_config(enabled=enabled)
+            backend.vllm_config.kv_transfer_config = SimpleNamespace(
+                kv_connector="test", kv_role="kv_both"
+            )
+            info = await stub.GetServerInfo(pb.GetServerInfoRequest(), timeout=5)
+            assert info.excluded_sid_length == (3 if enabled else 0)
+            assert (info.kv_connector, info.kv_role) == ("test", "kv_both")
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("method", ["Generate", "GenerateBatch"])  # type: ignore[misc]
+def test_excluded_sids_reach_the_session_per_input(method: str) -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            backend.vllm_config = _exclusion_config()
+            requests = [message(i) for i in range(4 if method == "GenerateBatch" else 1)]
+            # Unsorted and repeated, as a client may send its history.
+            requests[0].excluded_sids_i32_le = _pack_sids((4, 5, 6), (1, 2, 127), (4, 5, 6))
+            if method == "Generate":
+                assert [reply async for reply in stub.Generate(requests[0], timeout=5)]
+            else:
+                requests[1].excluded_sids_i32_le = b""
+                requests[3].excluded_sids_i32_le = _pack_sids((7, 8, 9))
+                await stub.GenerateBatch(pb.BatchGenerateRequest(requests=requests), timeout=5)
+            lists = [item.excluded_sids for item in submitted[0].items]
+            assert lists[0].dtype == np.int32 and lists[0].flags.c_contiguous
+            assert [None if sids is None else sids.tolist() for sids in lists] == [
+                [[1, 2, 127], [4, 5, 6]],
+                None,
+                None,
+                [[7, 8, 9]],
+            ][: len(requests)]
+            assert not servicer._beam_tasks
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("enabled", "raw", "error"),
+    [
+        (True, b"\0" * 16, "excluded_sids_i32_le of prompt 1 has 16 bytes; each SID needs 12"),
+        (
+            True,
+            _pack_sids((4, 5, 6), (1, -2, 3)),
+            "excluded_sids[1][1] has a token outside [0, 2147483648)",
+        ),
+        (
+            True,
+            _pack_sids((4, 5, 6), (1, 128, 3)),
+            "excluded_sids[1][1] has token 128, outside the model vocabulary [0, 128)",
+        ),
+        (True, _pack_sids((4, 5, 6)) * 4097, "excluded_sids[1] has 4097 entries; at most 4,096"),
+        (False, _pack_sids((4, 5, 6)), "not enabled (gr.enable_sid_exclusions)"),
+    ],
+    ids=["unaligned", "negative", "vocabulary", "too-many", "disabled"],
+)
+def test_refused_excluded_sids_submit_nothing_and_service_recovers(
+    enabled: bool, raw: bytes, error: str
+) -> None:
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            backend.vllm_config = _exclusion_config(enabled=enabled)
+            batch = pb.BatchGenerateRequest(requests=[message(0), message(1)])
+            batch.requests[1].excluded_sids_i32_le = raw
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await stub.GenerateBatch(batch, timeout=5)
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert error in caught.value.details()
+            assert not submitted and not servicer._beam_tasks
+
+            # An empty list excludes nothing, so it needs no support.
+            batch.requests[1].excluded_sids_i32_le = b""
+            await stub.GenerateBatch(batch, timeout=5)
+            assert [item.excluded_sids for item in submitted[0].items] == [None, None]
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("trie_count", [1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("method", ["Generate", "GenerateBatch"])  # type: ignore[misc]
 @pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
@@ -1067,7 +1176,13 @@ def test_single_generate_keeps_original_response_shape() -> None:
 @pytest.mark.parametrize("width", [2, 5])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "code",
-    [ADMISSION_REJECTED_CODE, PREFILL_BUDGET_EXCEEDED_CODE, "engine_paused", "model_failure"],
+    [
+        ADMISSION_REJECTED_CODE,
+        PREFILL_BUDGET_EXCEEDED_CODE,
+        EMPTIED_PROMPT_CODE,
+        "engine_paused",
+        "model_failure",
+    ],
 )
 def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: str) -> None:
     async def run() -> None:
@@ -1092,6 +1207,7 @@ def test_terminal_failure_status_and_subsequent_valid_request(width: int, code: 
             expected = {
                 ADMISSION_REJECTED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
                 PREFILL_BUDGET_EXCEEDED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                EMPTIED_PROMPT_CODE: grpc.StatusCode.INVALID_ARGUMENT,
                 "engine_paused": grpc.StatusCode.UNAVAILABLE,
                 "model_failure": grpc.StatusCode.INTERNAL,
             }[code]
@@ -1279,6 +1395,7 @@ def test_inherited_metadata_rpcs_work_with_extended_protocol() -> None:
                 info = await stub.GetServerInfo(pb.GetServerInfoRequest(), timeout=5)
                 assert info.kv_connector == (config.kv_connector if config else "")
                 assert info.kv_role == (config.kv_role if config else "")
+                assert info.excluded_sid_length == 0
             assert not submitted
 
     asyncio.run(run())

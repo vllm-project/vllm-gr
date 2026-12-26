@@ -13,6 +13,9 @@ package vllm.grpc.engine;
 // - TokenizedInput.input_ids_i64_le = 3: optional binary int64 prompt.
 // - GenerateRequest.beam_search = 8: GR beam parameters.
 // - GenerateRequest.trie_id = 9: optional per-input Trie selector.
+// - GenerateRequest.excluded_sids_i32_le = 100: optional per-input SIDs to keep
+//   out of the results.
+// - GetServerInfoResponse.excluded_sid_length = 100: tokens per SID, 0 if unsupported.
 // - GenerateComplete.cumulative_logprob = 12, parent_beam_indices = 13.
 // - VllmEngine.GenerateBatch and BeamSearchOptions, BatchGenerateRequest,
 //   BatchGenerateItem, BeamBatchOutput, BatchGenerateResponse messages.
@@ -178,6 +181,14 @@ message GenerateRequest {
   // Each GenerateBatch member can select a different Trie. Multi-Trie execution
   // currently requires CUDA; IDs are validated against the loaded resources.
   optional uint32 trie_id = 9;
+  // SIDs this input must not return, as contiguous little-endian int32 values:
+  // one value per token of the model's SIDs (three today), with no header or count.
+  // The SIDs may repeat and need no sorting. Byte length must be divisible by 4 times
+  // the SID length; absent or empty means no exclusions. Each GenerateBatch member can
+  // carry its own list. Servers that predate this field ignore it, so read
+  // GetServerInfoResponse.excluded_sid_length first. The number stays
+  // clear of 8 to 14, which later smg schemas use for other fields.
+  optional bytes excluded_sids_i32_le = 100;
   string request_id = 1;
 
   // Prompt input
@@ -353,6 +364,10 @@ message GetServerInfoResponse {
   // KV transfer config (for PD disaggregation)
   string kv_connector = 6;  // "MooncakeConnector", "NixlConnector", "" if not configured
   string kv_role = 7;       // "kv_producer", "kv_consumer", "kv_both", "" if not configured
+
+  // Tokens per SID in GenerateRequest.excluded_sids_i32_le, or 0 when this server does
+  // not apply lists: its configuration cannot, or it predates the field.
+  uint32 excluded_sid_length = 100;
 }
 
 // GR extensions; all original messages/fields/methods above are retained.

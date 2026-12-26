@@ -7,10 +7,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeAlias
+
+import numpy as np
 
 from vllm_gr.user_kv import UserKVRef
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, BeamBatchResult
+
+# One prompt's SIDs: a list or tuple of rows, or an integer ``[n, SID length]`` array.
+SidList: TypeAlias = list[Sequence[int]] | tuple[Sequence[int], ...] | np.ndarray
+# A list or tuple with one entry per prompt; ``None`` or an empty list means no exclusions.
+ExcludedSids: TypeAlias = list[SidList | None] | tuple[SidList | None, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +36,7 @@ class OfflineBeamSearchRequest:
     output_mode: Literal["full", "compact"] = "compact"
     trie_ids: list[int] | tuple[int, ...] | None = None
     user_kv_refs: Sequence[UserKVRef | None] | None = None
+    excluded_sids: ExcludedSids | None = None
 
     def __post_init__(self) -> None:
         if self.output_mode not in ("full", "compact"):
@@ -54,6 +62,7 @@ class OnlineBeamSearchRequest:
     priority: int = 0
     data_parallel_rank: int | None = None
     trie_ids: list[int] | tuple[int, ...] | None = None
+    excluded_sids: ExcludedSids | None = None
 
     # Native caller affinity hint, distinct from the internal Beam batch/session ID.
     session_id: str | None = None

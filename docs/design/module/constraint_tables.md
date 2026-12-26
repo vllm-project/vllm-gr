@@ -127,6 +127,50 @@ backend that follows the shared full-window scoring contract. It is not a
 reference for NPU log probabilities, because the fused NPU operator normalizes
 over the legal candidate set.
 
+## Per-request SID exclusions
+
+CUDA reports [`excluded_sids`](../../configuration/constraint_tables.md#excluding-sids-per-prompt)
+support only with `gr.enable_sid_exclusions: true` on a deployment that can
+enforce lists. Each layer checks what it can know:
+
+- The frontend sorts each prompt's list and drops repeats, and refuses a
+  token outside the model vocabulary, naming the prompt and entry as the
+  client sent them. The batch contract checks every list it receives: a
+  C-contiguous 2-D int32 array of 1 to 4,096 non-negative rows in strictly
+  ascending order.
+- Admission runs before any worker state changes. Shared admission checks what
+  any platform that takes lists needs: three-token SIDs and every token below
+  the vocabulary size, again on the engine side, where the caller's prompt
+  index is not known. CUDA then checks what its kernels need: table mode and
+  a vocabulary of at most `2**21 - 1` tokens. A SID that no catalog holds is
+  legal and has no effect.
+- The CUDA Beam runner builds the session's
+  [exclusion table](../../../vllm_gr/v1/worker/cuda/sid_exclusions.py) from
+  its own copy of the lists, on the stream its kernels use, before it claims
+  the worker; the build checks the 21-bit key bound again. The runner drops the
+  table on release. At SID step 2 it writes `-inf` at each row's banned
+  children, then runs the same fused selector as a session without lists.
+  After the selector it drops banned picks and restores the kept picks'
+  full-window log probabilities. Both launches run eagerly after any graph
+  replay and never synchronize with the host.
+- The selection backends and constraint metadata never see the lists. A
+  session without them builds no table and launches no exclusion kernel. Where
+  admission takes lists, workspace setup compiles every exclusion kernel
+  variant once per worker, so no session or catalog reload compiles one.
+
+The mask needs materialized step-2 logits. The streamed constrained head and
+the sliced LM head never produce them, so at step 2 an excluding session
+computes its logits window at once instead. Steps 0 and 1 keep both heads.
+
+A prompt whose own list removes every step-2 candidate ends with no beam. The
+runner reads that from the result payload the host already receives, on the
+fixed-width and dynamic-width paths alike, and fails the request with
+`excluded_sids_emptied_prompt`, naming the first such prompt. The frontend
+answers it with a 400, or `INVALID_ARGUMENT` over gRPC, and the engine keeps
+serving. A session that reaches its last stage without applying its list fails
+with `excluded_sids_not_applied` rather than return results that were never
+checked.
+
 ## Reload and retention
 
 The [online catalog replacement contract](../feature/weight_update.md#online-catalog-replacement)
@@ -140,6 +184,8 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
 | [Ascend candidate tests](../../../tests/ascend/test_candidates.py) | Per-row Trie selection, grouped dispatch and legal-set scores. |
+| [CUDA admission tests](../../../tests/platforms/test_admission_platform_policy.py) | The `excluded_sids` opt-in and each CUDA admission check. |
+| [CUDA Beam runner tests](../../../tests/kernels/test_beam_stage_runner_gpu.py) | `excluded_sids` at SID step 2: graphs, dynamic and wide widths, sliced windows, mixed batches, emptied prompts and warm-up. |
 
 ## Source map
 
@@ -149,4 +195,6 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Artifact I/O](../../../vllm_gr/constraints/artifact.py) | Reads and writes single- and multi-Trie safetensors. |
 | [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) | CUDA lookup, slicing and selection. |
 | [Ascend candidates](../../../vllm_gr/platforms/npu/candidates.py) | Per-Trie views, rebasing, stage vocabulary and row routing. |
+| [SID exclusions](../../../vllm_gr/ops/cuda/sid_exclusions.py) | `excluded_sids` table, step-2 mask and rescore. |
+| [Step-2 exclusions](../../../vllm_gr/v1/worker/cuda/sid_exclusions.py) | One Beam session's exclusion table, row maps and mask buffers. |
 | [CPU backend](../../../vllm_gr/constraints/cpu_backend.py) | Host-table selection and the shared scoring contract. |

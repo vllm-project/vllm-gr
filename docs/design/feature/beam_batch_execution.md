@@ -79,6 +79,7 @@ step.
 | Engine capacity | Listed batches must fit native active request, uncached Prefill token, context and KV limits. Temporary shortages delay the entire batch. The request beam width must equal the engine's fixed startup beam width. |
 | Dynamic widths | Each supplied schedule is a tuple of length `max_tokens` (1 to 3). Entries in `dynamic_beam_widths` range from 1 to `beam_width`. Entries in `per_parent_beam_widths` range from 1 to `MAX_CANDIDATE_WIDTH`, subject to backend capacity. The first widths must match. Later stages require `input_width * per_parent >= output_width`. |
 | Device and catalog | Ascend budgets Decode rows at the largest input width across Decode stages. Table-constrained requests must match the table depth and fit its candidate capacity. MLU Beam uses the Catalog for candidate selection and rejects active native structured-output constraints before scheduling. |
+| Excluded SIDs | Each item may carry `excluded_sids`: 1 to 4,096 canonical rows (strictly ascending, nonnegative tokens). The platform must offer the capability. Shared admission checks the SID width and vocabulary; CUDA also checks its 21-bit key bound. See [per-request exclusions](../module/constraint_tables.md#per-request-sid-exclusions). |
 | Output options | Candidate width counts expansions per parent. Retained width counts survivors per prompt. The final retained width bounds `num_return_sequences`. |
 
 Platforms can impose narrower limits than the shared bounds above. The
@@ -110,7 +111,8 @@ finish reason `length` with no stop token; it does not validate
   [binary columns](../../serving/grpc.md#binary-beam-results).
 - **Failure.** The caller receives one batch error with a code, a message and
   an optional item index. For example, `no_valid_beams` means final selection
-  produced no valid candidates.
+  produced no valid candidates, and `excluded_sids_emptied_prompt` names the
+  item whose own list left it no candidate.
 - **Cancellation.** Queued work can be cancelled immediately. Active work
   drains before release, and the engine suppresses any late success.
 
