@@ -296,6 +296,8 @@ def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], head_si
         DeviceCapability(*torch.cuda.get_device_capability())
     ):
         pytest.skip("requires a supported CUDA compute capability")
+    if not cuda.CudaHSTUAttentionBackend.supports_head_size(head_size):
+        pytest.skip(f"head_size={head_size} is not supported on this CUDA capability")
     impl = _impl(head_size=head_size)
     q = torch.full((20, 2, head_size), 0.5, dtype=dtype, device="cuda")
     k = q.clone()
