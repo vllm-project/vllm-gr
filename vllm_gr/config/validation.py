@@ -14,6 +14,7 @@ from vllm_gr.config.models import (
     MAX_BEAM_WIDTH,
     MAX_CANDIDATE_WIDTH,
     MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
+    TRIE_TABLE_FORMAT,
     ConstraintBackendKind,
     ConstraintConfig,
     ConstraintMode,
@@ -133,10 +134,14 @@ def validate_constraint_table_path(value: object) -> str | None:
 
 
 def validate_constraint_table_format(value: object) -> str:
-    if value not in (CONSTRAINT_TABLE_FORMAT, MULTI_TRIE_CONSTRAINT_TABLE_FORMAT):
+    if value not in (
+        CONSTRAINT_TABLE_FORMAT,
+        MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
+        TRIE_TABLE_FORMAT,
+    ):
         raise ValueError(
             f"unsupported vllm-gr constraint_table.format {value!r}; "
-            f"expected {CONSTRAINT_TABLE_FORMAT!r} or {MULTI_TRIE_CONSTRAINT_TABLE_FORMAT!r}"
+            f"expected {CONSTRAINT_TABLE_FORMAT!r}, {MULTI_TRIE_CONSTRAINT_TABLE_FORMAT!r} or {TRIE_TABLE_FORMAT!r}"
         )
     return cast(str, value)
 

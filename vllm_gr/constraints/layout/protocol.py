@@ -26,6 +26,7 @@ class LayoutMeta:
     vocab_size: int
     max_prefix1_degree: int
     max_prefix2_degree: int
+    max_degrees: tuple[int, ...] = ()  # Per-step bounds for variable-depth layouts.
 
 
 @runtime_checkable

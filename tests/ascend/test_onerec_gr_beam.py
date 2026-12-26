@@ -21,6 +21,123 @@ def test_onerec_gr_beam_eager(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.l3  # type: ignore[misc]
+@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
+def test_onerec_synthetic_trie_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Use real model logits with synthetic deeper tokens to test routing only."""
+    import hashlib
+
+    model = os.environ.get("ONEREC_MODEL")
+    if not model or not Path(model).is_dir():
+        pytest.skip("Set ONEREC_MODEL to a local OneRec-1.7B checkpoint")
+    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr_ascend")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    pytest.importorskip("torch_npu")
+    import torch
+
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    from transformers import AutoConfig, AutoTokenizer
+
+    from vllm_gr import GRLLM
+    from vllm_gr.config.models import TRIE_TABLE_FORMAT
+    from vllm_gr.constraints.artifact import build_trie_artifact
+    from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
+    from vllm_gr.sampling_params import BeamSearchParams
+
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    digest = compute_tokenizer_digest(tokenizer)
+    vocab = tokenizer.get_vocab()
+
+    def sid(a: int, c: int, fourth: int) -> tuple[int, ...]:
+        # OneRec has three families. Reuse A IDs for all synthetic levels.
+        return (
+            vocab[f"<s_a_{a}>"],
+            vocab["<s_b_3>"],
+            vocab[f"<s_c_{c}>"],
+            vocab[f"<s_a_{fourth}>"],
+            *(vocab[f"<s_a_{fourth + i}>"] for i in range(1, depth - 3)),
+        )
+
+    catalogs = [
+        [sid(1, 4, 5 + i), sid(1, 4, 7 + i), sid(1, 6, 8 + i), sid(2, 4, 9 + i)] for i in range(2)
+    ]
+    # Keep four leaves. Each late split has two siblings with no further choices.
+    for root, catalog in enumerate(catalogs):
+        if depth >= 5:
+            catalog[2] = (*catalog[0][:4], vocab[f"<s_a_{13 + root}>"], *catalog[0][5:])
+        if depth == 6:
+            catalog[3] = (*catalog[1][:5], vocab[f"<s_a_{17 + root}>"])
+    data = build_trie_artifact(
+        catalogs, vocab_size=AutoConfig.from_pretrained(model).vocab_size, tokenizer_digest=digest
+    )
+    path = tmp_path / "trie.safetensors"
+    path.write_bytes(data)
+    gr = {
+        "constraint_mode": "table",
+        "constraint_table": {
+            "path": str(path),
+            "format": TRIE_TABLE_FORMAT,
+            "backend": "auto",
+            "max_top_k": 4,
+            "digests": {
+                "artifact": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "tokenizer": digest,
+            },
+        },
+        "beam_width": [4] * depth,
+        "candidate_width": [4] * depth,
+        "max_decode_steps": depth,
+        "beam_batch_sizes": [1, 4],
+        "worker_decision": True,
+        "beam_graph_enabled": False,
+        "prefill_graph_enabled": False,
+    }
+    with GRLLM(
+        model=model,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=512,
+        max_num_seqs=4,
+        max_num_batched_tokens=1024,
+        gpu_memory_utilization=0.5,
+        block_size=128,
+        enable_chunked_prefill=False,
+        gr=gr,
+    ) as llm:
+        params = BeamSearchParams(beam_width=4, max_tokens=depth, temperature=0.7, ignore_eos=True)
+        first = None
+        for batch in (1, 4, 1):
+            roots = [i % 2 for i in range(batch)]
+            prompts = [
+                {"prompt_token_ids": [123, 42, 72 + i, vocab["<|sid_begin|>"]]}
+                for i in range(batch)
+            ]
+            result = llm.beam_search(prompts, params, trie_ids=roots, output_mode="compact")
+            for output, root in zip(result, roots, strict=True):
+                assert len(output.sequences) == 4
+                catalog = catalogs[root]
+                by_path = {tuple(s.token_ids): s.cumulative_logprob for s in output.sequences}
+                assert set(by_path) == set(catalog)
+                # Zero logits would give both siblings the same cumulative score.
+                if depth >= 5:
+                    assert by_path[catalog[0]] != pytest.approx(by_path[catalog[2]], abs=1e-4)
+                if depth == 6:
+                    assert by_path[catalog[1]] != pytest.approx(by_path[catalog[3]], abs=1e-4)
+                scores = [seq.cumulative_logprob for seq in output.sequences]
+                assert scores == sorted(scores, reverse=True)
+                # All paths fit in the beam, so no probability mass is pruned.
+                assert np.exp(scores).sum() == pytest.approx(1.0, abs=1e-5)
+            if batch == 1:
+                if first is None:
+                    first = result[0].sequences
+                else:
+                    assert result[0].sequences == first
+            assert not llm.llm_engine.has_unfinished_requests()
+
+
+@pytest.mark.l3  # type: ignore[misc]
 def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

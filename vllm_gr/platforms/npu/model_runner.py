@@ -199,7 +199,10 @@ class AscendModelRunner:
                 self,
                 self.constraint_backend,
                 prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                    runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                    runner,
+                    backend,
+                    stage_lm_head=bool(options.get("stage_lm_head")),
+                    expected_depth=gr.constraint_depth,
                 ),
             )
             self.constraint_backend = versioned_table
