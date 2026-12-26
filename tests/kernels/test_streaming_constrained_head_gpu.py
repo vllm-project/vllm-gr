@@ -14,6 +14,7 @@ from tests.v1.worker.test_streaming_constrained_head import plain_head
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
+    rec_constrained_topk_cuda,
 )
 from vllm_gr.v1.worker.cuda.head_projection import ProjectionSliceWorkspace
 from vllm_gr.v1.worker.cuda.streaming_constrained_head import StreamingConstrainedHead
@@ -36,7 +37,12 @@ def outputs(rows: int, width: int) -> tuple[torch.Tensor, ...]:
 
 
 def prepare(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, vocab: int, *, slice_cols: int = 16384
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    vocab: int,
+    *,
+    slice_cols: int = 16384,
+    top_k: int = 16,
 ) -> tuple[Any, ...]:
     inputs = _wide_window_inputs(dtype, 3, vocab, 64)
     metadata = SimpleNamespace(
@@ -55,7 +61,7 @@ def prepare(
     backend.mark_ready()
     weight = torch.empty((vocab, 1), dtype=dtype, device="cuda")
     head = StreamingConstrainedHead(
-        weight, backend, 16, min(slice_cols, vocab), ProjectionSliceWorkspace(weight.device)
+        weight, backend, top_k, min(slice_cols, vocab), ProjectionSliceWorkspace(weight.device)
     )
 
     def project(hidden: torch.Tensor, block: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
@@ -68,6 +74,17 @@ def prepare(
     monkeypatch.setattr(torch, "mm", project)
     hidden = torch.empty((3, 1), dtype=dtype, device="cuda")
     return inputs, head, hidden
+
+
+def test_wide_constrained_streamed_sparse_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs, head, hidden = prepare(monkeypatch, torch.bfloat16, 8193, slice_cols=2048, top_k=1000)
+    assert head.candidate_columns == 1024
+    reference = rec_constrained_topk_cuda(*inputs, 1, 1000, 64, 64)
+    actual = outputs(3, 1000)
+    step = torch.ones(1, dtype=torch.int32, device="cuda")
+    head.select(hidden, inputs[1], inputs[-1], actual[:3], actual[3], step)
+    for expected, value in zip(reference, actual, strict=True):
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

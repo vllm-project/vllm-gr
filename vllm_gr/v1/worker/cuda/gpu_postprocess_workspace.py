@@ -275,7 +275,7 @@ def initialize_beam_postprocess_workspaces(
         admitted_decode_batch_sizes,
         decode_input_widths,
     )
-    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.gr_context import _get_gr_config, runner_logits_dtype
 
     gr_cfg = _get_gr_config(runner)
     width = gr_cfg.beam_max_width
@@ -302,8 +302,7 @@ def initialize_beam_postprocess_workspaces(
         )
     # A head_dtype override changes the runtime logits dtype, so selection
     # would reject a shared Flash buffer allocated in the model dtype.
-    head_dtype = getattr(model_config, "head_dtype", None)
-    logits_dtype_matches = head_dtype is None or head_dtype == dtype
+    logits_dtype = runner_logits_dtype(runner)
 
     # Flash Top-K serves only the unconstrained selector. Reserve its input here,
     # once per worker, rather than lazily in the first request.
@@ -311,7 +310,7 @@ def initialize_beam_postprocess_workspaces(
     flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
     if (
-        logits_dtype_matches
+        logits_dtype == dtype
         and deployment.topk_select in ("flash", "flash_wide")
         and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)
@@ -338,7 +337,7 @@ def initialize_beam_postprocess_workspaces(
             )
             flash_vocab_size = vocab if flash_rows else 0
 
-    key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
+    key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), logits_dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)
     if existing is not None:
         workspace = existing.require(key)
@@ -359,7 +358,7 @@ def initialize_beam_postprocess_workspaces(
         top_k=int(candidate_width),
         max_decode_steps=int(gr_cfg.beam_max_decode_steps),
         device=device,
-        logits_dtype=dtype,
+        logits_dtype=logits_dtype,
         flash_logits_rows=flash_rows,
         flash_logits_vocab_size=flash_vocab_size,
         enable_radix_topk=enable_radix_topk,
@@ -373,7 +372,7 @@ def initialize_beam_postprocess_workspaces(
         resolved_max_batch,
         width,
         candidate_width,
-        dtype,
+        logits_dtype,
         workspace.device_memory_bytes,
         flash_bytes(workspace),
     )
