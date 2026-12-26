@@ -4,7 +4,7 @@ Use this guide to prepare a pull request and read its checks in GitHub.
 
 ## Pull request CI
 
-For a targeted rerun, see [single-job comment builds](comment_jobs.md).
+For targeted reruns, see [running Buildkite jobs from a PR comment](comment_jobs.md).
 
 Run the relevant [local tests](local_runner.md) or
 [documentation checks](../pre_commit_setup.md#documentation-checks) before

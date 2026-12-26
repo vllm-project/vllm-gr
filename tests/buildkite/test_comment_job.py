@@ -56,12 +56,12 @@ def test_all_existing_commands_have_one_platform_image(
         assert jobs
         for original in jobs:
             event["comment"]["body"] = f"/ci-{device} {original['key']}"
-            target, key = selector["request"](event, env, SHA)
+            target, selectors = selector["request"](event, env, SHA)
             if any(field in original for field in ("if", "branches", "skip")):
                 with pytest.raises(ValueError, match="conditions"):
-                    selector["pipeline"](target, key, SHA)
+                    selector["pipeline"](target, selectors, SHA)
                 continue
-            result = selector["pipeline"](target, key, SHA)
+            result = selector["pipeline"](target, selectors, SHA)
             validator.validate(result)
             image, job = result["steps"]
             assert image["key"] == job["depends_on"] == f"{device}-image-build"
@@ -81,8 +81,9 @@ def test_all_existing_commands_have_one_platform_image(
         "/ci-npu unit-tests",
         "/ci-cuda",
         "text /ci-cuda unit-tests",
-        "/ci-cuda unit-tests\n/ci-cuda unit-tests",
-        "/ci-cuda unit-tests extra",
+        "/ci-cuda unit-tests\n/ci-npu",
+        "/ci-cuda unit-tests\n/ci-other job",
+        "/ci-cuda unit-tests\nextra text",
     ],
 )  # type: ignore[misc]
 def test_reject_bad_comment(selector: dict[str, Any], body: str) -> None:
@@ -121,9 +122,92 @@ def test_reject_untrusted_or_stale_build(selector: dict[str, Any], field: str, v
 )  # type: ignore[misc]
 def test_reject_unknown_group_or_other_platform(selector: dict[str, Any], key: str) -> None:
     with pytest.raises(ValueError):
-        selector["pipeline"]("cuda", key, SHA)
+        selector["pipeline"]("cuda", [key], SHA)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "body",
+    [
+        "/ci-npu npu-decode-benchmark\r\n"
+        "/ci-cuda l3-gpu-engine-entrypoint-startup\r\n"
+        "/ci-cuda unit-tests",
+        "/ci-npu NPU Decode benchmark\n"
+        "/ci-cuda Engine Entrypoint Startup Test\n"
+        "/ci-cuda ready/Unit tests",
+    ],
+    ids=["keys", "labels"],
+)
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,expected",
+    [
+        ("cuda", ["l3-gpu-engine-entrypoint-startup", "unit-tests"]),
+        ("npu", ["npu-decode-benchmark"]),
+    ],
+)
+def test_mixed_comment_shares_one_image_per_platform(
+    selector: dict[str, Any], body: str, device: str, expected: list[str]
+) -> None:
+    event, env = payload()
+    env["BUILDKITE_PIPELINE_SLUG"] = f"vllm-gr-{device}-comment"
+    event["comment"]["body"] = body
+    target, selectors = selector["request"](event, env, SHA)
+    result = selector["pipeline"](target, selectors, SHA)
+    Draft7Validator(json.loads(SCHEMA.read_text(encoding="utf-8"))).validate(result)
+    image, *jobs = result["steps"]
+    assert image["key"] == f"{device}-image-build"
+    assert [job["key"] for job in jobs] == expected
+    assert all(job["depends_on"] == image["key"] for job in jobs)
+    assert all(job["command"].startswith(f"git rev-parse HEAD | grep -Fxq {SHA}") for job in jobs)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,label,key,other",
+    [
+        ("cuda", "Ready L3: OneRec V1 Scheduler Test", "l3-gpu-onerec-v1-scheduler", "unit-tests"),
+        ("npu", "Ready L3: NPU Native E2E Test", "l3-npu-e2e", "npu-decode-benchmark"),
+    ],
+)
+def test_ready_l3_label_reuses_merge_job(
+    selector: dict[str, Any], device: str, label: str, key: str, other: str
+) -> None:
+    event, env = payload()
+    env["BUILDKITE_PIPELINE_SLUG"] = f"vllm-gr-{device}-comment"
+    event["comment"]["body"] = (
+        f"/ci-{device} {label}\n/ci-{device} {other}\n/ci-{device} {key}\n/ci-{device} ready/{label}"
+    )
+    target, selectors = selector["request"](event, env, SHA)
+    steps = selector["pipeline"](target, selectors, SHA)["steps"]
+    assert [step["key"] for step in steps] == [f"{device}-image-build", key, other]
+    assert steps[1]["depends_on"] == steps[0]["key"]
+    assert "if" not in steps[1]
+
+
+def test_labels_and_keys_select_each_job_once(selector: dict[str, Any]) -> None:
+    event, env = payload()
+    event["comment"]["body"] = (
+        "/ci-cuda ready/Unit tests\n\n"
+        "/ci-cuda Engine Entrypoint Startup Test\n"
+        "/ci-cuda unit-tests\n"
+        "/ci-cuda merge/Unit tests\n"
+        "/ci-cuda unit-tests"
+    )
+    device, selectors = selector["request"](event, env, SHA)
+    steps = selector["pipeline"](device, selectors, SHA)["steps"]
+    assert [step["key"] for step in steps] == [
+        "cuda-image-build",
+        "unit-tests",
+        "l3-gpu-engine-entrypoint-startup",
+        "merge-unit-tests",
+    ]
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,source,other,target",
+    [
+        ("cuda", "test-cuda-ready.yml", "unit-tests", "beam-v1-performance"),
+        ("npu", "test-npu-merge.yml", "npu-decode-benchmark", "Ready L3: NPU Native E2E Test"),
+    ],
+)
 @pytest.mark.parametrize(  # type: ignore[misc]
     "field,value",
     [
@@ -134,19 +218,49 @@ def test_reject_unknown_group_or_other_platform(selector: dict[str, Any], key: s
     ],
 )
 def test_reject_other_prerequisites(
-    selector: dict[str, Any], monkeypatch: pytest.MonkeyPatch, field: str, value: str
+    selector: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    source: str,
+    other: str,
+    target: str,
+    field: str,
+    value: str,
 ) -> None:
     read = selector["read"]
 
     def dependency(name: str) -> Any:
         data = read(name)
-        if name == "test-cuda-ready.yml":
+        if name == source:
             data["steps"][0][field] = value
         return data
 
     monkeypatch.setitem(selector["pipeline"].__globals__, "read", dependency)
     with pytest.raises(ValueError):
-        selector["pipeline"]("cuda", "beam-v1-performance", SHA)
+        selector["pipeline"](device, [other, target], SHA)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "invalid",
+    [
+        "Unit tests",
+        "ready/unit Tests",
+        "Ready L3: Engine Entrypoint Startup Test",
+        "unit-tests extra",
+        "unit-tests || /ci-npu other",
+    ],
+)
+def test_invalid_selection_prevents_partial_upload(selector: dict[str, Any], invalid: str) -> None:
+    event, env = payload()
+    event["comment"]["body"] = f"/ci-cuda unit-tests\n/ci-cuda {invalid}"
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch.object(subprocess, "check_output", side_effect=[json.dumps(event).encode(), SHA]),
+        patch.object(subprocess, "run") as upload,
+    ):
+        with pytest.raises(ValueError, match="Unknown|Ambiguous"):
+            selector["main"]()
+        upload.assert_not_called()
 
 
 def test_authorization_precedes_upload(
