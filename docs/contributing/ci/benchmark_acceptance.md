@@ -12,6 +12,7 @@ workflow.
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
 | [Ascend five-task Recall](#ascend-five-task-recall) | Buildkite NPU Ready | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
+| [MiniOneRec Amazon accuracy](../../../benchmarks/minionerec/README.md#ci-accuracy-gate) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) nightly | HR@10 and NDCG@10 on two full public test splits, input identity and graph replay |
 
 For CUDA Ready validation, the Buildkite Decode benchmark must pass.
 CUDA and NPU Video-100 run in their Buildkite nightly pipelines.

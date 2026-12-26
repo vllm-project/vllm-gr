@@ -12,6 +12,7 @@ The client cannot change the compilation settings of a running server.
 | Directory | Workloads | Guides |
 | --- | --- | --- |
 | `beam_search/` | `beam-performance`, `beam-performance-ab`, `beam-recall` | [Benchmark guides](../docs/benchmarking/README.md#choose-a-benchmark), [Recall gate](../docs/contributing/ci/benchmark_acceptance.md#gpu-five-task-recall) |
+| `minionerec/` | MiniOneRec Office and Industrial accuracy comparison with MiniOneRec's `evaluate.py`; run by its own recipe, not a `vllm bench --gr` workload | [MiniOneRec recipe](minionerec/README.md) |
 | `open_one_rec/` | `open-one-rec` throughput, `ab-offline` cold/warm latency, OneRec accuracy, dataset and catalog tools | [OneRec benchmarks](../docs/benchmarking/README.md), [Offline A/B](../tools/AB_Tests/README.md), [Accuracy](../docs/benchmarking/accuracy.md), [Catalog tools](open_one_rec/tools/README.md) |
 | `qwen/` | `qwen-v1` offline Beam performance and profiling | [Qwen benchmark](qwen/README.md) |
 
