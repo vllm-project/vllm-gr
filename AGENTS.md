@@ -14,6 +14,8 @@ Verify the imported runtime before relying on a checkout.
 - For PR review or re-review, use the [GR review skill](.agents/skills/vllm-gr-pr-review/SKILL.md).
 - Before changing runtime behavior, use [development navigation](docs/contributing/development.md)
   to find the owning code and read the relevant linked contract.
+- To upgrade vLLM or its paired runtime dependencies, use the
+  [upstream upgrade skill](.agents/skills/vllm-gr-upstream-upgrade/SKILL.md).
 - For configuration implementation changes, use the
   [configuration change skill](.agents/skills/vllm-gr-config-change/SKILL.md).
 - For performance tuning, benchmark runs, comparisons or result analysis, use the
