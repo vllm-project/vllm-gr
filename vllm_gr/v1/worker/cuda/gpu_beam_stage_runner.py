@@ -31,6 +31,8 @@ from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
     current_backend,
 )
+from vllm_gr.ops.cuda.beam_state import ERROR_NO_CANDIDATES
+from vllm_gr.ops.cuda.sid_exclusions import Step2Catalog
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
@@ -49,8 +51,10 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+from vllm_gr.v1.beam.admission import request_has_exclusions
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
+    NO_VALID_BEAMS_CODE,
     SUPPORTED_BEAM_BATCH_SIZES,
     BeamBatchFailure,
     BeamBatchResult,
@@ -100,6 +104,7 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     unconstrained_head_weight,
     worker_slice_workspace,
 )
+from vllm_gr.v1.worker.cuda.sid_exclusions import Step2Exclusions
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
@@ -219,6 +224,22 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         setattr(out, GR_WORKER_RESULT_ATTR, results)
         return out
 
+    def _emptied_prompt(self, failure: BeamBatchFailure) -> BeamBatchFailure:
+        """Name the prompt its own ``excluded_sids`` left without a beam, as the caller's error."""
+        exclusions = self.owner.exclusions
+        # A list the mask never applied removed nothing, so the original failure stands.
+        if exclusions is None or not exclusions.applied:
+            return failure
+        return exclusions.emptied_failure(self.owner.final_output.member_counts()) or failure
+
+    def _unapplied_exclusions(self, metadata: Any) -> bool:
+        """True when a session that reached its last stage never applied its ``excluded_sids``.
+
+        A session can finish earlier, on stop tokens, before SID step 2 holds anything to hide.
+        """
+        exclusions = self.owner.exclusions
+        return metadata.is_last_stage and exclusions is not None and not exclusions.applied
+
     def _convert(self, controls: list[list[int]], *, final_ready: bool) -> ModelRunnerOutput:
         if len(controls) != len(self.execution.entries):
             raise ValueError("Asynchronous scheduling control snapshot has the wrong row count")
@@ -228,17 +249,19 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             terminal = None
             final_output = self.owner.final_output
             if error:
-                failure = BeamBatchResult(
-                    protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
-                    batch_id=m.session_id,
-                    output=None,
-                    failure=BeamBatchFailure(
-                        "beam_device_error",
-                        f"Beam device error {error}",
-                        entry.binding.item_index,
-                    ),
+                failure = BeamBatchFailure(
+                    "beam_device_error", f"Beam device error {error}", entry.binding.item_index
                 )
-                terminal = final_output.failure(self.owner, failure)
+                if error == ERROR_NO_CANDIDATES and final_ready:
+                    failure = self._emptied_prompt(failure)
+                terminal = final_output.failure(self.owner, _failure_result(m.session_id, failure))
+            elif finished and not self.owner.cancelled and self._unapplied_exclusions(m):
+                failure = BeamBatchFailure(
+                    "excluded_sids_not_applied",
+                    "excluded_sids were not applied at SID step 2",
+                    entry.binding.item_index,
+                )
+                terminal = final_output.failure(self.owner, _failure_result(m.session_id, failure))
             elif finished and not self.owner.cancelled:
                 try:
                     terminal = final_output.consume(self.owner, ready=final_ready)
@@ -254,6 +277,9 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
                         ),
                     )
                     terminal = final_output.failure(self.owner, failure)
+                failed = None if terminal is None else terminal.failure
+                if failed is not None and failed.code == NO_VALID_BEAMS_CODE:
+                    terminal = _failure_result(m.session_id, self._emptied_prompt(failed))
             # These are scheduler placeholders. They must never be used as
             # model inputs or published as generated Beam sequences.
             results[m.session_id] = GRWorkerResult(
@@ -274,6 +300,11 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         )
         setattr(out, GR_WORKER_RESULT_ATTR, results)
         return out
+
+
+def _failure_result(session_id: str, failure: BeamBatchFailure) -> BeamBatchResult:
+    """A terminal result that carries only ``failure``."""
+    return BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, session_id, None, failure)
 
 
 def should_replay_decode_graph(
@@ -426,13 +457,21 @@ def _stage_hidden(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Tens
     return target
 
 
+def _step2_exclusions(owner: GPUBeamStageRunner) -> Step2Exclusions | None:
+    """An excluding session's lists while it runs SID step 2, which masks materialized logits."""
+    exclusions = owner.exclusions
+    if exclusions is None or owner.previous is None or owner.previous.stage_index != 2:
+        return None
+    return exclusions
+
+
 def _hidden_logits(owner: GPUBeamStageRunner, hidden: torch.Tensor) -> torch.Tensor | None:
     """Turn Decode hidden states into logits, or publish them for slicing."""
 
     if getattr(owner, "backend", None) is not None and owner._streaming_head_for(hidden):
         owner.hidden = _stage_hidden(owner, hidden)
         return None
-    if owner._head_slice_request:
+    if owner._head_slice_request and _step2_exclusions(owner) is None:
         # The row count decides whether slicing pays for this stage.
         cols = owner.head_slice_cols(hidden.shape[0])
         layout = getattr(owner, "_head_layout", None)
@@ -579,6 +618,7 @@ class GPUBeamStageRunner:
         self.counts = w.topk_valid_counts[:batch_size].reshape(rows)
         self.trie_ids_by_width: dict[int, torch.Tensor] = {}
         self.configure_trie_ids(trie_ids)
+        self.exclusions: Step2Exclusions | None = None
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
 
@@ -587,6 +627,7 @@ class GPUBeamStageRunner:
             not self.gr_settings.head_slice
             or self.backend is None
             or self.dynamic is not None
+            or _step2_exclusions(self) is not None
             or not hidden.is_contiguous()
         ):
             return None
@@ -982,6 +1023,7 @@ class GPUBeamStageRunner:
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
                 if self.backend is not None:
+                    current = current_backend(self.backend)
                     hidden = self.hidden
                     # Recheck at the lookup boundary so a publication between
                     # Forward and sampling cannot reuse an old table workspace.
@@ -1002,11 +1044,25 @@ class GPUBeamStageRunner:
                         if m.kind is not GRStageKind.PREFILL:
                             self._head_buffers.release_slice()
                         logits = self._decode_logits(hidden) if hidden is not None else self.logits
-                        current_backend(self.backend).select_out_unchecked(
+                        temperatures = self.temperatures[:rows]
+                        exclusions = _step2_exclusions(self)
+                        if exclusions is not None:
+                            assert logits is not None
+                            # The mask, the select op and the rescore read one window.
+                            logits = logits[:rows]
+                            offset = current.logits_vocab_offset(logits.shape[1])
+                            exclusions.mask_(
+                                logits,
+                                self.prefixes[:rows],
+                                temperatures,
+                                width=layout.input_width,
+                                vocab_offset=offset,
+                            )
+                        current.select_out_unchecked(
                             logits,
                             ConstraintMetadata(
                                 self.prefixes[:rows],
-                                self.temperatures[:rows],
+                                temperatures,
                                 0,
                                 layout.candidate_top_k,
                                 trie_ids=trie_ids,
@@ -1018,6 +1074,20 @@ class GPUBeamStageRunner:
                             device_step=self.constraint_steps,
                             specialize_steps=self.hooks.specialize_constraint_steps,
                         )
+                        if exclusions is not None:
+                            exclusions.rescore_(
+                                logits,
+                                temperatures,
+                                candidates,
+                                self.counts[:rows],
+                                vocab_offset=offset,
+                                prefixes=self.prefixes[:rows],
+                                catalog=Step2Catalog(
+                                    *current.tables()[3:],
+                                    current.info.table_metadata.vocab_size,
+                                    None if trie_ids is None else trie_ids[:rows],
+                                ),
+                            )
                 else:
                     sliced = self.hidden is not None
                     logits = None if sliced else model_output[:rows]
@@ -1196,6 +1266,8 @@ class GPUBeamStageRunner:
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        # The exclusion table is per session and never graph-captured.
+        self.exclusions = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1396,10 +1468,19 @@ def get_stage_runner(
     view = BeamBatchExecutionView.from_stage_metadata(m)
     trie_count = current.info.table_metadata.trie_count if current is not None else 1
     trie_ids = None
+    exclusions = None
     if m.session_init is not None:
         trie_ids = tuple(item.trie_id for item in m.session_init.items)
         if any(type(root) is not int or not 0 <= root < trie_count for root in trie_ids):
             raise ValueError("trie_id is outside the loaded constraint table")
+        if request_has_exclusions(m.session_init):
+            # Admission refuses what the build refuses; nothing shared has changed yet.
+            exclusions = Step2Exclusions.build(
+                [item.excluded_sids for item in m.session_init.items],
+                device=worker.device,
+                widths={m.beam_params.beam_width, *(view.dynamic_beam_widths or ())},
+                max_rows=workspace.topk_valid_counts.numel(),
+            )
     elif for_startup_capture:
         # Capture has no user request. Seed the same persistent selector buffers
         # with Trie 0; real sessions replace their contents before execution.
@@ -1596,6 +1677,7 @@ def get_stage_runner(
         adapter = GPUBeamStageRunner(
             worker, beam, binding_tuple, backend, hooks=hooks, trie_ids=trie_ids
         )
+    adapter.exclusions = exclusions
     if dynamic_requested:
         if adapter.dynamic is None:
             adapter.dynamic = GPUDynamicBeam(adapter)
