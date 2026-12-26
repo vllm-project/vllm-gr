@@ -113,6 +113,13 @@ def create_engine_config(self, usage_context=None, headless=False):
     else:
         effective_gr_config = load_gr_config()
     service = get_current_gr_platform()
+    cuda_sid_stage = service.backend_id == "cuda" and effective_gr_config.beam_sid_stage_vocab
+    if cuda_sid_stage and (
+        effective_gr_config.beam_max_width is None
+        or getattr(native_args, "worker_cls", None)
+        not in (None, "auto", service.get_gr_worker_cls())
+    ):
+        raise ValueError("gr.sid_stage_vocab requires Beam on the native CUDA GR ModelRunner V2")
     # Publish the worker's actual capability to the shared admission path.
     if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
         effective_gr_config = replace(
@@ -122,6 +129,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     gr_custom = (
         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
         or requested_custom
+        or cuda_sid_stage
         or (beam_configured and service.requires_custom_beam_attention)
     )
     explicit_native = _explicit_native_backends(self)

@@ -312,6 +312,7 @@ def initialize_beam_postprocess_workspaces(
     deployment = gr_cfg.deployment
     if (
         logits_dtype_matches
+        and not gr_cfg.beam_sid_stage_vocab
         and deployment.topk_select in ("flash", "flash_wide")
         and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)

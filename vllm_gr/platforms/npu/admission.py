@@ -11,6 +11,12 @@ NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 
 
 def validate_unconstrained_steps(gr: GRConfig, max_tokens: int = 0) -> None:
+    if gr.beam_sid_stage_vocab:
+        ranges = gr.deployment.sid_stage_ranges or ()
+        if max(gr.beam_max_decode_steps, len(ranges)) > 3:
+            raise ValueError(
+                "Ascend gr.sid_stage_vocab requires at most 3 ranges and max_decode_steps <= 3"
+            )
     if max(gr.beam_max_decode_steps, max_tokens) > NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS:
         raise ValueError(
             "NPU unconstrained beam_search supports "

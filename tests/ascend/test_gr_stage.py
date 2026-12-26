@@ -742,58 +742,88 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
 
 
 @pytest.mark.parametrize("enabled", [True, False])  # type: ignore[misc]
-def test_public_sid_stage_vocab_enables_native_selection(
+def test_explicit_sid_stage_ranges_select_global_ids(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
+    from vllm import tokenizers
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
     from vllm_gr.config.parser import gr_config_from_mapping
-    from vllm_gr.platforms.npu import beam_runner
-    from vllm_gr.platforms.npu.candidates import StageVocabulary
+    from vllm_gr.platforms.npu.candidates import select_sid_stage_candidates
 
+    def reject_tokenizer(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Explicit SID stage ranges must not load a tokenizer")
+
+    monkeypatch.setattr(tokenizers, "get_tokenizer", reject_tokenizer)
     gr = gr_config_from_mapping(
         {
             "gr": {
-                "beam_width": [4, 4, 4],
-                "candidate_width": [4, 4, 4],
-                "max_decode_steps": 3,
+                "beam_width": [2, 2],
+                "candidate_width": [2, 2],
+                "max_decode_steps": 2,
                 "worker_decision": True,
                 "constraint_mode": "none",
                 "sid_stage_vocab": True,
+                "sid_stage_ranges": [[9, 13], [2, 5]],
                 "npu_stage_lm_head": enabled,
             }
         }
     )
-    config = SimpleNamespace(additional_config={})
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(vocab_size=16),
+            get_vocab_size=lambda: 16,
+            enforce_eager=True,
+            tokenizer="unused",
+            tokenizer_mode="auto",
+            trust_remote_code=False,
+            tokenizer_revision=None,
+            masked_token_ids=[15],
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
+    )
     gr.write_to_vllm_config(config)
     head = torch.nn.Linear(2, 16, bias=False)
+    with torch.no_grad():
+        head.weight[:, 0] = torch.arange(16)
+        head.weight[:, 1] = 0
     processor = object.__new__(LogitsProcessor)
     torch.nn.Module.__init__(processor)
     processor.scale, processor.soft_cap, processor.logits_as_input = 1.0, None, False
     model = SimpleNamespace(lm_head=head, logits_processor=processor)
     model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(model)
-    options = native.resolve_options(config, model=model)
-    assert options["stage_lm_head"] is enabled
-    ids = torch.arange(4)
-    vocab = StageVocabulary(16, 4, (ids, ids + 4, ids + 8))
-    monkeypatch.setattr(beam_runner, "build_sid_stage_vocab", lambda *args: vocab)
-    runner = SimpleNamespace(
-        get_model=lambda: model,
-        vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=SimpleNamespace(vocab_size=16))
-        ),
-        device=torch.device("cpu"),
-    )
-    execution = native.AscendBeamExecution(runner, gr, options, tokenizer=object())
-    assert execution.sid_vocab is vocab
-    project = execution._projection(1)
-    assert (execution.projection is not None) is enabled
-    if enabled:
-        hidden = torch.ones(2, 2)
-        torch.testing.assert_close(project(hidden), head(hidden)[:, 4:8])
-    else:
-        assert project is None
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    runner.model = model
+    runner._initialize_gr()
+    execution = runner.beam_execution
+    assert execution.sid_vocab is not None
+
+    hidden = torch.ones(1, 2)
+    full_logits = head(hidden)
+    for stage, (lo, hi, expected) in enumerate(((9, 13, [12, 11]), (2, 5, [4, 3]))):
+        project = execution._projection(stage)
+        assert (project is not None) is enabled
+        logits = full_logits if project is None else project(hidden)
+        if project is not None:
+            torch.testing.assert_close(logits[:, : hi - lo], full_logits[:, lo:hi])
+
+        candidates = select_sid_stage_candidates(
+            logits,
+            torch.ones(1),
+            2,
+            stage,
+            execution.sid_vocab,
+            compact_logits=project is not None,
+        )
+        assert candidates.token_ids.tolist() == [expected]
+        assert candidates.valid_mask.tolist() == [[True, True]]
+
+    config.model_config.masked_token_ids = [9]
+    with pytest.raises(ValueError, match=r"masked_token_ids.*9.*stage 1"):
+        runner._initialize_gr()
+
     model.compute_logits = lambda hidden: head(hidden)
     assert not native.resolve_options(config, model=model)["stage_lm_head"]
 

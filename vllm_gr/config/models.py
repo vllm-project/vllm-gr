@@ -7,6 +7,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
+from itertools import pairwise
 from pathlib import Path
 
 from vllm_gr.config.schema import ConfigFieldSpec
@@ -95,6 +96,7 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+    sid_stage_ranges: tuple[tuple[int, int], ...] | None = None
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -186,6 +188,28 @@ class DeploymentOptions:
                 "prefix_calibration_path",
                 absolute_config_path(self.prefix_calibration_path, "gr.prefix_calibration_path"),
             )
+        ranges = self.sid_stage_ranges
+        if ranges is not None:
+            if (
+                not isinstance(ranges, (list, tuple))
+                or not 1 <= len(ranges) <= 4
+                or any(
+                    not isinstance(span, (list, tuple))
+                    or len(span) != 2
+                    or any(type(bound) is not int for bound in span)
+                    or not 0 <= span[0] < span[1]
+                    for span in ranges
+                )
+            ):
+                raise ValueError(
+                    "gr.sid_stage_ranges requires one to four [start, end) token-ID ranges"
+                )
+            ordered = sorted(ranges, key=lambda span: span[0])
+            if any(left[1] > right[0] for left, right in pairwise(ordered)):
+                raise ValueError("gr.sid_stage_ranges must not overlap")
+            object.__setattr__(
+                self, "sid_stage_ranges", tuple((span[0], span[1]) for span in ranges)
+            )
         self._validate_step_widths()
 
     def _validate_step_widths(self) -> None:
@@ -210,11 +234,14 @@ class DeploymentOptions:
             raise ValueError("gr.result_width must not exceed the final gr.beam_width")
 
     def to_mapping(self) -> dict:
-        return {
+        mapping = {
             f.name: list(v) if isinstance(v, tuple) else v
             for f in fields(self)
             if (v := getattr(self, f.name)) != f.default
         }
+        if self.sid_stage_ranges is not None:
+            mapping["sid_stage_ranges"] = [list(span) for span in self.sid_stage_ranges]
+        return mapping
 
 
 DEFAULT_DEPLOYMENT = DeploymentOptions()
@@ -471,7 +498,7 @@ class GRConfig:
             )
         },
     )
-    """Opt into catalog-free NPU SA/SB/SC domains and stage-local probabilities."""
+    """Opt into catalog-free SID token families and stage-local probabilities."""
 
     beam_adapter_cache_enabled: bool = field(
         default=False,
@@ -541,17 +568,26 @@ class GRConfig:
                     f"{MAX_NPU_BEAM_GRAPH_WIDTHS} captured widths including max_width, "
                     f"got {len(capture_widths)}; use fewer widths or disable beam graphs"
                 )
+        ranges = self.deployment.sid_stage_ranges
+        if ranges is not None and (
+            not self.beam_sid_stage_vocab
+            or self.beam_max_width is None
+            or self.beam_max_decode_steps > len(ranges)
+        ):
+            raise ValueError(
+                "gr.sid_stage_ranges requires Beam, gr.sid_stage_vocab=true, "
+                "and a range for every gr.max_decode_steps step"
+            )
         constraint = self.constraint
         unconstrained = constraint is not None and constraint.mode is ConstraintMode.NONE
         if self.beam_sid_stage_vocab and (
             not unconstrained
             or self.beam_worker_decision is not True
-            or self.beam_max_decode_steps > CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            or (ranges is None and self.beam_max_decode_steps > CONSTRAINT_TABLE_MAX_DECODE_STEPS)
         ):
             raise ValueError(
                 "gr.sid_stage_vocab requires gr.constraint_mode=none, "
-                "gr.worker_decision=True, and "
-                "gr.max_decode_steps <= 3"
+                "gr.worker_decision=True, and gr.max_decode_steps <= 3 without explicit ranges"
             )
 
     def _resolve_beam_widths(self) -> None:

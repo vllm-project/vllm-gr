@@ -4,12 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import regex as re
 import torch
 import torch.nn.functional as F
 from numpy.typing import NDArray
@@ -34,13 +33,16 @@ from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.scoring import center_and_scale, score_selected_tokens
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+from vllm_gr.v1.beam.sid_stage_vocab import (
+    sid_stage_token_ids,
+    validate_sid_stage_masks,
+)
 
 if TYPE_CHECKING:
     from .ops.candidate_topk import CandidateWorkspace
 
 
 MAX_CONSTRAINED_TOP_K = 256
-_SID_TOKEN = re.compile(r"<s_([abc])_([0-9]+)>")
 ConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
@@ -104,37 +106,22 @@ class StageVocabulary:
 
     full_vocab_size: int
     vocab_size: int
-    stage_token_ids: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    stage_token_ids: tuple[torch.Tensor, ...]
 
 
 def build_sid_stage_vocab(
-    tokenizer: Any, vocab_size: int, device: torch.device | str
+    tokenizer: Any,
+    vocab_size: int,
+    device: torch.device | str,
+    ranges: tuple[tuple[int, int], ...] | None = None,
+    *,
+    masked_token_ids: list[int] | None = None,
 ) -> StageVocabulary:
-    """Build independent SA, SB, SC maps from the model tokenizer."""
-    vocabulary = tokenizer.get_vocab()
-    if not isinstance(vocabulary, Mapping):
-        raise TypeError("tokenizer.get_vocab() must return a mapping")
-    stages: dict[str, list[int]] = {family: [] for family in "abc"}
-    seen_ids: set[int] = set()
-    seen_names: set[tuple[str, int]] = set()
-    for token, token_id in vocabulary.items():
-        match = _SID_TOKEN.fullmatch(token)
-        if match is None:
-            continue
-        family, number = match.group(1), int(match.group(2))
-        if type(token_id) is not int or not 0 <= token_id < vocab_size:
-            raise ValueError(f"SID token {token!r} has an invalid token ID")
-        if token_id in seen_ids or (family, number) in seen_names:
-            raise ValueError(f"duplicate SID token ID or numeric name: {token!r}")
-        seen_ids.add(token_id)
-        seen_names.add((family, number))
-        stages[family].append(token_id)
-    if any(not ids for ids in stages.values()):
-        raise ValueError("SID stage vocabulary requires all three families")
-    maps = tuple(
-        torch.tensor(sorted(stages[family]), dtype=torch.int64, device=device) for family in "abc"
-    )
-    return StageVocabulary(vocab_size, max(map(len, stages.values())), (maps[0], maps[1], maps[2]))
+    """Build the device-side SID maps from explicit ranges or the tokenizer."""
+    stages = sid_stage_token_ids(tokenizer, vocab_size, ranges)
+    validate_sid_stage_masks(stages, masked_token_ids)
+    maps = tuple(torch.tensor(ids, dtype=torch.int64, device=device) for ids in stages)
+    return StageVocabulary(vocab_size, max(map(len, stages)), maps)
 
 
 def select_sid_stage_candidates(
@@ -148,8 +135,8 @@ def select_sid_stage_candidates(
     workspace: CandidateWorkspace | None = None,
 ) -> ConstraintOutput:
     """Normalize over the entire current SID family, excluding projection padding."""
-    if stage_index not in (0, 1, 2):
-        raise ValueError("SID stage index must be 0, 1, or 2")
+    if type(stage_index) is not int or not 0 <= stage_index < len(stage_vocab.stage_token_ids):
+        raise ValueError("SID stage index is outside the stage vocabulary")
     ids = stage_vocab.stage_token_ids[stage_index]
     width = stage_vocab.vocab_size if compact_logits else stage_vocab.full_vocab_size
     if logits.ndim != 2 or logits.shape[1] != width or ids.device != logits.device:
@@ -225,8 +212,8 @@ class StageProjection:
         )
 
     def compute_logits(self, hidden_states: torch.Tensor, stage_index: int) -> torch.Tensor:
-        if stage_index not in (0, 1, 2):
-            raise ValueError("projection stage index must be 0, 1, or 2")
+        if not 0 <= stage_index < len(self.weights):
+            raise ValueError("projection stage index is outside the stage vocabulary")
         logits = F.linear(
             hidden_states.to(dtype=self.dtype), self.weights[stage_index], self.biases[stage_index]
         )

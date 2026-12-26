@@ -172,10 +172,13 @@ class AscendBeamExecution:
         # belong to their concrete constraint version.
         self.projection = None
         if gr_config.beam_sid_stage_vocab:
-            if tokenizer is None:
-                raise ValueError("SID stage vocabulary requires the model tokenizer")
+            model_config = runner.vllm_config.model_config
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer,
+                model_config.hf_config.vocab_size,
+                runner.device,
+                gr_config.deployment.sid_stage_ranges,
+                masked_token_ids=model_config.masked_token_ids,
             )
         if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:

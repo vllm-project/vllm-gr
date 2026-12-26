@@ -24,7 +24,8 @@ gr:
                                            # with or without a constraint table.
   max_decode_steps: 3                      # Maximum supported steps; positive and at least len(beam_width).
                                            # NPU unconstrained fixed-width generation: at most 6 steps; default remains 3.
-                                           # Dynamic width schedules: at most 3 steps. Table/SID paths: at most 3 steps.
+                                           # Dynamic widths, table-backed Beam, inferred SID families, and Ascend SID: at most 3 steps.
+                                           # Fixed-width CUDA SID Beam with explicit sid_stage_ranges: at most 4 steps.
                                            # CUDA unconstrained fixed-width generation has no separate 6-step ceiling.
   worker_decision: null                    # true: worker selects beams; false: disable; null: choose by platform.
   result_width: null                       # Returned sequences; 1..last beam_width; null: use the last beam_width.
@@ -82,6 +83,7 @@ gr:
   admin_port: null                         # null: disable the management service; otherwise a port in 1..65535.
 
   # GPU: CUDA graphs and vocabulary projection
+  sid_stage_ranges: null                   # Optional [start, end) token-ID ranges in generation order for SID Beam.
   adapter_cache_enabled: false             # Cache adapters by B to avoid recapture for dynamic widths. Fixed-width Decode inputs are worker-owned.
   enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
@@ -107,7 +109,7 @@ gr:
                                            # or ~/.cache/vllm_gr/prefix_calibration.yaml if XDG_CACHE_HOME is unset.
 
   # NPU: Ascend graphs and execution backend
-  sid_stage_vocab: false                   # Stage-specific SID vocabulary without tables; worker decision and at most 3 steps.
+  sid_stage_vocab: false                   # Catalog-free SID stages on CUDA and Ascend; infer SA/SB/SC without ranges.
   decode_graph_batch_size: 1               # NPU Decode graph shape only. Cannot admit additional Beam batch sizes.
   decode_graph_widths: null                # Extra Decode widths to warm up; null: engine width only; at most 8 widths in total.
   npu_bsnd_capture_specs: ""               # Empty: TND only. Example "256,2;512,4": total tokens and request count per shape.

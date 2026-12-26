@@ -180,6 +180,13 @@ for the native engine and GR capacity relationship.
 
 ## LM head projection and slicing
 
+For catalog-free CUDA Beam models with contiguous SID token families,
+[`gr.sid_stage_vocab`](README.md#cuda-sid-stage-ranges-without-a-catalog)
+limits projection and normalization to the current family. Configure
+`gr.sid_stage_ranges` to override tokenizer discovery. This uses the i64
+candidate selector and bypasses vocabulary tiling. To measure projection cost in
+isolation, compare the same stage ranges and scoring domain on both paths.
+
 The LM head maps each hidden state to vocabulary logits. Full projection
 produces all R by V values. Vocabulary slicing computes C columns at a
 time, reduces them, and reuses the temporary buffer. The entire effective
