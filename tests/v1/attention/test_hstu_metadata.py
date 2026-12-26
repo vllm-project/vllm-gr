@@ -53,11 +53,17 @@ def test_fold_and_publish(backend: Any) -> None:
     assert backend.find_hstu_attention_metadata(None) is None
 
 
-def test_fold_separates_scaling_seqlen(backend: Any) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("target_counts", "expected_query_start_loc"),
+    [([1, 7], [0, 17, 28]), ([7, 1], [0, 11, 28])],
+)
+def test_fold_separates_scaling_seqlen(
+    backend: Any, target_counts: list[int], expected_query_start_loc: list[int]
+) -> None:
     state = backend.build_hstu_attention_metadata(
-        [9, 9], [1, 7], context_len=1, device=torch.device("cpu")
+        [9, 9], target_counts, context_len=1, device=torch.device("cpu")
     )
-    assert state.query_start_loc.tolist() == [0, 17, 28]
+    assert state.query_start_loc.tolist() == expected_query_start_loc
     assert state.cu_seqlens_q.tolist() == [0, 10, 20]
     assert state.max_seq_len == 10
     assert state.scaling_seqlen == 16

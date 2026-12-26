@@ -12,7 +12,10 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 
 from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
-from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
+from vllm_gr.v1.attention.backends.hstu_attn import (
+    HSTUAttentionBackend,
+    get_hstu_attention_metadata,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -145,6 +148,38 @@ class TestCudaHSTUDispatch:
         assert builder._cudagraph_support is AttentionCGSupport.NEVER
         assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
 
+    def test_kv_connector_is_rejected(self) -> None:
+        assert HSTUAttentionBackend.supports_kv_connector() is False
+        backend = cuda.CudaHSTUAttentionBackend
+        assert backend.supports_kv_connector() is False
+        invalid_reasons = backend.validate_configuration(
+            head_size=64,
+            dtype=torch.float16,
+            kv_cache_dtype="auto",
+            block_size=32,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            use_per_head_quant_scales=False,
+            device_capability=DeviceCapability(9, 0),
+            attn_type=AttentionType.DECODER,
+            use_kv_connector=True,
+        )
+        assert invalid_reasons == ["KV connector not supported"]
+
+    def test_explicit_backend_rejects_active_kv_transfer(
+        self, monkeypatch: pytest.MonkeyPatch, load_hstu: Mock
+    ) -> None:
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(is_kv_transfer_instance=True),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        )
+        monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: vllm_config)
+        with pytest.raises(ValueError, match="active KV transfer"):
+            _impl()
+        load_hstu.assert_not_called()
+
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
     @pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
     @pytest.mark.parametrize(  # type: ignore[misc]
@@ -166,6 +201,9 @@ class TestCudaHSTUDispatch:
         metadata = _metadata(targets, q.device)
         state = get_hstu_attention_metadata(metadata)
         assert state is not None
+        expected_native_offsets = [0, 17, 34] if targets == [1, 1] else [0, 17, 28]
+        native_offsets = metadata.query_start_loc.clone()
+        assert native_offsets.tolist() == expected_native_offsets
         divisor = state.scaling_seqlen
         output = torch.empty_like(q)
         args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
@@ -182,6 +220,7 @@ class TestCudaHSTUDispatch:
         assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 10
         assert kwargs["scaling_seqlen"] == divisor
         assert kwargs["cu_seqlens_q"].tolist() == kwargs["cu_seqlens_k"].tolist() == [0, 10, 20]
+        assert metadata.query_start_loc.tolist() == native_offsets.tolist()
         assert kwargs["num_targets"].tolist() == targets
         assert kwargs["q"].dtype == dtype
         assert kwargs["alpha"] == pytest.approx(impl.scale)

@@ -180,6 +180,11 @@ class HSTUAttentionBackend(AttentionBackend):
         del kv_cache_spec
         return [MultipleOf(16)]
 
+    @classmethod
+    def supports_kv_connector(cls) -> bool:
+        # Dense HSTU attention reads raw q/k/v and never populates the KV cache.
+        return False
+
 
 class HSTUAttentionImpl(AttentionImpl):
     """Shared HSTU validation and output lifecycle."""
@@ -204,6 +209,12 @@ class HSTUAttentionImpl(AttentionImpl):
         **kwargs,
     ) -> None:
         del kwargs
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        kv_transfer_config = vllm_config.kv_transfer_config if vllm_config is not None else None
+        if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
+            raise ValueError("HSTU attention does not support active KV transfer")
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("HSTU attention is decoder-only")
         if sliding_window is not None or alibi_slopes is not None:

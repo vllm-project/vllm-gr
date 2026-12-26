@@ -48,6 +48,6 @@ def make_attached_metadata(
         context_len=context_len,
         device=torch.device(device),
     )
-    metadata = SimpleNamespace()
+    metadata = SimpleNamespace(query_start_loc=state.query_start_loc.clone())
     hstu_attn.attach_hstu_attention_metadata(metadata, state)
     return state, metadata
