@@ -27,7 +27,7 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 
 | Platform | What the runner executes |
 | --- | --- |
-| CUDA | Runs `pre-commit run --all-files` on the selected devices, including the test hook. |
+| CUDA | Runs `pre-commit run --all-files` for static checks, then `pre-commit run run-tests --hook-stage manual --all-files` on the selected devices. |
 | Ascend NPU | Checks the prepared native runtime and runs the Ascend Ready tests. The wheel option selects the Merge tests. |
 
 ### Ascend test runtime

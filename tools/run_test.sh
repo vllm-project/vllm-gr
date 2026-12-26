@@ -143,6 +143,9 @@ NODEENV_SSL_NO_VERIFY=1 \
 CUDA_VISIBLE_DEVICES=$idle_gpu \
 pre-commit run --all-files
 
+CUDA_VISIBLE_DEVICES=$idle_gpu \
+pre-commit run run-tests --hook-stage manual --all-files
+
 if [[ "$RUN_WHEEL" == "true" ]]; then
     VLLM_GR_TARGET_DEVICE=cuda \
     CUDA_VISIBLE_DEVICES=$idle_gpu \

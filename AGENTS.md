@@ -64,9 +64,11 @@ python -c 'import vllm_gr; print(vllm_gr.__file__)'
 
 ## Validation and reporting
 
-`pre-commit run --all-files` includes the full pytest suite with `--run-slow`.
-Use explicit hook IDs for documentation changes. Check the prerequisites for the selected accelerator before running
-`tools/run_test.sh`.
+`pre-commit run --all-files` runs static checks. To run pytest explicitly, use
+`pre-commit run run-tests --hook-stage manual --all-files`. The hook passes
+`--run-slow`. Set `VLLM_GR_TEST_LEVEL` to limit test selection.
+Check the [local runner prerequisites](docs/contributing/ci/local_runner.md)
+before running `tools/run_test.sh`.
 
 Every new or moved pytest case declares exactly one L1-L5 level and at least
 one platform marker; `--strict-test-levels` rejects unclassified cases. See
