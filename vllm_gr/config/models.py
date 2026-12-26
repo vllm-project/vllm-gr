@@ -374,6 +374,19 @@ class GRConfig:
         },
     )
     """Enable Beam graph capture when a Beam pool is configured."""
+    # Opt out of automatic model compilation on CUDA and ROCm.
+    # True preserves vLLM's compilation settings.
+    model_compilation: bool = field(
+        default=True,
+        kw_only=True,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_model_compilation",
+                canonical_path=("gr", "model_compilation"),
+            )
+        },
+    )
+    """Keep vLLM's model compilation settings; False disables automatic compilation on CUDA/ROCm."""
     beam_max_width: int | None = field(
         default=None,
         metadata={

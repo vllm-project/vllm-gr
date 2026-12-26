@@ -90,6 +90,24 @@ def _explicit_native_backends(args: object) -> list[str]:
     return names
 
 
+def _apply_model_compilation_opt_out(args: object, service: GRPlatform, gr: GRConfig) -> None:
+    """Disable native model compilation before vLLM derives its defaults."""
+    if gr.model_compilation or not service.is_cuda_alike():
+        return
+    compilation = getattr(args, "compilation_config", None)
+    if compilation is None:
+        return
+    from vllm.config import CompilationMode
+
+    if isinstance(compilation, dict):
+        compilation = dict(compilation)
+        compilation["mode"] = CompilationMode.NONE
+    else:
+        compilation = copy(compilation)
+        compilation.mode = CompilationMode.NONE
+    setattr(args, "compilation_config", compilation)
+
+
 def create_engine_config(self, usage_context=None, headless=False):
     requested_backend = getattr(self, "attention_backend", None)
     if requested_backend is None:
@@ -137,6 +155,7 @@ def create_engine_config(self, usage_context=None, headless=False):
         effective_gr_config = replace(
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
+    _apply_model_compilation_opt_out(native_args, service, effective_gr_config)
     needs_worker = beam_configured or gr_custom
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()

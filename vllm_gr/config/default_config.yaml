@@ -61,6 +61,7 @@ gr:
   beam_batch_sizes: [1, 2, 4]
   beam_graph_enabled: true                 # Allow Beam Decode graph replay.
   prefill_graph_enabled: true              # Allow Prefill graph capture and replay.
+  model_compilation: true                  # Preserve vLLM model compilation; false disables automatic compilation on CUDA/ROCm.
   dense_prefill: "off"                      # CUDA fresh-prompt Prefill: off, fa2 or cudnn.
   prefill_token_buckets: [                 # Buckets T for total input tokens across requests; strictly increasing.
     128, 256, 384, 512, 640, 768, 896, 1024,

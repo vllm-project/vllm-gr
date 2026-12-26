@@ -234,6 +234,21 @@ def validate_beam_graph_enabled(value: object) -> bool:
     raise ValueError("vllm-gr beam_graph_enabled must be a boolean")
 
 
+def validate_model_compilation(value: object) -> bool:
+    """Validate the model-compilation opt-out switch."""
+    if value is None:
+        return cast(bool, config_default(GRConfig, "model_compilation"))
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    raise ValueError("vllm-gr model_compilation must be a boolean")
+
+
 def validate_beam_graph_batch_size(value: object) -> int:
     """Validate the NPU Decode graph setting independently of Beam request admission."""
 

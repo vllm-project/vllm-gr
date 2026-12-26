@@ -258,6 +258,24 @@ Disabling both GR switches can still allow native piecewise execution when
 `enforce-eager` is false. Features that require graphs, such as native Ascend
 User KV, reject eager execution at startup.
 
+### Model compilation
+
+`gr.model_compilation` is an opt-out switch for automatic model compilation on
+CUDA and ROCm. It defaults to `true`, which preserves vLLM's compilation
+settings. Set it to `false` to disable automatic model compilation before vLLM
+resolves its compilation-dependent defaults.
+
+This switch changes model compilation only. It does not by itself guarantee
+numerical reproducibility or support for every graph replay mode. Use
+`beam_graph_enabled`, `prefill_graph_enabled`, and `enforce-eager` to configure
+graph capture and replay; vLLM can select a different graph mode when
+compilation is disabled.
+
+```yaml
+gr:
+  model_compilation: false
+```
+
 ### Batch sizes and token budgets
 
 `gr.beam_batch_sizes` is the engine-wide allowlist of **exact prompt counts**
