@@ -22,6 +22,7 @@ from vllm_gr.ops.cuda.beam_selection import (
 from vllm_gr.ops.cuda.beam_state import FINISH_STOP
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
+    NO_VALID_BEAMS_CODE,
     BeamBatchFailure,
     BeamBatchOutput,
     BeamBatchParams,
@@ -94,7 +95,7 @@ def _build_batch_result(
                 batch_id=session_id,
                 output=None,
                 failure=BeamBatchFailure(
-                    "no_valid_beams",
+                    NO_VALID_BEAMS_CODE,
                     "No valid final Beam candidates",
                     binding.item_index,
                 ),
@@ -426,6 +427,11 @@ class GPUBeamFinalOutput:
             self._delivered = True
             self._record_done(owner)
             return self._result
+
+    def member_counts(self) -> list[int]:
+        """Each request's final beam count, from a payload that has reached the host."""
+        counts = self.host_numpy[_CONTROL_WORDS :: self.layout.member_stride]
+        return counts[: len(self.bindings)].tolist()
 
     def consumer_done(self, owner: GPUBeamStageRunner) -> torch.Event:
         with self._lock:

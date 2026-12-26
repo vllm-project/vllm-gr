@@ -28,6 +28,8 @@ MAX_BEAM_WIDTH = 1024
 # operators have a separate output limit, checked when loading the backend.
 MAX_CANDIDATE_WIDTH = MAX_BEAM_WIDTH
 MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
+# Per-prompt cap on excluded_sids entries, counted as sent.
+MAX_EXCLUDED_SIDS_PER_PROMPT = 4096
 # Conservative startup resource policy, including the implicit max-width bank.
 # This bounds retained width count; it is not a guarantee that graphs fit memory.
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
@@ -515,6 +517,17 @@ class GRConfig:
         },
     )
     """Opt into Radix Top-K for request-level CUDA Beam Decode selection."""
+
+    enable_sid_exclusions: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_enable_sid_exclusions",
+                canonical_path=("gr", "enable_sid_exclusions"),
+            )
+        },
+    )
+    """Opt into per-request ``excluded_sids`` on CUDA; off refuses every non-empty list."""
 
     user_kv: UserKVConfig = field(
         default_factory=UserKVConfig,

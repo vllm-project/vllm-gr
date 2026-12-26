@@ -25,6 +25,9 @@ def build_completion_app(engine: Any, model: str) -> tuple[Any, Any]:
         BaseModelPath,
         OpenAIServingModels,
     )
+    from vllm.entrypoints.serve.exception_handling.register import (
+        init_exception_handler,
+    )
     from vllm.renderers.online_renderer import OnlineRenderer
 
     serving = OpenAIServingCompletion(
@@ -42,8 +45,11 @@ def build_completion_app(engine: Any, model: str) -> tuple[Any, Any]:
         request_logger=None,
     )
     app = FastAPI()
+    app.state.args = argparse.Namespace(log_error_stack=False)
     app.state.openai_serving_completion = serving
     attach_router(app)
+    # Map request errors to status codes as `vllm serve` does; a bare app answers 500.
+    init_exception_handler(app)
     return app, serving
 
 
