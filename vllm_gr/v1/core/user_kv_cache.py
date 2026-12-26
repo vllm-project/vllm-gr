@@ -7,10 +7,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
-from vllm_gr.user_kv import UserKVRef, history_token_digest
+from vllm_gr.user_kv import (
+    UserKVRef,
+    history_token_digest,
+    normalize_user_kv_hot_users,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -34,6 +38,7 @@ class UserKVGraphPolicy(Protocol):
 class _History:
     ref: UserKVRef
     blocks: tuple[KVCacheBlock, ...]
+    auto_retained: bool = False
 
 
 @dataclass(slots=True)
@@ -45,10 +50,11 @@ class UserKVSessionState:
     source: _History | None = None
     pending: _History | None = None
     retry_cold_prefill: bool = False
+    auto_retain: bool = False
 
 
 class UserKVCache:
-    """Keep one published history version per user and account for its pins."""
+    """Keep one published history version per user and apply hot-user priority."""
 
     def __init__(
         self,
@@ -64,9 +70,98 @@ class UserKVCache:
         self.max_blocks = config.max_blocks
         self.block_size = block_size
         self.graph_policy = graph_policy
+        initial_hot_users = None if config.hot_users is None else frozenset(config.hot_users)
+        self._applied_hot_users = initial_hot_users
+        self._requested_hot_users = initial_hot_users
         self.epoch = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
+        self._cold_keys: OrderedDict[_UserKey, None] = OrderedDict()
+        self._hot_keys: OrderedDict[_UserKey, None] = OrderedDict()
         self._resident_blocks = 0
+
+    @property
+    def hot_users(self) -> frozenset[str] | None:
+        """Applied hot-user priority; None means the priority policy is disabled."""
+        return self._applied_hot_users
+
+    @property
+    def requested_hot_users(self) -> frozenset[str] | None:
+        """Requested hot-user priority, before the next safe-point policy apply."""
+        return self._requested_hot_users
+
+    @property
+    def hot_user_count(self) -> int | None:
+        return None if self._applied_hot_users is None else len(self._applied_hot_users)
+
+    @property
+    def requested_hot_user_count(self) -> int | None:
+        return None if self._requested_hot_users is None else len(self._requested_hot_users)
+
+    @property
+    def has_pending_policy(self) -> bool:
+        return self._requested_hot_users != self._applied_hot_users
+
+    def is_hot_user(self, uid: str) -> bool:
+        return self._applied_hot_users is not None and uid in self._applied_hot_users
+
+    def should_auto_retain(self, state: UserKVSessionState) -> bool:
+        """Whether a successful reuse miss may establish hot HBM residency."""
+        if (
+            state.source is not None
+            or state.key in self._entries
+            or state.ref.operation != "reuse"
+            or not self.is_hot_user(state.ref.uid)
+        ):
+            return False
+        pages = state.ref.history_length // self.block_size
+        return bool(0 < pages <= self.max_blocks)
+
+    @staticmethod
+    def _required_policy_users(value: object, name: str) -> frozenset[str]:
+        users = normalize_user_kv_hot_users(value, name=name)
+        if users is None:
+            raise ValueError(f"{name} must be a list of nonempty user IDs")
+        return frozenset(users)
+
+    def request_hot_users(self, hot_users: object) -> None:
+        """Queue a hot-user priority change for the next scheduling safe point.
+
+        ``None`` disables hot priority; a list (including an empty list) enables it.
+        Removed UIDs become cold for local eviction. Priority changes never reclaim
+        existing histories; normal capacity and allocator pressure do.
+        """
+        users = normalize_user_kv_hot_users(hot_users)
+        self._requested_hot_users = None if users is None else frozenset(users)
+
+    def request_hot_user_update(self, *, add: object = (), remove: object = ()) -> None:
+        """Queue promotions and demotions relative to the requested hot-user set."""
+        added = self._required_policy_users(add, "add")
+        removed = self._required_policy_users(remove, "remove")
+        if added & removed:
+            raise ValueError("user IDs cannot be added and removed in the same hot-user update")
+        if not added and not removed:
+            return
+        current = self._requested_hot_users
+        if current is None:
+            if not added:
+                return
+            target: set[str] = set()
+        else:
+            target = set(current)
+        target.update(added)
+        target.difference_update(removed)
+        self.request_hot_users(tuple(sorted(target)))
+
+    def apply_residency_policy(self) -> None:
+        """Apply a queued priority change at a scheduler-safe point."""
+        self._applied_hot_users = self._requested_hot_users
+        self._cold_keys.clear()
+        self._hot_keys.clear()
+        for key in self._entries:
+            self._priority_bucket(key)[key] = None
+
+    def _priority_bucket(self, key: _UserKey) -> OrderedDict[_UserKey, None]:
+        return self._hot_keys if self.is_hot_user(key[2]) else self._cold_keys
 
     def admit(self, request: EngineCoreRequest, data: object, width: int) -> UserKVSessionState:
         ref = UserKVRef.from_wire(data)
@@ -102,7 +197,18 @@ class UserKVCache:
         pages = min(len(source.blocks), (prompt_length - 1) // self.block_size) if source else 0
         computed = pages * self.block_size
         query = prompt_length - computed
-        self.graph_policy.validate_prefill(query, prompt_length)
+        try:
+            self.graph_policy.validate_prefill(query, prompt_length)
+        except ValueError:
+            # Hot reuse retention is implicit; an automatically retained hit
+            # must not make a request fail when only its full Prefill capture
+            # exists. Operator-published histories keep the exact-capture rule.
+            if source is None or pages == 0 or not source.auto_retained:
+                raise
+            self.graph_policy.validate_prefill(prompt_length, prompt_length)
+            source = None
+            pages = 0
+            computed = 0
         state.epoch = self.epoch
         state.source = source if pages else None
         state.computed_tokens = computed
@@ -117,6 +223,9 @@ class UserKVCache:
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:
             self._entries.move_to_end(state.key)
+            bucket = self._priority_bucket(state.key)
+            if state.key in bucket:
+                bucket.move_to_end(state.key)
 
     def stage(
         self, state: UserKVSessionState, request_id: str, dispatched_ids: tuple[int, ...]
@@ -140,12 +249,18 @@ class UserKVCache:
 
     def _remove(self, key: _UserKey) -> None:
         history = self._entries.pop(key)
+        self._hot_keys.pop(key, None)
+        self._cold_keys.pop(key, None)
         self._resident_blocks -= len(history.blocks)
         self.manager.block_pool.free_blocks(reversed(history.blocks))
 
     def evict_idle(self, source: _History | None = None) -> bool:
-        for key, history in self._entries.items():
-            if history is not source and self._idle(history):
+        """Reclaim one idle history, preferring non-hot entries over hot ones."""
+        for bucket in (self._cold_keys, self._hot_keys):
+            for key in bucket:
+                history = self._entries.get(key)
+                if history is None or history is source or not self._idle(history):
+                    continue
                 self._remove(key)
                 return True
         return False
@@ -167,14 +282,22 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
+        if state.epoch != self.epoch:
+            return False
         pending = state.pending
-        if pending is None or state.epoch != self.epoch:
+        if pending is None:
             return False
         previous = self._entries.get(state.key)
         if previous is not None and previous.ref == pending.ref:
             self._release_pending(state)
+            if previous.auto_retained and not state.auto_retain:
+                self._entries[state.key] = replace(previous, auto_retained=False)
             self._entries.move_to_end(state.key)
+            bucket = self._priority_bucket(state.key)
+            bucket.move_to_end(state.key)
             return True
+        if state.auto_retain and previous is not None:
+            return False
         if previous is not None and not self._idle(previous):
             return False
         users = len(self._entries) + int(previous is None)
@@ -182,10 +305,16 @@ class UserKVCache:
         if previous is not None:
             blocks -= len(previous.blocks)
         victims = []
-        for key, history in self._entries.items():
+        for evict_hot in (False, True):
             if users <= self.max_users and blocks <= self.max_blocks:
                 break
-            if history is not previous and self._idle(history):
+            for key, history in self._entries.items():
+                if users <= self.max_users and blocks <= self.max_blocks:
+                    break
+                if key == state.key or not self._idle(history):
+                    continue
+                if self.is_hot_user(key[2]) != evict_hot:
+                    continue
                 victims.append(key)
                 users -= 1
                 blocks -= len(history.blocks)
@@ -196,6 +325,9 @@ class UserKVCache:
         if previous is not None:
             self._remove(state.key)
         self._entries[state.key] = pending
+        if state.auto_retain:
+            self._entries[state.key] = replace(pending, auto_retained=True)
+        self._priority_bucket(state.key)[state.key] = None
         self._resident_blocks += len(pending.blocks)
         state.pending = None
         return True
@@ -234,6 +366,8 @@ class UserKVCache:
                     pool.touch(history.blocks)
         if succeeded:
             self._entries.clear()
+            self._cold_keys.clear()
+            self._hot_keys.clear()
             self._resident_blocks = 0
             self.epoch += 1
         return succeeded

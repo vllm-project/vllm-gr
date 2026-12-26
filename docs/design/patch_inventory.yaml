@@ -153,7 +153,8 @@ patches:
     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
-    Hot-update utilities remain independent of the optional management listener.
+    Hot-update utilities, including User KV hot-user priority updates, remain independent of the
+    optional management listener.
     GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
     plugin wrapper that already wraps GR through __wrapped__.
@@ -181,7 +182,8 @@ patches:
   - tests/platforms/test_worker_readiness.py
   process_roles:
   - engine_core
-  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core
+  target: vllm.v1.engine.core.EngineCoreProc.run_engine_core and
+    GREngineCore.service_status/pause/resume/reload_trie/set_user_kv_hot_users/update_user_kv_hot_users
   risk: critical
   contract: engine-core-signatures
   removal_condition: vLLM provides a configurable local EngineCore process class and startup hook
@@ -195,6 +197,8 @@ patches:
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    Each scheduling opportunity applies queued hot-user residency policy; a successful hot reuse may stage
+    complete history pages and publish them best-effort without changing operation semantics.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
   - tests/config/test_scheduler_selection.py
@@ -304,6 +308,25 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-027
+  scope: core
+  backend_id: null
+  owner: vllm_gr/engine/startup.py
+  installer: vllm_gr.engine.startup.install_startup_arg_redaction
+  activation: prepare_engine_settings wraps vLLM's startup argument redactor before native
+    EngineArgs are built and logged. Only additional_config.vllm_gr.gr.user_kv.hot_users is
+    replaced in the log copy; the live EngineArgs snapshot and all other fields are unchanged.
+  validator_or_test:
+  - vllm_gr.engine.startup.validate_startup_arg_redaction
+  - tests/engine/test_gr_config.py::test_hot_user_ids_are_redacted_from_startup_log
+  process_roles:
+  - main
+  - api_server
+  target: vllm.entrypoints.common.startup.redact_sensitive_args
+  risk: medium
+  contract: startup-log-redaction
+  removal_condition: vLLM redacts nested additional_config fields by default or GR settings expose a
+    log-safe representation of hot_users
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

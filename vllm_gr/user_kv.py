@@ -12,9 +12,26 @@ from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 from typing import Literal
 
-__all__ = ["UserKVRef", "history_token_digest"]
+__all__ = ["UserKVRef", "history_token_digest", "normalize_user_kv_hot_users"]
 
 USER_KV_EXTRA_ARG = "user_kv"
+
+
+def normalize_user_kv_hot_users(
+    value: object, *, name: str = "hot_users"
+) -> tuple[str, ...] | None:
+    """Validate an optional list of UIDs used to prioritize HBM residency."""
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be null or a list of nonempty user IDs")
+    users = tuple(value)
+    for uid in users:
+        if not isinstance(uid, str) or not uid.strip():
+            raise ValueError(f"{name} must contain only nonempty user-ID strings")
+    if len(set(users)) != len(users):
+        raise ValueError(f"{name} must not contain duplicate user IDs")
+    return users
 
 
 def history_token_digest(token_ids: Iterable[int]) -> str:
