@@ -13,7 +13,11 @@ import torch
 
 from vllm_gr.ops.cuda.beam_state import FINISH_LENGTH, FINISH_STOP
 from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
-from vllm_gr.v1.worker.cuda.beam_final_output import _build_batch_result, _PayloadLayout
+from vllm_gr.v1.worker.cuda.beam_final_output import (
+    GPUBeamFinalOutput,
+    _build_batch_result,
+    _PayloadLayout,
+)
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import BeamRequestBinding
@@ -106,6 +110,9 @@ def test_empty_compact_payload_failure(batch_size: int, empty_item: int) -> None
     assert result.failure is not None
     assert result.failure.code == "no_valid_beams"
     assert result.failure.item_index == empty_item
+    output = SimpleNamespace(host_numpy=values, layout=layout, bindings=bindings(batch_size))
+    counts = GPUBeamFinalOutput.member_counts(output)
+    assert counts == [int(i != empty_item) for i in range(batch_size)]
 
 
 pytestmark = pytest.mark.cpu_test

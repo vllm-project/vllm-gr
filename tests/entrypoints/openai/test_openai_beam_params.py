@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.api_router import router as chat_router
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
@@ -25,6 +26,7 @@ from vllm.entrypoints.serve.engine import protocol as engine_protocol
 from vllm_gr.entrypoints.openai.beam_search_patch import (
     patch_beam_render_admission,
     patch_sampling,
+    validate_sampling_patch,
 )
 from vllm_gr.sampling_params import BeamSearchParams
 
@@ -126,6 +128,7 @@ def sampling_patch() -> Iterator[None]:
     original_annotation = field.annotation
     original_completion = CompletionRequest.to_beam_search_params
     original_chat = ChatCompletionRequest.to_beam_search_params
+    original_chat_sampling = ChatCompletionRequest.to_sampling_params
     try:
         patch_sampling()
         patch_sampling()  # Startup patch installation is idempotent.
@@ -135,6 +138,7 @@ def sampling_patch() -> Iterator[None]:
         CompletionRequest.model_rebuild(force=True)
         CompletionRequest.to_beam_search_params = original_completion
         ChatCompletionRequest.to_beam_search_params = original_chat
+        ChatCompletionRequest.to_sampling_params = original_chat_sampling
 
 
 @pytest.mark.parametrize("chat", [False, True])  # type: ignore[misc]
@@ -176,6 +180,9 @@ def _exercise_http_beam_extension_parameters(chat: bool, explicit_k: bool) -> No
         "custom_count": 7,
         "custom_scale": 0.5,
     }
+    if not chat:  # Only the Completion schema carries the GR list extensions.
+        # null reads as no lists.
+        extra["excluded_sids"] = [[[1, 2, 3], [4, 5, 6]]] if explicit_k else None
     if explicit_k:
         extra.update(dynamic_beam_widths=[4, 2, 1], per_parent_beam_widths=[4, 2, 1])
     payload: dict[str, Any] = {
@@ -199,6 +206,92 @@ def _exercise_http_beam_extension_parameters(chat: bool, explicit_k: bool) -> No
     assert params.result_width == 1
     assert params.dynamic_beam_widths == ([4, 2, 1] if explicit_k else None)
     assert params.per_parent_beam_widths == ([4, 2, 1] if explicit_k else None)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("value", [[[1, 2]], None, [1, "x"]])  # type: ignore[misc]
+def test_completion_xargs_keep_upstream_values_except_excluded_sids(
+    sampling_patch: None, value: Any
+) -> None:
+    """Only excluded_sids nests lists or takes null; other keys keep main's rule."""
+    with pytest.raises(ValidationError, match="vllm_xargs.custom_key must be"):
+        CompletionRequest.model_validate(
+            {"model": "m", "prompt": "hello", "vllm_xargs": {"custom_key": value}}
+        )
+    xargs = {
+        "excluded_sids": [[[1, 2, 3]], None],
+        "trie_ids": [1, 0],
+        "custom_tag": "x",
+        "custom_scale": 0.5,
+    }
+    request = CompletionRequest.model_validate(
+        {"model": "m", "prompt": "hello", "vllm_xargs": xargs}
+    )
+    assert request.vllm_xargs == xargs
+    request = CompletionRequest.model_validate(
+        {"model": "m", "prompt": "hello", "vllm_xargs": {"excluded_sids": None}}
+    )
+    assert request.vllm_xargs == {"excluded_sids": None}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_completion_xargs_name_excluded_sids_for_a_nested_near_miss(
+    sampling_patch: None,
+) -> None:
+    """A nested list under a misspelled key is refused with the real key's name."""
+    with pytest.raises(ValidationError, match="the key is 'excluded_sids'"):
+        CompletionRequest.model_validate(
+            {"model": "m", "prompt": "hello", "vllm_xargs": {"exclude_sids": [[[1, 2, 3]]]}}
+        )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("beam", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "field", [{"vllm_xargs": {"excluded_sids": [1, 2, 3]}}, {"excluded_sids": [[1, 2, 3]]}]
+)
+def test_chat_refuses_excluded_sids(
+    sampling_patch: None, beam: bool, field: dict[str, Any]
+) -> None:
+    """Chat cannot apply a list, in vllm_xargs or top level; refuse it rather than ignore it,
+    with or without Beam."""
+    from vllm.entrypoints.serve.exception_handling.register import (
+        init_exception_handler,
+    )
+
+    async def handler(request: Any, raw_request: Request) -> None:
+        # As upstream's Chat handler picks its parameters.
+        if request.use_beam_search:
+            request.to_beam_search_params(request.max_tokens, {})
+        else:
+            request.to_sampling_params(request.max_tokens, {})
+        raise AssertionError("Chat accepted excluded_sids")
+
+    app = FastAPI()
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    app.state.openai_serving_chat = SimpleNamespace(create_chat_completion=handler)
+    app.include_router(chat_router)
+    init_exception_handler(app)
+    payload = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "n": 4,
+        "max_tokens": 3,
+        "use_beam_search": beam,
+        **field,
+    }
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+    assert response.status_code == 400, response.text
+    assert "completions only" in response.json()["error"]["message"]
+    # Other Chat requests keep upstream's parameters, and the startup check sees the wrapper.
+    plain = ChatCompletionRequest.model_validate(
+        {key: value for key, value in payload.items() if key not in field}
+    )
+    assert plain.to_sampling_params(3, {}).max_tokens == 3
+    assert validate_sampling_patch() is None
+    ChatCompletionRequest.to_sampling_params = ChatCompletionRequest.to_sampling_params.__wrapped__
+    assert "to_sampling_params" in (validate_sampling_patch() or "")
 
 
 def test_chat_http_handles_replaced_usage_info(

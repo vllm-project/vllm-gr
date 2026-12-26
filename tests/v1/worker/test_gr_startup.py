@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Startup graph publication is conditional on capture, release and GPU health."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -627,6 +628,7 @@ def test_eager_decode_keeps_forward_entry_and_slices_before_logits() -> None:
         inputs=SimpleNamespace(width=4),
         dynamic=None,
         graph=None,
+        exclusions=None,
         _head_slice_request=0,
         _head_buffers=SimpleNamespace(release_full=Mock(), release_slice=Mock()),
         _forward=Mock(return_value="logits"),
@@ -676,6 +678,7 @@ def test_graph_replay_consumes_hidden_through_shared_logits(sliced: bool) -> Non
         inputs=SimpleNamespace(width=4),
         dynamic=None,
         graph=None,
+        exclusions=None,
         _head_slice_request=16 if sliced else 0,
         _head_buffers=SimpleNamespace(release_full=Mock(), release_slice=Mock()),
         _hidden_staging=None,
@@ -711,6 +714,7 @@ def test_mode_switch_releases_the_inactive_logits_buffer() -> None:
     assert buffers.slice_buffer(3, 4) is not None
     owner = SimpleNamespace(
         _head_slice_request=4,
+        exclusions=None,
         _head_buffers=buffers,
         _hidden_staging=None,
         hidden=None,
@@ -729,6 +733,44 @@ def test_mode_switch_releases_the_inactive_logits_buffer() -> None:
     owner.head_slice_cols.return_value = 0
     assert stages._hidden_logits(owner, torch.zeros((3, 4))) == "logits"
     assert buffers.slice is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("streaming", [True, False])  # type: ignore[misc]
+def test_excluding_session_skips_streamed_and_sliced_heads_at_step_two_only(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    from vllm_gr.v1.worker.cuda.sid_exclusions import Step2Exclusions
+    from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+        StreamingConstrainedHead,
+    )
+
+    head = SimpleNamespace(supports=lambda hidden: True)
+    monkeypatch.setattr(StreamingConstrainedHead, "for_worker", classmethod(lambda *args: head))
+    owner = SimpleNamespace(
+        backend=object() if streaming else None,
+        gr_settings=SimpleNamespace(head_slice=16),
+        dynamic=None,
+        worker=None,
+        beam=SimpleNamespace(workspace=SimpleNamespace(key=SimpleNamespace(top_k=4))),
+        _head_slice_request=0 if streaming else 16,
+        _head_buffers=SimpleNamespace(release_full=Mock(), release_slice=Mock()),
+        _hidden_staging=None,
+        head_slice_cols=Mock(return_value=16),
+        _decode_logits=Mock(return_value="logits"),
+    )
+    owner._streaming_head_for = MethodType(stages.GPUBeamStageRunner._streaming_head_for, owner)
+    sids = [np.array([[1, 4, 3]], dtype=np.int32), None]
+    listed = Step2Exclusions.build(sids, device=torch.device("cpu"), widths=(4,), max_rows=8)
+    # Step 2 masks materialized logits, which neither head path produces; other stages keep them.
+    for exclusions, stage, materialized in (
+        (None, 2, False),
+        (listed, 1, False),
+        (listed, 2, True),
+    ):
+        owner.exclusions, owner.previous = exclusions, SimpleNamespace(stage_index=stage)
+        logits = stages._hidden_logits(owner, torch.zeros((2, 4)))
+        assert (logits == "logits") is materialized and (owner.hidden is None) is materialized
 
 
 @pytest.mark.parametrize("sizes", [(1, 2, 4), (1, 3, 7), (1, 6, 8)])  # type: ignore[misc]

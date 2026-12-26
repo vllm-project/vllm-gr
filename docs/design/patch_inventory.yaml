@@ -65,13 +65,17 @@ patches:
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
   - tests/e2e/test_onerec_scheduler_gpu.py::test_onerec_completion_batch_online
   - tests/entrypoints/openai/test_beam_search_dispatch.py
+  - tests/entrypoints/openai/test_openai_beam_params.py::test_chat_refuses_excluded_sids
   process_roles:
   - api_server
   target: GenerateBaseServing.beam_search and _preflight, OpenAIServingChat.render_chat_request,
     OpenAIServingCompletion.render_completion_request, ChatCompletionRequest/CompletionRequest.to_beam_search_params,
-    and CompletionRequest.model_fields["vllm_xargs"]
+    ChatCompletionRequest.to_sampling_params, and CompletionRequest.model_fields["vllm_xargs"]
   risk: high
-  contract: beam_search adapts upstream callers exclusively to the GR implementation
+  contract: beam_search adapts upstream callers exclusively to the GR implementation; Completion vllm_xargs keeps
+    every key to scalars or integer lists except excluded_sids, which nests one list per prompt or is null (read as
+    absent) and whose elements its reader checks; Chat's to_beam_search_params and to_sampling_params refuse
+    excluded_sids, nested or top level, and the misplaced keys that Beam completions refuse
   removal_condition: upstream exposes grouped-Beam serving and sampling extension points
 - id: GR-PATCH-005
   scope: core

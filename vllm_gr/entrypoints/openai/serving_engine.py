@@ -19,7 +19,10 @@ from vllm_gr.entrypoints.common.lifecycle import (
 )
 
 if TYPE_CHECKING:
-    from vllm_gr.entrypoints.beam_search.protocol import AsyncBeamSearchFrontend
+    from vllm_gr.entrypoints.beam_search.protocol import (
+        AsyncBeamSearchFrontend,
+        ExcludedSids,
+    )
 
 logger = init_logger(__name__)
 
@@ -46,6 +49,7 @@ async def beam_search(
     data_parallel_rank: int | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
+    excluded_sids: "ExcludedSids | None" = None,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Submit one online V1 request and yield terminal outputs only.
 
@@ -95,6 +99,7 @@ async def beam_search(
         data_parallel_rank=rank,
         session_id=session_id,
         trie_ids=trie_ids,
+        excluded_sids=excluded_sids,
     )
     outputs = await run_beam_search_async(
         create_online_beam_search_client(self),

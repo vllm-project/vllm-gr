@@ -2,7 +2,9 @@
 
 The experimental GR gRPC service accepts token IDs and returns ranked Beam
 candidates grouped by input. To send text, use
-[`POST /v1/completions`](completions.md).
+[`POST /v1/completions`](completions.md). The gRPC API does not carry
+[`excluded_sids`](../configuration/constraint_tables.md#excluding-sids-per-prompt);
+send them over HTTP completions or offline `beam_search`.
 
 <a id="usage-and-tests"></a>
 
