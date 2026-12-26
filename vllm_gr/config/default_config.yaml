@@ -43,7 +43,7 @@ gr:
   #   path: /absolute/path/to/video_constraint_table.safetensors  # The actual --output path.
   #   backend: auto                         # Native Ascend accepts auto or platform.
   #   format: constraint_table_v1           # constraint_table_v1: single table; constraint_table_v2: multiple tries.
-  #   max_top_k: 128                        # Per-parent candidate capacity; current CUDA/NPU table operators cap this at 256.
+  #   max_top_k: 128                        # Per-parent candidate capacity; CUDA supports up to 1024 and NPU up to 256.
   #   digests:                              # sha256: followed by 64 lowercase hexadecimal characters.
   #     artifact: "sha256:<artifact-digest>" # Use artifact_digest printed by the builder, including sha256:.
   #     tokenizer: "sha256:<tokenizer-digest>" # Use tokenizer_digest printed by the builder, including sha256:.

@@ -1377,8 +1377,6 @@ def get_stage_runner(
             or not worker.model_config.enforce_eager
             or (not unconstrained and m.beam_params.max_tokens != 3)
             or m.kind is not GRStageKind.PREFILL
-            or m.beam_params.dynamic_beam_widths
-            or m.beam_params.per_parent_beam_widths
             or not 1 <= m.beam_params.max_tokens <= 8
             or len(m.request_ids) != 1
         ):

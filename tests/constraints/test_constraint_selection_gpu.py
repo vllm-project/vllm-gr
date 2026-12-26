@@ -30,7 +30,8 @@ pytestmark = [
 ]
 
 
-def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
+@pytest.mark.parametrize("max_top_k", [4, 1000])  # type: ignore[misc]
+def test_cuda_loader_readiness_select_and_close(tmp_path: Path, max_top_k: int) -> None:
     path = tmp_path / "table.safetensors"
     digest = save_constraint_table_artifact(make_table(), path)
     backend = load_constraint_backend(
@@ -40,7 +41,7 @@ def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
             path=str(path),
             artifact_digest=digest,
             tokenizer_digest="sha256:" + "b" * 64,
-            max_top_k=4,
+            max_top_k=max_top_k,
         ),
         device=torch.device("cuda"),
         vocab_size=6,
@@ -49,6 +50,7 @@ def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
     )
     assert backend is not None
     assert backend.info.backend is ConstraintBackendKind.CUDA
+    assert backend.info.max_top_k == max_top_k
     assert backend.info.host_memory_bytes == 0
     assert backend.info.device_memory_bytes == make_table().total_bytes
     output = backend.select(

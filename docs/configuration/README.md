@@ -238,6 +238,14 @@ and use `beam_width=[width] * 3`, `candidate_width=[width] * 3` and
 children can be selected. Scores normalize over the full projected vocabulary
 window, including tokens outside the legal set.
 
+For a shrinking and expanding table search, set `beam_width=[20, 8, 16]`
+and `candidate_width=[20, 4, 4]`. This retains 16 paths at the end. The
+first step requires equal candidate and retained widths. For a fixed
+width of 1000 on CUDA, use three entries of 1000 for both settings and
+set both `max_logprobs` and `constraint_table.max_top_k` to at least 1000.
+Replay uses the retained parent path at each step and skips inactive rows.
+Increasing capacity also increases temporary memory and history storage.
+
 Pass `hf_overrides={"head_dtype": "float32"}` to `GRLLM` to request FP32
 projection output with BF16 weights. This preserves precision through the
 projection and selection. It can change rankings near a tie.
@@ -267,7 +275,7 @@ setting.
 | `gr.beam_width` | Beams retained per prompt at each step (W). Set the request's `beam_width` (HTTP `n`) to the maximum of this list, including for a decreasing schedule such as `[8, 4, 2]`. |
 | `gr.candidate_width` | Maximum candidates per parent at each step (K). Supply one entry per retained width. |
 | `max-logprobs` | Native vLLM setting. Its effective limit must cover the largest configured candidate width. The packaged default is 128. |
-| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
+| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA supports up to 1024 candidates per parent and Ascend supports up to 256. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |

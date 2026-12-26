@@ -13,7 +13,7 @@ import torch
 from numpy.typing import NDArray
 
 from vllm_gr.config.models import (
-    MAX_CONSTRAINT_CANDIDATE_WIDTH,
+    MAX_CANDIDATE_WIDTH,
     ConstraintBackendKind,
     ConstraintTableSpec,
 )
@@ -213,10 +213,9 @@ def _load_cuda_backend(
     max_rows: int,
 ) -> ConstraintBackend:
     max_top_k = _max_top_k(config)
-    if max_top_k > MAX_CONSTRAINT_CANDIDATE_WIDTH:
+    if max_top_k > MAX_CANDIDATE_WIDTH:
         raise ValueError(
-            f"CUDA constraint max_top_k must be <= {MAX_CONSTRAINT_CANDIDATE_WIDTH}, "
-            f"got {max_top_k}"
+            f"CUDA constraint max_top_k must be <= {MAX_CANDIDATE_WIDTH}, got {max_top_k}"
         )
     if device.type != "cuda":
         raise RuntimeError(f"CUDA constraint backend requires a CUDA device, got {device}")

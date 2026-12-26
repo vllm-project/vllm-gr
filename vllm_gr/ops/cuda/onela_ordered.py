@@ -62,7 +62,8 @@ def _ordered_projection(
     RawLog,
     Out,
     width,
-    nrows,
+    batch,
+    capacity,
     steps,
     scale,
     stride_raw,
@@ -87,8 +88,10 @@ def _ordered_projection(
     tile = tl.load(State + base + rows[:, None] * D + cols[None, :])
 
     for t in range(steps):
-        parent = tl.load(Parents + t * nrows + row)
-        src = (t * nrows + request * width + parent) * H + head
+        # Current paths are compact. Earlier updates retain the original
+        # request and step strides even when the number of Beam rows changes.
+        parent = tl.load(Parents + t * batch * width + row)
+        src = ((t * batch + request) * capacity + parent) * H + head
         decay = tl.load(Decays + src)
         key = tl.load(Keys + src * D + cols)
         delta = tl.load(Deltas + src * D + rows)
@@ -115,7 +118,8 @@ def _ordered_projection(
     result = tl.sum(tile * q[None, :], 1)
     tl.store(Out + rh * D + rows, result)
     if PERSIST:
-        target = (steps * nrows + row) * H + head
+        record = (steps * batch + request) * capacity + (row - request * width)
+        target = record * H + head
         tl.store(Deltas + target * D + rows, update)
         if block == 0:
             tl.store(Decays + target, alpha)
@@ -123,7 +127,7 @@ def _ordered_projection(
             for part in tl.static_range(3):
                 offset = (part * H + head) * D + cols
                 frame = tl.load(Raw + row * stride_raw + offset)
-                tl.store(RawLog + (steps * nrows + row) * 3 * H * D + offset, frame)
+                tl.store(RawLog + record * 3 * H * D + offset, frame)
 
 
 def ordered_replay(
@@ -146,9 +150,11 @@ def ordered_replay(
     rows = batch * width
     heads, dim = 16, 128
     steps = history.size(0)
+    capacity = records.raw.size(2)
     if (
         state.shape != (batch, heads, dim, dim)
-        or records.raw.shape[1:] != (batch, width, 3 * heads * dim)
+        or width > capacity
+        or records.raw.shape[1:] != (batch, capacity, 3 * heads * dim)
         or steps > records.raw.size(0)
         or raw.shape != (rows, 3 * heads * dim)
         or raw.stride(1) != 1
@@ -180,7 +186,8 @@ def ordered_replay(
         records.raw,
         out,
         width,
-        rows,
+        batch,
+        capacity,
         steps,
         dim**-0.5,
         raw.stride(0),

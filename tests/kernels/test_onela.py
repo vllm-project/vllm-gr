@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.helpers.qwen35_kv import qwen35_groups
+from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.ops.cuda.onela import ancestors
+from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.beam.dynamic_width import DynamicBeamState, get_stage_pools
 from vllm_gr.v1.beam.kv_layout import resolve_qwen35_layout
 from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
 
@@ -40,9 +42,37 @@ def test_reject_missing_or_inactive_parent(parent: int) -> None:
         ancestors(parents, active, [active])
 
 
+def test_dynamic_history_matches_dense_kv_after_shrink_and_expansion() -> None:
+    context = BeamAttentionContext(1, 20, 1, 4, 8, 1, torch.device("cpu"), torch.bfloat16)
+    state = DynamicBeamState(context, 1, 4)
+
+    def candidates(rows: int, width: int) -> ConstraintOutput:
+        ids = torch.arange(rows * width, dtype=torch.int32).reshape(rows, width)
+        return ConstraintOutput(ids, ids.float(), torch.ones_like(ids, dtype=torch.bool))
+
+    state.initialize(candidates(1, 20), 20)
+    previous = []
+    for step, (source, target) in enumerate(((20, 8), (8, 16)), start=1):
+        # Store the original input row in each dense KV frame. After selection
+        # the KV bank independently identifies every ancestor of each child.
+        keys = get_stage_pools(context, source)[0].unshared_key
+        keys[0, :, 0, step - 1, 0].copy_(torch.arange(source))
+        previous.append(torch.isfinite(state.scores))
+        state.select(candidates(source, 2), source, target, step)
+
+    history = ancestors(
+        state.parent_history.transpose(1, 2), torch.isfinite(state.scores), previous, by_path=True
+    )
+    expected = get_stage_pools(context, 16)[0].unshared_key[0, :, 0, :2, 0]
+    assert torch.equal(history[:, 0].T, expected.long())
+    assert history[0].max() == 19
+
+
 def test_snapshot_uses_layer_slots_before_request_reordering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tests.helpers.qwen35_kv import qwen35_groups
+
     groups = qwen35_groups()
     names = resolve_qwen35_layout(groups).gdn_layers
     # Tiny state rows suffice to test binding independently of the packed CUDA operator.
@@ -81,7 +111,10 @@ def test_snapshot_uses_layer_slots_before_request_reordering(
         bindings=(0, 1),
         state_rows=torch.tensor([1, 0]),
         execution_mask=torch.ones(8, dtype=torch.bool),
-        beam=SimpleNamespace(state=SimpleNamespace(history_parent_ids=torch.zeros(2, 3, 4))),
+        dynamic=None,
+        beam=SimpleNamespace(
+            state=SimpleNamespace(beam_width=4, history_parent_ids=torch.zeros(2, 3, 4))
+        ),
     )
     with pytest.raises(RuntimeError, match="out of order"):
         batch.prepare(owner, 1, 3)

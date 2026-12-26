@@ -154,7 +154,7 @@ def _check_replay(llm: Any, width: int) -> None:
     assert runs[0] == runs[-1]
 
 
-def _check_table(model: str, work: Path) -> None:
+def _check_table(model: str, work: Path, *, dynamic: bool) -> None:
     """Build a real three-level table and rescore every legal child of the retained parents."""
     from itertools import product
 
@@ -179,7 +179,8 @@ def _check_table(model: str, work: Path) -> None:
     )
     artifact = work / "table.safetensors"
     checksum = save_constraint_table_artifact(table, artifact)
-    width = 4
+    widths = [20, 8, 16] if dynamic else [4, 4, 4]
+    width = widths[0]
     options = _options(model, width)
     options["gr"].update(
         constraint_mode="table",
@@ -190,8 +191,8 @@ def _check_table(model: str, work: Path) -> None:
             path=str(artifact),
             digests={"artifact": checksum, "tokenizer": digest},
         ),
-        beam_width=[width] * 3,
-        candidate_width=[width] * 3,
+        beam_width=widths,
+        candidate_width=[width, 4, 4],
         max_decode_steps=3,
     )
     forward = LogitsProcessor.forward
@@ -211,7 +212,7 @@ def _check_table(model: str, work: Path) -> None:
             )
     # The normalizer spans the whole [15, 35) projection window at each step.
     beams: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
-    for scores, allowed in zip(logits, values, strict=True):
+    for stage, (scores, allowed, keep) in enumerate(zip(logits, values, widths, strict=True)):
         assert scores.shape == (len(beams), 20)
         logprobs = scores.log_softmax(-1).tolist()
         children = [
@@ -219,14 +220,22 @@ def _check_table(model: str, work: Path) -> None:
             for i, (path, score) in enumerate(beams)
             for token in allowed
         ]
-        beams = sorted(children, key=lambda x: -x[1])[:width]
+        selected = sorted(children, key=lambda x: -x[1])[:keep]
+        if dynamic and stage < len(widths) - 1:
+            # DynamicBeamState groups surviving siblings by their parent's
+            # input row for the next KV gather. Final results use score order.
+            parent_rows = {path: row for row, (path, _) in enumerate(beams)}
+            selected.sort(key=lambda item: parent_rows[item[0][:-1]])
+        beams = selected
     assert [tuple(s.tokens[-3:]) for s in output.sequences] == [path for path, _ in beams]
     assert [s.cum_logprob for s in output.sequences] == pytest.approx(
         [score for _, score in beams], abs=1e-5
     )
 
 
-@pytest.mark.parametrize("width", [1, 4, 20, "table"], ids=["1", "4", "20", "fp32-table"])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "width", [1, 4, 20, "table", "dynamic"], ids=["1", "4", "20", "fp32-table", "dynamic"]
+)  # type: ignore[misc]
 @pytest.mark.timeout(600)  # type: ignore[misc]
 def test_qwen35_hybrid_prefill(width: int | str) -> None:
     model = os.environ.get("VLLM_GR_QWEN35_MODEL", "")
@@ -242,10 +251,10 @@ def test_qwen35_hybrid_prefill(width: int | str) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[2] == "table":
+    if sys.argv[2] in ("table", "dynamic"):
         import tempfile
 
         with tempfile.TemporaryDirectory() as directory:
-            _check_table(sys.argv[1], Path(directory))
+            _check_table(sys.argv[1], Path(directory), dynamic=sys.argv[2] == "dynamic")
     else:
         _run(sys.argv[1], int(sys.argv[2]))

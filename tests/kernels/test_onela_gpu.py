@@ -17,15 +17,19 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize(("width", "max_tokens"), [(1, 2), (4, 3), (20, 8)])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "widths", [(1, 1), (4, 4, 4), (20,) * 8, (20, 8, 16), (4, 20, 8, 16, 4), (1000, 4, 4)]
+)
 @torch.inference_mode()  # type: ignore[misc]
-def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> None:
+def test_ordered_replay_matches_native_branches(widths: tuple[int, ...]) -> None:
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
     from vllm.third_party.flash_linear_attention.ops import (
         fused_recurrent_gated_delta_rule_packed_decode,
     )
 
     torch.manual_seed(55)
+    capacity, max_tokens = max(widths), len(widths)
+    dynamic = len(set(widths)) > 1
     heads, dim = 16, 128
     channels = 3 * heads * dim
 
@@ -36,7 +40,7 @@ def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> 
     state = torch.randn((3, heads, dim, dim), device="cuda")
     weight = rand(channels, 4)
     layer = SimpleNamespace(
-        kv_cache=(conv if width == 4 else conv.transpose(1, 2), state),
+        kv_cache=(conv if capacity == 4 else conv.transpose(1, 2), state),
         conv1d=SimpleNamespace(weight=weight.unsqueeze(1), bias=None),
         A_log=rand(heads).float(),
         dt_bias=rand(heads),
@@ -47,19 +51,26 @@ def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> 
     )
     adapter = OneLALayer(layer, torch.tensor([2], device="cuda"))
     snapshot = adapter.state.clone(), adapter.conv.clone()
-    slots = torch.arange(1, width + 1, device="cuda", dtype=torch.int32)
-    parents = torch.zeros((1, max_tokens, width), device="cuda", dtype=torch.int32)
+    parents = torch.zeros((1, max_tokens, widths[0]), device="cuda", dtype=torch.int32)
     previous: list[torch.Tensor] = []
-    for step in range(max_tokens - 1):
-        active = torch.ones_like(parents[:, 0], dtype=torch.bool)
-        if width >= 4 and step % 2 == 0:
+    for step, width in enumerate(widths[:-1]):
+        active = torch.ones((1, width), device="cuda", dtype=torch.bool)
+        if width == 1000:
+            active.zero_()
+            active[:, [0, 2, -1]] = True
+        elif width >= 4 and step % 2 == 0:
             active[:, 3::4] = False
         if step:
-            # Duplicate parent 2, move parent 0 and re-activate padded lanes.
-            parents[0, step, :3] = torch.tensor([2, 2, 0], device="cuda")
+            # Duplicate an earlier parent and re-activate padded lanes.
+            source = 999 if widths[step - 1] == 1000 else 2
+            selected = torch.zeros(width, device="cuda", dtype=torch.long)
+            selected[:3] = torch.tensor([source, source, 0], device="cuda")
+            if dynamic:
+                parents = parents.index_select(2, selected)
+            parents[0, step].copy_(selected)
             parents[:, step].masked_fill_(~active, -1)
-        history = ancestors(parents, active, previous)
-        adapter.prepare(active, history, max_tokens)
+        history = ancestors(parents, active, previous, by_path=dynamic)
+        adapter.prepare(active, history, max_tokens, capacity)
         records = adapter.records
         assert records is not None and records.raw.size(0) == max_tokens - 2
         logs = (records.raw, records.decay, records.delta, records.key)
@@ -77,18 +88,24 @@ def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> 
         assert not actual[~active[0]].count_nonzero()
         for log, original in zip(logs, before, strict=True):
             if step < max_tokens - 2:
-                original[step][active] = log[step][active]
+                original[step, :, :width][active] = log[step, :, :width][active]
             assert torch.equal(log, original)
 
         # Each reference branch owns a full matrix and a private conv queue.
         # Select direct parents only, independent of the replay ancestry walk.
-        indices = parents[0, step].long() + 1 if step else slots.long().fill_(2)
+        # Compact the reference to its live rows, even at W=1000.
+        if step:
+            slot_map = previous[-1][0].long().cumsum(0)
+            indices = slot_map[parents[0, step][active[0]].long()]
+        else:
+            indices = torch.full_like(raw[active[0], 0], 2, dtype=torch.long)
+        slots = torch.arange(1, indices.numel() + 1, device="cuda", dtype=torch.int32)
         rows = torch.cat((indices.new_zeros(1), indices))
         state = state.index_select(0, rows)
         conv = conv.index_select(0, rows)
-        prior = state[1:][active[0]]
+        prior = state[1:].clone()
         mixed = causal_conv1d_update(
-            inputs,
+            inputs[active[0]],
             conv.transpose(1, 2),
             weight,
             None,
@@ -96,11 +113,11 @@ def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> 
             conv_state_indices=slots,
             validate_data=False,
         )
-        expected = torch.empty_like(actual)
+        expected = torch.empty_like(actual[active[0]])
         fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv=mixed,
-            a=a,
-            b=b,
+            a=a[active[0]],
+            b=b[active[0]],
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             scale=dim**-0.5,
@@ -109,15 +126,15 @@ def test_ordered_replay_matches_native_branches(width: int, max_tokens: int) -> 
             ssm_state_indices=slots,
             use_qk_l2norm_in_kernel=True,
         )
-        torch.testing.assert_close(actual[active[0]], expected[active[0]], atol=0, rtol=0)
+        torch.testing.assert_close(actual[active[0]], expected, atol=0, rtol=0)
         if step < max_tokens - 2:
-            assert torch.equal(records.raw[step][active], raw[active[0]])
+            assert torch.equal(records.raw[step, :, :width][active], raw[active[0]])
             # Compare the FP32 update directly, before rounding the output to BF16.
             reconstructed = torch.addcmul(
-                prior * records.decay[step][active][..., None, None],
-                records.delta[step][active][..., None],
-                records.key[step][active][..., None, :],
+                prior * records.decay[step, :, :width][active][..., None, None],
+                records.delta[step, :, :width][active][..., None],
+                records.key[step, :, :width][active][..., None, :],
             )
-            torch.testing.assert_close(reconstructed, state[1:][active[0]], atol=0, rtol=0)
+            torch.testing.assert_close(reconstructed, state[1:], atol=0, rtol=0)
         previous.append(active)
     torch.testing.assert_close((adapter.state, adapter.conv), snapshot, rtol=0, atol=0)

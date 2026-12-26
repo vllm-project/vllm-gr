@@ -10,15 +10,16 @@ import torch
 import triton
 import triton.language as tl
 
-from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH
+from vllm_gr.config.models import MAX_CANDIDATE_WIDTH
 from vllm_gr.constraints.scoring import INVALID_LOGIT
 
 # Triton JIT functions intentionally use its untyped DSL values.
 # mypy: disable-error-code="misc,no-untyped-def"
 
 
-# Constraint-table kernels retain their independent output capacity.
-MAX_TOP_K = MAX_CONSTRAINT_CANDIDATE_WIDTH
+# Both full and streamed launches size the sort block for max(degree, K).
+# The output bucket can therefore span the entire CUDA Beam width.
+MAX_TOP_K = MAX_CANDIDATE_WIDTH
 MAX_SORT_BLOCK = 65536
 CONSTRAINED_SLICE_ALIGNMENT = 2048
 

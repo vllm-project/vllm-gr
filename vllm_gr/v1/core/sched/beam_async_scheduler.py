@@ -684,10 +684,6 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     config = getattr(scheduler, "vllm_config", None)
     hybrid = is_qwen35_hybrid(config)
-    if hybrid and (
-        request.beam_params.dynamic_beam_widths or request.beam_params.per_parent_beam_widths
-    ):
-        raise GRAdmissionError("Qwen3.5 requires fixed Beam and candidate widths")
     if hybrid and (len(request.items) != 1 or not 1 <= request.beam_params.max_tokens <= 8):
         raise GRAdmissionError(
             "Qwen3.5 requires a single text prompt and at most eight output tokens"

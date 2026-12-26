@@ -35,11 +35,13 @@ class OneLALayer:
         self.records: UpdateLog | None = None
         self.pending: tuple[torch.Tensor, torch.Tensor] | None = None
 
-    def prepare(self, active: torch.Tensor, history: torch.Tensor, max_tokens: int) -> None:
+    def prepare(
+        self, active: torch.Tensor, history: torch.Tensor, max_tokens: int, capacity: int
+    ) -> None:
         if self.records is None:
             # Prefill selects token 1. The final Decode never needs to replay
             # its own update, so only N-2 steps require storage.
-            self.records = UpdateLog.allocate(self.state, self.conv, max_tokens - 2, active.size(1))
+            self.records = UpdateLog.allocate(self.state, self.conv, max_tokens - 2, capacity)
         self.pending = active, history
 
     def _forward_core(
@@ -98,10 +100,19 @@ class OneLABatch:
             raise RuntimeError("OneLA Decode is out of order")
         self._max_tokens = max_tokens
         active = owner.execution_mask.view(len(owner.bindings), -1)
-        parents = owner.beam.state.history_parent_ids[owner.state_rows]
-        history = ancestors(parents, active, self._previous)
+        state = owner.beam.state
+        if owner.dynamic is None:
+            parents = state.history_parent_ids[owner.state_rows]
+        else:
+            # DynamicBeamState reorders complete paths with the KV banks.
+            # The fixed-width state's history_parent_ids is unused in this mode.
+            paths = owner.dynamic.state.parent_history
+            if paths is None:
+                raise RuntimeError("Missing dynamic OneLA parent history")
+            parents = paths.transpose(1, 2)
+        history = ancestors(parents, active, self._previous, by_path=owner.dynamic is not None)
         for layer in self.layers.values():
-            layer.prepare(active, history, max_tokens)
+            layer.prepare(active, history, max_tokens, state.beam_width)
         # The runner overwrites the execution mask on the next dispatch.
         self._previous.append(active.clone())
         self._prepared = True

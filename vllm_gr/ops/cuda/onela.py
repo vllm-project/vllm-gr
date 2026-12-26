@@ -31,13 +31,19 @@ class UpdateLog:
 
 
 def ancestors(
-    parents: torch.Tensor, active: torch.Tensor, previous: list[torch.Tensor]
+    parents: torch.Tensor,
+    active: torch.Tensor,
+    previous: list[torch.Tensor],
+    *,
+    by_path: bool = False,
 ) -> torch.Tensor:
     """Resolve branch-local records once for all GDN layers.
 
     The Prefill selection in parents[:, 0] has no Decode record. To replay
     Decode t, follow parents[:, t] back to the input rows of Decode t-1,
-    then walk to Decode 0. Inactive rows can contain arbitrary parent IDs.
+    then walk to Decode 0. Dynamic Beam has already gathered the full
+    path into each winner, so in that case read each column directly.
+    Inactive rows can contain arbitrary parent IDs.
     """
     step = len(previous)
     width = active.size(1)
@@ -46,8 +52,8 @@ def ancestors(
     history = torch.empty((step, *active.shape), dtype=torch.long, device=active.device)
     row = torch.arange(width, device=active.device).expand_as(active)
     for t in range(step, 0, -1):
-        parent = parents[:, t].gather(1, row).long()
-        valid = (parent >= 0) & (parent < width)
+        parent = (parents[:, t] if by_path else parents[:, t].gather(1, row)).long()
+        valid = (parent >= 0) & (parent < previous[t - 1].size(1))
         row = torch.where(active & valid, parent, 0)
         # Reject stale or unwritten records before any layer uses a parent
         # as a pointer offset. Inactive rows never propagate their sentinel.
