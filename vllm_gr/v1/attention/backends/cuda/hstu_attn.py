@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -52,6 +54,19 @@ def _supported_head_sizes(capability: tuple[int, int] | None) -> tuple[int, ...]
     if capability[0] == _SM100_MAJOR:
         return _SM100_HSTU_SUPPORTED_HEAD_SIZES
     return _CUDA_HSTU_SUPPORTED_HEAD_SIZES
+
+
+def _validate_head_size(capability: tuple[int, int] | None, head_size: int) -> None:
+    supported_head_sizes = _supported_head_sizes(capability)
+    if not supported_head_sizes:
+        raise ValueError(
+            "CUDA HSTU requires compute capability in "
+            f"{_CUDA_HSTU_SUPPORTED_MAJORS} or {_CUDA_HSTU_SM120_CAPABILITY}, got {capability}"
+        )
+    if head_size not in supported_head_sizes:
+        raise ValueError(
+            f"CUDA HSTU requires head_size in {supported_head_sizes}, got {head_size}"
+        )
 
 
 def _get_hstu_attn():
@@ -128,18 +143,7 @@ class CudaHSTUAttentionMetadataBuilder(
 class CudaHSTUAttentionImpl(HSTUAttentionImpl):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._capability = _cuda_capability()
-        supported_head_sizes = _supported_head_sizes(self._capability)
-        if not supported_head_sizes:
-            raise ValueError(
-                "CUDA HSTU requires compute capability in "
-                f"{_CUDA_HSTU_SUPPORTED_MAJORS} or {_CUDA_HSTU_SM120_CAPABILITY}, "
-                f"got {self._capability}"
-            )
-        if self.head_size not in supported_head_sizes:
-            raise ValueError(
-                f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
-            )
+        _validate_head_size(_cuda_capability(), self.head_size)
         if self.num_heads != self.num_kv_heads:
             raise ValueError(
                 "CUDA HSTU requires equal query and KV head counts, "
@@ -153,28 +157,30 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         value: torch.Tensor,
         state: HSTUAttentionMetadata,
     ) -> torch.Tensor:
-        if (
-            state.scaling_seqlen != state.max_seq_len
-            and self._capability is not None
-            and self._capability[0] == _SM100_MAJOR
-        ):
-            raise NotImplementedError(
-                "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
-                "this batch requires a separate normalization divisor"
+        device = query.device
+        context = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+        with context:
+            capability = _cuda_capability(device)
+            _validate_head_size(capability, self.head_size)
+            if capability is not None and capability[0] == _SM100_MAJOR:
+                if state.scaling_seqlen != state.max_seq_len:
+                    raise NotImplementedError(
+                        "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
+                        "this batch requires a separate normalization divisor"
+                    )
+            return hstu_attn_forward(
+                query,
+                key,
+                value,
+                state.cu_seqlens_q,
+                state.cu_seqlens_q,
+                state.max_seq_len,
+                state.max_seq_len,
+                state.scaling_seqlen,
+                self.scale,
+                None,
+                state.num_targets,
             )
-        return hstu_attn_forward(
-            query,
-            key,
-            value,
-            state.cu_seqlens_q,
-            state.cu_seqlens_q,
-            state.max_seq_len,
-            state.max_seq_len,
-            state.scaling_seqlen,
-            self.scale,
-            None,
-            state.num_targets,
-        )
 
 
 class CudaHSTUAttentionBackend(HSTUAttentionBackend):
