@@ -16,7 +16,11 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
-from vllm_gr.entrypoints.common.detokenization import fast_batch_decode, fast_decode
+from vllm_gr.entrypoints.common.detokenization import (
+    fast_batch_decode,
+    fast_decode,
+    get_native_decode,
+)
 from vllm_gr.models.tokenizer import can_share_prompt_decode
 from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
 from vllm_gr.v1.beam.batch_contracts import (
@@ -146,10 +150,12 @@ class _V1BeamTailMaterializer:
         full.extend(suffix)
         if self._shared_prompt is None:
             self._shared_prompt = can_share_prompt_decode(self._tokenizer, self._prepared)
-        if self._shared_prompt:
+        # Decoder overrides can change between lazy reads of two beams.
+        decode = get_native_decode(self._tokenizer) if self._shared_prompt else None
+        if decode is not None:
             if self._prompt_text is None:
-                self._prompt_text = fast_decode(self._tokenizer, self._prepared)
-            text = self._prompt_text + fast_decode(self._tokenizer, suffix)
+                self._prompt_text = decode(self._prepared, skip_special_tokens=False)
+            text = self._prompt_text + decode(list(suffix), skip_special_tokens=False)
         else:
             text = fast_decode(self._tokenizer, full)
         # Promote before writing so the lazy setters cannot re-enter this call.

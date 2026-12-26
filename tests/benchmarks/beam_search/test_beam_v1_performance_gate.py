@@ -29,6 +29,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
     import torch
 
     from vllm_gr.entrypoints import gr
+    from vllm_gr.entrypoints.common import detokenization
 
     events: list[str] = []
     previous: list[weakref.ReferenceType[Any]] = []
@@ -52,6 +53,8 @@ def test_offline_releases_consumed_outputs_before_next_call(
         prompt_token_ids: tuple[int, ...]
 
     class Tokenizer:
+        clean_up_tokenization_spaces = True
+
         def encode(self, text: str, **kwargs: Any) -> list[int]:
             return [1] if text == "\n" else [2]
 
@@ -122,6 +125,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
         return clock_calls * 1_000_000
 
     monkeypatch.setattr(gr, "GRLLM", LLM)
+    monkeypatch.setattr(detokenization, "get_native_decode", lambda _: events.append("resolve"))
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
     monkeypatch.setattr(gate.time, "perf_counter_ns", clock)
     (tmp_path / "setup.json").write_text('{"gr": {}}', encoding="utf-8")
@@ -151,7 +155,7 @@ def test_offline_releases_consumed_outputs_before_next_call(
         for _ in range(args.warmup_runs + args.measured_runs)
         for event in (
             ["start", "infer"]
-            + ["decode"] * (count * args.beam_width)
+            + (["resolve"] + ["decode"] * args.beam_width) * count
             + ["sync", "stop"]
             + ["validate"] * (count * args.beam_width)
         )
@@ -160,24 +164,35 @@ def test_offline_releases_consumed_outputs_before_next_call(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("tokens", "score", "error"),
+    ("tokens", "score", "text", "error"),
     [
-        pytest.param(SID_IDS[:-1], -1.0, "expected five SID tokens", id="truncated"),
+        pytest.param(SID_IDS[:-1], -1.0, SID_TEXT, "expected five SID tokens", id="truncated"),
         pytest.param(
             [*SID_IDS[:-1], SID_IDS[0]],
             -1.0,
+            SID_TEXT,
             "incomplete or malformed SID output",
             id="wrong-boundary",
         ),
-        pytest.param(SID_IDS, float("nan"), "invalid score/text", id="nan-score"),
+        pytest.param(SID_IDS, float("nan"), SID_TEXT, "invalid score/text", id="nan-score"),
+        pytest.param(SID_IDS, -1.0, "", "incomplete or malformed SID", id="empty-text"),
+        pytest.param(
+            SID_IDS,
+            -1.0,
+            "".join(SID_PIECES[1:-1]),
+            "incomplete or malformed SID",
+            id="missing-markers",
+        ),
     ],
 )
 def test_offline_rejects_invalid_candidates(
-    monkeypatch: pytest.MonkeyPatch, tokens: list[int], score: float, error: str
+    monkeypatch: pytest.MonkeyPatch, tokens: list[int], score: float, text: str, error: str
 ) -> None:
     import torch
 
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    ticks = iter([0, 1])
+    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: next(ticks))
     pieces = dict(zip(SID_IDS, SID_PIECES, strict=True))
 
     def convert_ids_to_tokens(token_ids: list[int]) -> list[str]:
@@ -185,7 +200,7 @@ def test_offline_rejects_invalid_candidates(
 
     tokenizer = SimpleNamespace(
         convert_ids_to_tokens=convert_ids_to_tokens,
-        decode=lambda token_ids, **_kwargs: "".join(convert_ids_to_tokens(token_ids)),
+        decode=lambda token_ids, **_kwargs: text,
     )
     prompt_ids = [99]
     output = SimpleNamespace(
@@ -198,6 +213,7 @@ def test_offline_rejects_invalid_candidates(
         gate._measure_offline_batch(
             llm, [{"prompt_token_ids": prompt_ids}], None, tokenizer, [prompt_ids], 1, 1
         )
+    assert list(ticks) == []  # Validation must run after the timer stops.
 
 
 def test_offline_rejects_import_from_another_checkout(
@@ -427,3 +443,41 @@ def test_ab_driver_prepares_equivalent_startup_settings(
     assert "vllm_gr_config" not in engine_args
     assert engine_args["gr"] == settings
     assert engine_args["attention_config"] == {"backend": "CUSTOM"}
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("legacy", [False, True])  # type: ignore[misc]
+def test_offline_cleanup_with_current_and_legacy_helpers(
+    monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    import torch
+
+    from vllm_gr.entrypoints.common import detokenization
+
+    class Tokenizer:
+        clean_up_tokenization_spaces = False
+
+        def convert_ids_to_tokens(self, ids: list[int]) -> list[str]:
+            return SID_PIECES
+
+        def decode(
+            self, ids: list[int], *, skip_special_tokens: bool, clean_up_tokenization_spaces: bool
+        ) -> str:
+            assert not skip_special_tokens and not clean_up_tokenization_spaces
+            return SID_TEXT
+
+        def batch_decode(self, rows: list[list[int]]) -> list[str]:
+            raise AssertionError("the original latency caller used per-row decode")
+
+    def old_helper(tokenizer: Tokenizer, rows: list[list[int]]) -> list[str]:
+        raise AssertionError("legacy helpers may bypass the public decoder")
+
+    if legacy:
+        monkeypatch.setattr(detokenization, "fast_batch_decode", old_helper)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    output = SimpleNamespace(
+        prompt_token_ids=(99,),
+        sequences=[SimpleNamespace(token_ids=SID_IDS, cumulative_logprob=-1.0)],
+    )
+    llm = SimpleNamespace(beam_search=lambda *a, **kw: [output])
+    gate._measure_offline_batch(llm, [{"prompt_token_ids": [99]}], None, Tokenizer(), [[99]], 1, 1)

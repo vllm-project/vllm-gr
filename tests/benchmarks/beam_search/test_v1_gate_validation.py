@@ -59,27 +59,49 @@ def test_online_requires_complete_sid_and_consistent_usage() -> None:
 
 def test_recall_rejects_malformed_or_truncated_beam_after_rank_32() -> None:
     output = SimpleNamespace(
-        sequences=[SimpleNamespace(tokens=[99, *range(1, 6)]) for _ in range(33)]
+        prompt_token_ids=(99,),
+        sequences=[SimpleNamespace(token_ids=tuple(range(1, 6))) for _ in range(33)],
     )
     llm = SimpleNamespace(beam_search=lambda *_args, **_kwargs: [output])
     params = SimpleNamespace(beam_width=33)
     assert len(infer_batch(llm, Tokenizer(), [[99]], params)[0]) == 33
+    spaced = Mock(wraps=Tokenizer())
+    spaced.batch_decode.return_value = [" ".join(VALID)] * params.beam_width
+    with pytest.raises(RuntimeError, match="malformed SID"):
+        infer_batch(llm, spaced, [[99]], params)
     for suffix in ([1, 2, 3, 4], [1, 2, 4, 4, 5], [1, 2, 3, 4, 3]):
-        output.sequences[-1].tokens = [99, *suffix]
+        output.sequences[-1].token_ids = tuple(suffix)
         with pytest.raises(RuntimeError, match="SID"):
             infer_batch(llm, Tokenizer(), [[99]], params)
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("count", [1, 3])  # type: ignore[misc]
+def test_recall_rejects_wrong_decoded_count(count: int) -> None:
+    beam = SimpleNamespace(token_ids=(1, 2, 3, 4, 5), cumulative_logprob=-1.0)
+    output = SimpleNamespace(prompt_token_ids=(99,), sequences=[beam, beam])
+    llm = SimpleNamespace(beam_search=Mock(return_value=[output]))
+    tokenizer = Mock(wraps=Tokenizer())
+    tokenizer.batch_decode.return_value = ["".join(VALID)] * count
+    details: list[Any] = []
+    with pytest.raises(RuntimeError, match=f"expected 2 decoded beams, got {count}"):
+        infer_batch(llm, tokenizer, [[99]], SimpleNamespace(beam_width=2), diagnostics=details)
+    assert not details
+
+
+@pytest.mark.l1  # type: ignore[misc]
 def test_recall_diagnostics_record_scores_without_changing_predictions() -> None:
     output = SimpleNamespace(
+        prompt_token_ids=(99,),
         sequences=[
-            SimpleNamespace(tokens=[99, *range(1, 6)], cum_logprob=-0.25),
-            SimpleNamespace(tokens=[99, *range(1, 6)], cum_logprob=-0.75),
-        ]
+            SimpleNamespace(token_ids=tuple(range(1, 6)), cumulative_logprob=-0.25),
+            SimpleNamespace(token_ids=tuple(range(1, 6)), cumulative_logprob=-0.75),
+        ],
     )
     llm = SimpleNamespace(beam_search=lambda *_args, **_kwargs: [output])
     params = SimpleNamespace(beam_width=2)
+    with pytest.raises(RuntimeError, match="prompt/order mismatch"):
+        infer_batch(llm, Tokenizer(), [[98]], params)
     original = infer_batch(llm, Tokenizer(), [[99]], params)
     details: list[Any] = []
     assert infer_batch(llm, Tokenizer(), [[99]], params, diagnostics=details) == original

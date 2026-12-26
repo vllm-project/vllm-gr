@@ -61,8 +61,12 @@ llm = GRLLM(
 
 For Beam inference, call `llm.beam_search()` with `BeamSearchParams` as shown
 in the [offline example](../../examples/offline_inference/beam_search/README.md).
-Its default `output_mode="full"` returns vLLM Beam sequence objects;
-`output_mode="compact"` selects compact results.
+The default `output_mode="full"` returns vLLM Beam sequence objects with the
+prompt included. On supported slotted sequences, reading `tokens`, `logprobs`
+or `text` materializes that beam lazily. Choose `output_mode="compact"` for
+generated token IDs and scores without decoding text or copying the prompt
+per beam. See [where Beam text is decoded](../serving/grpc.md#where-beam-text-is-decoded)
+for the offline, HTTP and gRPC paths.
 
 ### Precedence
 

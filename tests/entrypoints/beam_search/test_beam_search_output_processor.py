@@ -474,6 +474,53 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("override_after_first_read", [False, True])  # type: ignore[misc]
+def test_lazy_beams_preserve_custom_decode_boundary(
+    monkeypatch: pytest.MonkeyPatch, override_after_first_read: bool
+) -> None:
+    from transformers import Qwen2TokenizerFast
+
+    class Custom(Qwen2TokenizerFast):  # type: ignore[misc]
+        pass
+
+    processor, call, request, result, _ = _case(begin=None, end=None)
+    tokenizer = Custom(
+        vocab={"<|endoftext|>": 0, "a": 1, "b": 2, "\u0120c": 3, "d": 4, "\u0120e": 5, "x": 20},
+        merges=[],
+        clean_up_tokenization_spaces=False,
+    )
+    processor.tokenizer = tokenizer
+    original = Custom.decode
+
+    def trim(self: Custom, ids: list[int], **kwargs: Any) -> str:
+        return str(original(self, ids, **kwargs)).strip()
+
+    if not override_after_first_read:
+        monkeypatch.setattr(Custom, "decode", trim)
+    first, second = processor.process_outputs(call, request, result)[0].sequences
+    assert first.text == "ab cd"
+    if override_after_first_read:
+        monkeypatch.setattr(Custom, "decode", trim)
+    assert second.text == "ab ex"
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_online_decoder_cannot_mutate_response_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    processor, call, request, result, tokenizer = _case()
+
+    def decode(ids: list[int]) -> str:
+        end = ids.pop()
+        return "|".join(map(str, [*ids, end]))
+
+    monkeypatch.setattr(tokenizer, "batch_decode", None)
+    monkeypatch.setattr(tokenizer, "decode", decode)
+    online = OnlineBeamSearchRequest((call.prompts[0],), "external-id", call.params)
+    output = processor.process_online_outputs(online, request, result)[0]
+    assert [c.text for c in output.outputs] == ["10|3|4|20", "10|5|20"]
+    assert [c.token_ids for c in output.outputs] == [[10, 3, 4, 20], [10, 5, 20]]
+
+
+@pytest.mark.l1  # type: ignore[misc]
 def test_shared_decode_requires_verified_tokenizer_and_ascii_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

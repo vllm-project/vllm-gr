@@ -15,6 +15,7 @@ from typing import Any
 import requests
 
 try:
+    from vllm_gr.entrypoints.common.detokenization import fast_batch_decode
     from vllm_gr.entrypoints.gr import GRLLM
 except ImportError:
     print("Error: vLLM is not installed. Please install it to run this benchmark.")
@@ -93,14 +94,14 @@ def run_offline_v1_inference(
             # Compact output excludes the original prompt. Keep the public SID
             # budget and decode each short candidate once, without materializing
             # full prompt-plus-tail tokens or normalizing the input text.
+            texts = fast_batch_decode(
+                tokenizer,
+                [seq.token_ids[-params.max_tokens :] for seq in output.sequences],
+                fallback="decode",
+            )
             completions = [
-                MockCompletionOutput(
-                    tokenizer.decode(
-                        sequence.token_ids[-params.max_tokens :], skip_special_tokens=False
-                    ),
-                    sequence.cumulative_logprob,
-                )
-                for sequence in output.sequences
+                MockCompletionOutput(text, seq.cumulative_logprob)
+                for seq, text in zip(output.sequences, texts, strict=True)
             ]
             outputs.append(MockRequestOutput(prompt, completions))
         offset += size

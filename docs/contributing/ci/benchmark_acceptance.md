@@ -137,6 +137,7 @@ The GPU model (`runtime.device`), benchmark settings, offline timing protocol,
 prompt token IDs and normalized constraint workload must match the reference.
 The offline protocol `beam-compact-decode-sync-v1` times compact Beam search,
 token and score materialization, text decoding and accelerator synchronization.
+Every candidate must produce its text before synchronization.
 Change the protocol and recalibrate when the timed work or boundaries change.
 Driver SHA256 values remain mandatory provenance. A/B runs and measurements
 within a calibration must use identical drivers. Untagged recordings require

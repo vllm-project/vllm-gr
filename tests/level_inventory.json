@@ -401,11 +401,6 @@
     "tests/entrypoints/cli/test_bench_cli.py::test_online_bench_alias_preserves_runner_arguments": "l1",
     "tests/entrypoints/cli/test_bench_cli.py::test_parser_forwards_scenario_arguments": "l1",
     "tests/entrypoints/cli/test_bench_cli.py::test_scenario_registry_covers_all_existing_benchmarks": "l1",
-    "tests/entrypoints/common/test_tokenizer_fast.py::test_cleanup_change_after_cached_probe_preserves_decode_parity": "l1",
-    "tests/entrypoints/common/test_tokenizer_fast.py::test_fast_batch_decode_multi_token_cleanup_parity": "l1",
-    "tests/entrypoints/common/test_tokenizer_fast.py::test_fast_decode_multi_token_cleanup_parity": "l1",
-    "tests/entrypoints/common/test_tokenizer_fast.py::test_fast_paths_match_wrapper_without_cleanup": "l1",
-    "tests/entrypoints/common/test_tokenizer_fast.py::test_raw_bypass_disabled_while_cleanup_enabled": "l1",
     "tests/entrypoints/gr/test_offline_beam_search.py::test_offline_gr_beam_search": "l4",
     "tests/entrypoints/gr/test_offline_beam_search.py::test_offline_unconstrained_beam_search": {
       "default": "l4",

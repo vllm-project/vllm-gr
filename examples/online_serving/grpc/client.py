@@ -10,6 +10,7 @@ from pathlib import Path
 import grpc
 import numpy as np
 
+from vllm_gr.entrypoints.common.detokenization import fast_batch_decode
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2 as pb
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2_grpc as rpc
 
@@ -67,6 +68,17 @@ def generate(stub, rows, *, width=4, max_new_tokens=3):
     return dict(batch_id=batch_id, items=items)
 
 
+def decode_choices(tokenizer, items, begin_id, end_id):
+    """Keep input and beam order while adding SID boundaries only for text."""
+    choices = []
+    for item in items:
+        sequences = [[begin_id, *ids, end_id] for ids in item["token_ids"]]
+        choices.extend(
+            {"text": text} for text in fast_batch_decode(tokenizer, sequences, fallback="decode")
+        )
+    return choices
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Send a OneRec prompt or random token IDs for a tiny-model smoke test."
@@ -77,6 +89,9 @@ def main():
     parser.add_argument("--vocab-size", type=int, default=128)
     parser.add_argument("--width", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=3)
+    parser.add_argument(
+        "--ids-only", action="store_true", help="Keep token IDs and scores without decoding text"
+    )
     parser.add_argument("--model", help="Local OneRec snapshot used by the server")
     parser.add_argument("--prompt", type=Path, help="UTF-8 OneRec prompt file")
     args = parser.parse_args()
@@ -103,12 +118,8 @@ def main():
         result = generate(
             rpc.VllmEngineStub(channel), rows, width=args.width, max_new_tokens=args.max_new_tokens
         )
-    if args.model:
-        result["choices"] = [
-            {"text": tokenizer.decode([begin_id, *ids, end_id], skip_special_tokens=False)}
-            for item in result["items"]
-            for ids in item["token_ids"]
-        ]
+    if args.model and not args.ids_only:
+        result["choices"] = decode_choices(tokenizer, result["items"], begin_id, end_id)
     print(json.dumps(result, indent=2))
 
 

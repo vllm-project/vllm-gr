@@ -1,8 +1,31 @@
 # gRPC API
 
 The experimental GR gRPC service accepts token IDs and returns ranked Beam
-candidates grouped by input. To send text, use
+candidates grouped by input. Both `Generate` and `GenerateBatch` return token IDs
+and cumulative scores directly. The server skips tokenizer text decoding.
+For text prompts and server-side completion text, use
 [`POST /v1/completions`](completions.md).
+
+## Where Beam text is decoded
+
+| Path | Output handling |
+| --- | --- |
+| Offline Full | On the standard slotted vLLM sequence, first access to tokens, logprobs or text materializes that beam with `fast_decode`. |
+| Offline Compact | Generated IDs and scores are ready without text decoding. Callers such as OneRec Recall use `fast_batch_decode` for all candidates of one input. |
+| HTTP Beam completions | The server uses `fast_batch_decode` for each input's completions and `fast_decode` for prompt text when needed. |
+| gRPC | The client can consume IDs and scores directly. The OneRec example uses `fast_batch_decode` only when it needs text. |
+
+The [decode helpers](../../vllm_gr/entrypoints/common/detokenization.py) use
+Rust `decode` when cleanup is disabled and the tokenizer inherits the standard
+Hugging Face fast decoder methods. For vLLM's tokenizer pool, this check applies
+to the wrapped class. `fast_batch_decode` resolves the decoder once per input
+and decodes each beam in order, avoiding Rayon scheduling for short sequences.
+When native decoding is unavailable,
+the gRPC client, offline accuracy and latency callers retain per-beam
+`decode` semantics. Recall and HTTP prefer a custom `batch_decode` when
+it supports the requested options. Inherited Hugging Face batch methods
+fall back to public `decode` per row.
+The OneRec client preserves SID boundary markers in decoded text.
 
 <a id="usage-and-tests"></a>
 

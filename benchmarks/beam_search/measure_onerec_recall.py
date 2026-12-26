@@ -32,7 +32,7 @@ from benchmarks.beam_search.runtime_checks_npu import (
     verify_graph_execution,
     verify_npu_workers,
 )
-from benchmarks.beam_search.sid_validation import validate_sid_tokens
+from benchmarks.beam_search.sid_validation import validate_sid_text, validate_sid_tokens
 
 os.environ.setdefault("USE_TF", "0")
 logger = logging.getLogger(__name__)
@@ -165,41 +165,44 @@ def batch_ranges(count, batch_size, supported_sizes=(1, 2, 4)):
 
 def infer_batch(llm, tokenizer, token_rows, params, diagnostics=None):
     """Submit one native batch and decode only generated SID tokens."""
+    from vllm_gr.entrypoints.common.detokenization import fast_batch_decode
+
     outputs = llm.beam_search(
-        [{"prompt_token_ids": row} for row in token_rows], params, output_mode="full"
+        [{"prompt_token_ids": row} for row in token_rows], params, output_mode="compact"
     )
     if len(outputs) != len(token_rows):
         raise RuntimeError(f"expected {len(token_rows)} outputs, got {len(outputs)}")
     predictions = []
     for tokens, output in zip(token_rows, outputs, strict=True):
+        if output.prompt_token_ids is None or tuple(output.prompt_token_ids) != tuple(tokens):
+            raise RuntimeError("output prompt/order mismatch within the batch")
         beams = output.sequences
         if len(beams) != params.beam_width:
             raise RuntimeError(f"expected {params.beam_width} beams, got {len(beams)}")
         suffixes = []
         beam_details = [] if diagnostics is not None else None
         for beam in beams:
-            full_tokens = list(beam.tokens)
-            if full_tokens[: len(tokens)] != tokens:
-                raise RuntimeError("output prompt/order mismatch within the batch")
-            suffix = full_tokens[len(tokens) :]
+            suffix = list(beam.token_ids)
             validate_sid_tokens(tokenizer, suffix, "Recall beam")
             suffixes.append(suffix)
             if beam_details is not None:
-                score = getattr(beam, "cum_logprob", None)
-                score = float(score) if score is not None else None
+                score = float(beam.cumulative_logprob)
                 beam_details.append(
                     {
                         "token_ids": [int(token) for token in suffix],
-                        "score": score if score is None or math.isfinite(score) else None,
+                        "score": score if math.isfinite(score) else None,
                     }
                 )
+        texts = fast_batch_decode(
+            tokenizer, suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        )
+        if len(texts) != len(beams):
+            raise RuntimeError(f"expected {len(beams)} decoded beams, got {len(texts)}")
+        for text in texts:
+            validate_sid_text(text, "Recall beam")
+        predictions.append(texts)
         if diagnostics is not None:
             diagnostics.append(beam_details)
-        predictions.append(
-            tokenizer.batch_decode(
-                suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
-            )
-        )
     return predictions
 
 

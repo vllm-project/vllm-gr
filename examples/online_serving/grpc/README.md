@@ -95,4 +95,29 @@ to also assert an expected count.
 To change the width, [update the server YAML and capacity flags](../catalog/README.md#change-the-beam-width)
 and pass the matching value with `--width`.
 
+### Skip output text decoding
+
+The gRPC server returns generated token IDs and cumulative scores directly.
+It skips tokenizer text decoding for both `Generate` and `GenerateBatch`.
+The example uses `GenerateBatch`.
+
+```bash
+python examples/online_serving/grpc/client.py \
+  --model "$ONEREC_MODEL" --prompt "$ONEREC_WORKDIR/prompt.txt" \
+  --batch-size 1 --width 128 --max-new-tokens 3 \
+  --ids-only
+```
+
+Use `--ids-only` when the application consumes `items[].token_ids` and
+`items[].scores` directly. The client still tokenizes the input prompt but
+omits `choices`. Omit `--ids-only` for catalog verification. The client then
+adds the SID markers and calls `fast_batch_decode` once per input, keeping
+the original input and beam order.
+
+For latency measurements, reuse a warm channel and pretokenized prompts.
+Time the stub call through the complete response for RPC latency (consume
+the entire stream for `Generate`). For client end-to-end latency, start before
+building the request and stop after unpacking the response and decoding all
+choices. Exclude model loading, prompt tokenization and JSON printing.
+
 Press Ctrl+C in the server terminal to stop the service.

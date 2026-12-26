@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -218,18 +219,30 @@ def _measure_offline_batch(
     """Consume and validate one batch, releasing its outputs before the next call."""
     import torch
 
+    from vllm_gr.entrypoints.common.detokenization import fast_batch_decode
+
+    # A/B runs this driver against older helpers with fewer keyword options.
+    parameters = inspect.signature(fast_batch_decode).parameters
+    supports_policy = {"clean_up_tokenization_spaces", "fallback"} <= parameters.keys()
+
     start = time.perf_counter_ns()
     outputs = llm.beam_search(prompts, params, use_tqdm=False, output_mode="compact")
     consumed = []
     for output in outputs:
-        candidates = []
-        for sequence in output.sequences:
-            tokens = list(sequence.token_ids)
-            score = float(sequence.cumulative_logprob)
-            text = tokenizer.decode(
-                tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        rows = [list(seq.token_ids) for seq in output.sequences]
+        if supports_policy:
+            texts = fast_batch_decode(
+                tokenizer, rows, clean_up_tokenization_spaces=False, fallback="decode"
             )
-            candidates.append((tokens, score, text))
+        else:
+            texts = [
+                tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                for ids in rows
+            ]
+        candidates = [
+            (ids, float(seq.cumulative_logprob), text)
+            for seq, ids, text in zip(output.sequences, rows, texts, strict=True)
+        ]
         consumed.append(candidates)
     torch.accelerator.synchronize()
     elapsed = (time.perf_counter_ns() - start) / 1e6
@@ -247,6 +260,7 @@ def _measure_offline_batch(
             if not math.isfinite(score) or not isinstance(text, str):
                 raise RuntimeError(f"{context}: invalid score/text")
             validate_sid_tokens(tokenizer, tokens, context)
+            validate_sid_text(text, context)
     return elapsed
 
 

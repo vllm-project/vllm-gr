@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
+from unittest.mock import patch
 
 import pytest
 
@@ -20,7 +21,16 @@ class _Engine:
         self.wrong_beams = wrong_beams
 
     def get_tokenizer(self) -> Any:
-        return SimpleNamespace(decode=lambda tokens, **kw: ":".join(map(str, tokens)))
+        def decode(tokens: tuple[int, ...], *, skip_special_tokens: bool) -> str:
+            assert isinstance(tokens, tuple) and not skip_special_tokens
+            return ":".join(map(str, tokens))
+
+        # A custom batch method may have a different cleanup default.
+        return SimpleNamespace(
+            clean_up_tokenization_spaces=False,
+            decode=decode,
+            batch_decode=lambda rows, **kw: ["unexpected batch formatting"] * len(rows),
+        )
 
     def beam_search(
         self, prompts: list[dict[str, str]], params: Any, *, output_mode: str
@@ -30,7 +40,9 @@ class _Engine:
         return [
             SimpleNamespace(
                 sequences=[
-                    SimpleNamespace(token_ids=(10, 20, 30, 40, 50), cumulative_logprob=-float(i))
+                    SimpleNamespace(
+                        token_ids=(99, 10, 20, 30, 40, 50 + i), cumulative_logprob=-float(i)
+                    )
                     for i in range(params.beam_width - int(self.wrong_beams))
                 ]
             )
@@ -39,21 +51,27 @@ class _Engine:
 
 
 def test_accuracy_preserves_order_and_handles_partial_batches() -> None:
-    from benchmarks.open_one_rec.one_rec_acc_test import run_offline_v1_inference
+    from benchmarks.open_one_rec import one_rec_acc_test as accuracy
 
     prompts = [f"prompt {i} with normalized whitespace" for i in range(7)]
     for batch_size, expected in ((1, [1] * 7), (2, [2, 2, 2, 1]), (4, [4, 2, 1])):
         engine = _Engine()
-        outputs = run_offline_v1_inference(
-            engine, prompts, SimpleNamespace(beam_width=2, max_tokens=5), batch_size
-        )
+        with patch.object(
+            accuracy, "fast_batch_decode", wraps=accuracy.fast_batch_decode
+        ) as decode:
+            outputs = accuracy.run_offline_v1_inference(
+                engine, prompts, SimpleNamespace(beam_width=2, max_tokens=5), batch_size
+            )
+        assert decode.call_count == len(prompts)
         assert [len(batch) for batch in engine.batches] == expected
         assert [output.prompt for output in outputs] == prompts
-        assert all(len(output.outputs) == 2 for output in outputs)
-        assert all(output.outputs[0].text == "10:20:30:40:50" for output in outputs)
-        assert all(output.outputs[1].logprobs == -1.0 for output in outputs)
+        for output in outputs:
+            assert [(c.text, c.logprobs) for c in output.outputs] == [
+                ("10:20:30:40:50", 0.0),
+                ("10:20:30:40:51", -1.0),
+            ]
     empty = _Engine()
-    assert run_offline_v1_inference(empty, [], object(), 4) == []
+    assert accuracy.run_offline_v1_inference(empty, [], object(), 4) == []
     assert empty.batches == []
 
 
