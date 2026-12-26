@@ -257,6 +257,13 @@ def _profile_constraint_selection(
             # Sampling can copy a strided full head. Keep its original storage
             # alongside that copy through selection for every routing pattern.
             contiguous = logits.contiguous()
+            if step == CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1 and getattr(
+                gr, "enable_sid_exclusions", False
+            ):
+                # Profile the largest prompt list storage at this reachable
+                # row count while both the projection and suffix are live.
+                batch = max(b for count, b in shapes if count == rows)
+                backend.profile_exclusions(contiguous, metadata, batch)
             for roots in groups[:-1]:
                 backend.select_for_rows(contiguous, metadata, roots)
             selected = backend.select_for_rows(contiguous, metadata, groups[-1])
