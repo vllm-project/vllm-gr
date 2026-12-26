@@ -151,6 +151,9 @@ def test_cuda_beam_compile_reduction_order(
     [
         ("qwen3", torch.bfloat16, True, None, CompilationMode.VLLM_COMPILE, True),
         ("qwen3", torch.bfloat16, False, None, CompilationMode.VLLM_COMPILE, True),
+        ("qwen2", torch.bfloat16, True, None, CompilationMode.VLLM_COMPILE, True),
+        # Qwen2 has no Q/K RMSNorm, so unconstrained Beam keeps persistent reductions.
+        ("qwen2", torch.bfloat16, False, None, CompilationMode.VLLM_COMPILE, False),
         ("qwen3", torch.float16, True, None, CompilationMode.VLLM_COMPILE, False),
         ("qwen3", torch.float16, False, None, CompilationMode.VLLM_COMPILE, False),
         ("qwen3", torch.bfloat16, True, "fp8", CompilationMode.VLLM_COMPILE, False),
@@ -161,7 +164,7 @@ def test_cuda_beam_compile_reduction_order(
     ],
 )
 @pytest.mark.parametrize("explicit_precision", [False, True])  # type: ignore[misc]
-def test_cuda_qwen3_beam_precision_defaults(
+def test_cuda_qwen_beam_precision_defaults(
     model_type: str,
     dtype: torch.dtype,
     table: bool,

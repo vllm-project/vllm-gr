@@ -215,6 +215,7 @@ def test_configuration_does_not_authorize_projection() -> None:
     dense = model_features("qwen3")
     moe = model_features("qwen3_moe")
     assert dense.preserve_bf16_rounding and not moe.preserve_bf16_rounding
+    assert model_features("qwen2").preserve_bf16_rounding and not model_features("qwen2").qk_norm
     assert moe.unquantized_moe and not dense.unquantized_moe
     assert dense.fused_qkv and moe.fused_qkv
     assert not any(model_features("unknown"))
