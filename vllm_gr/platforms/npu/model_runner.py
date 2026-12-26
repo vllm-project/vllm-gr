@@ -76,6 +76,12 @@ class AscendModelRunner:
         self._gr_ready = False
         self._gr_attention_layers: tuple[Any, ...] = ()
         self._gr_pending_stage_sample: bool | Exception = False
+        self.thinking = None
+        options = (getattr(vllm_config, "additional_config", None) or {}).get("ascend_gr", {})
+        if isinstance(options, Mapping) and options.get("offline_thinking") is True:
+            from .thinking import ThinkingSession
+
+            self.thinking = ThinkingSession()
 
     @property
     def model_config(self) -> ModelConfig:
@@ -335,12 +341,24 @@ class AscendModelRunner:
             decode_token_ids,
             block_size=cache.block_size,
             num_blocks=cache.num_blocks,
+            resumed_req_ids=self.thinking.preempted if self.thinking is not None else (),
         )
 
     def execute_model(self, scheduler_output, intermediate_tensors=None):
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+
+        thinking = self.thinking
+        if thinking is not None:
+            thinking.release_requests(self, scheduler_output)
+            if (
+                not getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
+                and getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is None
+            ):
+                return thinking.execute(self, scheduler_output)
+            if thinking.pending is not None:
+                raise RuntimeError("Thinking must finish sampling before Beam")
 
         if self.beam_execution is None:
             raise NotImplementedError("Ascend GR does not implement ordinary LLM sampling")
@@ -384,6 +402,8 @@ class AscendModelRunner:
         return self.beam_execution.sample()
 
     def sample_tokens(self, grammar_output=None):
+        if self.thinking is not None and self.thinking.pending is not None:
+            return self.thinking.sample(grammar_output)
         pending = self._gr_pending_stage_sample
         if pending is False:
             raise RuntimeError("No pending GR sampling stage")
