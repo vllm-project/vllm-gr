@@ -50,4 +50,7 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
         raise ValueError("gr.user_kv.max_blocks must leave native KV capacity available")
     platform = get_current_gr_platform(required=False)
     policy = platform.get_user_kv_graph_policy(engine.model_executor)
+    if config.beam_max_width is None:
+        raise ValueError("gr.user_kv requires a configured Beam width")
+    policy.validate_deployment(config.beam_max_width, config.deployment.beam_batch_sizes)
     engine.scheduler._gr_user_kv_cache = UserKVCache(manager, config.user_kv, block_size, policy)

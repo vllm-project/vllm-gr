@@ -36,7 +36,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 _GRAPH_RPC = "get_gr_beam_graph_runtime_stats"
 _CAPTURES = {
-    "gr_prefill_kv_bounds": {"16:1": 128},
+    "gr_prefill_kv_bounds": {"16:1": 128, "64:2": 128},
     "gr_prefill_captures": [(16, 1), (64, 2)],
     "decode_shapes": [(1, 8), (2, 16)],
 }
@@ -246,6 +246,11 @@ def test_user_kv_native_kv_validation_precedes_graph_probe(
             id="missing-prefill",
         ),
         pytest.param(
+            [{**_CAPTURES, "gr_prefill_kv_bounds": {}}],
+            "invalid Ascend Worker graph report",
+            id="missing-prefill-bounds",
+        ),
+        pytest.param(
             [{**_CAPTURES, "decode_shapes": [(2, 16)]}],
             "TND Prefill and xllm Beam FULL captures",
             id="missing-decode",
@@ -272,6 +277,39 @@ def test_user_kv_engine_shutdown_after_graph_probe_failure(
     cleanup.assert_called_once_with()
     engine.scheduler.bind_gr_trie_count.assert_not_called()
     assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+
+
+@pytest.mark.parametrize("batches", [(2,), (1, 2, 4), (1, 4)])
+def test_user_kv_pairs_tnd_and_full_by_batch(
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore, batches: tuple[int, ...]
+) -> None:
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
+    base = GRConfig.from_vllm_config(engine.vllm_config)
+    config = replace(base, deployment=replace(base.deployment, beam_batch_sizes=batches))
+    report = {**_CAPTURES, "decode_shapes": [(2, 8), (1, 16)]}
+    for bad in (
+        {**report, "gr_prefill_captures": [(16, 1)]},
+        {**report, "decode_shapes": [(2, 16)]},
+    ):
+        engine.model_executor.collective_rpc.return_value = [bad]
+        with pytest.raises(ValueError, match="TND Prefill and xllm Beam FULL"):
+            init_user_kv_cache(engine, config)
+        assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+    engine.model_executor.collective_rpc.return_value = [report]
+    if 2 not in batches:
+        with pytest.raises(ValueError, match="gr.beam_batch_sizes"):
+            init_user_kv_cache(engine, config)
+        assert not hasattr(engine.scheduler, "_gr_user_kv_cache")
+        return
+    init_user_kv_cache(engine, config)
+    policy = engine.scheduler._gr_user_kv_cache.graph_policy
+    policy.validate_prefill(64, 128, batch_size=2)
+    policy.validate_decode_width(8, batch_size=2)
+    with pytest.raises(ValueError, match="xllm Beam FULL"):
+        policy.validate_decode_width(8, batch_size=1)
+    for q, p in ((16, 32), (64, 129)):
+        with pytest.raises(ValueError, match="exact TND"):
+            policy.validate_prefill(q, p, batch_size=2)
 
 
 def test_disabled_user_kv_keeps_standard_engine_startup(

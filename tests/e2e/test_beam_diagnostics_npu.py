@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
+from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace, check_user_kv_trace
 
 
 @pytest.fixture
@@ -207,6 +207,83 @@ def test_forward_probe_observes_real_arguments_and_restores(
         assert event["padded_tokens"] == (8 if mode == "FULL" else len(tokens))
         assert event["gr_prefill_replay_delta"] == ({"8": 1} if mode == "FULL" else {})
     json.dumps(events, allow_nan=False)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("fault", [None, "hits", "slots", "logits", "pages", "graph"])
+def test_user_kv_trace_uses_native_order_and_exact_graph_key(fault: str | None) -> None:
+    common = dict(
+        session_id="a",
+        owner_generation=1,
+        request_ids=["a", "b"],
+        managed=True,
+        cached_tokens=[2, 0],
+        runtime_mode="FULL",
+        misses=0,
+    )
+    pages = [[1, 2], [4, 5]]
+    prefill: dict[str, Any] = dict(
+        common,
+        stage=0,
+        kind="prefill",
+        session_items=["a", "b"],
+        input_request_ids=["b", "a"],
+        computed_by_request={"a": 2, "b": 0},
+        scheduled_by_request={"a": 2, "b": 3},
+        actual_tokens=5,
+        padded_tokens=5,
+        prefill_layout="TND",
+        gr_prefill_replay_delta={"5": 1},
+        beam_acl_replays=0,
+        full_by_shape={},
+        reserved_pages=[[1, 2, 3], [4, 5]],
+        input_ids=[20, 21, 22, 12, 13],
+        positions=[0, 1, 2, 2, 3],
+        logits_indices=[4, 2],
+        attention=dict(
+            block_size=2,
+            query_start_loc=[0, 3, 5],
+            seq_lens=[3, 4],
+            block_table=pages[::-1],
+            slot_mapping=[8, 9, 10, 4, 5],
+        ),
+    )
+    decode = dict(
+        common,
+        kind="decode",
+        rows=16,
+        beam_acl_replays=1,
+        full_by_shape={"2:8": 1},
+        prefix_lens=[4, 3],
+        prefix_blocks=pages,
+    )
+    last = dict(decode, stage=2)
+    if fault == "hits":
+        prefill["computed_by_request"] = {"a": 0, "b": 2}
+    elif fault == "slots":
+        prefill["attention"]["slot_mapping"][-1] = 3
+    elif fault == "logits":
+        prefill["logits_indices"] = [2, 4]
+    elif fault == "pages":
+        last["prefix_blocks"] = pages[::-1]
+    elif fault == "graph":
+        last["full_by_shape"] = {"1:16": 1}
+
+    def check() -> list[list[int]]:
+        return check_user_kv_trace(
+            [prefill, dict(decode, stage=1), last],
+            [[10, 11, 12, 13], [20, 21, 22]],
+            (2, 0),
+            managed=True,
+            width=8,
+            label="reversed",
+        )
+
+    if fault is None:
+        assert check() == pages
+    else:
+        with pytest.raises(AssertionError, match="reversed"):
+            check()
 
 
 pytestmark = pytest.mark.cpu_test

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from operator import attrgetter
 from typing import Any
@@ -180,8 +180,8 @@ class GRStageMetadata:
     # the complete session. B=1 keeps the original representation.
     request_ids: tuple[str, ...] = ()
     num_prompt_tokens_by_request: tuple[int, ...] = ()
-    # Number of history tokens adopted by Prefill, including zero on a managed miss.
-    user_kv_cached_tokens: int | None = None
+    # One adopted prefix per logical request, including zero for a managed miss.
+    user_kv_cached_tokens: tuple[int, ...] | None = None
     user_kv_managed: bool = False
 
 
@@ -279,6 +279,28 @@ class GRDispatchSession:
     capacity: GRExecutionCapacity
 
 
+class UserKVPrefillMismatch(ValueError):
+    """The dispatch identity is valid, but its native rows cannot be replayed."""
+
+    def __init__(self, metadata: GRStageMetadata) -> None:
+        self.metadata = metadata
+        super().__init__("GR user KV cached tokens disagree with native Prefill counts")
+
+
+def _validate_user_kv_lengths(m: GRStageMetadata) -> None:
+    cached = m.user_kv_cached_tokens
+    if cached is not None and (
+        type(cached) is not tuple
+        or len(cached) != len(m.request_ids)
+        or len(cached) != len(m.num_prompt_tokens_by_request)
+        or any(
+            type(hit) is not int or type(length) is not int or not 0 <= hit < length
+            for hit, length in zip(cached, m.num_prompt_tokens_by_request)
+        )
+    ):
+        raise ValueError("GR user KV requires one valid cached token count per request")
+
+
 def validate_dispatch_session(
     scheduler_output: Any, *, trie_count: int | None = None
 ) -> GRDispatchSession:
@@ -302,6 +324,7 @@ def validate_dispatch_session(
     ):
         raise ValueError("GR user KV managed flag disagrees with cached token metadata")
     view = BeamBatchExecutionView.from_stage_metadata(m)
+    _validate_user_kv_lengths(m)
     if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
             f"GR requires one immutable logical batch with B in {SUPPORTED_BEAM_BATCH_SIZES}"
@@ -355,6 +378,7 @@ def validate_dispatch_step(
     session: GRDispatchSession,
     *,
     previous: GRStageMetadata | None = None,
+    draining_rejected: bool = False,
     binding: Any = None,
     bindings: tuple[Any, ...] | None = None,
 ) -> tuple[GRStageMetadata, ...]:
@@ -370,6 +394,7 @@ def validate_dispatch_step(
         raise ValueError("invalid GR metadata identity")
     if type(m.user_kv_managed) is not bool:
         raise ValueError("invalid GR user KV managed flag")
+    _validate_user_kv_lengths(m)
     params = m.beam_params
     # ``msgspec`` struct equality compares values, so it cannot tell ``3.0`` from
     # ``3`` or ``1`` from ``True``, while the uncached path rejects both.  Repeat
@@ -389,6 +414,11 @@ def validate_dispatch_step(
     # Equality with the record covers every session-invariant field.  ``previous``
     # is compared as well, so a caller that passes a record from one stage and a
     # ``previous`` from another cannot slip through.
+    # Rejected Prefill may itself carry incorrect hit lengths. Already issued
+    # successors only acknowledge work, but must still prove the same owner,
+    # members, geometry and order. Never mask drift for an executable stage.
+    if draining_rejected and previous is not None and m.user_kv_cached_tokens is not None:
+        m = replace(m, user_kv_cached_tokens=previous.user_kv_cached_tokens)
     if _session_fields(m) != session.fields or (
         previous is not None and _session_fields(previous) != session.fields
     ):
@@ -487,6 +517,13 @@ def validate_dispatch_step(
             or m.num_prompt_tokens != previous.num_prompt_tokens
         ):
             raise ValueError("GR dispatch order, configuration or prompt binding changed")
+    # Only a fully validated owner can issue a recoverable rejection receipt.
+    if m.kind is GRStageKind.PREFILL and m.user_kv_cached_tokens is not None:
+        for rid, prompt, hit in zip(
+            request_ids, prompt_counts, m.user_kv_cached_tokens, strict=True
+        ):
+            if scheduled[rid] != prompt - hit:
+                raise UserKVPrefillMismatch(m)
     return (m,)
 
 

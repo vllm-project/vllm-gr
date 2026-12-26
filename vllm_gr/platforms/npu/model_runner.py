@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.v1.beam.dispatch import GRStageMetadata
 
     from .acl_graph import AscendGraphManager
     from .attention import AscendAttentionMetadata, BeamDecodeMetadata
@@ -569,7 +570,7 @@ class AscendModelRunner:
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
-        user_kv_prefill: tuple[int, int] | None = None,
+        user_kv_prefill: GRStageMetadata | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -583,7 +584,14 @@ class AscendModelRunner:
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
-        states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        try:
+            states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        except ValueError as error:
+            if user_kv_prefill is None:
+                raise
+            raise UserKVGraphReplayRejected(str(error)) from error
+        if user_kv_prefill is not None:
+            batch.validate_user_kv(user_kv_prefill, cache.block_size)
         if output_request_ids is not None and output_request_ids != batch.req_ids:
             if len(output_request_ids) != len(batch.req_ids) or set(output_request_ids) != set(
                 batch.req_ids
@@ -593,19 +601,7 @@ class AscendModelRunner:
                 )
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
-        user_kv_prefill_tokens = None
-        if user_kv_prefill is not None:
-            cached_tokens, prompt_tokens = user_kv_prefill
-            if (
-                not 0 <= cached_tokens < prompt_tokens
-                or cached_tokens % cache.block_size
-                or batch.query_start_loc != (0, prompt_tokens - cached_tokens)
-                or batch.seq_lens != (prompt_tokens,)
-            ):
-                raise UserKVGraphReplayRejected(
-                    "user_kv TND Prefill geometry changed before replay"
-                )
-            user_kv_prefill_tokens = prompt_tokens
+        user_kv_prefill_tokens = batch.seq_lens if user_kv_prefill is not None else None
         cache.apply_scheduler_updates(scheduler_output)
         if not batch.req_ids:
             self.requests = states

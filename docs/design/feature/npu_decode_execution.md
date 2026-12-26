@@ -121,8 +121,14 @@ a prompt block table that fits, and a valid step. Equal row counts can still
 need different banks. For example, B=1/W=32 and B=2/W=16 use separate graphs.
 If a Beam step misses its graph, it can run eagerly.
 [User-history KV](../../configuration/README.md#user-history-kv-residency)
-requires B=1, exact TND Prefill and FULL Decode. A missed required replay
-rejects the stage.
+supports B=1 and B=2 with fixed width on the native Ascend backend. At least
+one size in `gr.beam_batch_sizes` must have both TND Prefill and FULL Decode
+captures at startup. For each managed batch, Prefill matches the sum of
+uncached query lengths exactly and checks every prompt against the KV bound.
+Native row order may differ from caller order. Request IDs bind the hit
+lengths, prompt pages and logits rows. Decode must reuse the captured
+suffix bank for that batch and width. A missed required replay rejects the
+batch and already issued stages drain without further model execution.
 
 With `gr.beam_graph_enabled: false`, PIECEWISE Decode can use compiled
 subgraphs at `gr.decode_graph_batch_size` and the maximum width. This requires

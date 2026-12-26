@@ -382,8 +382,29 @@ while preserving the same family mask and scoring semantics. Setting it to
 ### User-history KV residency
 
 Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
-The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
-dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+The offline Beam API retains complete pages with native prefix caching, one Ascend rank,
+one dense KV group, exact TND Prefill and fixed-width xllm Beam Decode FULL graphs.
+Pass one reference per prompt in caller order. Managed batches support one
+or two prompts. Use distinct user keys and the same operation for every
+member. The async path requires local KV storage without `kv_transfer_config`
+for both sizes. A `populate` batch must fit both `max_users` and `max_blocks`
+even with an empty directory. Histories become visible together only after
+the Worker has released the session and the entire result passes validation.
+
+Use [`gr.beam_batch_sizes`](#batch-sizes-and-token-budgets) to allow the
+prompt counts the engine serves. For example, `[1, 2, 4]` supports single
+and paired User KV requests and leaves four-prompt batches available for
+ordinary Beam. At startup, at least one allowed User KV size must have both
+a live TND Prefill capture and a FULL Decode graph at the configured width.
+Each managed request needs both captures for its own batch size.
+`gr.decode_graph_batch_size` only selects a PIECEWISE Decode shape.
+
+For example, with 128-token pages, prompts of 256 and 384 tokens and one complete
+history page per user, the exact total query counts are 640 for two misses, 512 for
+one hit and 384 for two hits. Include these counts in `gr.prefill_token_buckets`
+alongside the single-prompt counts you use. Allow at least two active requests
+and enough scheduled tokens for the cold batch. A missing exact query bucket
+or a prompt beyond its KV bound rejects the batch before dispatch.
 
 Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
 Use `history_token_digest` on all `history_length` leading tokens of the full

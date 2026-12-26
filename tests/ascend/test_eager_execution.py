@@ -9,7 +9,7 @@ import sys
 from array import array
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -133,6 +133,59 @@ def test_long_prefill_vectors_match_logical_tokens_and_physical_slots(total: int
             assert isinstance(actual, np.ndarray)
             assert actual.dtype == dtype and actual.flags.c_contiguous
         np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("total", [8191, 8192, 8193])  # type: ignore[misc]
+@pytest.mark.parametrize("layout", ["cold", "pair_cold", "mixed", "reversed"])  # type: ignore[misc]
+def test_managed_prefill_validates_vectors_across_bulk_threshold(total: int, layout: str) -> None:
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    lengths: tuple[int, ...]
+    hits: tuple[int, ...]
+    if layout == "cold":
+        lengths, hits = (total,), (0,)
+    elif layout == "pair_cold":
+        lengths, hits = (4096, total - 4096), (0, 0)
+    else:
+        lengths, hits = (4224, total - 4096), (128, 0)
+    ids = ("a", "b")[: len(lengths)]
+    # Give each request disjoint, noncontiguous physical pages.
+    rows = tuple(
+        tuple(range(1 + i, 2 * ((length + 127) // 128) + 1 + i, 2))
+        for i, length in enumerate(lengths)
+    )
+    requests = [
+        new_request(rid, list(range(length)), hit, list(row))
+        for rid, length, hit, row in zip(ids, lengths, hits, rows, strict=True)
+    ]
+    if layout == "reversed":
+        requests.reverse()
+    counts = {r.req_id: len(r.prompt_token_ids) - r.num_computed_tokens for r in requests}
+    _, batch = prepare_input_batch(
+        {}, frame(new=requests, counts=counts), {}, block_size=128, num_blocks=256
+    )
+    stage = SimpleNamespace(
+        request_ids=ids,
+        num_prompt_tokens_by_request=lengths,
+        user_kv_cached_tokens=hits,
+        kv_blocks=rows,
+    )
+    assert batch.query_start_loc[-1] == total
+    batch.validate_user_kv(stage, 128)
+    if total >= 8192:
+        for field, message in (
+            ("positions", "geometry"),
+            ("slot_mapping", "write slots"),
+        ):
+            vector = getattr(batch, field)
+            assert isinstance(vector, np.ndarray)
+            for index in (0, 128, batch.query_start_loc[1] - 1, -1):
+                invalid = vector.copy()
+                invalid[index] += 1
+                with pytest.raises(UserKVGraphReplayRejected, match=message):
+                    replace(batch, **{field: invalid}).validate_user_kv(stage, 128)
+            with pytest.raises(UserKVGraphReplayRejected, match=message):
+                replace(batch, **{field: vector.reshape(-1, 1)}).validate_user_kv(stage, 128)
 
 
 def test_mixed_frame_keeps_decode_tokens_on_tuple_path() -> None:
@@ -796,3 +849,60 @@ def test_zero_block_plan_requires_private_profiling_pages(
             native.cache.PagedKVCache(plan, device)
     cache = native.cache.PagedKVCache(plan, device, extra_blocks=1)
     assert cache.num_blocks == 0 and cache.caches["layer"].shape[1] == 1
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])  # type: ignore[misc]
+def test_managed_prefill_binds_native_rows_before_kv_updates(
+    native_attention: SimpleNamespace, batch_size: int
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    runner.kv_cache = make_cache(native_attention)
+    runner._weights_valid = True
+    runner._mask = lambda: None
+    runner._forward = Mock(return_value=torch.empty(batch_size, 1))
+    hit = 128 if batch_size == 2 else 0
+    # The last page in each reservation is a Decode lookahead page.
+    requests = [
+        new_request("z", list(range(130)), hit, [1, 2, 5]),
+        new_request("a", [7, 8, 9], 0, [3, 4]),
+    ][:batch_size]
+    ids = ("z", "a")[:batch_size]
+    counts = {"a": 3, "z": 2} if batch_size == 2 else {"z": 130}
+    first = frame(new=requests[::-1], counts=counts, zero=[2])
+    stage = SimpleNamespace(
+        request_ids=ids,
+        num_prompt_tokens_by_request=(130, 3)[:batch_size],
+        user_kv_cached_tokens=(hit, 0)[:batch_size],
+        kv_blocks=((1, 2, 5), (3, 4))[:batch_size],
+    )
+    cached = runner.kv_cache.caches["layer"]
+    cached[:, 2].fill_(1)
+    for changes in (
+        {"kv_blocks": ((1, 5, 2), (3, 4))[:batch_size]},
+        {"user_kv_cached_tokens": (1, 0)[:batch_size]},
+        {"request_ids": ("other", "a")[:batch_size]},
+    ):
+        bad = SimpleNamespace(**{**vars(stage), **changes})
+        with pytest.raises(UserKVGraphReplayRejected):
+            runner.execute_step(
+                first, decode_token_ids={}, output_request_ids=ids, user_kv_prefill=bad
+            )
+        assert torch.all(cached[:, 2] == 1) and not runner.requests
+        runner._forward.assert_not_called()
+    result = runner.execute_step(
+        first, decode_token_ids={}, output_request_ids=ids, user_kv_prefill=stage
+    )
+    assert result.req_ids == ids
+    tokens, positions, indices, metadata = runner._forward.call_args.args
+    assert runner._forward.call_args.kwargs["user_kv_prefill_tokens"] == (
+        (3, 130) if hit else (130,)
+    )
+    assert positions == ((0, 1, 2, 128, 129) if hit else tuple(range(130)))
+    assert tokens == ((7, 8, 9, 128, 129) if hit else tuple(range(130)))
+    assert indices == ((4, 2) if hit else (129,))
+    assert metadata.block_table.tolist() == ([[3, 0], [1, 2]] if hit else [[1, 2]])
+    assert torch.all(cached[:, 2] == 0)

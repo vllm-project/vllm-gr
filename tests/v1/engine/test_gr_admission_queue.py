@@ -4,6 +4,7 @@
 """GR rejection through native EngineCore ADD queues, without a model/GPU."""
 
 from collections import deque
+from dataclasses import replace
 from queue import Queue
 from typing import Any
 from unittest.mock import Mock
@@ -28,9 +29,14 @@ from tests.v1.engine.test_async_scheduling_scheduler import (
 from tests.v1.engine.test_async_scheduling_scheduler import (
     scheduler as _scheduler_fixture,
 )
+from vllm_gr.config.models import UserKVConfig
+from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
+    BEAM_BATCH_PROTOCOL_VERSION,
     PREFILL_BUDGET_EXCEEDED_CODE,
+    BeamBatchFailure,
     BeamBatchOutput,
     BeamBatchResult,
     BeamOutputSequence,
@@ -41,11 +47,13 @@ from vllm_gr.v1.beam.dispatch import (
     GR_BATCH_RESULT_ATTR,
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GR_WORKER_RESULT_ATTR,
 )
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     consume_gr_retirement,
 )
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
+from vllm_gr.v1.core.user_kv_cache import UserKVCache
 from vllm_gr.v1.engine.core import GREngineCore
 from vllm_gr.v1.engine.core_proc import GREngineCoreProc
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
@@ -123,6 +131,7 @@ def assert_one_error(core, name, client=3):
     assert rejection.failure.code == ADMISSION_REJECTED_CODE
     assert rejection.failure.message.strip()
     assert core.output_queue.empty()
+    return rejection.failure
 
 
 @pytest.mark.l1
@@ -382,6 +391,820 @@ def complete(core, name):
     terminal = [out for out in outputs if out.request_id == name and out.finish_reason is not None]
     assert len(terminal) == 1
     assert terminal[0].finish_reason is not FinishReason.ERROR
+
+
+@pytest.fixture
+def user_directory(core):
+    # Only the device capability report is synthetic. The core queue, native
+    # AsyncScheduler, single-group KV manager and physical pool are real.
+    scheduler = core.scheduler
+    cache = UserKVCache(
+        scheduler.kv_cache_manager,
+        UserKVConfig(True, "host", 3, 4),
+        16,
+        AscendUserKVGraphPolicy(
+            {(24, 1): 24, (24, 2): 32, (40, 2): 32, (56, 2): 32},
+            frozenset({(1, 4), (2, 4)}),
+        ),
+    )
+    scheduler._gr_user_kv_cache = cache
+    return cache
+
+
+def _set_user_history(request, uid, length, operation="reuse", version="v1"):
+    tokens = np.full(length, 1 if uid == "a" else 2, dtype=np.int64)
+    request.prompt_token_ids = tokens
+    ref = UserKVRef(uid, version, 16, history_token_digest(tokens[:16]), operation)
+    request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
+
+
+def _user_pair(operation="reuse", name="session-0"):
+    pair = make_multi_batch_request()
+    pair.items[0].request.request_id = name
+    pair.items[1].request.request_id = f"{name}:1"
+    _set_user_history(pair.items[0].request, "a", 24, operation)
+    _set_user_history(pair.items[1].request, "b", 32, operation)
+    return msgspec.structs.replace(pair, batch_id=name)
+
+
+def _submit(core, request):
+    enqueue_gr_batch(core, request)
+    core._process_input_queue()
+    assert core.output_queue.empty()
+    return core.scheduler._gr_v1_sessions[request.batch_id]
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["no-pages", "after-bind", "skip-second", "wrong-prefix"])
+def test_user_kv_h06_rollback_and_handoff(core, user_directory, monkeypatch, fault):
+    scheduler = core.scheduler
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    seed = batch("seed", prompt=24)
+    _set_user_history(seed.items[0].request, "a", 24, "populate")
+    _submit(core, seed)
+    complete(core, seed.batch_id)
+    (history,) = next(iter(user_directory._entries.values())).blocks
+    initial_free = pool.get_num_free_blocks()
+    assert history.ref_cnt == 1
+
+    owner = _submit(core, _user_pair())
+    next_owner = _submit(core, _user_pair(name="next"))
+    first, second = owner.request_ids
+    members = [scheduler.requests[r] for r in owner.request_ids]
+    queues = scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting
+    budget = scheduler.max_num_scheduled_tokens
+    lookup = manager.get_computed_blocks
+    allocate = manager.allocate_slots
+    ready = scheduler._handle_blocked_waiting_request
+    attempts = []
+
+    def inject(request, count, **options):
+        attempts.append((request.request_id, count, options["num_new_computed_tokens"]))
+        assert options["delay_cache_blocks"] and options["num_lookahead_tokens"] == 2
+        if request.request_id == second:
+            # Observe real native state before the failure, not just the call order.
+            assert not scheduler.running and options["has_scheduled_reqs"]
+            assert manager.get_blocks(first).blocks[0][0] is history
+            assert history.ref_cnt == 3 and pool.get_num_free_blocks() == initial_free - 1
+            if fault == "no-pages":
+                return None
+        result = allocate(request, count, **options)
+        assert result is not None
+        if request.request_id == second and fault == "after-bind":
+            raise RuntimeError("injected failure after binding the second row")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "allocate_slots", inject)
+        if fault == "wrong-prefix":
+            native_hit = scheduler._get_local_prefix_cache_hit
+
+            def wrong_prefix(request, limit):
+                blocks, tokens, boundary, diverged = native_hit(request, limit)
+                if request.request_id == second:
+                    # The count is still a miss. A stale page must not be adopted.
+                    blocks = manager.create_kv_cache_blocks(([history],))
+                return blocks, tokens, boundary, diverged
+
+            patch.setattr(scheduler, "_get_local_prefix_cache_hit", wrong_prefix)
+        if fault == "skip-second":
+            patch.setattr(
+                scheduler,
+                "_handle_blocked_waiting_request",
+                lambda request: request.request_id != second and ready(request),
+            )
+        step = scheduler.schedule()
+        assert manager.allocate_slots is inject
+    assert attempts == [(first, 8, 16), (second, 32, 0)]
+    assert manager.get_computed_blocks == lookup
+    assert scheduler.max_num_scheduled_tokens == budget
+    assert all(
+        a is b
+        for a, b in zip(
+            queues,
+            (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting),
+            strict=True,
+        )
+    )
+    assert not step.num_scheduled_tokens and not step.scheduled_new_reqs
+    assert step.total_num_scheduled_tokens == 0 and not getattr(step, GR_STAGE_OUTPUT_ATTR)
+    assert not owner.issued_stages and not owner.worker_resources_allocated
+    assert not owner._kv_dispatch_leases and not owner._in_flight_dispatches
+    assert all(not manager.get_blocks(r).blocks[0] for r in owner.request_ids)
+    assert pool.get_num_free_blocks() == initial_free and history.ref_cnt == 1
+    assert all(
+        not r.num_in_flight_tokens and not r.num_output_placeholders and not r.num_computed_tokens
+        for r in members
+    )
+    result = scheduler.update_from_output(step, ModelRunnerOutput(req_ids=[]))
+    (output,) = result[0].outputs
+    assert output.request_id == first and output.finish_reason is FinishReason.ERROR
+    assert output.kv_transfer_params["gr_batch_result"].failure.code == "user_kv_admission"
+    assert owner.resource_status is GRResourceStatus.CLOSED
+    assert not scheduler.running and not scheduler.deferred_waiting
+    assert not scheduler.kv_holding_waiting and not scheduler.async_kv_waiting
+    assert [r.request_id for r in scheduler.waiting] == ["next", "next:1"]
+    assert set(scheduler.requests) == set(scheduler._gr_v1_request_sessions) == {"next", "next:1"}
+    assert scheduler._gr_owner is None
+    assert not scheduler.update_from_output(step, ModelRunnerOutput(req_ids=[]))
+    following = scheduler.schedule()
+    assert following.num_scheduled_tokens == {"next": 8, "next:1": 32}
+    assert following.gr_stage_metadata["next"].user_kv_cached_tokens == (16, 0)
+    assert manager.get_blocks("next").blocks[0][0] is history
+    assert scheduler._gr_owner == "next" and next_owner.owner_generation > owner.owner_generation
+    scheduler.update_from_output(following, worker_receipt(scheduler, following))
+    complete(core, "next")
+    assert history.ref_cnt == 1 and pool.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["duplicate", "partial", "mixed", "digest", "b1-only"])
+def test_user_kv_batch_rejection_before_first_add(core, user_directory, fault):
+    request = _user_pair()
+    second = request.items[1].request
+    if fault == "duplicate":
+        _set_user_history(second, "a", 32)
+    elif fault == "partial":
+        second.sampling_params.extra_args = None
+    elif fault == "mixed":
+        _set_user_history(second, "b", 32, "populate")
+    elif fault == "digest":
+        second.prompt_token_ids[0] += 1
+    else:
+        user_directory.graph_policy = AscendUserKVGraphPolicy({(56, 1): 56}, frozenset({(1, 4)}))
+    enqueue_gr_batch(core, request)
+    core._process_input_queue()
+    assert_one_error(core, request.batch_id, client=0)
+    assert not core.scheduler.requests and not core.scheduler.waiting
+    assert not getattr(core.scheduler, "_gr_v1_sessions", {})
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_user_kv_priority_preserves_logical_order_with_mixed_hits(core, user_directory):
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+
+    scheduler = core.scheduler
+    scheduler.scheduler_config.policy = "priority"
+    scheduler.policy = SchedulingPolicy.PRIORITY
+    for attr in ("waiting", "kv_holding_waiting", "async_kv_waiting"):
+        setattr(scheduler, attr, create_request_queue(scheduler.policy))
+    seed = batch("seed", prompt=24)
+    _set_user_history(seed.items[0].request, "a", 24, "populate")
+    _submit(core, seed)
+    complete(core, seed.batch_id)
+    request = _user_pair(name="z")
+    request.items[1].request.request_id = "a"
+    session = _submit(core, request)
+    step = scheduler.schedule()
+    assert [(row.req_id, row.num_computed_tokens) for row in step.scheduled_new_reqs] == [
+        ("a", 0),
+        ("z", 16),
+    ]
+    assert step.num_scheduled_tokens == {"a": 32, "z": 8}
+    stage = step.gr_stage_metadata["z"]
+    assert stage.request_ids == session.request_ids == ("z", "a")
+    assert stage.user_kv_cached_tokens == (16, 0)
+    assert stage.kv_blocks[0][0] == session.user_kv_by_request["z"].source.blocks[0].block_id
+    scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    complete(core, "z")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "wrong-hit"])
+def test_user_kv_invalid_native_rows_cancel_reservations(core, user_directory, monkeypatch, fault):
+    from vllm_gr.v1.core.sched.beam_async_scheduler import _UserKVReservation
+
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    owner = _submit(core, _user_pair())
+    check = _UserKVReservation.check_output
+
+    def corrupt(reservation, output):
+        rows = output.scheduled_new_reqs
+        if fault == "missing":
+            rows.pop()
+        elif fault == "duplicate":
+            rows.append(rows[-1])
+        else:
+            rows[-1].num_computed_tokens += 16
+        check(reservation, output)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_UserKVReservation, "check_output", corrupt)
+        step = scheduler.schedule()
+    assert not step.num_scheduled_tokens and not owner.issued_stages
+    result = scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    (output,) = result[0].outputs
+    assert output.kv_transfer_params["gr_batch_result"].failure.code == "user_kv_admission"
+    assert pool.get_num_free_blocks() == initial
+    assert not scheduler.requests and not scheduler._gr_v1_sessions
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("failure_at", ["before", "queued", "registered"])
+def test_user_kv_partial_add_rolls_back_only_this_batch(
+    core, user_directory, monkeypatch, failure_at
+):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    request = _user_pair("populate")
+    add = core.add_request
+
+    def fail_second(native_request, wave):
+        if native_request.gr_batch_member_index == 0:
+            return add(native_request, wave)
+        if failure_at == "registered":
+            add(native_request, wave)
+        elif failure_at == "queued":
+            scheduler._enqueue_waiting_request(native_request)
+        raise GRAdmissionError("injected second member failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "add_request", fail_second)
+        enqueue_gr_batch(core, request)
+        core._process_input_queue()
+    assert_one_error(core, request.batch_id, client=0)
+    assert not scheduler.requests and not scheduler.waiting and not scheduler.running
+    assert not scheduler._gr_v1_sessions and not scheduler._gr_v1_request_sessions
+    assert not scheduler.finished_req_ids and not scheduler.finished_req_ids_dict
+    assert not user_directory._entries and pool.get_num_free_blocks() == initial
+    _submit(core, request)
+    complete(core, request.batch_id)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("previous_finish", "fault"),
+    [(False, "reservation"), (True, "reservation"), (True, "output")],
+)
+def test_user_kv_native_exception_releases_unconsumed_reservations(
+    core, user_directory, monkeypatch, previous_finish, fault
+):
+    from collections import defaultdict
+
+    from vllm_gr.v1.core.sched.beam_async_scheduler import _UserKVReservation
+
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    request = _user_pair("populate")
+    first = request.items[0].request
+    old_worker = {first.request_id} if previous_finish else set()
+    old_by_client = {first.client_index: {first.request_id}} if previous_finish else {}
+    scheduler.finished_req_ids.update(old_worker)
+    scheduler.finished_req_ids_dict = defaultdict(
+        set, {client: ids.copy() for client, ids in old_by_client.items()}
+    )
+    owner = _submit(core, request)
+    ready = scheduler._handle_blocked_waiting_request
+
+    def fail_second(request):
+        if request.request_id == owner.request_ids[1]:
+            assert all(
+                scheduler.kv_cache_manager.get_blocks(rid).blocks[0] for rid in owner.request_ids
+            )
+            raise RuntimeError("native failure after reservation")
+        return ready(request)
+
+    def fail_after_native(reservation, output):
+        assert len(reservation.attempted) == 2 and not reservation.remaining
+        assert output.finished_req_ids == old_worker
+        assert not scheduler.finished_req_ids
+        raise RuntimeError("native failure after reservation")
+
+    with monkeypatch.context() as patch:
+        if fault == "reservation":
+            patch.setattr(scheduler, "_handle_blocked_waiting_request", fail_second)
+        else:
+            patch.setattr(_UserKVReservation, "check_output", fail_after_native)
+        with pytest.raises(RuntimeError, match="native failure after reservation"):
+            scheduler.schedule()
+    assert not scheduler.requests and not scheduler.running and not scheduler.waiting
+    assert not scheduler._gr_v1_sessions and not scheduler._gr_v1_request_sessions
+    assert not user_directory._entries and pool.get_num_free_blocks() == initial
+    assert scheduler.finished_req_ids == old_worker
+    assert scheduler.finished_req_ids_dict == old_by_client
+    _submit(core, _user_pair(name="next"))
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_user_kv_member_error_stops_siblings_and_drains(core, user_directory, in_flight):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    owner = _submit(core, _user_pair("populate"))
+    pending = [scheduler.schedule(), scheduler.schedule()] if in_flight else []
+    finished = scheduler.finish_requests(owner.request_ids[1], RequestStatus.FINISHED_ERROR)
+    assert {req.request_id for req in finished} == set(owner.request_ids)
+    assert owner.status is GRSessionStatus.FAILED
+    assert not scheduler.requests and not scheduler.running and not scheduler.waiting
+    if pending:
+        assert owner._kv_dispatch_leases and scheduler._gr_owner == owner.session_id
+        assert not scheduler.schedule().num_scheduled_tokens
+        for step in pending:
+            scheduler.update_from_output(step, worker_receipt(scheduler, step))
+        retire = scheduler.schedule()
+        scheduler.update_from_output(retire, release_receipt(retire))
+    assert not scheduler._gr_v1_sessions and not scheduler._gr_v1_request_sessions
+    assert not owner._kv_dispatch_leases and not user_directory._entries
+    assert pool.get_num_free_blocks() == initial
+    _submit(core, _user_pair(name="next"))
+    complete(core, "next")
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("finish", ["error", "abort"])
+def test_user_kv_inflight_finish_waits_for_ascend_retirement(
+    core, user_directory, monkeypatch, finish
+):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    runner = AscendModelRunner(scheduler.vllm_config, torch.device("cpu"))
+    runner._gr_ready = runner._weights_valid = True
+    runner.beam_execution = AscendBeamExecution(runner, GRConfig(), {})
+
+    def prefill_logits(_frame, *, output_request_ids, **_options):
+        runner.requests.update(dict.fromkeys(output_request_ids, Mock()))
+        return SimpleNamespace(
+            logits=torch.arange(8, dtype=torch.float32).repeat(len(output_request_ids), 1)
+        )
+
+    synchronize = Mock()
+    monkeypatch.setattr(runner, "execute_step", prefill_logits)
+    monkeypatch.setattr(runner, "synchronize", synchronize)
+    monkeypatch.setattr(runner.beam_execution, "_copy_terminal", lambda data: (data, Mock()))
+    owner = _submit(core, _user_pair("populate"))
+    prefill = scheduler.schedule()
+    assert runner.execute_model(prefill) is None
+    receipt_before_finish = runner.sample_tokens()
+    assert runner.beam_execution.request_ids == owner.request_ids
+
+    scheduler.finished_req_ids.add("unrelated")
+    runner.requests["unrelated"] = Mock()
+    if finish == "error":
+        scheduler.finish_requests(owner.request_ids[1], RequestStatus.FINISHED_ERROR)
+        assert owner.status is GRSessionStatus.FAILED
+    else:
+        core.abort_requests([owner.session_id])
+        assert owner.status is GRSessionStatus.ABORTED
+    assert not scheduler.requests and owner._in_flight_dispatches
+    interim = scheduler.schedule()
+    assert not interim.num_scheduled_tokens
+    assert getattr(interim, GR_RETIRE_OUTPUT_ATTR, None) is None
+    idle_receipt = runner.execute_model(interim)
+    assert interim.finished_req_ids == {"unrelated"}
+    assert "unrelated" not in runner.requests
+    assert runner.beam_execution.request_ids == owner.request_ids
+
+    scheduler.update_from_output(prefill, receipt_before_finish)
+    scheduler.update_from_output(interim, idle_receipt)
+    retire = scheduler.schedule()
+    assert retire.gr_retire_metadata.session_id == owner.session_id
+    scheduler.update_from_output(retire, runner.execute_model(retire))
+    synchronize.assert_called_once()
+    runner.beam_execution.assert_drained()
+    assert not scheduler._gr_v1_sessions and not owner._kv_dispatch_leases
+    assert not user_directory._entries and pool.get_num_free_blocks() == initial
+
+    _submit(core, batch("next", n=1))
+    step = scheduler.schedule()
+    assert runner.execute_model(step) is None
+    result = scheduler.update_from_output(step, runner.sample_tokens().get_output())
+    (terminal,) = result[3].outputs
+    assert terminal.request_id == "next" and terminal.finish_reason is not FinishReason.ERROR
+    runner.beam_execution.assert_drained()
+    assert pool.get_num_free_blocks() == initial
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["missing", "swapped", "version", "invalid-token"])
+def test_user_kv_validates_whole_terminal_before_publish(core, user_directory, fault):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    session = _submit(core, _user_pair("populate"))
+    for _ in range(2):
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    states = list(session.user_kv_by_request.values())
+    assert all(state.pending is not None for state in states)
+    last = scheduler.schedule()
+    out = worker_receipt(scheduler, last)
+    results = getattr(out, GR_BATCH_RESULT_ATTR)
+    valid = results[session.session_id]
+    items = valid.output.items
+    if fault == "missing":
+        items = items[:1]
+    elif fault == "swapped":
+        items = items[::-1]
+    elif fault == "invalid-token":
+        seq = msgspec.structs.replace(items[1].sequences[0], token_ids=(-1,) * 3)
+        items = (
+            items[0],
+            msgspec.structs.replace(items[1], sequences=(seq, *items[1].sequences[1:])),
+        )
+    results[session.session_id] = msgspec.structs.replace(
+        valid,
+        protocol_version=valid.protocol_version + int(fault == "version"),
+        output=BeamBatchOutput(items),
+    )
+    result = scheduler.update_from_output(last, out)
+    (terminal,) = result[0].outputs
+    assert terminal.finish_reason == FinishReason.ERROR
+    assert terminal.kv_transfer_params["gr_batch_result"].failure.code == "worker_protocol_error"
+    assert all(state.pending is None for state in states)
+    assert not user_directory._entries and not scheduler._gr_v1_sessions
+    assert pool.get_num_free_blocks() == initial
+    _submit(core, _user_pair(name="next"))
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("budget", ["max_users", "max_blocks"])
+def test_user_kv_rejects_impossible_populate_before_eviction(core, user_directory, budget):
+    scheduler = core.scheduler
+    setattr(user_directory, budget, 1)
+    seed = batch("seed", prompt=24)
+    _set_user_history(seed.items[0].request, "a", 24, "populate")
+    _submit(core, seed)
+    complete(core, "seed")
+    before = list(user_directory._entries.items())
+    initial = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    request = _user_pair("populate")
+    enqueue_gr_batch(core, request)
+    core._process_input_queue()
+    assert_one_error(core, request.batch_id, client=0)
+    assert not scheduler.requests and not scheduler._gr_v1_sessions
+    assert list(user_directory._entries.items()) == before
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == initial
+    _submit(core, _user_pair())
+    step = scheduler.schedule()
+    assert step.gr_stage_metadata[request.batch_id].user_kv_cached_tokens == (16, 0)
+    scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    complete(core, request.batch_id)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_user_kv_abort_while_retiring_preserves_release_proof(core, user_directory):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    session = _submit(core, _user_pair("populate"))
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, receipt(first, finished=True, released=False))
+    retire = scheduler.schedule()
+    original = getattr(retire, GR_RETIRE_OUTPUT_ATTR)
+    scheduler.abort_gr_session(session.session_id)
+    assert session.resource_status is GRResourceStatus.RETIRING
+    assert session.retirement == original
+    assert not getattr(scheduler.schedule(), GR_RETIRE_OUTPUT_ATTR, None)
+    assert scheduler._gr_retire_id == original.retire_id == 1
+    assert scheduler._gr_owner == session.session_id
+    scheduler.update_from_output(retire, release_receipt(retire))
+    assert session.resource_status is GRResourceStatus.CLOSED
+    assert not scheduler._gr_v1_sessions and not user_directory._entries
+    assert pool.get_num_free_blocks() == initial
+    _submit(core, _user_pair(name="next"))
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_user_kv_batch_publish_reuse_and_replan(core, user_directory):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    published = _submit(core, _user_pair("populate"))
+    complete(core, published.session_id)
+    assert pool.get_num_free_blocks() == initial - 2
+    owner = _submit(core, _user_pair())
+    held = pool.get_new_blocks(initial - 2)
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert len(user_directory._entries) == 2
+    pool.free_blocks(held)
+    step = scheduler.schedule()
+    metadata = getattr(step, GR_STAGE_OUTPUT_ATTR)[owner.session_id]
+    assert metadata.user_kv_cached_tokens == (16, 16)
+    assert step.num_scheduled_tokens == dict(zip(owner.request_ids, (8, 16), strict=True))
+    for index, rid in enumerate(owner.request_ids):
+        source = owner.user_kv_by_request[rid].source
+        assert metadata.kv_blocks[index][0] == source.blocks[0].block_id
+    scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    complete(core, owner.session_id)
+    assert pool.get_num_free_blocks() == initial - 2
+    assert scheduler.reset_prefix_cache()
+    assert pool.get_num_free_blocks() == initial
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("case", ["queued_version", "published_version", "missing_bucket"])
+def test_user_kv_batch_rechecks_queued_version(core, user_directory, case):
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_gr.entrypoints.beam_search.exceptions import failure_exception
+
+    scheduler = core.scheduler
+    writer = _submit(core, _user_pair("populate", name="writer"))
+    reader = _user_pair(name="reader")
+    if case != "missing_bucket":
+        request = reader.items[0].request
+        request.prompt_token_ids[0] = 3
+        request.sampling_params.extra_args[USER_KV_EXTRA_ARG]["history_digest"] = (
+            history_token_digest(request.prompt_token_ids[:16])
+        )
+    queued = _submit(core, reader) if case == "queued_version" else None
+    for _ in range(writer.max_decode_steps + 1):
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    assert writer.resource_status is GRResourceStatus.CLOSED
+    assert len(user_directory._entries) == 2
+    if case == "published_version":
+        enqueue_gr_batch(core, reader)
+        core._process_input_queue()
+        failure = assert_one_error(core, "reader", client=0)
+    else:
+        if case == "missing_bucket":
+            policy = user_directory.graph_policy
+            bounds = dict(policy.prefill_bounds)
+            del bounds[24, 2]
+            user_directory.graph_policy = replace(policy, prefill_bounds=bounds)
+            queued = _submit(core, reader)
+        assert queued is not None
+        rejected = scheduler.schedule()
+        assert not queued.issued_stages and not rejected.num_scheduled_tokens
+        assert not getattr(rejected, GR_STAGE_OUTPUT_ATTR, None)
+        result = scheduler.update_from_output(rejected, ModelRunnerOutput(req_ids=[]))
+        (terminal,) = result[0].outputs
+        assert terminal.request_id == "reader" and terminal.finish_reason is FinishReason.ERROR
+        failure = terminal.kv_transfer_params["gr_batch_result"].failure
+
+    message = "exact TND Prefill capture" if case == "missing_bucket" else "new history_version"
+    with pytest.raises(VLLMValidationError, match=message):
+        raise failure_exception(failure)
+    assert failure.code == ADMISSION_REJECTED_CODE
+    assert scheduler._gr_owner is None
+    assert len(user_directory._entries) == 2
+    assert all(entry.blocks[0].ref_cnt == 1 for entry in user_directory._entries.values())
+    _submit(core, batch("next"))
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_user_kv_batch_permanent_pressure_releases_unissued_owner(core, user_directory):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    free = pool.get_num_free_blocks()
+    # Both fresh rows need 5 blocks in total. The native pool has 7 usable
+    # blocks, and the second row must leave the configured watermark.
+    scheduler.kv_cache_manager.watermark_blocks = 3
+    owner = _submit(core, _user_pair("populate"))
+    _submit(core, batch("next"))
+    output = scheduler.schedule()
+    assert not owner.issued_stages and output.total_num_scheduled_tokens == 0
+    result = scheduler.update_from_output(output, ModelRunnerOutput(req_ids=[]))
+    (terminal,) = result[0].outputs
+    assert terminal.kv_transfer_params["gr_batch_result"].failure.code == ADMISSION_REJECTED_CODE
+    assert pool.get_num_free_blocks() == free and scheduler._gr_owner is None
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("case", "hits"),
+    [
+        ("fits", (16, 16)),
+        ("mixed", (0, 16)),
+        ("one_borrowed", (16, 0)),
+        ("cold_only", (0, 0)),
+        ("watermark", (0, 0)),
+        ("no_graph", None),
+        ("budget", None),
+        ("both_borrowed", None),
+        ("wait", (0, 16)),
+    ],
+)
+def test_user_kv_pair_reclaims_only_for_valid_prefill(core, user_directory, case, hits):
+    def pair(operation, name):
+        request = _user_pair(operation, name)
+        for i, item in enumerate(request.items):
+            tokens = np.full(32, i + 1, dtype=np.int64)
+            length = 16 if case == "fits" and i == 1 else 32
+            ref = UserKVRef(str(i), "v1", length, history_token_digest(tokens[:length]), operation)
+            item.request.prompt_token_ids = tokens
+            item.request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
+        return request
+
+    scheduler = core.scheduler
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    assert pool.get_num_free_blocks() == 7
+    captures = {(q, 2): 32 for q in (32, 48, 64)}
+    user_directory.graph_policy = AscendUserKVGraphPolicy(captures, frozenset({(2, 4)}))
+    _submit(core, pair("populate", "seed"))
+    complete(core, "seed")
+    histories = tuple(user_directory._entries.values())
+    assert tuple(len(history.blocks) for history in histories) == (
+        (2, 1) if case == "fits" else (2, 2)
+    )
+    if case in ("cold_only", "no_graph"):
+        del captures[48, 2]
+    if case == "no_graph":
+        del captures[64, 2]
+    if case == "watermark":
+        manager.watermark_blocks = 1
+    if case == "budget":
+        scheduler.max_num_scheduled_tokens = 47
+    borrowed = []
+    if case in ("one_borrowed", "both_borrowed"):
+        borrowed = [history.blocks[0] for history in histories[: 1 if hits else 2]]
+        pool.touch(borrowed)
+    if case == "wait":
+        borrowed = pool.get_new_blocks(2)
+
+    owner = _submit(core, pair("reuse", "read"))
+    step = scheduler.schedule()
+    if case == "wait":
+        assert not step.num_scheduled_tokens and not owner.terminal_result_pending
+        assert tuple(user_directory._entries.values()) == histories
+        assert not scheduler.update_from_output(step, worker_receipt(scheduler, step))
+        pool.free_blocks(borrowed)
+        borrowed = []
+        step = scheduler.schedule()
+    if hits is None:
+        assert not owner.issued_stages and not step.num_scheduled_tokens
+        result = scheduler.update_from_output(step, worker_receipt(scheduler, step))
+        (terminal,) = result[0].outputs
+        assert (
+            terminal.kv_transfer_params["gr_batch_result"].failure.code == ADMISSION_REJECTED_CODE
+        )
+        assert tuple(user_directory._entries.values()) == histories
+    else:
+        metadata = getattr(step, GR_STAGE_OUTPUT_ATTR)["read"]
+        assert metadata.user_kv_cached_tokens == hits
+        assert step.total_num_scheduled_tokens == 64 - sum(hits)
+        assert tuple(user_directory._entries.values()) == tuple(
+            history for history, hit in zip(histories, hits, strict=True) if hit
+        )
+        for row, hit in enumerate(hits):
+            if hit:
+                assert metadata.kv_blocks[row][0] == histories[row].blocks[0].block_id
+        scheduler.update_from_output(step, worker_receipt(scheduler, step))
+        complete(core, "read")
+    pool.free_blocks(borrowed)
+    assert scheduler._gr_owner is None
+    assert scheduler.reset_prefix_cache()
+    assert pool.get_num_free_blocks() == 7
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_user_kv_batch_second_stage_failure_releases_first_pin(core, user_directory, monkeypatch):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    free = pool.get_num_free_blocks()
+    owner = _submit(core, _user_pair("populate"))
+    _submit(core, batch("next"))
+    first, second = owner.user_kv_by_request.values()
+    stage = user_directory.stage
+
+    def stale_second_row(state, rid, blocks):
+        stage(state, rid, () if state is second else blocks)
+
+    monkeypatch.setattr(user_directory, "stage", stale_second_row)
+    prefill = scheduler.schedule()
+    assert not scheduler.update_from_output(prefill, worker_receipt(scheduler, prefill))
+    assert first.pending is not None and second.pending is None
+    retire = scheduler.schedule()
+    result = scheduler.update_from_output(retire, release_receipt(retire))
+    (output,) = result[0].outputs
+    assert output.finish_reason is FinishReason.ERROR
+    assert first.pending is None and not user_directory._entries
+    assert not owner._kv_dispatch_leases and pool.get_num_free_blocks() == free
+    complete(core, "next")
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("replace_old", [False, True])
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_user_kv_batch_decode_rejection_drains_both_members(
+    core, user_directory, replace_old, lookahead
+):
+    scheduler = core.scheduler
+    pool = scheduler.kv_cache_manager.block_pool
+    initial = pool.get_num_free_blocks()
+    update = _user_pair("populate")
+    if replace_old:
+        _submit(core, _user_pair("populate", name="seed"))
+        complete(core, "seed")
+        # Five new pages and one busy page only leave room for one old history.
+        held = pool.get_new_blocks(1)
+        for item in update.items:
+            item.request.sampling_params.extra_args[USER_KV_EXTRA_ARG]["history_version"] = "v2"
+    owner = _submit(core, update)
+    _submit(core, _user_pair(name="next"))
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, worker_receipt(scheduler, prefill))
+    states = tuple(owner.user_kv_by_request.values())
+    assert len(states) == 2 and all(s.pending is not None for s in states)
+    staged = [block for state in states for block in state.pending.blocks]
+    decode = scheduler.schedule()
+    successor = scheduler.schedule() if lookahead else None
+    assert len(owner._kv_dispatch_leases) == 1 + int(lookahead)
+    response = receipt(decode, finished=True, released=False)
+    rejection = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        owner.session_id,
+        None,
+        BeamBatchFailure("user_kv_replay_rejected", "injected Decode rejection", None),
+    )
+    reports = getattr(response, GR_WORKER_RESULT_ATTR)
+    reports[owner.session_id] = replace(
+        reports[owner.session_id],
+        produced_token_count=0,
+        device_state=None,
+        terminal_result=rejection,
+    )
+    response.sampled_token_ids = [[], []]
+    assert not scheduler.update_from_output(decode, response)
+    assert all(s.pending is not None for s in states)
+    if successor is not None:
+        assert len(owner._kv_dispatch_leases) == 1 and owner.retirement is None
+        drained = receipt(successor, finished=True, released=False)
+        reports = getattr(drained, GR_WORKER_RESULT_ATTR)
+        reports[owner.session_id] = replace(reports[owner.session_id], produced_token_count=0)
+        drained.sampled_token_ids = [[], []]
+        assert not scheduler.update_from_output(successor, drained)
+    assert not owner._in_flight_dispatches and not owner._kv_dispatch_leases
+    assert all(block.ref_cnt > 0 for block in staged)
+    retire = scheduler.schedule()
+    result = scheduler.update_from_output(retire, release_receipt(retire))
+    (output,) = result[0].outputs
+    assert output.kv_transfer_params["gr_batch_result"] == rejection
+    assert owner.resource_status is GRResourceStatus.CLOSED and scheduler._gr_owner is None
+    assert all(block.ref_cnt == 0 for block in staged)
+    assert all(s.pending is None for s in states)
+    if replace_old:
+        pool.free_blocks(held)
+        (survivor,) = user_directory._entries.values()
+        assert (survivor.ref.uid, survivor.ref.history_version) == ("b", "v1")
+    else:
+        assert not user_directory._entries
+    assert pool.get_num_free_blocks() == initial - int(replace_old)
+    next_step = scheduler.schedule()
+    expected = (0, 16) if replace_old else (0, 0)
+    assert next_step.gr_stage_metadata["next"].user_kv_cached_tokens == expected
+    scheduler.update_from_output(next_step, worker_receipt(scheduler, next_step))
+    complete(core, "next")
+    assert pool.get_num_free_blocks() == initial - int(replace_old)
 
 
 @pytest.mark.parametrize("rejection", ["kv_capacity", "width", "budget"])

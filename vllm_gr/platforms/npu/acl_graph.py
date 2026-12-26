@@ -273,6 +273,7 @@ class AscendGraphManager:
         self.capture_stream = None
         self.update_stream = None
         self.replays = {"decode": 0, "TND": 0, "BSND": 0}
+        self.decode_dispatches: dict[str, int] = {}
         self.last_prefill_replay: tuple[str, int] | None = None
         if self.piecewise_shape is not None:
             self.replays["piecewise_decode"] = 0
@@ -615,7 +616,7 @@ class AscendGraphManager:
                 "ACL Graph task update failed; restart the worker"
             ) from self._task_update_error
         if isinstance(metadata, BeamDecodeMetadata):
-            if require_full_decode and metadata.prefix_lens.numel() != 1:
+            if require_full_decode and metadata.prefix_lens.numel() not in (1, 2):
                 return None
             if not require_full_decode and self.piecewise is not None and self.piecewise.ready:
                 batch = metadata.prefix_lens.numel()
@@ -638,7 +639,14 @@ class AscendGraphManager:
 
     def decode_bank(self, batch, width, steps):
         entry = self.decode.get((batch, width))
-        if entry is not None and entry.ready and entry.suffix_bank.steps == steps:
+        if (
+            entry is not None
+            and entry.ready
+            and entry.suffix_bank.steps == steps
+            and entry.suffix_bank.batch_size == batch
+            and entry.suffix_bank.beam_width == width
+            and entry.metadata.suffix_caches is entry.suffix_bank.caches
+        ):
             return entry.suffix_bank
         return None
 
@@ -650,6 +658,10 @@ class AscendGraphManager:
             entry is None
             or not entry.ready
             or metadata.suffix_caches is not entry.suffix_bank.caches
+            or ids.shape != (batch * width,)
+            or positions.shape != ids.shape
+            or metadata.block_table.ndim != 2
+            or metadata.block_table.shape[0] != batch
             or metadata.block_table.shape[1] > self.cols
             or not 0 <= metadata.decode_step < self.steps
         ):
@@ -666,6 +678,8 @@ class AscendGraphManager:
         # XAttention writes the current slot directly; no KV staging is needed.
         entry.graph.replay()
         self.replays["decode"] += 1
+        key = f"{batch}:{width}"
+        self.decode_dispatches[key] = self.decode_dispatches.get(key, 0) + 1
         return entry.output
 
     def _replay_prefill(self, ids, positions, metadata, *, user_kv_prefill_tokens=None):
@@ -676,14 +690,24 @@ class AscendGraphManager:
         batch = len(counts)
         total = ids.numel()
         if user_kv_prefill_tokens is not None:
+            # Managed Prefill uses the exact live TND geometry, including on
+            # a cold miss. Never select BSND or extend the last query row.
             cache = self.runner.kv_cache
-            pages = (user_kv_prefill_tokens + cache.block_size - 1) // cache.block_size
             if (
-                tuple(starts) != (0, total)
-                or tuple(metadata.seq_lens) != (user_kv_prefill_tokens,)
+                batch not in (1, 2)
+                or len(user_kv_prefill_tokens) != batch
+                or positions.shape != ids.shape
+                or starts[0] != 0
+                or starts[-1] != total
+                or tuple(metadata.seq_lens) != user_kv_prefill_tokens
                 or metadata.block_table.ndim != 2
-                or metadata.block_table.shape[0] != 1
-                or metadata.block_table.shape[1] < pages
+                or metadata.block_table.shape[0] != batch
+                or metadata.block_table.shape[1]
+                < (max(user_kv_prefill_tokens) + cache.block_size - 1) // cache.block_size
+                or any(
+                    q <= 0 or q > p or (p - q) % cache.block_size
+                    for p, q in zip(user_kv_prefill_tokens, counts, strict=True)
+                )
                 or metadata.slot_mapping.numel() != total
             ):
                 self.misses += 1
@@ -800,6 +824,7 @@ class AscendGraphManager:
             "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
             "decode_shapes": decode_shapes,
             "full_dispatches": self.replays["decode"],
+            "gr_decode_dispatches": dict(self.decode_dispatches),
             "fallbacks": self.decode_fallbacks,
             "decode_mode": "xllm",
             "prefill_shapes": prefill_shapes,
