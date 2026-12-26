@@ -44,6 +44,22 @@ and chunked prefill are disabled. CUDA runs with Beam graphs and native
 ModelRunner V2. The measurement includes caller-side output materialization.
 Graph capture configuration alone cannot establish observed replay.
 
+The L4 diagnostic job samples GPU clocks, power, temperature, utilization and
+memory once per second in `diagnostics/gpu.csv` (UTC). Join this with the
+command container's `cpu.csv` by time. After pytest, a separate process uses
+the first run's setup and checks that it regenerated the same prompt IDs.
+It runs B=1/2/4, five consecutive B=4 rounds on the same engine, then idles
+for 60 seconds and runs B=4/2/1. Each round excludes ten warmups.
+
+Check `diagnostics/stages.json` for `complete: true` and twenty samples per
+round. Each sample records its Unix start time in nanoseconds. Host time
+includes search, ID and score materialization, text decoding and final sync.
+The Prefill and Decode CUDA event spans are **inside** search. They include
+stream gaps and must not be added to host time. Compare the compute windows
+within each span, caller run queue wait and CPU pressure where available.
+Round snapshots include graph counters and available KV blocks. These
+instrumented samples never contribute to the gate or its baseline candidate.
+
 The test publishes one JSON result under
 `V1_PERF_OUTPUT_DIR`, named `result_{model}_{feature}_{timestamp}.json`.
 The model is the model ID's final component, and the Unix timestamp is in
