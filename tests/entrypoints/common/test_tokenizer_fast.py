@@ -273,7 +273,9 @@ def test_probe_budget_bounds_decode_calls(monkeypatch: pytest.MonkeyPatch) -> No
     def counting_decode(ids: list[int], **kwargs: object) -> str:
         nonlocal calls
         calls += 1
-        return original_decode(ids, **kwargs)
+        text = original_decode(ids, **kwargs)
+        assert isinstance(text, str)
+        return text
 
     monkeypatch.setattr(tokenizer, "decode", counting_decode)
     assert _rust_decode_verified(tokenizer, backend) is False
