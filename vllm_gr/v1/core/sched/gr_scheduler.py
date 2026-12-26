@@ -310,6 +310,15 @@ class GRSchedulerMixin(_SchedulerBase):
         self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
         self._gr_progress = 0
         self._gr_trie_count: int | None = None
+        self._gr_handoff_predecessor: str | None = None
+        self._gr_prefill_handoff_supported = False
+        parallel = getattr(config, "parallel_config", None)
+        if getattr(parallel, "worker_cls", None) == "vllm_gr.platforms.npu.worker.AscendWorker":
+            from vllm_gr.platforms.npu.gr_platform import supports_beam_prefill_handoff
+
+            self._gr_prefill_handoff_supported = supports_beam_prefill_handoff(
+                config, GRConfig.from_vllm_config(config)
+            )
 
     def is_gr_session_retired(self, session_id: str) -> bool:
         return session_id not in self._gr_v1_sessions
@@ -527,7 +536,7 @@ class GRSchedulerMixin(_SchedulerBase):
             self._gr_cache_blocks_patch = cached_patch
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
-            with gr_sessions.gr_admission(self):
+            with gr_sessions.gr_admission(self, throttle_prefills=throttle_prefills):
                 if getattr(self, "_gr_owner", None) is not None:
                     self._gr_pending_enqueues = []
                 output = super().schedule(throttle_prefills=throttle_prefills)

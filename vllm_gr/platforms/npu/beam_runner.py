@@ -74,13 +74,19 @@ def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
 def _retire_bound(runner, frame):
     execution = runner.beam_execution
     metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
+    handoff_slot = getattr(runner, "_beam_handoff_slot", None)
+    if handoff_slot is not None and (
+        handoff_slot.owner_generation == metadata.owner_generation
+        or handoff_slot.last_retirement == metadata
+    ):
+        execution = handoff_slot
     owns_active = (
         execution.session is not None
         and execution.session.session_id == metadata.session_id
         and execution.owner_generation == metadata.owner_generation
     )
     result = execution.retire(frame)
-    if owns_active:
+    if owns_active and execution is runner.beam_execution:
         # The native adapter remembers execute exceptions until sample_tokens.
         # Retirement is the completion boundary when no sample follows.
         if isinstance(runner._gr_pending_stage_sample, Exception):
@@ -127,6 +133,7 @@ class AscendBeamExecution:
         self._temperatures: torch.Tensor | None = None
         self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
+        self._handoff_input_host: torch.Tensor | None = None
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
@@ -140,6 +147,10 @@ class AscendBeamExecution:
         self._terminal_host_buffer: torch.Tensor | None = None
         self._terminal_source: torch.Tensor | None = None
         self._rejected_stage: tuple[int, BeamBatchResult] | None = None
+
+    @property
+    def terminal_pending(self) -> bool:
+        return self._terminal_pending is not None
 
     def assert_drained(self):
         if (
@@ -179,7 +190,7 @@ class AscendBeamExecution:
             * torch.empty((), dtype=model.dtype).element_size()
         )
 
-    def execute(self, frame):
+    def execute(self, frame, *, early_prefill=False):
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
         if self._terminal_pending is not None:
@@ -205,7 +216,13 @@ class AscendBeamExecution:
                 if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
-                self._prepare_session_inputs(metadata, view)
+                prepare_handoff_inputs = None
+                if early_prefill:
+
+                    def prepare_handoff_inputs(batch):
+                        return self._prepare_handoff_inputs(frame, batch, metadata, view)
+                else:
+                    self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
                 result = self.runner.execute_step(
                     frame,
@@ -213,13 +230,14 @@ class AscendBeamExecution:
                     logits_projection=self._projection(metadata.stage_index),
                     output_request_ids=view.request_ids,
                     prepare_prefix_table=(
-                        self._prepare_prefix_table if self._prefix_lens is not None else None
+                        self._prepare_prefix_table if metadata.beam_params.max_tokens > 1 else None
                     ),
                     user_kv_prefill=(
                         (cached_tokens, metadata.num_prompt_tokens)
                         if cached_tokens is not None
                         else None
                     ),
+                    prepare_handoff_inputs=prepare_handoff_inputs,
                 )
                 logits, use_xllm = result.logits, False
             else:
@@ -251,8 +269,12 @@ class AscendBeamExecution:
             )
             return
 
-        # Prompt lengths and widths are fixed for this session, in logical request order.
         lengths = view.num_prompt_tokens_by_request
+        host, rows = self._session_input_values(params, lengths)
+        self._bind_session_inputs(torch.from_numpy(host).to(device), rows, len(lengths))
+
+    @staticmethod
+    def _session_input_values(params, lengths):
         batch = len(lengths)
         widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
         rows = tuple(batch * width for width in widths[:-1])
@@ -273,11 +295,67 @@ class AscendBeamExecution:
             np.add(prefix_lens[:, None], step, out=positions, dtype=np.int64)
             offset += count
 
-        packed = torch.from_numpy(host).to(device)
+        return host, rows
+
+    def _bind_session_inputs(self, packed, rows, batch):
+        num_positions = sum(rows)
         device_tail = packed[num_positions:].view(torch.int32)
         self._temperatures = device_tail[:1].view(torch.float32)
         self._prefix_lens = device_tail[1 : 1 + batch]
         self._decode_positions = packed[:num_positions].split(rows)
+
+    def _prepare_handoff_inputs(self, frame, batch, metadata, view):
+        runner = self.runner
+        params = metadata.beam_params
+        graph = runner.graph_manager
+        if (
+            runner.device.type != "npu"
+            or graph is None
+            or not graph.prefill
+            or params.max_tokens == 1
+            or len(batch.req_ids) != 1
+            or len(frame.scheduled_new_reqs) != 1
+            or frame.scheduled_new_reqs[0].num_computed_tokens != 0
+            or runner.kv_cache.num_blocks * runner.kv_cache.block_size > 2**31
+        ):
+            self._prepare_session_inputs(metadata, view)
+            return None
+
+        return self._upload_handoff_inputs(batch, params, view.num_prompt_tokens_by_request)
+
+    def _upload_handoff_inputs(self, batch, params, lengths):
+        session, rows = self._session_input_values(params, lengths)
+        num_tokens = len(batch.token_ids)
+        blocks = batch.block_tables[0]
+        session_start = 2 * num_tokens
+        tail_start = session_start + len(session)
+        tail_size = num_tokens + len(blocks)
+        words = tail_start + (tail_size + 1) // 2
+        host = self._handoff_input_host
+        if host is None or host.numel() < words:
+            host = torch.empty(words, dtype=torch.int64, device="cpu", pin_memory=True)
+            # This execution slot is reused only after its device work is fenced.
+            self._handoff_input_host = host
+
+        host = host[:words]
+        values = host.numpy()
+        values[:num_tokens] = batch.token_ids
+        values[num_tokens:session_start] = batch.positions
+        values[session_start:tail_start] = session
+        tail = values[tail_start:].view(np.int32)
+        tail[:num_tokens] = batch.slot_mapping
+        tail[num_tokens:tail_size] = blocks
+        tail[tail_size:] = 0
+
+        packed = host.to(self.runner.device, non_blocking=True)
+        self._bind_session_inputs(packed[session_start:tail_start], rows, len(lengths))
+        device_tail = packed[tail_start:].view(torch.int32)
+        return (
+            packed[:num_tokens],
+            packed[num_tokens:session_start],
+            device_tail[:num_tokens],
+            device_tail[num_tokens:tail_size].view(1, -1),
+        )
 
     def _prepare_prefix_table(self, req_ids, rows, table):
         # Native Prefill uses its own scheduled order. Reuse the same device
@@ -633,6 +711,7 @@ class AscendBeamExecution:
         if self.session is not None or self._terminal_pending is not None:
             self._release()
         self._terminal_host_buffer = None
+        self._handoff_input_host = None
         self._terminal_copy_stream = None
         if self.projection is not None:
             self.projection.close()

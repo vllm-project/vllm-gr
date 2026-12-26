@@ -86,6 +86,23 @@ keeps the selected token IDs on the NPU. Two prompts with input width three
 advance one position each in the scheduler and produce six physical Decode
 rows. See [Ascend Decode execution](npu_decode_execution.md).
 
+On supported Ascend deployments, EngineCore can put the next batch's
+Prefill in the native queue while the previous batch's final receipt is still
+in flight. The predecessor keeps its native request and KV leases. Native
+admission checks that the successor's complete cold Prefill fits and allocates
+its KV while the predecessor's pages are still held. The Worker keeps the
+pending output in a separate Beam slot and submits Prefill on the serving
+stream. Only the successor's first stage can overlap the handoff. Its Decode
+waits for the predecessor to retire.
+
+The Worker packs Prefill token IDs, positions, slot mappings and the block
+table together with the existing Beam session metadata when the inputs are
+eligible. Each Beam slot holds a pinned buffer until its device work fences.
+The serving stream orders the copy before Prefill. When packing is unavailable,
+the Worker still submits the eligible Prefill with its standard transfers.
+When the next Prefill cannot be admitted early, EngineCore drains the current
+batch and then uses standard admission.
+
 ## Completion and cancellation
 
 ![Beam session lifecycle: normal completion moves through Admitted, Owned, Issuing and Draining. Retirement follows confirmed release, with a separate cleanup step when needed. Dashed red paths show queued and active cancellation.](../../assets/async_scheduling_lifecycle.svg)
@@ -111,7 +128,8 @@ success and `ERROR` on failure.
 
 A queued cancellation can finish immediately. For an active cancellation, the
 scheduler stops issuing stages, drains outstanding work, discards a late
-success and releases the owner before admitting the next batch. See
+success and releases the owner. An already issued Ascend successor keeps its
+own dispatch and Worker slot throughout this drain. See
 [Beam state lifetime](../module/beam_state.md#streams-graphs-and-retirement).
 
 ## Configuration

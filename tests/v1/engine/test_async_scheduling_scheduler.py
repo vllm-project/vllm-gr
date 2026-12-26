@@ -670,6 +670,81 @@ def test_fifo_owner_handoffs_on_terminal_receipt_without_retirement(scheduler):
     assert list(scheduler.schedule().num_scheduled_tokens) == ["C"]
 
 
+@pytest.mark.l3
+@pytest.mark.parametrize("cancel", [None, "A", "B"])
+def test_prefill_handoff_preserves_native_kv_leases_and_cancellation(scheduler, cancel):
+    scheduler._gr_prefill_handoff_supported = True
+    manager = scheduler.kv_cache_manager
+    free = manager.block_pool.get_num_free_blocks()
+    a = add(scheduler, "A", prompt=17, n=2)
+    b = add(scheduler, "B", prompt=33, n=2)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, receipt(prefill))
+    last = scheduler.schedule()
+    first = scheduler.schedule()
+
+    assert last.num_scheduled_tokens == {"A": 1}
+    assert first.num_scheduled_tokens == {"B": 33}
+    assert scheduler._gr_handoff_predecessor == "A"
+    assert a._kv_dispatch_leases and b._kv_dispatch_leases
+    assert set(manager.get_blocks("A").get_block_ids()[0]).isdisjoint(
+        manager.get_blocks("B").get_block_ids()[0]
+    )
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    if cancel:
+        scheduler.finish_requests(cancel, RequestStatus.FINISHED_ABORTED)
+        assert (a if cancel == "A" else b)._kv_dispatch_leases
+
+    scheduler.update_from_output(last, receipt(last))
+    assert a.resource_status is GRResourceStatus.CLOSED
+    assert scheduler._gr_handoff_predecessor is None
+    scheduler.update_from_output(first, receipt(first))
+    if cancel == "B":
+        retirement = scheduler.schedule()
+        assert getattr(retirement, GR_RETIRE_OUTPUT_ATTR).session_id == "B"
+        scheduler.update_from_output(retirement, release_receipt(retirement))
+    else:
+        last = scheduler.schedule()
+        assert last.num_scheduled_tokens == {"B": 1}
+        scheduler.update_from_output(last, receipt(last))
+    assert b.resource_status is GRResourceStatus.CLOSED
+    assert not scheduler._gr_v1_sessions
+    assert manager.block_pool.get_num_free_blocks() == free
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_prefill_handoff_leaves_prefix_hits_on_serial_path(scheduler):
+    scheduler._gr_prefill_handoff_supported = True
+    add(scheduler, "A", prompt=33, n=2)
+    add(scheduler, "B", prompt=33, n=2)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, receipt(prefill))
+    last = scheduler.schedule()
+
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    assert scheduler._gr_owner == "A" and scheduler._gr_handoff_predecessor is None
+    scheduler.update_from_output(last, receipt(last))
+    warm = scheduler.schedule()
+    assert warm.num_scheduled_tokens == {"B": 1}
+    assert warm.scheduled_new_reqs[0].num_computed_tokens == 32
+
+
+@pytest.mark.l3
+def test_prefill_handoff_leaves_successor_waiting_during_kv_pressure(scheduler):
+    scheduler._gr_prefill_handoff_supported = True
+    add(scheduler, "A", prompt=49, n=2)
+    add(scheduler, "B", prompt=49, n=2)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, receipt(prefill))
+    last = scheduler.schedule()
+
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    assert scheduler._gr_owner == "A" and scheduler._gr_handoff_predecessor is None
+    scheduler.update_from_output(last, receipt(last))
+    assert scheduler.schedule().num_scheduled_tokens == {"B": 49}
+
+
 def test_early_terminal_releases_on_last_lookahead_receipt(scheduler):
     session = add(scheduler, "A")
     add(scheduler, "B")
