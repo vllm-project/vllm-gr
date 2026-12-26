@@ -65,9 +65,7 @@ def _validate_head_size(capability: tuple[int, int] | None, head_size: int) -> N
             f"{_CUDA_HSTU_SUPPORTED_MAJORS} or {_CUDA_HSTU_SM120_CAPABILITY}, got {capability}"
         )
     if head_size not in supported_head_sizes:
-        raise ValueError(
-            f"CUDA HSTU requires head_size in {supported_head_sizes}, got {head_size}"
-        )
+        raise ValueError(f"CUDA HSTU requires head_size in {supported_head_sizes}, got {head_size}")
 
 
 def _get_hstu_attn():
@@ -214,16 +212,21 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         state: HSTUAttentionMetadata,
     ) -> torch.Tensor:
         device = query.device
+        # FBGEMM dispatches on the current CUDA device, so validate the
+        # capability of query.device and call the operator in its context.
         context = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
         with context:
             capability = _cuda_capability(device)
             _validate_head_size(capability, self.head_size)
-            if capability is not None and capability[0] == _SM100_MAJOR:
-                if state.scaling_seqlen != state.max_seq_len:
-                    raise NotImplementedError(
-                        "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
-                        "this batch requires a separate normalization divisor"
-                    )
+            if (
+                capability is not None
+                and capability[0] == _SM100_MAJOR
+                and state.scaling_seqlen != state.max_seq_len
+            ):
+                raise NotImplementedError(
+                    "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
+                    "this batch requires a separate normalization divisor"
+                )
             _verify_hstu_head_size(device, query.dtype, self.head_size)
             return hstu_attn_forward(
                 query,
