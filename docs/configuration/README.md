@@ -237,6 +237,18 @@ in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
 The native Ray actor bypasses GR worker readiness checks, engine controls
 and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
+### Ascend Beam Prefill handoff
+
+Ascend automatically dispatches the next Beam Prefill early when both batches
+have one request, the next prompt has no prefix cache hit, and a complete
+Prefill fits in the token and KV budgets while the previous batch holds its KV.
+The handoff applies to the native single-rank runner with the `uni` executor
+and full-vocabulary Beam. For eligible handoffs, the Worker packs inputs into
+one asynchronous transfer when Prefill graphs are available and the session
+has Decode stages. Other eligible handoffs use the regular input transfers.
+Prefix cache hits, user KV, constrained Beam and multi-request batches use
+standard scheduling.
+
 ### Beam graph execution
 
 Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free

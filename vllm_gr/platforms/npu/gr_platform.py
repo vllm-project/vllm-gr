@@ -71,6 +71,19 @@ def resolve_options(config, *, model=None):
     return resolved
 
 
+def supports_beam_prefill_handoff(config, gr: GRConfig) -> bool:
+    """Only the single-rank native runner with full-vocabulary Beam can overlap owners."""
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        getattr(parallel, "distributed_executor_backend", None) != "uni"
+        or getattr(parallel, "world_size", 1) != 1
+        or gr.beam_sid_stage_vocab
+    ):
+        return False
+    table = runtime_constraint_table(gr)
+    return table is None or not table.enabled
+
+
 class AscendGRPlatform(GRPlatform, AscendPlatform):
     native_platform_type = AscendPlatform
     backend_id = "ascend"
