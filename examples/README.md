@@ -76,6 +76,12 @@ instructions for keeping a server running.
 - [Serve a real OneRec model over gRPC](online_serving/grpc/README.md#serve-onerec-over-grpc)
   with the same catalog and server configuration as HTTP.
 
+## Try recommendations in a browser
+
+The [recommendation demo](online_serving/demo/README.md) is a web page on top of the gRPC
+server: change a shopper's purchases and watch the top ten change. It starts with MiniOneRec
+and takes other models.
+
 ## Run Sidecar hot updates
 
 Follow the [Sidecar example](sidecar/README.md) to configure checkpoint and
