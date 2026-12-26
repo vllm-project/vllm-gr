@@ -50,3 +50,7 @@ For dataset preparation and measurement procedures, see [Benchmarking](../benchm
 Follow the [benchmark guide](../../benchmarks/qwen/README.md#direct-python-invocation)
 for workload generation, token bounds, constraints, profiling, and output.
 Use `vllm bench qwen-v1 --gr --help` for the runner's current arguments.
+
+For HTTP measurements against a running Qwen3.5 server, use the
+[paced Beam client](../../benchmarks/qwen/serving.md). It includes client
+queue time in latency and reports achieved throughput at each offered rate.
