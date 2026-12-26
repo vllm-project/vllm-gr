@@ -414,6 +414,26 @@ rows and both regular and tail vocabulary tiles.
    Confirm token IDs, ordering, count, valid mask and normalized scores against
    a reference built using identical logits.
 
+### Tuned Beam Top-K launch configs
+
+The hierarchical Beam Top-K, which selects the winners of each Decode step and
+the final ranking, reads offline-tuned launch parameters from JSON tables. Each
+file covers one shape and device and holds one entry per kernel batch size:
+
+```text
+vllm_gr/ops/cuda/tuned_configs/beam_topk/W=128,K=128,S=128,dtype=fp32,device_name=NVIDIA_H100_NVL.json
+{"spec_version": 1, "triton_version": "3.9.0", "timing": "eager",
+ "1": {"LOCAL_TILE_SIZE": 512, "local_num_warps": 8, "fan_in": 4, "merge_num_warps": 8}}
+```
+
+W is the beam width, K the candidates per beam and S the selection width. The
+device name is the CUDA device name with spaces replaced by underscores. A
+kernel batch without its own entry uses the nearest one. A missing table, or
+one that fails validation, keeps the built-in heuristics, so a table changes
+only launch parameters and never the selected winners. The selection scratch
+is sized once for the widest entry of the shape. Set `VLLM_GR_TUNED_CONFIG_DIR` to a directory with the same
+`beam_topk/<file>` layout to try tables before the built-in ones.
+
 ## CUDA Graphs and execution reuse
 
 CUDA Graph capture records work with fixed resource addresses and shape
