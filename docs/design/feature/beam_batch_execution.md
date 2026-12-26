@@ -83,9 +83,11 @@ step.
 
 Platforms can impose narrower limits than the shared bounds above. The
 [MLU Beam profile](../module/platform_backend.md#mlu-beam-profile) accepts one
-prompt, Trie 0 and three generated tokens. Beam width, candidate width and
-`num_return_sequences` must all be four. MLU rejects `dynamic_beam_widths`
-and `per_parent_beam_widths` in this profile.
+prompt, Trie 0 and three generated tokens. The request Beam width must match
+the fixed deployment width of 1, 4, 32 or 128. An explicitly supplied candidate
+width must match the Beam width. `num_return_sequences` can range from one to
+the Beam width. MLU rejects `dynamic_beam_widths` and `per_parent_beam_widths`
+in this profile.
 
 Requests and results use wire protocol version 2. Multiprocess clients send
 `SUBMIT_GR_SESSION`; in-process clients invoke the core handler directly. Both

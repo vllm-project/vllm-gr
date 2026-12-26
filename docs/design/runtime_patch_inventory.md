@@ -219,6 +219,9 @@ retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 The GR pause methods reject a cache clear while keeping an active GR
 session before changing the pause state.
+The GR pause methods forward independent KV and multimodal cache reset
+controls when the native runtime provides them. A native pause API with a
+combined cache reset rejects any request for an independent reset.
 
 Worker readiness records the Backend/Impl classes constructed by native Attention
 and each Impl's resolved decode mode. The runner validates these pairs without
@@ -343,6 +346,20 @@ native model construction for the selected
 Ascend compilation config before vLLM builds its compiler manager and Dynamo
 callable. The initializer is restored even if construction fails. Remove this
 hook once vLLM offers an equivalent backend option before initialization.
+
+Risk: `high`; process roles: `worker`
+
+### GR-PATCH-027 — MLU Prefill Graph Forward Scope
+
+Scope: `backend`; backend ID: `mlu`
+
+Owner: `vllm_gr/v1/worker/mlu/prefill_graph.py`
+
+Installer: `vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap`
+
+The wrapper applies to the loaded model instance during GR Prefill. The
+native runner still prepares inputs, KV slots and Attention metadata for each
+request. The wrapper restores the model forward before GR projects logits.
 
 Risk: `high`; process roles: `worker`
 

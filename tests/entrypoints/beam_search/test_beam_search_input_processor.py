@@ -810,6 +810,25 @@ def test_stage_widths_and_return_limit_reach_worker_contract(
     assert request.output_options.num_return_sequences == 1
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_dynamic_only_platform_accepts_explicit_final_result_width() -> None:
+    canonical = _canonical_gr_config()
+    canonical["gr"]["beam_width"] = [4, 3, 2]
+    canonical["gr"]["candidate_width"] = [4, 3, 2]
+    engine = _make_engine(additional_config={"vllm_gr": canonical})
+    engine.vllm_config.additional_config["vllm_gr_limits"]["supports_result_width"] = False
+    params = BeamSearchParams(beam_width=4, max_tokens=3, ignore_eos=True, result_width=2)
+
+    request = _prepare_request(engine, [1, 2], params, online=True)
+    assert request.beam_params.dynamic_beam_widths == (4, 3, 2)
+    assert request.output_options.num_return_sequences == 2
+
+    with pytest.raises(BeamSearchRequestError, match="does not support result_width"):
+        _prepare_request(
+            engine, [1, 2], msgspec.structs.replace(params, result_width=1), online=True
+        )
+
+
 @pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 def test_per_parent_beam_widths_reaches_worker_contract(device: str, online: bool) -> None:

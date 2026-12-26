@@ -82,6 +82,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     requires_custom_beam_attention = True
     supports_unconstrained = True
     supports_dynamic_width = True
+    supports_result_width = True
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
 

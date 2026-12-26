@@ -86,6 +86,7 @@ platform class before loading the GR MLU platform.
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `prepare_gr_engine_child()` | Prepare vendor hooks and return the exact vendor callable that GR can replace. Default to `None` for native vLLM. |
 | `prepare_gr_core_config(config)` | Apply any required vendor initialization before GR constructs the local single-rank Core. |
+| `resolve_gr_config(gr)` | Validate backend-owned options and apply platform defaults before native configuration. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
@@ -158,13 +159,12 @@ constraints for each optimization.
 
 MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
 through the vendor ModelRunner V2 factory. The built-in Beam path in this
-integration is eager BF16, with one request, a single Trie, three generated
-tokens, and width four. Leave `gr.result_width` unset: this configuration
-returns up to four sequences and does not support a separate result width.
-Set `enforce_eager=True`, `gr.worker_decision: true`, and `gr.head_slice: 0`.
-Disable both graphs with `gr.beam_graph_enabled: false` and
-`gr.prefill_graph_enabled: false`. The MLU build uses the prepared
-[vendor runtime](../../getting_started/installation.md#mlu-runtime).
+integration uses BF16, one request, a single Trie and three generated tokens.
+Choose a fixed Beam and candidate width of 1, 4, 32 or 128. Set
+`gr.result_width` to a positive limit within that width to compact the output.
+Set `enforce_eager=True`, `gr.worker_decision: true` and `gr.head_slice: 0`.
+See the [MLU installation guide](../../getting_started/installation/mlu.md)
+for the paired vendor runtime and the opt-in paged Decode and graph profiles.
 
 In an MLU child, `prepare_gr_engine_child()` imports `vllm_mlu.mlu_hijack`
 and installs the [GR key filter](../../../vllm_gr/platforms/mlu/config_patch.py)

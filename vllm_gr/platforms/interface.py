@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
@@ -59,6 +60,8 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    #: Omission preserves the capability of existing out-of-tree platforms.
+    supports_result_width: bool | None = None
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
@@ -110,6 +113,35 @@ class GRPlatform(Platform):
 
         release_accelerator_memory()
 
+    default_gr_graphs = True
+
+    def resolve_gr_config(self, gr: GRConfig) -> GRConfig:
+        """Validate backend-owned settings and apply defaults before native setup."""
+        foreign_backends = gr.backend_options.keys() - {self.backend_id}
+        if foreign_backends:
+            raise ValueError(
+                f"gr.backend_options {sorted(foreign_backends)} cannot be used on "
+                f"the {self.backend_id!r} backend"
+            )
+        if self.backend_id in gr.backend_options:
+            self.validate_gr_backend_options(gr)
+        decode_graph = gr.beam_graph_enabled
+        prefill_graph = gr.deployment.prefill_graph_enabled
+        if decode_graph is not None and prefill_graph is not None:
+            return gr
+        deployment = gr.deployment
+        if prefill_graph is None:
+            deployment = replace(deployment, prefill_graph_enabled=self.default_gr_graphs)
+        return replace(
+            gr,
+            beam_graph_enabled=self.default_gr_graphs if decode_graph is None else decode_graph,
+            deployment=deployment,
+        )
+
+    def validate_gr_backend_options(self, gr: GRConfig) -> None:
+        """Validate options in the selected platform's own configuration block."""
+        raise ValueError(f"the {self.backend_id!r} backend does not support gr.backend_options")
+
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""
 
@@ -133,6 +165,11 @@ class GRPlatform(Platform):
             head_size=None,
             supports_unconstrained=self.supports_unconstrained,
             supports_dynamic_width=self.supports_dynamic_width,
+            supports_result_width=(
+                self.supports_dynamic_width
+                if self.supports_result_width is None
+                else self.supports_result_width
+            ),
             supports_sid_stage_vocab=self.supports_sid_stage_vocab,
         )
 

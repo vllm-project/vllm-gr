@@ -5,8 +5,9 @@ Select the test level and device for your change before running the suite locall
 ## Prerequisites
 
 Prepare the development environment for [CUDA](../../getting_started/installation/gpu.md)
-or [Ascend](../../getting_started/installation/npu.md). Identify the devices
-assigned to your job.
+or [Ascend](../../getting_started/installation/npu.md) for the general local
+runner. Use the [MLU runner](#cambricon-mlu-checks) for a prepared Cambricon
+environment. Identify the devices assigned to your job.
 
 ## Run the test suite
 
@@ -64,7 +65,7 @@ download weights and skips without `--run-slow`, a `VLLM_GR_TEST_MODEL` path,
 or the required MLU runtime or device. To run it and show skip reasons:
 
 ```bash
-VLLM_GR_TARGET_DEVICE=mlu VLLM_GR_TEST_MODEL=/path/to/onerec-1.7b \
+VLLM_GR_TARGET_DEVICE=mlu VLLM_GR_TEST_MODEL="$ONEREC_MODEL" \
   python -m pytest --strict-test-levels --run-slow -rs -m 'l3 and mlu_test' \
   tests/mlu/e2e/test_beam_reorder_mlu.py
 ```
@@ -75,6 +76,28 @@ run the regression on assigned hardware when verifying MLU Beam changes and
 require a pass, not a skip. The hosted checks do not currently run this case.
 Integration and maintenance of a dedicated MLU runner, including provisioning
 the pinned snapshot, should follow when MLU CI hardware is available.
+
+### Installed-wheel release smoke
+
+Use the [Cambricon installation guide](../../getting_started/installation/mlu.md)
+to build and install the MLU wheel and enable the native GR CLI. Set
+`ONEREC_MODEL` to the verified local snapshot and `MLU_REPORT_DIR` to the
+output directory.
+
+```bash
+bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+MLU_SMOKE_GRAPH_MODE=decode \
+  bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+MLU_SMOKE_GRAPH_MODE=combined \
+  bash tools/mlu/run_release_smoke.sh onerec "$ONEREC_MODEL" 4 "$MLU_REPORT_DIR"
+```
+
+The eager run exercises startup, cancellation, admission and recovery from
+native execution and sampling failures. The graph runs check replay,
+cancellation and retirement. The OneRec width-four smoke selects paged
+Decode by default. Set `MLU_SMOKE_PAGED_DECODE=0` to compare split attention.
+See the [MLU probe guide](../../../tools/mlu/README.md) for fixture and
+catalog inputs.
 
 ## Select devices and test levels
 

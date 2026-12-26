@@ -34,6 +34,7 @@ class RocmGRPlatform(GRPlatform, RocmPlatform):
     default_worker_decision = cuda_family.DEFAULT_WORKER_DECISION
     supports_unconstrained = cuda_family.SUPPORTS_UNCONSTRAINED
     supports_dynamic_width = cuda_family.SUPPORTS_DYNAMIC_WIDTH
+    supports_result_width = cuda_family.SUPPORTS_RESULT_WIDTH
     # The fused short-suffix kernel needs NVIDIA Gluon; ROCm keeps the generic cascade.
     supports_short_suffix_attention = False
 

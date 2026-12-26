@@ -231,8 +231,10 @@ def _primitive(value: object) -> object:
         return asdict(value)
     if isinstance(value, Enum):
         return value.value
+    if isinstance(value, Mapping):
+        return {key: _primitive(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return list(value)
+        return [_primitive(item) for item in value]
     return value
 
 
@@ -246,6 +248,8 @@ def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
         # Schedules already determine both capacities. Standalone scalar
         # capacities carry no per-step request defaults.
         if public in CAPACITY_FIELDS and (options.beam_width is not None or value is None):
+            continue
+        if public == "backend_options" and not value:
             continue
         gr[public] = _primitive(value)
     gr.update({f.name: _primitive(getattr(options, f.name)) for f in fields(options)})

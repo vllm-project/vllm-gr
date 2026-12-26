@@ -23,6 +23,7 @@ CANONICAL_CONSTRAINT_BACKEND = "cuda"
 DEFAULT_WORKER_DECISION = True
 SUPPORTS_UNCONSTRAINED = True
 SUPPORTS_DYNAMIC_WIDTH = True
+SUPPORTS_RESULT_WIDTH = True
 
 
 def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") -> None:

@@ -193,6 +193,7 @@ setting.
 | `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
+| `gr.backend_options.mlu.paged_decode` | Opt in to [paged Beam Decode on MLU](../getting_started/installation/mlu.md#paged-beam-decode) for the BF16 Qwen3 profile with `W=K=4`. Defaults to `false` and is accepted only on MLU. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |
 | `gr.max_decode_steps` | Generation capacity, excluding begin and end markers. It must cover the width lists and defaults to 3. |
 
@@ -239,13 +240,13 @@ and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
 ### Beam graph execution
 
-Set `enforce-eager: true` (`enforce_eager=True` in Python) for a graph-free
-reference on any backend. This takes precedence over both GR graph switches,
-even when they retain their default value of `true`.
+On CUDA and Ascend, set `enforce-eager: true` (`enforce_eager=True` in Python)
+for a graph-free reference. This takes precedence over both GR graph switches,
+which default to `true` on those platforms.
 
 With `enforce-eager: false`, the switches independently allow GR Prefill
 and FULL Beam Decode graphs. Replay requires a supported shape and a
-matching capture. For example, to allow FULL Decode without GR Prefill graphs:
+matching capture. This example allows FULL Decode and disables Prefill graphs.
 
 ```yaml
 enforce-eager: false
@@ -257,6 +258,12 @@ gr:
 Disabling both GR switches can still allow native piecewise execution when
 `enforce-eager` is false. Features that require graphs, such as native Ascend
 User KV, reject eager execution at startup.
+
+On MLU, set `enforce-eager: true` for all Beam profiles, including those
+that use GR graphs. Both GR graph switches default to `false`. For a graph-free
+run, omit both switches or set both to `false`. Set `gr.beam_graph_enabled: true`
+to enable GR Decode graphs. Adding Prefill graph capture requires Decode graphs
+to remain enabled. See the [MLU graph profiles](../getting_started/installation/mlu.md#gr-graph-execution).
 
 ### Batch sizes and token budgets
 

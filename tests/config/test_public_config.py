@@ -4,9 +4,12 @@
 
 import json
 import sys
+from collections.abc import MutableMapping
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -26,7 +29,9 @@ from vllm_gr.config.parser import (
     CONFIG_ATTRIBUTES,
     OPTION_KEYS,
     read_settings,
+    write_canonical_gr_config,
 )
+from vllm_gr.platforms.mlu.config import MLUOptions
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -80,12 +85,118 @@ def test_default_document_declares_every_public_option() -> None:
     # The packaged schedules determine both capacities.
     assert settings.pop("admin_host") == "127.0.0.1"
     assert settings.pop("admin_port") is None
-    assert set(settings) == (set(CONFIG_ATTRIBUTES) - set(CAPACITY_FIELDS)) | OPTION_KEYS | {
+    optional_fields = {*CAPACITY_FIELDS, "backend_options"}
+    assert set(settings) == (set(CONFIG_ATTRIBUTES) - optional_fields) | OPTION_KEYS | {
         "constraint_mode",
         "constraint_table",
     }
     config = load_gr_config(COMMON_ENGINE_CONFIG)
     assert gr_config_to_mapping(config)["gr"] == settings
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("settings", "message"),
+    [
+        ({"backend_options": {"mlu": 1}}, "backend_options.mlu requires a mapping"),
+        (
+            {"backend_options": {"mlu": {"unknown": {2: True}}}},
+            "requires a mapping with string keys",
+        ),
+        ({"backend_options": {"mlu": {"unknown": {1, 2}}}}, "requires a JSON-compatible value"),
+        ({"mlu_paged_decode": True}, "Unknown gr settings"),
+    ],
+)
+def test_invalid_backend_options_shape(settings: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        gr_config_from_mapping({"gr": settings})
+
+
+def test_mlu_paged_decode_uses_public_settings_and_worker_snapshot(tmp_path: Path) -> None:
+    assert not MLUOptions.from_gr_config(load_gr_config()).paged_decode
+    assert "mlu_paged_decode" not in OPTION_KEYS
+    path = tmp_path / "mlu.yaml"
+    path.write_text(
+        "gr:\n  backend_options:\n    mlu:\n      paged_decode: true\n", encoding="utf-8"
+    )
+    driver = SimpleNamespace(additional_config={})
+    load_gr_config(path).write_to_vllm_config(driver)
+    wire = json.loads(json.dumps(driver.additional_config))
+    assert wire["vllm_gr"]["gr"]["backend_options"] == {"mlu": {"paged_decode": True}}
+    worker = GRConfig.from_vllm_config(SimpleNamespace(additional_config=wire))
+    assert MLUOptions.from_gr_config(worker).paged_decode
+    overridden = load_gr_config(
+        path, overrides={"backend_options": {"mlu": {"paged_decode": False}}}
+    )
+    assert not MLUOptions.from_gr_config(overridden).paged_decode
+
+
+def test_backend_options_are_immutable_hashable_and_detached_from_transport() -> None:
+    stage = {"name": "decode", "ratio": 0.5, "enabled": True, "hint": None}
+    stages = [stage]
+    options = {"tuning": {"stages": stages, "batches": (1, 4)}, "paged_decode": False}
+    gr = GRConfig(backend_options={"mlu": options})
+    original_hash = hash(gr)
+
+    options["paged_decode"] = True
+    stages.append({"name": "prefill"})
+    stage["name"] = "new"
+
+    backend_options = gr.backend_options
+    mlu_options = backend_options["mlu"]
+    tuning = mlu_options["tuning"]
+    with pytest.raises(TypeError):
+        cast(MutableMapping[str, object], backend_options)["mlu"] = {}
+    with pytest.raises(TypeError):
+        cast(MutableMapping[str, object], mlu_options)["paged_decode"] = True
+    with pytest.raises(TypeError):
+        cast(MutableMapping[str, object], tuning)["stages"] = ()
+    frozen_stages = cast(MutableMapping[str, object], tuning)["stages"]
+    assert isinstance(frozen_stages, tuple)
+    with pytest.raises(TypeError):
+        cast(MutableMapping[str, object], frozen_stages[0])["name"] = "new"
+
+    driver = SimpleNamespace(additional_config={})
+    write_canonical_gr_config(driver, gr)
+    assert GRConfig.from_vllm_config(driver) is gr
+    mapping = driver.additional_config["vllm_gr"]
+    canonical = json.loads(json.dumps(mapping))
+    assert canonical == mapping
+    assert canonical["gr"]["backend_options"] == {
+        "mlu": {
+            "paged_decode": False,
+            "tuning": {
+                "stages": [{"name": "decode", "ratio": 0.5, "enabled": True, "hint": None}],
+                "batches": [1, 4],
+            },
+        }
+    }
+    reordered = json.loads(json.dumps(canonical, sort_keys=True))
+    decoded = gr_config_from_mapping(reordered)
+    worker = GRConfig.from_vllm_config(SimpleNamespace(additional_config={"vllm_gr": reordered}))
+    assert decoded == worker == deepcopy(gr) == gr
+    assert hash(decoded) == hash(worker) == original_hash
+    assert hash(GRConfig()) == hash(GRConfig())
+    mapping["gr"]["backend_options"]["mlu"]["tuning"]["stages"][0]["name"] = "new"
+    assert gr_config_to_mapping(gr) == canonical
+    assert gr_config_from_mapping(mapping) != gr
+
+
+def test_frozen_backend_block_cannot_bypass_top_level_validation() -> None:
+    gr = GRConfig(backend_options={"mlu": {"paged_decode": True}})
+    with pytest.raises(ValueError, match="gr.backend_options.paged_decode requires a mapping"):
+        GRConfig(backend_options=cast(dict[str, dict[str, object]], gr.backend_options["mlu"]))
+
+
+def test_typed_graph_omission_survives_canonical_snapshots() -> None:
+    gr = GRConfig()
+    assert gr.beam_graph_enabled is gr.deployment.prefill_graph_enabled is None
+    assert DeploymentOptions().prefill_graph_enabled is None
+    snapshot = gr_config_to_mapping(gr)
+    settings = snapshot["gr"]
+    assert isinstance(settings, dict)
+    assert settings["beam_graph_enabled"] is settings["prefill_graph_enabled"] is None
+    assert GRConfig.from_vllm_config(SimpleNamespace(additional_config={"vllm_gr": snapshot})) == gr
+    assert gr_config_from_mapping({"gr": {}}) == gr
 
 
 def test_performance_gate_emits_server_config(
@@ -490,6 +601,39 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
     assert json.loads(info.call_args.args[1]) == gr_config_to_mapping(
         GRConfig.from_vllm_config(host)
     )
+
+
+@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("enabled", [True, False])  # type: ignore[misc]
+def test_mlu_paged_decode_rejected_before_non_mlu_native_setup(
+    backend: str, enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.engine import arg_utils_gr
+
+    platform = test_platform(backend)
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: platform)
+    monkeypatch.setattr(
+        arg_utils_gr, "origin_create_engine_config", lambda *a: pytest.fail("native setup ran")
+    )
+    options = {"backend_options": {"mlu": {"paged_decode": enabled}}}
+    args = SimpleNamespace(additional_config={"vllm_gr": {"gr": options}})
+    with pytest.raises(ValueError, match=rf"gr.backend_options.*'mlu'.*'{platform.backend_id}'"):
+        arg_utils_gr.create_engine_config(args)
+
+
+@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
+def test_other_backend_snapshots_keep_common_graph_defaults_without_mlu_options(
+    backend: str,
+) -> None:
+    platform = test_platform(backend)
+    unresolved = gr_config_from_mapping(gr_config_to_mapping(GRConfig()))
+    gr = platform.resolve_gr_config(unresolved)
+    assert platform.resolve_gr_config(gr) is gr
+    snapshot = gr_config_to_mapping(gr)["gr"]
+    assert isinstance(snapshot, dict)
+    assert snapshot["beam_graph_enabled"] is snapshot["prefill_graph_enabled"] is True
+    assert "backend_options" not in snapshot
+    assert "mlu_paged_decode" not in snapshot
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:

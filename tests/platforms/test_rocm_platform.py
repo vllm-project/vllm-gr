@@ -146,6 +146,7 @@ def test_rocm_takes_the_shared_gr_defaults_that_cuda_uses() -> None:
         "default_worker_decision",
         "supports_unconstrained",
         "supports_dynamic_width",
+        "supports_result_width",
     ):
         assert getattr(rocm, name) == getattr(cuda, name), name
 

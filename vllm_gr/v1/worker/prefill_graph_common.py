@@ -114,7 +114,7 @@ def _get_block_table_cols(runner: Any) -> int | None:
 
 
 def is_prefill_graph_enabled(runner: Any = None) -> bool:
-    return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled
+    return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled is not False
 
 
 def is_prefill_phase_batch(runner: Any, scheduler_output: Any) -> bool:

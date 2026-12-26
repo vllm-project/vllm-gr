@@ -10,7 +10,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -180,6 +180,7 @@ def test_mlu_two_decodes_rank_repeated_parents_and_recover(
     pytest.importorskip("torch_mlu")
     pytest.importorskip("vllm_mlu")
     import torch
+    from msgspec.structs import replace as replace_struct
     from transformers import AutoTokenizer
     from vllm.sampling_params import StructuredOutputsParams
 
@@ -258,9 +259,6 @@ def test_mlu_two_decodes_rank_repeated_parents_and_recover(
         "async_scheduling": True,
         "worker_extension_cls": f"{__name__}.BeamReorderExtension",
     }
-    with pytest.raises(ValueError, match=r"MLU GR requires gr\.result_width to be unset"):
-        GRLLM(**beam_options, gr={**config, "result_width": 4})
-
     with GRLLM(**beam_options, gr=config) as engine:
         from vllm_gr.v1.core.sched.mlu_scheduler import MLUGRAsyncScheduler
 
@@ -312,6 +310,12 @@ def test_mlu_two_decodes_rank_repeated_parents_and_recover(
             assert failed.failure.code == "no_valid_beams"
 
         deltas = [check_success(call, reference)]
+        compact_params = replace_struct(params, result_width=2)
+        compact_call = OfflineBeamSearchRequest([{"prompt_token_ids": prompt}], compact_params)
+        compact_request = client.prepare_request(compact_call)
+        assert compact_request.output_options.num_return_sequences == 2
+        compact_reference = replace(reference, ranked=reference.ranked[:2])
+        deltas.append(check_success(compact_call, compact_reference))
         engine.collective_rpc("fail_next_beam_prefill", args=(roots,))
         check_failure()
         ((active_counts, parents),) = engine.collective_rpc("read_private_kv_trace")

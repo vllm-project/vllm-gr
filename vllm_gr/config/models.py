@@ -76,7 +76,8 @@ class DeploymentOptions:
     candidate_width: tuple[int, ...] | None = None
     result_width: int | None = None
     beam_only: bool = False
-    prefill_graph_enabled: bool = True
+    prefill_graph_enabled: bool | None = None
+    """Enable Prefill graphs. None defers to the platform."""
     dense_prefill: str = "off"
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
@@ -151,14 +152,11 @@ class DeploymentOptions:
                 "gr.topk_keep must be in 1..256 and topk_select must be "
                 "i32, i64, flash, flash_wide or flash_sliced"
             )
-        for key in (
-            "beam_only",
-            "prefill_graph_enabled",
-            "npu_stage_lm_head",
-            "prefix_calibration",
-        ):
+        for key in ("beam_only", "npu_stage_lm_head", "prefix_calibration"):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
+        if self.prefill_graph_enabled is not None and type(self.prefill_graph_enabled) is not bool:
+            raise ValueError("gr.prefill_graph_enabled requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
             raise ValueError("gr.head_slice requires auto or a nonnegative integer")
         if type(self.head_slice_min_rows) is not int or self.head_slice_min_rows < 0:
@@ -364,8 +362,8 @@ class GRConfig:
     # ``gr.candidate_width`` and is independent of it: K follows
     # beam_max_width when unset, and a beam wider than MAX_CANDIDATE_WIDTH must
     # state K explicitly (see resolve_candidate_width).
-    beam_graph_enabled: bool = field(
-        default=True,
+    beam_graph_enabled: bool | None = field(
+        default=None,
         metadata={
             "gr": ConfigFieldSpec(
                 "validate_beam_graph_enabled",
@@ -373,7 +371,7 @@ class GRConfig:
             )
         },
     )
-    """Enable Beam graph capture when a Beam pool is configured."""
+    """Enable Beam graph capture when a Beam pool is configured. None defers to the platform."""
     beam_max_width: int | None = field(
         default=None,
         metadata={
@@ -522,6 +520,13 @@ class GRConfig:
     )
     """Opt-in history residency for single-prompt offline Ascend requests."""
 
+    backend_options: Mapping[str, Mapping[str, object]] = field(
+        default_factory=dict,
+        kw_only=True,
+        metadata={"gr": ConfigFieldSpec("validate_backend_options", ("gr", "backend_options"))},
+    )
+    """Immutable startup settings validated by the named GR platform."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 
@@ -596,7 +601,7 @@ class GRConfig:
     @property
     def beam_graph_active(self) -> bool:
         """True iff the startup beam-graph capture should run."""
-        return self.beam_graph_enabled and self.beam_max_width is not None
+        return self.beam_graph_enabled is True and self.beam_max_width is not None
 
     @property
     def enabled(self) -> bool:

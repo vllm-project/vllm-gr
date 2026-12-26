@@ -31,6 +31,9 @@ suffixes. Repeating the command leaves an already patched install unchanged.
 python tools/packaging/apply_gr_cli_patch.py
 ```
 
+For [MLU installations](../getting_started/installation/mlu.md), the installer
+selects the [vLLM 0.34 CLI patch](patches/vllm-0.34.0-gr-cli.patch).
+
 For manual installation, set `gr_checkout` to the absolute path of
 your vLLM-GR checkout. Use `python -m pip show vllm` to locate the installed
 package.
@@ -44,7 +47,7 @@ patch_target=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))
 
 For an editable installation, set `patch_target` to the vLLM source root
 shown as the editable project location. With the target set, check and apply
-the patch.
+the patch for the installed vLLM version.
 
 ```bash
 gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.36.0-gr-cli.patch"

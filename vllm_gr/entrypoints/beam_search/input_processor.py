@@ -16,6 +16,7 @@ from vllm.utils import random_uuid
 from vllm.v1.engine import EngineCoreRequest
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.beam_widths import final_retained_width
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.entrypoints.beam_search.boundary_tokens import boundary_token_id
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
@@ -29,7 +30,7 @@ from vllm_gr.entrypoints.beam_search.request_params import (
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef
 from vllm_gr.v1.beam.admission import (
     beam_limits,
-    validate_dynamic_width_support,
+    validate_beam_width_options,
     validate_frontend_constraint_mode,
 )
 from vllm_gr.v1.beam.batch_contracts import (
@@ -249,11 +250,6 @@ def _create_batch_request(
     dynamic_widths = getattr(params, "dynamic_beam_widths", None)
     per_parent_beam_widths = getattr(params, "per_parent_beam_widths", None)
     result_width = getattr(params, "result_width", None)
-    if dynamic_widths is not None or result_width is not None:
-        try:
-            validate_dynamic_width_support(vllm_config)
-        except ValueError as error:
-            raise BeamSearchRequestError(str(error)) from error
     if dynamic_widths is not None and (
         not isinstance(dynamic_widths, list)
         or len(dynamic_widths) != sampling_params.max_tokens
@@ -292,13 +288,19 @@ def _create_batch_request(
         else tuple(per_parent_beam_widths),
         candidate_width=candidate_width,
     )
-    final_width = (
-        batch_params.beam_width
-        if batch_params.dynamic_beam_widths is None
-        else batch_params.dynamic_beam_widths[-1]
-    )
+    final_width = final_retained_width(batch_params.beam_width, batch_params.dynamic_beam_widths)
+    num_return_sequences = final_width if result_width is None else result_width
+    if dynamic_widths is not None or num_return_sequences != final_width:
+        try:
+            validate_beam_width_options(
+                vllm_config,
+                dynamic_widths=dynamic_widths is not None,
+                result_width=num_return_sequences != final_width,
+            )
+        except ValueError as error:
+            raise BeamSearchRequestError(str(error)) from error
     output_options = BeamOutputOptions(
-        num_return_sequences=final_width if result_width is None else result_width,
+        num_return_sequences=num_return_sequences,
         include_stop_token=bool(getattr(params, "include_stop_str_in_output", False)),
         include_cumulative_logprob=True,
         # Public offline/online outputs expose sequences and scores only.

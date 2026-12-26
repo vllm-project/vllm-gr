@@ -278,14 +278,14 @@ def test_disabled_user_kv_keeps_standard_engine_startup(
     monkeypatch: pytest.MonkeyPatch, engine: GREngineCore
 ) -> None:
     engine.vllm_config = _runtime(enabled=False)
-    discover = Mock()
+    discover = Mock(return_value=AscendGRPlatform())
     monkeypatch.setattr(platforms, "get_current_gr_platform", discover)
     ready = Mock(return_value=1)
     monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
 
     _initialize(engine, monkeypatch)
 
-    discover.assert_not_called()
+    discover.assert_called_once_with(required=False)
     ready.assert_called_once_with(engine)
     engine.model_executor.collective_rpc.assert_not_called()
     engine.scheduler.bind_gr_trie_count.assert_called_once_with(1)

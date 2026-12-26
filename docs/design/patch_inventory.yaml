@@ -155,6 +155,8 @@ patches:
     B=1 history with the live Ascend V2 TND Prefill bounds and xllm Beam Decode FULL shapes.
     Hot-update utilities remain independent of the optional management listener.
     GR pause rejects clearing the KV cache while keeping active GR sessions, before changing pause state.
+    GR forwards independent KV and multimodal cache reset controls when the native runtime provides them.
+    A native pause API with a combined cache reset rejects any request for an independent reset.
     The spawned entrypoint exposes its native delegate during prepare_gr_engine_child() and preserves any outer
     plugin wrapper that already wraps GR through __wrapped__.
     GR may replace only the native entry or the exact vendor callable returned by the child hook.
@@ -177,6 +179,7 @@ patches:
   - tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_user_kv_graph_b1
   - tests/ascend/test_candidates.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
+  - tests/contract/test_upstream_patch_contracts.py::test_pause_guard_accepts_legacy_native_signature
   - tests/sidecar/test_management.py
   - tests/platforms/test_worker_readiness.py
   process_roles:
@@ -304,6 +307,20 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-027
+  scope: backend
+  backend_id: mlu
+  owner: vllm_gr/v1/worker/mlu/prefill_graph.py
+  installer: vllm_gr.v1.worker.mlu.prefill_graph.MLUBeamPrefillGraph.wrap
+  activation: the MLU GR runner scopes the wrap to native Prefill when the GR Prefill graph is enabled
+  validator_or_test:
+  - tests/platforms/test_platform_mlu.py::ModelRunnerTest::test_prefill_graph_restores_forward_after_an_exception
+  process_roles:
+  - worker
+  target: the loaded native Qwen3 model instance forward called by MLUModelRunner.execute_model
+  risk: high
+  contract: null
+  removal_condition: Cambricon ModelRunner V2 exposes a model-forward graph callback for native Prefill
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

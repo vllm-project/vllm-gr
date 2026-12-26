@@ -266,6 +266,34 @@ def test_pause_guard_forwards_independent_reset_flags() -> None:
             original.assert_called_once_with(core, "abort", True, reset_mm_cache=False)
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_pause_guard_accepts_legacy_native_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock, patch
+
+    from vllm.v1.engine.core import EngineCore, EngineCoreProc
+
+    from vllm_gr.v1.engine import core as gr_core
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+
+    monkeypatch.setattr(gr_core, "__version_tuple__", (0, 34, 0))
+    calls = Mock()
+
+    def legacy_pause(self, mode="abort", clear_cache=True, reset_connector=True):
+        return calls(self, mode, clear_cache, reset_connector)
+
+    for cls, native in ((gr_core.GREngineCore, EngineCore), (GREngineCoreProc, EngineCoreProc)):
+        core = object.__new__(cls)
+        core.scheduler = Mock()
+        with patch.object(native, "pause_scheduler", legacy_pause):
+            assert core.pause_scheduler("keep", False, False, False) is calls.return_value
+            calls.assert_called_once_with(core, "keep", False, False)
+            with pytest.raises(ValueError, match="cannot reset the multimodal cache separately"):
+                core.pause_scheduler(reset_mm_cache=False)
+            assert calls.call_count == 1
+            calls.reset_mock()
+
+
 def test_scheduler_contracts() -> None:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.sched.scheduler import Scheduler

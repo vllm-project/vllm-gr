@@ -31,8 +31,8 @@ from vllm_gr.v1.beam.batch_contracts import (
 )
 from vllm_gr.v1.engine.core import (
     GREngineCore,
-    check_gr_pause,
     gr_pause_error,
+    pause_gr_scheduler,
 )
 from vllm_gr.v1.engine.core_socket import process_input_sockets
 
@@ -130,8 +130,9 @@ class GREngineCoreProc(native.EngineCoreProc, GREngineCore):
             super().shutdown()
 
     def pause_scheduler(self, mode="abort", clear_cache=True, *args, **kwargs):
-        check_gr_pause(self.scheduler, mode, clear_cache)
-        return super().pause_scheduler(mode, clear_cache, *args, **kwargs)
+        return pause_gr_scheduler(
+            self.scheduler, super().pause_scheduler, mode, clear_cache, *args, **kwargs
+        )
 
     def _handle_client_request(self, request_type, request):
         if request_type == EngineCoreRequestType.SUBMIT_GR_SESSION:

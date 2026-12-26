@@ -49,10 +49,34 @@ def test_field_validation_runs_once_at_each_ingress(
 
 
 def test_existing_positional_constructor_and_frozen_slots_contract() -> None:
-    config = GRConfig(None, False, 16, 2)
+    default = GRConfig()
+    user_kv = UserKVConfig(enabled=True, namespace="video", max_users=8, max_blocks=32)
+    config = GRConfig(
+        None,
+        False,
+        16,
+        2,
+        default.npu_xllm_beam_decision,
+        default.beam_worker_decision,
+        default.beam_graph_batch_size,
+        default.enable_short_suffix_attention,
+        default.prefill_flash_attn_version,
+        default.beam_graph_widths,
+        default.beam_sid_stage_vocab,
+        default.beam_adapter_cache_enabled,
+        default.constraint,
+        default.beam_candidate_width,
+        default.deployment,
+        True,
+        user_kv,
+        backend_options={"mlu": {"paged_decode": True}},
+    )
     assert config.beam_max_width == 16
     assert config.beam_max_decode_steps == 2
     assert not config.beam_graph_active
+    assert config.enable_radix_topk is True
+    assert config.user_kv is user_kv
+    assert config.backend_options == {"mlu": {"paged_decode": True}}
     with pytest.raises(FrozenInstanceError):
         setattr(config, "beam_max_width", 32)
     table = ConstraintTableSpec(max_top_k=32)

@@ -113,6 +113,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     else:
         effective_gr_config = load_gr_config()
     service = get_current_gr_platform()
+    effective_gr_config = service.resolve_gr_config(effective_gr_config)
     # Publish the worker's actual capability to the shared admission path.
     if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
         effective_gr_config = replace(

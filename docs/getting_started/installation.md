@@ -10,7 +10,7 @@ and vendor runtime you will use.
 | CUDA (NVIDIA GPU) | [CUDA installation](installation/gpu.md) |
 | AMD Instinct and Radeon GPU (ROCm) | [ROCm installation](installation/rocm.md) |
 | Ascend NPU | [Ascend NPU installation](installation/npu.md) |
-| MLU | [MLU runtime](#mlu-runtime) |
+| Cambricon MLU | [MLU installation](installation/mlu.md) |
 
 ## Runtime compatibility
 
@@ -125,9 +125,5 @@ release tags, overrides, and package versions.
 After verifying a non-MLU runtime with [check-env](../cli/check_env.md), use
 the [quickstart](quickstart.md) for your first offline request.
 
-The generic OneRec Quickstart does not apply to MLU: it uses width 128 without
-a Catalog. The [MLU Beam profile](../design/module/platform_backend.md#mlu-beam-profile)
-requires a single-Trie platform constraint table, fixed beam and candidate
-widths of four, three generation stages and eager BF16. Start with the
-[MLU Beam integration test](../contributing/ci/local_runner.md#cambricon-mlu-checks)
-for a working width-four Catalog request.
+For your first OneRec request on MLU, use the width-four, three-stage BF16
+Catalog profile in the [installed-wheel smoke](installation/mlu.md#onerec-installed-wheel-smoke).

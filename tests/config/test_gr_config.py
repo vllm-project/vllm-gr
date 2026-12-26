@@ -106,7 +106,7 @@ def test_explicit_candidate_width_may_differ_from_the_beam_width(candidate_width
 def test_beam_graph_capture_limit_counts_implicit_capacity_once(
     widths: tuple[int, ...],
 ) -> None:
-    config = GRConfig(beam_max_width=128, beam_graph_widths=widths)
+    config = GRConfig(beam_max_width=128, beam_graph_widths=widths, beam_graph_enabled=True)
     assert config.beam_graph_active
     assert config.beam_graph_widths == widths
 
@@ -116,14 +116,15 @@ def test_beam_graph_capture_limit_rejects_more_than_eight_effective_widths(
     widths: tuple[int, ...],
 ) -> None:
     with pytest.raises(ValueError, match="at most 8 captured widths including max_width"):
-        GRConfig(beam_max_width=128, beam_graph_widths=widths)
+        GRConfig(beam_max_width=128, beam_graph_widths=widths, beam_graph_enabled=True)
 
 
 def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> None:
     assert GRConfig().beam_graph_widths is None
     default = GRConfig(beam_max_width=128)
     assert default.beam_graph_widths is None
-    assert default.beam_graph_active
+    assert default.beam_graph_enabled is None
+    assert not default.beam_graph_active
     disabled = GRConfig(
         beam_graph_enabled=False,
         beam_max_width=128,
@@ -131,6 +132,15 @@ def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> Non
     )
     assert not disabled.beam_graph_active
     assert disabled.beam_graph_widths == tuple(range(1, 129))
+
+
+def test_graph_capture_limit_applies_after_default_on_resolution() -> None:
+    from vllm_gr.platforms.interface import GRPlatform
+
+    config = GRConfig(beam_max_width=128, beam_graph_widths=tuple(range(1, 9)))
+    assert config.beam_graph_enabled is None
+    with pytest.raises(ValueError, match="at most 8 captured widths including max_width"):
+        GRPlatform().resolve_gr_config(config)
 
 
 def test_file_overrides_keep_graph_batch_size(tmp_path: Path) -> None:

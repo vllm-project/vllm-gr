@@ -7,9 +7,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm_gr.config import GRConfig
+from vllm_gr.config.beam_widths import final_retained_width
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     SUPPORTED_BEAM_BATCH_SIZES,
@@ -21,6 +22,10 @@ from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendErr
 
 if TYPE_CHECKING:
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+
+# An omitted capability inherits the legacy policy and is normalized before use.
+_INHERIT_RESULT_WIDTH = cast(bool, object())
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +43,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_result_width: bool = _INHERIT_RESULT_WIDTH
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -54,10 +60,13 @@ class BeamLimits:
             raise ValueError("Invalid Beam admission retain_candidate_widths")
         if self.constraint_backend is not None and not isinstance(self.constraint_backend, str):
             raise ValueError("Invalid Beam admission constraint_backend")
+        if self.supports_result_width is _INHERIT_RESULT_WIDTH:
+            object.__setattr__(self, "supports_result_width", self.supports_dynamic_width)
         if (
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_result_width) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):
@@ -175,15 +184,16 @@ def validate_gr_device_config(
             platform.validate_gr_request(config, request)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
         raise ValueError("The admitted GR platform does not support unconstrained beam_search")
-    if (
-        not limits.supports_dynamic_width
-        and request is not None
-        and (
-            request.beam_params.dynamic_beam_widths is not None
-            or request.output_options.num_return_sequences != request.beam_params.beam_width
+    if request is not None:
+        params = request.beam_params
+        final_width = final_retained_width(params.beam_width, params.dynamic_beam_widths)
+        error = _beam_width_options_error(
+            limits,
+            dynamic_widths=params.dynamic_beam_widths is not None,
+            result_width=request.output_options.num_return_sequences != final_width,
         )
-    ):
-        raise GRDeviceRequestError("The admitted GR platform does not support dynamic Beam widths")
+        if error is not None:
+            raise GRDeviceRequestError(error)
 
 
 def engine_request_validator(config: Any) -> Callable[[BeamBatchRequest], None] | None:
@@ -211,11 +221,22 @@ def beam_execution_batch_limit(scheduler_config: Any) -> int:
     return min(protocol_limit, active_sequence_limit(scheduler_config, default=protocol_limit))
 
 
-def validate_dynamic_width_support(config: Any) -> None:
-    if not beam_limits(config).supports_dynamic_width:
-        raise ValueError(
-            "The admitted GR platform does not support dynamic_beam_widths or result_width"
-        )
+def _beam_width_options_error(
+    limits: BeamLimits, *, dynamic_widths: bool, result_width: bool
+) -> str | None:
+    if dynamic_widths and not limits.supports_dynamic_width:
+        return "The admitted GR platform does not support dynamic_beam_widths"
+    if result_width and not limits.supports_result_width:
+        return "The admitted GR platform does not support result_width"
+    return None
+
+
+def validate_beam_width_options(config: Any, *, dynamic_widths: bool, result_width: bool) -> None:
+    error = _beam_width_options_error(
+        beam_limits(config), dynamic_widths=dynamic_widths, result_width=result_width
+    )
+    if error is not None:
+        raise ValueError(error)
 
 
 def validate_frontend_constraint_mode(
