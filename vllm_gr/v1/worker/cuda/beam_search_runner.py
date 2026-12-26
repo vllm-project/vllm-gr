@@ -496,12 +496,17 @@ class BeamSearchRunner:
         """
         if self._closed:
             return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Beam end_session cannot run during CUDA graph capture")
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        consumer_pending = False
+        if consumer_done is not None and not consumer_done.query():
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+            consumer_pending = True
+        if consumer_pending or not stream.query():
+            done = torch.Event()
+            done.record(stream)
+            done.synchronize()
         self.session.end_session()
         self._closed = True
 
@@ -789,6 +794,7 @@ class BeamBatchSearchRunner:
         self.workspace = first.workspace
         self.state_index = 0
         self.workspace_index = 0
+        self._batch_session_reset: tuple[Any, ...] | None = None
 
     @property
     def session(self) -> BeamSearchSession:
@@ -809,8 +815,54 @@ class BeamBatchSearchRunner:
             raise ValueError("Beam batch size changed after resource binding")
 
     def reset_for_session(self) -> None:
-        for runner in self.runners:
-            runner.reset_for_session()
+        if not self.closed:
+            raise RuntimeError("Session reset requires a released Beam runner")
+        batch_size = len(self.runners)
+        if batch_size == 1:
+            self.runners[0].reset_for_session()
+            return
+        plan = self._batch_session_reset
+        if plan is None:
+            excluded = {
+                "sequence",
+                "beam_scores",
+                "max_new_tokens_tensor",
+                "stop_token_ids",
+                "num_stop_tokens",
+                "ignore_stop_tokens",
+            }
+            rows: list[tuple[torch.Tensor, bool]] = []
+            contiguous = True
+            for name, value in vars(self.state).items():
+                if isinstance(value, torch.Tensor) and name not in excluded:
+                    sliced = value[:batch_size]
+                    if not sliced.is_contiguous():
+                        contiguous = False
+                        break
+                    rows.append((sliced, name == "completed_scores"))
+            decision = self.state.decision
+            if contiguous:
+                for value in (decision.sequence, decision.beam_scores, decision.group_token_num):
+                    sliced = value[:batch_size]
+                    if not sliced.is_contiguous():
+                        contiguous = False
+                        break
+                    rows.append((sliced, False))
+            if not contiguous:
+                for runner in self.runners:
+                    runner.reset_for_session()
+                return
+            tensors = tuple(value for value, _ in rows)
+            sizes = tuple(value.numel() for value in tensors)
+            starts = [0]
+            for size in sizes:
+                starts.append(starts[-1] + triton.cdiv(size, 256))
+            plan = (tensors, sizes, tuple(starts), tuple(fill for _, fill in rows))
+            self._batch_session_reset = plan
+        tensors, sizes, starts, negative_infinity = plan
+        ops._reset_session_state_kernel[(starts[-1],)](
+            tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
+        )
 
     def initialize_from_prefill(self, candidates: BeamCandidateBatch) -> None:
         candidates.validate(
@@ -848,12 +900,17 @@ class BeamBatchSearchRunner:
     def end_session(self, consumer_done: torch.Event | None = None) -> None:
         if self.closed:
             return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Beam end_session cannot run during CUDA graph capture")
         stream = torch.cuda.current_stream(self.state.device)
-        if consumer_done is not None:
+        consumer_pending = False
+        if consumer_done is not None and not consumer_done.query():
             stream.wait_event(consumer_done)
-        done = torch.Event()
-        done.record(stream)
-        done.synchronize()
+            consumer_pending = True
+        if consumer_pending or not stream.query():
+            done = torch.Event()
+            done.record(stream)
+            done.synchronize()
         for runner in self.runners:
             if not runner._closed:
                 runner.session.end_session()

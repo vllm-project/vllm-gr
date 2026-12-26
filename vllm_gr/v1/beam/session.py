@@ -42,7 +42,14 @@ class BeamSearchSession:
         self.slot = slot
         self.context = context  # shared ref, not owned
 
-    def begin_session(self, beam_width: int, prefix_len: int, *, decision_index: int | None = None):
+    def begin_session(
+        self,
+        beam_width: int,
+        prefix_len: int,
+        *,
+        decision_index: int | None = None,
+        reset_decision: bool = True,
+    ):
         """Start a beam search session. Resets slot state (lazy KV reset).
 
         ``decision_index`` selects a physical decision row for the independent
@@ -65,13 +72,15 @@ class BeamSearchSession:
         state.prefix_len = prefix_len
         state.is_last_step = False
         state.is_active = True
-        # Clear the previous session's scores and sequence history before Prefill.
-        decision = getattr(self.context, "decision", None)
-        if decision is not None:
-            if decision_index is None:
-                decision.reset()
-            else:
-                decision.reset(decision_index)
+        # Clear the previous session's scores and sequence history before Prefill,
+        # unless a batched session reset has already cleared these decision rows.
+        if reset_decision:
+            decision = getattr(self.context, "decision", None)
+            if decision is not None:
+                if decision_index is None:
+                    decision.reset()
+                else:
+                    decision.reset(decision_index)
 
     def end_session(self):
         """End a beam search session. Releases slot from registry."""

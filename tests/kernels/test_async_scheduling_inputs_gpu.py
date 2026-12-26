@@ -380,3 +380,381 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
             assert sequence.cumulative_logprob is not None
         assert owner.closed
         assert worker._beam_decode_graph is graph
+
+
+@pytest.mark.l2
+def test_async_h2d_double_buffering_preserves_fixed_compute_address():
+    buffers = GRInputBuffers(128, 128, 16, "cuda", max_batch=4)
+    assert buffers.staging_device is not None
+    assert buffers.staging_device.shape == (2, buffers.device.numel())
+    assert buffers.h2d_stream is not None
+    bindings = tuple(
+        SimpleNamespace(
+            session_id="session-0", native_request_id=f"session-0:{i}" if i else "session-0"
+        )
+        for i in range(4)
+    )
+    base_ptrs = None
+    snapshots: list[tuple[torch.Tensor, torch.Tensor, list[int], list[int]]] = []
+    # Delay the compute stream before slot 0's D2D copy and reuse slot 0 after slot 1
+    # without draining to host. A missing _d2d_done wait lets h2d_stream overwrite
+    # staging_device[0] with step-2 data before step 0 copies it to device.
+    for step in range(4):
+        prompt_lens = (17 + step, 19 + step, 21 + step, 23 + step)
+        m = replace(
+            metadata(step + 1, n=6),
+            num_prompt_tokens=sum(prompt_lens),
+            request_ids=tuple(b.native_request_id for b in bindings),
+            num_prompt_tokens_by_request=prompt_lens,
+            beam_params=msgspec.structs.replace(metadata(n=6).beam_params, beam_width=128),
+        )
+        blocks = tuple([[1 + step + i, 2 + step + i]] for i in range(4))
+        prepared = buffers.prepare_cpu_batch(
+            m, bindings, block_ids_by_request=blocks, slot=step % 2
+        )
+        if step == 0:
+            torch.cuda._sleep(25_000_000)
+        views = buffers.upload(prepared)
+        ptrs = {name: tensor.data_ptr() for name, tensor in views.items()}
+        if base_ptrs is None:
+            base_ptrs = ptrs
+        else:
+            assert ptrs == base_ptrs
+        expected_positions = [pos for p in prompt_lens for pos in [p + step] * 128]
+        expected_blocks = prepared.layout["blocks"]
+        snapshots.append(
+            (
+                views["positions"].clone(),
+                views["blocks"].clone(),
+                expected_positions,
+                expected_blocks,
+            )
+        )
+    for pos_snap, blk_snap, expected_positions, expected_blocks in snapshots:
+        assert pos_snap.tolist() == expected_positions
+        assert blk_snap.tolist() == expected_blocks
+
+
+@pytest.mark.l2
+def test_async_h2d_skipped_upload_failed_prepare_and_stage_control_ops():
+    from vllm_gr.ops.cuda.gr_stage_ops import (
+        MAX_FUSED_STAGE_BATCH_SIZE,
+        prepare_prefill_stage_cuda,
+        snapshot_admit_control_cuda,
+        write_stage_control_cuda,
+    )
+
+    buffers = GRInputBuffers(4, 64, 16, "cuda", max_batch=1)
+    binding = SimpleNamespace(session_id="session-0", native_request_id="session-0")
+
+    # Skipped upload followed by a second prepare on the same slot must remain consistent.
+    buffers.prepare_cpu(metadata(1, n=5), binding, block_ids=[[1]], slot=0)
+    assert not buffers._d2d_pending[0]
+    prepared = buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[2]], slot=0)
+    assert not buffers._d2d_pending[0]
+    views = buffers.upload(prepared)
+    assert buffers._d2d_pending[0]
+    assert views["blocks"][:1].tolist() == [2]
+
+    # Failed validation in prepare_cpu (both bad slot and bad block_ids on slot 0)
+    # must not corrupt _d2d_pending or identities.
+    with pytest.raises(ValueError, match="slot mismatch"):
+        buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[3]], slot=2)
+    with pytest.raises(ValueError, match="Host block IDs"):
+        buffers.prepare_cpu(metadata(2, n=5), binding, block_ids=[[-1]], slot=0)
+    assert buffers._d2d_pending[0]
+    assert buffers.identities[0] == prepared.identity
+
+    # Post-upload prepare clears _d2d_pending once h2d_stream orders after _d2d_done;
+    # if a downstream error then skips upload(), a subsequent prepare + upload stays exact.
+    skipped_after_upload = buffers.prepare_cpu(metadata(3, n=5), binding, block_ids=[[3]], slot=0)
+    assert not buffers._d2d_pending[0]
+    assert buffers.identities[0] == skipped_after_upload.identity
+    prepared2 = buffers.prepare_cpu(
+        replace(metadata(3, n=5), dispatch_id=4), binding, block_ids=[[4]], slot=0
+    )
+    assert not buffers._d2d_pending[0]
+    with pytest.raises(RuntimeError, match="identity changed"):
+        buffers.upload(skipped_after_upload)
+    assert not buffers._d2d_pending[0]
+    views2 = buffers.upload(prepared2)
+    assert buffers._d2d_pending[0]
+    assert views2["blocks"][:1].tolist() == [4]
+
+    # Verify fused stage control and Prefill stage init helpers across 1..MAX_FUSED_STAGE_BATCH_SIZE.
+    for batch_size in (1, 4, 8, MAX_FUSED_STAGE_BATCH_SIZE):
+        num_gen = torch.arange(2, 2 + batch_size, device="cuda", dtype=torch.int32)
+        is_fin = torch.ones(batch_size, device="cuda", dtype=torch.bool)
+        if batch_size > 1:
+            is_fin[-1] = False
+        err = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        if batch_size >= 4:
+            err[2] = 6
+        control = torch.full((3,), -99, device="cuda", dtype=torch.int32)
+        assert snapshot_admit_control_cuda(num_gen, control, batch_size)
+        assert control[0].item() == int(num_gen.amax().item())
+
+        temperatures = torch.full((batch_size * 4,), -3.0, device="cuda", dtype=torch.float32)
+        prefixes = torch.full((batch_size * 4, 3), 7, device="cuda", dtype=torch.int32)
+        control_pf = torch.full((3,), -99, device="cuda", dtype=torch.int32)
+        assert prepare_prefill_stage_cuda(
+            num_generated=num_gen,
+            control=control_pf,
+            temperatures=temperatures,
+            prefixes=prefixes,
+            batch_size=batch_size,
+            temperature=0.75,
+        )
+        assert control_pf[0].item() == int(num_gen.amax().item())
+        assert torch.all(temperatures == 0.75).item()
+        assert torch.all(prefixes == -1).item()
+
+        control = torch.tensor([1, 0, 0], device="cuda", dtype=torch.int32)
+        assert write_stage_control_cuda(num_gen, is_fin, err, control, batch_size)
+        expected_fin = int(is_fin.all().item() or (err != 0).any().item())
+        assert control.tolist() == [
+            int(num_gen.amax().item()) - 1,
+            expected_fin,
+            int(err.amax().item()),
+        ]
+    # Large batches exceeding MAX_FUSED_STAGE_BATCH_SIZE return False for clean eager fallback.
+    for over in (MAX_FUSED_STAGE_BATCH_SIZE + 1, 32, 64):
+        ones_i32 = torch.ones(over, device="cuda", dtype=torch.int32)
+        zeros_bool = torch.zeros(over, device="cuda", dtype=torch.bool)
+        zeros_i32 = torch.zeros(over, device="cuda", dtype=torch.int32)
+        ctrl = torch.zeros(3, device="cuda", dtype=torch.int32)
+        assert not write_stage_control_cuda(ones_i32, zeros_bool, zeros_i32, ctrl, over)
+        assert not snapshot_admit_control_cuda(ones_i32, ctrl, over)
+        assert not prepare_prefill_stage_cuda(
+            num_generated=ones_i32,
+            control=ctrl,
+            temperatures=torch.empty(over * 4, device="cuda", dtype=torch.float32),
+            prefixes=torch.empty((over * 4, 3), device="cuda", dtype=torch.int32),
+            batch_size=over,
+            temperature=1.0,
+        )
+
+
+@pytest.mark.l2
+def test_end_session_rejects_active_cuda_graph_capture():
+    owner = runtime()
+    batch_runner = owner.beam
+    single_runner = batch_runner.runners[0]
+    probe_in = torch.ones(16, device="cuda", dtype=torch.float32)
+    probe_out = torch.empty_like(probe_in)
+    capture_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    torch.accelerator.synchronize()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        probe_out.copy_(probe_in + 1.0)
+        with pytest.raises(RuntimeError, match="CUDA graph capture"):
+            single_runner.end_session()
+        with pytest.raises(RuntimeError, match="CUDA graph capture"):
+            batch_runner.end_session()
+        with pytest.raises(RuntimeError, match="CUDA graph capture"):
+            owner.release(owner.binding, consumer_done=torch.Event())
+        probe_out.add_(2.0)
+    # Rejecting before any event/sync leaves the active capture valid and replayable.
+    probe_in.fill_(3.0)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert probe_out.tolist() == [6.0] * 16
+    assert not single_runner._closed
+    assert not batch_runner.closed
+    assert not owner.closed
+    owner.release(owner.binding, consumer_done=torch.Event())
+    assert owner.closed and batch_runner.closed
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch_size", [1, 4, 8, 16])
+@torch.inference_mode()
+def test_prefill_input_buffers_and_batched_reset_parity(batch_size: int):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.gpu.states import RequestState
+
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+
+    max_reqs = max(batch_size + 2, 16)
+    max_tokens = max_reqs * 48
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+
+    def make_runner() -> CudaGRModelRunnerV2:
+        runner: Any = CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2)
+        runner.device = device
+        runner.max_num_reqs = max_reqs
+        runner.use_dcp = False
+        runner.use_pp = False
+        runner.input_buffers = InputBuffers(max_reqs, max_tokens, device)
+        runner.req_states = RequestState(max_reqs, 64, max_tokens, 0, 512, device)
+        runner.adaptive_verification = None
+        runner.fast_prefill = None
+        runner.pcp_manager = None
+        runner.decode_query_len = 1
+        runner.model_config = SimpleNamespace(rswa_window=None)
+        runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
+        return runner
+
+    ref_runner = make_runner()
+    cand_runner = make_runner()
+    get_v2_runtime(cand_runner).prefill_fast_path_active = True
+    prev_indices: list[tuple[torch.Tensor, list[int]]] = []
+
+    for round_idx in range(3):
+        schedule = SchedulerOutput.make_empty()
+        total = 0
+        for i in range(batch_size):
+            req_id = f"req-{round_idx}-{i}"
+            prompt_len = 12 + ((i * 5 + round_idx * 3) % 19)
+            computed = (i % 3) * 4 if round_idx > 0 else 0
+            prompt = [100 * (round_idx + 1) + i * 31 + t for t in range(prompt_len)]
+            for r in (ref_runner, cand_runner):
+                if round_idx > 0:
+                    r.req_states.remove_request(f"req-{round_idx - 1}-{i}")
+                r.req_states.add_request(req_id, prompt_len, prompt, computed, max_tokens=3)
+            sched_len = prompt_len - computed
+            schedule.num_scheduled_tokens[req_id] = sched_len
+            total += sched_len
+        schedule.total_num_scheduled_tokens = total
+        for r in (ref_runner, cand_runner):
+            r.req_states.apply_staged_writes()
+
+        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, total + 16, batch_size + 1)
+        ref_state, _ = ref_runner.gather_batch_req_state(schedule, dummy_run=False)
+        cand_state, _ = cand_runner.gather_batch_req_state(schedule, dummy_run=False)
+        ref_batch = ref_runner.prepare_inputs(schedule, ref_state, desc, num_active_loras=0)
+        cand_batch = cand_runner.prepare_inputs(schedule, cand_state, desc, num_active_loras=0)
+
+        assert cand_batch.req_ids == ref_batch.req_ids
+        assert cand_batch.num_reqs == ref_batch.num_reqs
+        assert cand_batch.num_reqs_after_padding == ref_batch.num_reqs_after_padding
+        assert cand_batch.num_tokens == ref_batch.num_tokens
+        assert cand_batch.num_tokens_after_padding == ref_batch.num_tokens_after_padding
+        assert torch.equal(cand_batch.idx_mapping, ref_batch.idx_mapping)
+        assert torch.equal(cand_batch.expanded_idx_mapping, ref_batch.expanded_idx_mapping)
+        assert torch.equal(cand_batch.expanded_local_pos, ref_batch.expanded_local_pos)
+        assert torch.equal(cand_batch.query_start_loc, ref_batch.query_start_loc)
+        assert cand_batch.query_start_loc_np.tolist() == ref_batch.query_start_loc_np.tolist()
+        assert torch.equal(cand_batch.seq_lens, ref_batch.seq_lens)
+        assert torch.equal(
+            cand_runner.input_buffers.query_start_loc, ref_runner.input_buffers.query_start_loc
+        )
+        assert torch.equal(cand_runner.input_buffers.seq_lens, ref_runner.input_buffers.seq_lens)
+        assert torch.equal(cand_batch.input_ids[:total], ref_batch.input_ids[:total])
+        assert torch.equal(cand_batch.positions[:total], ref_batch.positions[:total])
+        assert torch.equal(cand_batch.is_padding, ref_batch.is_padding)
+        assert torch.equal(cand_batch.logits_indices, ref_batch.logits_indices)
+        assert torch.equal(cand_batch.cu_num_logits, ref_batch.cu_num_logits)
+        assert cand_batch.cu_num_logits_np.tolist() == ref_batch.cu_num_logits_np.tolist()
+        assert torch.equal(cand_batch.seq_lens_cpu_upper_bound, ref_batch.seq_lens_cpu_upper_bound)
+        # Prove the fused GR Prefill fast path actually executed (no silent fallback).
+        prefill_bufs = get_v2_runtime(cand_runner).prefill_inputs
+        assert prefill_bufs is not None
+        assert cand_batch.cu_num_logits.data_ptr() == prefill_bufs.cu_num_logits.data_ptr()
+        assert (
+            cand_batch.expanded_local_pos.data_ptr() == prefill_bufs.expanded_local_pos.data_ptr()
+        )
+        prev_indices.append((cand_batch.logits_indices, ref_batch.logits_indices.tolist()))
+
+    # Verify logits_indices remained non-aliasing across all 3 rounds.
+    for indices, expected in prev_indices:
+        assert indices.tolist() == expected
+
+
+@pytest.mark.l2
+def test_batched_reset_for_session_parity():
+    from vllm_gr.v1.attention.backends.cuda.context import (
+        CudaBeamAttentionContext as BeamAttentionContext,
+    )
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+    from vllm_gr.v1.beam.session import BeamSearchSession
+    from vllm_gr.v1.worker.cuda.beam_search_runner import (
+        BeamBatchSearchRunner,
+        BeamSearchRunner,
+    )
+    from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        BeamPostprocessWorkspace,
+    )
+
+    def make_batch_runner(batch_size: int = 4) -> BeamBatchSearchRunner:
+        device = torch.device("cuda")
+        context = BeamAttentionContext(batch_size, 4, 1, 5, 8, 2, device, torch.float16)
+        state = BeamSearchState(
+            context.decision,
+            beam_width=4,
+            max_new_tokens=3,
+            stop_token_ids=(),
+            ignore_stop_tokens=True,
+            candidate_width=4,
+        )
+        workspace = BeamPostprocessWorkspace.allocate(
+            max_batch=batch_size,
+            beam_width=4,
+            top_k=4,
+            max_decode_steps=5,
+            device=device,
+            logits_dtype=torch.float16,
+        )
+        req_ids = tuple(f"session-0:{i}" if i else "session-0" for i in range(batch_size))
+        runners = []
+        for idx, req_id in enumerate(req_ids):
+            slot = context.registry.allocate(req_id, 4, 7)
+            session = BeamSearchSession(req_id, slot, context)
+            session.begin_session(4, 7, decision_index=idx)
+            runners.append(
+                BeamSearchRunner(session, state, workspace, state_index=idx, workspace_index=idx)
+            )
+        m = replace(
+            metadata(n=3),
+            num_prompt_tokens=7 * batch_size,
+            request_ids=req_ids,
+            num_prompt_tokens_by_request=(7,) * batch_size,
+        )
+        return BeamBatchSearchRunner(tuple(runners), BeamBatchExecutionView.from_stage_metadata(m))
+
+    beam_batched = make_batch_runner(4)
+    beam_per_runner = make_batch_runner(4)
+    for beam in (beam_batched, beam_per_runner):
+        state = beam.state
+        for name, value in vars(state).items():
+            if isinstance(value, torch.Tensor) and name not in {
+                "max_new_tokens_tensor",
+                "stop_token_ids",
+                "num_stop_tokens",
+                "ignore_stop_tokens",
+            }:
+                value[:4].fill_(True if value.dtype == torch.bool else 7)
+        state.decision.sequence[:4].fill_(9)
+        state.decision.beam_scores[:4].fill_(3.5)
+        state.decision.group_token_num[:4].fill_(5)
+        beam.end_session()
+
+    beam_batched.reset_for_session()
+    for runner in beam_per_runner.runners:
+        runner.reset_for_session()
+
+    s_b, s_p = beam_batched.state, beam_per_runner.state
+    for name, val_b in vars(s_b).items():
+        if isinstance(val_b, torch.Tensor):
+            val_p = getattr(s_p, name)
+            assert torch.equal(val_b, val_p), f"mismatch on state.{name}"
+    assert torch.equal(s_b.decision.sequence, s_p.decision.sequence)
+    assert torch.equal(s_b.decision.beam_scores, s_p.decision.beam_scores)
+    assert torch.equal(s_b.decision.group_token_num, s_p.decision.group_token_num)
+    # Re-binding with reset_decision=False must preserve already-zeroed decision rows.
+    for idx, runner in enumerate(beam_batched.runners):
+        slot = runner.session.context.registry.allocate(f"new-{idx}", 4, 7)
+        sess = BeamSearchSession(f"new-{idx}", slot, runner.session.context)
+        sess.begin_session(4, 7, decision_index=idx, reset_decision=False)
+        runner.rebind_session(sess)
+    assert torch.equal(s_b.decision.sequence[:4], torch.zeros_like(s_b.decision.sequence[:4]))
+    assert torch.equal(s_b.decision.beam_scores[:4], torch.zeros_like(s_b.decision.beam_scores[:4]))
+    assert torch.equal(
+        s_b.decision.group_token_num[:4], torch.zeros_like(s_b.decision.group_token_num[:4])
+    )
+    beam_batched.end_session()
