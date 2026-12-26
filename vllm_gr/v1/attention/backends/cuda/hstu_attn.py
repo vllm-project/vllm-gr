@@ -20,6 +20,7 @@ from vllm_gr.v1.attention.backends.hstu_attn import (
     HSTUAttentionImpl,
     HSTUAttentionMetadata,
     HSTUAttentionMetadataBuilderMixin,
+    build_hstu_attention_metadata,
 )
 
 _HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
@@ -73,6 +74,61 @@ def _get_hstu_attn():
     from hstu import hstu_attn_varlen_func
 
     return hstu_attn_varlen_func
+
+
+_VERIFIED_HSTU_HEAD_SIZES: set[tuple[int | None, torch.dtype, int]] = set()
+
+
+def _verify_hstu_head_size(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
+    """Probe the installed HSTU build for this dtype and head size.
+
+    FBGEMM selects its head-size specialization at build time. A build that
+    omits the requested branch can return an unwritten output instead of
+    raising, so compare a tiny known input with its numerical reference once
+    per device, dtype, and head size.
+    """
+    key = (device.index, dtype, head_size)
+    if key in _VERIFIED_HSTU_HEAD_SIZES:
+        return
+
+    state = build_hstu_attention_metadata([4], [1], context_len=1, device=device)
+    rows = state.packed_tokens
+    q = torch.ones((rows, 2, head_size), dtype=dtype, device=device)
+    out = hstu_attn_forward(
+        q,
+        q,
+        q,
+        state.cu_seqlens_q,
+        state.cu_seqlens_q,
+        state.max_seq_len,
+        state.max_seq_len,
+        state.scaling_seqlen,
+        1.0,
+        None,
+        state.num_targets,
+    )
+
+    index = torch.arange(rows, device=device)
+    allowed = index[:, None] >= index[None, :]
+    allowed = allowed & (index[None, :] < rows - 1)
+    allowed.fill_diagonal_(True)
+    scores = torch.einsum("thd,shd->hts", q.float(), q.float())
+    reference = torch.einsum(
+        "hts,shd->thd",
+        torch.nn.functional.silu(scores) * allowed[None] / state.scaling_seqlen,
+        q.float(),
+    )
+    if not bool(torch.isfinite(out).all()) or not torch.allclose(
+        out.float(), reference, rtol=2e-2, atol=2e-2
+    ):
+        raise RuntimeError(
+            f"Installed HSTU extension does not support head_size={head_size}, dtype={dtype} "
+            f"on {device}: its numerical probe failed. Rebuild it with the required "
+            "HSTU_DISABLE_HDIM* flags set to FALSE and the matching "
+            "HSTU_ARCH_LIST/TORCH_CUDA_ARCH_LIST; see the HSTU build guide."
+        )
+
+    _VERIFIED_HSTU_HEAD_SIZES.add(key)
 
 
 @torch.library.custom_op(_HSTU_ATTN_OP, mutates_args=())
@@ -168,6 +224,7 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
                         "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
                         "this batch requires a separate normalization divisor"
                     )
+            _verify_hstu_head_size(device, query.dtype, self.head_size)
             return hstu_attn_forward(
                 query,
                 key,
