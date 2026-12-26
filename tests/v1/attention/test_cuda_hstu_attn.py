@@ -16,10 +16,6 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 
 pytestmark = pytest.mark.cpu_test
 
-# The FBGEMM HSTU kernel only computes for head_size 128 on this build;
-# 32/64/256 return zeros without raising.
-_HSTU_KERNEL_HEAD_SIZE = 128
-
 
 def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
     return make_hstu_impl(
@@ -33,6 +29,20 @@ def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl
 def _metadata(targets: list[int], device: torch.device) -> SimpleNamespace:
     _, metadata = make_attached_metadata([9, 9], targets, device=device)
     return metadata
+
+
+def _probe_reference(q: torch.Tensor, scaling_seqlen: int) -> torch.Tensor:
+    rows = q.shape[0]
+    index = torch.arange(rows, device=q.device)
+    allowed = index[:, None] >= index[None, :]
+    allowed = allowed & (index[None, :] < rows - 1)
+    allowed.fill_diagonal_(True)
+    scores = torch.einsum("thd,shd->hts", q.float(), q.float())
+    return torch.einsum(
+        "hts,shd->thd",
+        torch.nn.functional.silu(scores) * allowed[None] / scaling_seqlen,
+        q.float(),
+    ).to(q.dtype)
 
 
 @pytest.mark.l1
@@ -50,6 +60,16 @@ class TestCudaHSTUDispatch:
         monkeypatch.setattr(cuda, "_get_hstu_attn", loader)
         return loader
 
+    @pytest.fixture  # type: ignore[misc]
+    def skip_head_size_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cuda, "_verify_hstu_head_size", lambda *args: None)
+
+    @pytest.fixture  # type: ignore[misc]
+    def probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> set:
+        cache: set = set()
+        monkeypatch.setattr(cuda, "_VERIFIED_HSTU_HEAD_SIZES", cache)
+        return cache
+
     @pytest.mark.parametrize(  # type: ignore[misc]
         "major,minor,sizes",
         [
@@ -61,6 +81,7 @@ class TestCudaHSTUDispatch:
             (10, 3, (64, 128, 256)),
             (11, 0, ()),
             (12, 0, (32, 64, 128, 256)),
+            (12, 1, ()),
             (13, 0, ()),
         ],
     )
@@ -135,6 +156,7 @@ class TestCudaHSTUDispatch:
         targets: list[int],
         major: int,
         size: int,
+        skip_head_size_probe: None,
     ) -> None:
         capability.return_value = (major, 0)
         impl = _impl(size)
@@ -183,22 +205,99 @@ class TestCudaHSTUDispatch:
             impl.forward(layer, q, q[:-1], q[:-1], cache, metadata, output)
         load_hstu.assert_not_called()
 
+    def test_scaling_guard_uses_execution_device(
+        self,
+        capability: Mock,
+        load_hstu: Mock,
+        skip_head_size_probe: None,
+    ) -> None:
+        capability.return_value = (9, 0)
+        impl = _impl(64)
+        capability.return_value = (10, 0)
+        q = torch.zeros(20, 2, 64, dtype=torch.float16)
+        metadata = _metadata([1, 7], q.device)
+        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, torch.empty_like(q))
+        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
+            impl.forward(*args)
+        load_hstu.assert_not_called()
+
+        capability.return_value = (10, 0)
+        impl = _impl(64)
+        capability.return_value = (12, 0)
+        kernel = load_hstu.return_value
+        kernel.return_value = torch.ones_like(q)
+        output = torch.empty_like(q)
+        assert impl.forward(*args[:-1], output) is output
+        kernel.assert_called_once()
+
+    def test_head_size_probe_rejects_compiled_out_size(
+        self, capability: Mock, load_hstu: Mock, probe_cache: set
+    ) -> None:
+        capability.return_value = (8, 9)
+        kernel = load_hstu.return_value
+        kernel.side_effect = lambda **kwargs: (
+            _probe_reference(kwargs["q"], kwargs["scaling_seqlen"])
+            if kwargs["q"].shape[-1] == 128
+            else torch.zeros_like(kwargs["q"])
+        )
+
+        q = torch.zeros(20, 2, 128, dtype=torch.float16)
+        metadata = _metadata([1, 7], q.device)
+        output = torch.empty_like(q)
+        _impl(128).forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
+
+        q = torch.zeros(20, 2, 256, dtype=torch.float16)
+        metadata = _metadata([1, 7], q.device)
+        with pytest.raises(RuntimeError, match="does not support head_size=256"):
+            _impl(256).forward(
+                torch.nn.Identity(), q, q, q, torch.empty(0), metadata, torch.empty_like(q)
+            )
+        assert (None, torch.float16, 256) not in probe_cache
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+    @pytest.mark.parametrize("head_size", [32, 64, 128, 256])  # type: ignore[misc]
+    def test_head_size_probe_accepts_nonzero_reference(
+        self,
+        load_hstu: Mock,
+        probe_cache: set,
+        dtype: torch.dtype,
+        head_size: int,
+    ) -> None:
+        kernel = load_hstu.return_value
+        kernel.side_effect = lambda **kwargs: _probe_reference(
+            kwargs["q"], kwargs["scaling_seqlen"]
+        )
+        cuda._verify_hstu_head_size(torch.device("cpu"), dtype, head_size)
+
+        assert (None, dtype, head_size) in probe_cache
+        kernel.assert_called_once()
+        assert bool(kernel.call_args.kwargs["q"].abs().max())
+
+    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: set) -> None:
+        kernel = load_hstu.return_value
+        kernel.side_effect = lambda **kwargs: _probe_reference(
+            kwargs["q"], kwargs["scaling_seqlen"]
+        )
+        device = torch.device("cpu")
+        cuda._verify_hstu_head_size(device, torch.float16, 128)
+        cuda._verify_hstu_head_size(device, torch.float16, 128)
+        kernel.assert_called_once()
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.gpu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 @pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
-def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int]) -> None:
+@pytest.mark.parametrize("head_size", [32, 64, 128, 256])  # type: ignore[misc]
+def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], head_size: int) -> None:
     pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
     if not cuda.CudaHSTUAttentionBackend.supports_compute_capability(
         DeviceCapability(*torch.cuda.get_device_capability())
     ):
         pytest.skip("requires a supported CUDA compute capability")
-    # The FBGEMM HSTU kernel only computes for head_size 128 on this build;
-    # 32/64/256 return zeros without raising, so a numerical test must use 128.
-    impl = _impl(head_size=_HSTU_KERNEL_HEAD_SIZE)
-    q = torch.full((20, 2, _HSTU_KERNEL_HEAD_SIZE), 0.5, dtype=dtype, device="cuda")
+    impl = _impl(head_size=head_size)
+    q = torch.full((20, 2, head_size), 0.5, dtype=dtype, device="cuda")
     k = q.clone()
     v = torch.zeros_like(q)
     # Every query sees its first prefix token. Only that token contributes to the sum.
@@ -214,7 +313,12 @@ def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int]) -> None
         with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
             impl.forward(*args)
         return
-    impl.forward(*args)
+    try:
+        impl.forward(*args)
+    except RuntimeError as exc:
+        if "does not support head_size" in str(exc):
+            pytest.skip(f"HSTU build does not provide head_size={head_size} for {dtype}")
+        raise
     score = (q.float() * k.float()).sum(dim=-1, keepdim=True) * impl.scale
     prefix = v[::10].float().repeat_interleave(10, dim=0)
     expected = torch.nn.functional.silu(score) * prefix / divisor
