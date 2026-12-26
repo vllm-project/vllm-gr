@@ -10,7 +10,7 @@ import torch
 
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
-from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
+from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers, GRPrefillInputBuffers
 
 
 class V2InputBuffers(GRInputBuffers):
@@ -43,6 +43,8 @@ class V2RuntimeState:
     """
 
     inputs: V2InputBuffers | None = None
+    prefill_inputs: GRPrefillInputBuffers | None = None
+    prefill_fast_path_active: bool = False
     startup_failures: dict[int, str] | None = None
     runtime_failures: dict[tuple[int, ...], str] = field(default_factory=dict)
     capture_failed: bool = False

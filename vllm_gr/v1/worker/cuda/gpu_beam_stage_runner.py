@@ -31,6 +31,11 @@ from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
     current_backend,
 )
+from vllm_gr.ops.cuda.gr_stage_ops import (
+    prepare_prefill_stage_cuda,
+    snapshot_admit_control_cuda,
+    write_stage_control_cuda,
+)
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
@@ -622,7 +627,9 @@ class GPUBeamStageRunner:
                 self.trie_ids_by_width[width] = target
             target.view(len(trie_ids), width).copy_(source[:, None])
 
-    def admit(self, scheduler_output: Any) -> BeamDispatchExecution:
+    def admit(
+        self, scheduler_output: Any, *, _defer_prefill_control: bool = False
+    ) -> BeamDispatchExecution:
         if self.closed:
             raise RuntimeError("GR session is closed")
         if (
@@ -683,10 +690,23 @@ class GPUBeamStageRunner:
         execution = BeamDispatchExecution(tuple(entries), offset)
         self.pending = execution, slot
         self.previous = stages[0]
-        torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
-        self.device_control[slot, 0, :1].copy_(
-            self.beam.state.num_generated_tokens[: len(self.bindings)].amax().reshape(1)
+        if torch.cuda.is_current_stream_capturing() or not self.last_work.query():
+            torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
+        defer_control = (
+            _defer_prefill_control
+            and len(entries) == 1
+            and entries[0].metadata.kind is GRStageKind.PREFILL
         )
+        if not defer_control:
+            batch_size = len(self.bindings)
+            if not snapshot_admit_control_cuda(
+                self.beam.state.num_generated_tokens,
+                self.device_control[slot, 0],
+                batch_size,
+            ):
+                self.device_control[slot, 0, :1].copy_(
+                    self.beam.state.num_generated_tokens[:batch_size].amax().reshape(1)
+                )
         return execution
 
     def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
@@ -897,7 +917,11 @@ class GPUBeamStageRunner:
         self, scheduler_output: Any, original: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
         previous_kind = self.previous.kind if self.previous is not None else None
-        execution = self.admit(scheduler_output)
+        execution = self.admit(scheduler_output, _defer_prefill_control=True)
+        deferred_prefill_control = (
+            len(execution.entries) == 1
+            and execution.entries[0].metadata.kind is GRStageKind.PREFILL
+        )
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
         )
@@ -913,8 +937,26 @@ class GPUBeamStageRunner:
         for entry in execution.entries:
             m = entry.metadata
             if m.kind is GRStageKind.PREFILL:
-                self.temperatures.fill_(m.beam_params.temperature)
-                self.prefixes.fill_(-1)
+                assert self.pending is not None
+                slot = self.pending[1]
+                batch_size = len(self.bindings)
+                if not (
+                    deferred_prefill_control
+                    and prepare_prefill_stage_cuda(
+                        num_generated=self.beam.state.num_generated_tokens,
+                        control=self.device_control[slot, 0],
+                        temperatures=self.temperatures,
+                        prefixes=self.prefixes,
+                        batch_size=batch_size,
+                        temperature=float(m.beam_params.temperature),
+                    )
+                ):
+                    if deferred_prefill_control:
+                        self.device_control[slot, 0, :1].copy_(
+                            self.beam.state.num_generated_tokens[:batch_size].amax().reshape(1)
+                        )
+                    self.temperatures.fill_(m.beam_params.temperature)
+                    self.prefixes.fill_(-1)
                 self.hidden = None
                 self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
             else:
@@ -1073,18 +1115,26 @@ class GPUBeamStageRunner:
                     self.beam.initialize_from_prefill(candidate_batch)
                 else:
                     self.beam.advance(candidate_batch)
-            state_rows = slice(0, len(self.bindings))
+            batch_size = len(self.bindings)
             control = self.device_control[slot, 0]
-            control[:1].copy_(
-                self.beam.state.num_generated_tokens[state_rows].amax().reshape(1) - control[:1]
-            )
-            control[1:2].copy_(
-                _batch_finished(
-                    self.beam.state.is_finished[state_rows],
-                    self.beam.state.error_code[state_rows],
-                ).reshape(1)
-            )
-            control[2:3].copy_(self.beam.state.error_code[state_rows].amax().reshape(1))
+            if not write_stage_control_cuda(
+                self.beam.state.num_generated_tokens,
+                self.beam.state.is_finished,
+                self.beam.state.error_code,
+                control,
+                batch_size,
+            ):
+                state_rows = slice(0, batch_size)
+                control[:1].copy_(
+                    self.beam.state.num_generated_tokens[state_rows].amax().reshape(1) - control[:1]
+                )
+                control[1:2].copy_(
+                    _batch_finished(
+                        self.beam.state.is_finished[state_rows],
+                        self.beam.state.error_code[state_rows],
+                    ).reshape(1)
+                )
+                control[2:3].copy_(self.beam.state.error_code[state_rows].amax().reshape(1))
             # The fixed-length terminal stage returns one packed payload whose
             # header replaces the separate per-stage control D2H.
             if m.is_last_stage:
@@ -1191,10 +1241,13 @@ class GPUBeamStageRunner:
             raise ValueError("release binding mismatch")
         if self.closed:
             return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("GR release cannot run during CUDA graph capture")
         with self.control_lock:
             if self.pending is not None or any(self.control_busy):
                 raise RuntimeError("GR release requires dispatch and output-consumer drain")
-        torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
+        if not self.last_work.query():
+            torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
@@ -1549,7 +1602,12 @@ def get_stage_runner(
         if slot != item_index:
             raise RuntimeError("GR batch requires contiguous request-major KV slots")
         session = BeamSearchSession(request_id, slot, context)
-        session.begin_session(m.beam_params.beam_width, prompt_tokens, decision_index=item_index)
+        session.begin_session(
+            m.beam_params.beam_width,
+            prompt_tokens,
+            decision_index=item_index,
+            reset_decision=not reuse_beam,
+        )
         sessions.append(session)
         bindings.append(
             BeamRequestBinding(m.session_id, item_index, request_id, item_index, slot, item_index)

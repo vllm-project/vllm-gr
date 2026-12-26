@@ -227,8 +227,14 @@ class CudaStageHooksV2(CudaStageHooks):
             if isinstance(manager, GRPrefillCudaGraphManager)
             else nullcontext()
         )
-        with scope:
-            out = original(worker, scheduler_output, *args, **kwargs)
+        runtime = get_v2_runtime(worker)
+        previous_fast_path = runtime.prefill_fast_path_active
+        runtime.prefill_fast_path_active = True
+        try:
+            with scope:
+                out = original(worker, scheduler_output, *args, **kwargs)
+        finally:
+            runtime.prefill_fast_path_active = previous_fast_path
         state = getattr(worker, "execute_model_state", None)
         if out is not None or state is None or state.hidden_states is None:
             raise RuntimeError(
