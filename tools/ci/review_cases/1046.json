@@ -1,0 +1,65 @@
+{
+  "pr": 1046,
+  "base": "66f81a43cf01892e09728a1ea4567faf8626bb8f",
+  "head": "3f66ca65eeaac25fa2cb90be5eb0967cdd6fe856",
+  "cutoff_utc": "2026-12-12T03:27:30Z",
+  "changed_files": 1,
+  "scope": "Check completed offline Beam requests, active IDs and session state on the Ascend V2 worker after each batch, reusing the engine. Only the existing session test changes at this head. The author reports that V2 already retires completed requests.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/48924954188/job/150473065876",
+    "conclusion": "success",
+    "tested_merge": "a2001791643cc7066c7dda49ac05da00f12b213f"
+  },
+  "other_ci": "Archive job 150473065288 and all nine Python 3.11-3.13 CPU, CUDA and NPU builds in run 48924954186 succeeded.",
+  "artifacts": "No raw worker snapshots, device logs or model weights are bundled.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-12T03:25:07Z",
+      "revision": "Base 66f81a4, tested head unspecified",
+      "observation": "The plan lists python -m pytest --strict-test-levels --run-slow -q tests/e2e/test_onerec_sessions_npu.py with OneRec-1.7B, batches 1, 3 and 4, both constraint modes and both engine process modes. The author reports four passes including output and cleanup assertions on one Ascend 910B4 with vLLM 0.34.0 and vLLM-Ascend 0.34.0rc1."
+    },
+    {
+      "source": "issuecomment-7410958059",
+      "updated_utc": "2026-12-04T12:05:26Z",
+      "revision": "Earlier main and patch, SHAs unspecified",
+      "observation": "The author reported 40 retained requests on main and none after each patched batch."
+    },
+    {
+      "source": "discussion_r4809468663",
+      "updated_utc": "2026-12-05T06:12:48Z",
+      "revision": "d68ba0ace6be72930fabee71ad6edbbc30f2b0f7",
+      "observation": "579 local tests passed. A 910B4 test with one injected cleanup failure completed retirement, returned results and processed another batch on the same worker at B=1 and B=4."
+    },
+    {
+      "source": "issuecomment-7437133671",
+      "updated_utc": "2026-12-05T11:22:37Z",
+      "revision": "56e621a9 on 16c1ff23",
+      "observation": "On Ascend 910B4, the author reported cleanup, recovery from an injected failure and successful subsequent batches at B=1 and B=4."
+    },
+    {
+      "source": "issuecomment-7457166446",
+      "updated_utc": "2026-12-06T12:11:01Z",
+      "revision": "a02a3986",
+      "observation": "The author reported targeted checks passing on Ascend 910B4."
+    },
+    {
+      "source": "discussion_r4820802243",
+      "updated_utc": "2026-12-07T04:12:30Z",
+      "revision": "0103a62f with PR 996",
+      "observation": "Joint validation on 910B4 covered terminal cleanup failure, retirement and the next batch at B=1 and B=4."
+    },
+    {
+      "source": "discussion_r4834296143",
+      "updated_utc": "2026-12-08T00:49:05Z",
+      "revision": "f3f6d0e0 on bccb81da",
+      "observation": "The author reports 653 targeted passes and a full-model session pass at B=1, 3 and 4 on 910B4."
+    },
+    {
+      "source": "discussion_r4896589000",
+      "updated_utc": "2026-12-12T03:25:11Z",
+      "revision": "3f66ca6 referenced in the reply",
+      "observation": "The author reports all four OneRec-1.7B NPU cases passing with consecutive B=1, 3 and 4 batches and V2 worker checks after each batch."
+    }
+  ]
+}

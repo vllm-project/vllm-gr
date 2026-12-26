@@ -1,0 +1,47 @@
+{
+  "pr": 1017,
+  "base": "3daed913966288328ff55e4b554262f6c349070e",
+  "head": "a0abbc601fbc6f92b7402b0d02fa6b84275f4845",
+  "cutoff_utc": "2026-12-06T13:31:47Z",
+  "changed_files": 2,
+  "scope": "Change full-vocabulary CUDA bounded Top-K selection for keep <= 8, interleave tiles and fuse candidate merging, log-softmax and repair checks. Keep partial sums in FP32 and fall back to a row-major launch above 65,535 rows.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/47506919614/job/146099505076",
+    "conclusion": "success",
+    "tested_merge": "c122521f20507608cc8def7c621350ed3ecae967"
+  },
+  "other_ci": "Archive job 146099507713 succeeded. Run 47506919612 had completed 3.12 CUDA and NPU and 3.13 CPU builds successfully. The 3.13 CUDA build was still open. Buildkite 181 was pending. Jenkins GPU build 1257 on a0abbc60 reported failures in the Decode benchmark and benchmark blocking gate (issuecomment-7436844713, 2026-12-05T10:59:00Z). The report did not identify the cause.",
+  "artifacts": "Raw NSYS traces, individual ABBA timings and per-beam outputs are not included.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-04T15:38:53Z",
+      "revision": "26d9b57 for pytest, collection SHA unspecified",
+      "observation": "The author reports 725 tests collected with no unclassified cases. The plan lists pytest --collect-only -q --strict-test-levels tests/kernels/test_beam_topk_cuda.py and pytest -q --tb=short on tests/kernels/{test_beam_topk_cuda,test_async_scheduling_inputs,test_gpu_beam_stage_runner,test_beam_search_runner_cuda,test_beam_session_reuse,attention/test_beam_short_suffix}.py. Each of A100-SXM4-80GB and RTX A6000 recorded 629 passes, 96 skips and zero failures. Cases include repair state across replays, partial tiles, interleaving and launch guards."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-04T15:38:53Z",
+      "revision": "main vs PR1, parity SHAs unspecified",
+      "observation": "For OneRec-1.7B (model cc4d0b5, bfloat16, T=0, beam width 32), both GPUs matched 8/8 prompts and 256/256 beams with a maximum score difference of 1.91e-6."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-04T15:38:53Z",
+      "revision": "26d9b57 vs main (baseline SHA unspecified)",
+      "observation": "The A100 plan separates 200 pooled ABBA runs from three-iteration NSYS traces. Across B=1,4,8 and W=128,256, traces show exact IDs, 1.97x-2.38x i64 Top-K speedup and 3.2%-7.9% less Decode GPU time. At B=8 W=256, Top-K fell from 25.03 to 11.03 ms and Decode from 165.97 to 152.87 ms with a maximum log-probability difference of 3.81e-6. Flash ran at B=1 (1.00x and 0.99x) and fell back to i64 at B=4,8."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-04T15:38:53Z",
+      "revision": "main vs previous FP64 and updated FP32, SHAs unspecified",
+      "observation": "On RTX A6000, FP64 took 2.19x-2.39x the baseline time. FP32 showed 1.80x-2.11x speedup over main with exact IDs on all six shapes."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-04T15:38:53Z",
+      "revision": "main vs PR1, scaling SHAs unspecified",
+      "observation": "The A100 scaling microbenchmark table spans 1.55x-2.12x, including 5.055 to 3.251 ms for B=8 W=128. Its summary reports 1.91x-2.12x. IDs matched through 8,192 rows. B=64 W=256 was excluded due to int32 indexing on main."
+    }
+  ]
+}

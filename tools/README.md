@@ -23,3 +23,8 @@ selection, see the [validation guide](../docs/contributing/ci/local_runner.md).
 | Build a constraint table | Convert a catalog to triples with [build_constraint_triples.py](constraints/build_constraint_triples.py), then compile an artifact for your model and tokenizer with [build_constraint_table.py](constraints/build_constraint_table.py). See the [OneRec quickstart](../docs/getting_started/quickstart.md). |
 | Generate gRPC bindings | Run [generate_grpc_proto.py](codegen/generate_grpc_proto.py) with the pinned `grpcio-tools` from the development dependencies. Pass `--check` to verify the checked-in bindings. |
 | Measure offline A/B performance | Follow the [local A/B guide](AB_Tests/README.md) to compare revisions in separate checkouts and virtual environments using the same CUDA device, model, dataset and catalog. |
+
+## Prepare a historical PR for independent review
+
+Use the [review cases](ci/review_cases/README.md) to export a pinned diff,
+review-time evidence and a separate blank maintainer annotation.
