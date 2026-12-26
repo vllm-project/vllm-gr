@@ -184,12 +184,26 @@ The reference computes log-softmax in FP64 so that small probabilities
 across a large vocabulary contribute to each parent's denominator. It rounds
 selected log probabilities to FP32 before accumulating beam scores in FP32.
 
-For strict path comparisons, use inputs with a unique Top-K cutoff at each
-step. If paths diverge, check whether the first difference occurs at a
-tied cutoff before investigating the cache. With equal logits for legal IDs
-`[1, 3]` and width 1, the reference and the CUDA constrained Top-K kernel
-keep ID 1 because it comes first in the table. A backend without deterministic
-tie-breaking may keep ID 3 at the same score, changing all later prefixes.
+For strict path comparisons, choose inputs with clear gaps between logits
+at each parent's Top-K cutoff and between cumulative scores at the global
+beam cutoff and in the final ranking.
+
+At the first divergence, check for an exact tie at the per-parent cutoff.
+With equal logits for legal IDs `[1, 3]` and width 1, the reference and the
+CUDA constrained Top-K kernel keep ID 1 because it comes first in the table.
+A backend without deterministic tie-breaking may keep ID 3 at the same
+score, changing all later prefixes.
+
+Even when both implementations select the same token IDs for each parent,
+rounding differences between CUDA's FP32 logsumexp and the reference's
+FP64 log-softmax can reverse close rankings across parents. Before
+investigating recurrent state or the KV cache, compare the gap in
+`cumulative_logprob` with the scoring differences between implementations.
+
+- If only the final order differs, compare the paths that swapped ranks.
+- If different paths survive at beam width `W`, compare ranks `W` and
+  `W + 1` before pruning. The trace only records survivors, so you may
+  need to recompute the discarded path's score.
 
 The output records input IDs, file digests, model dtype and search settings.
 Each list in `trace` contains only live paths, with zero-based `parent` indices
