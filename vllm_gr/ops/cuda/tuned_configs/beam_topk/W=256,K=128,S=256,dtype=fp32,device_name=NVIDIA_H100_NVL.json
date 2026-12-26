@@ -1,0 +1,29 @@
+{
+  "triton_version": "3.9.0",
+  "spec_version": 1,
+  "timing": "eager",
+  "1": {
+    "LOCAL_TILE_SIZE": 4096,
+    "local_num_warps": 16,
+    "fan_in": 8,
+    "merge_num_warps": 16
+  },
+  "2": {
+    "LOCAL_TILE_SIZE": 4096,
+    "local_num_warps": 16,
+    "fan_in": 8,
+    "merge_num_warps": 16
+  },
+  "4": {
+    "LOCAL_TILE_SIZE": 4096,
+    "local_num_warps": 16,
+    "fan_in": 8,
+    "merge_num_warps": 16
+  },
+  "8": {
+    "LOCAL_TILE_SIZE": 4096,
+    "local_num_warps": 16,
+    "fan_in": 8,
+    "merge_num_warps": 16
+  }
+}
