@@ -28,10 +28,16 @@ python tools/ci/prepare_review_case.py 1046 --output "$work/1046"
 ```
 
 If a commit is missing, run the printed `git fetch` command for those exact
-SHAs and retry. Never substitute a branch or the latest PR head. The tool checks
-the merge base and file count, then exports `git diff -M50% --binary base...head`
-without checking out or running candidate code. It ignores `GIT_DIFF_OPTS`,
-user and system attributes, custom file ordering and blank-line suppression.
+SHAs and retry. Never substitute a branch or the latest PR head. The tool
+validates field names and types before export so that text fields cannot
+contain nested annotations. It checks the merge base and file count, then
+exports `git diff -M50% --binary base...head` without checking out or running
+candidate code.
+
+The tool runs Git in a temporary bare repository that reads the clone's
+objects. It uses attributes from the pinned base and ignores the clone's
+`.git/info/attributes`, user and system attributes, `GIT_DIFF_OPTS`,
+custom file ordering and blank-line suppression.
 It pins three context lines, zero inter-hunk context and the Myers algorithm
 with the indent heuristic. The binary patch for 1060 includes the JPEG.
 No network or device access is needed with local objects.

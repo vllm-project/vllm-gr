@@ -8,35 +8,46 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 CASES = Path(__file__).with_name("review_cases")
 
 
-def check_fields(record: dict[str, Any], *fields: str) -> None:
-    # Fail closed if someone adds private annotation fields to a snapshot.
+def check_fields(record: object, **fields: type) -> None:
+    if not isinstance(record, dict):
+        raise ValueError("Expected a JSON object")
     if set(record) != set(fields):
         raise ValueError(f"Unexpected or missing fields: {sorted(set(record) ^ set(fields))}")
+    # A nested object in a text field could carry private annotations.
+    for key, expected in fields.items():
+        if type(record[key]) is not expected:
+            raise ValueError(f"Expected {expected.__name__} for {key}")
 
 
 def load_case(pr: int) -> dict[str, Any]:
     case: dict[str, Any] = json.loads((CASES / f"{pr}.json").read_text(encoding="utf-8"))
     check_fields(
         case,
-        "pr",
-        "base",
-        "head",
-        "cutoff_utc",
-        "changed_files",
-        "scope",
-        "static_check",
-        "other_ci",
-        "artifacts",
-        "author_evidence",
+        pr=int,
+        base=str,
+        head=str,
+        cutoff_utc=str,
+        changed_files=int,
+        scope=str,
+        static_check=dict,
+        other_ci=str,
+        artifacts=str,
+        author_evidence=list,
     )
-    check_fields(case["static_check"], "url", "conclusion", "tested_merge")
+    check = case["static_check"]
+    merge_type: type = str
+    if check.get("conclusion") == "action_required":
+        merge_type = type(None)
+    check_fields(check, url=str, conclusion=str, tested_merge=merge_type)
     if case["pr"] != pr:
         raise ValueError("Case number does not match the file name")
     for key in ("base", "head"):
@@ -45,25 +56,39 @@ def load_case(pr: int) -> dict[str, Any]:
             raise ValueError(f"Expected a full commit SHA for {key}")
     cutoff = datetime.strptime(case["cutoff_utc"], "%Y-%m-%dT%H:%M:%SZ")
     for report in case["author_evidence"]:
-        check_fields(report, "source", "updated_utc", "revision", "observation")
+        check_fields(report, source=str, updated_utc=str, revision=str, observation=str)
         if datetime.strptime(report["updated_utc"], "%Y-%m-%dT%H:%M:%SZ") > cutoff:
             raise ValueError(f"Evidence after cutoff in {report['source']}")
     return case
 
 
 def read_patch(repo: Path, base: str, head: str, changed_files: int) -> bytes:
-    env = {
-        **os.environ,
-        "GIT_NO_LAZY_FETCH": "1",
-        "GIT_ATTR_NOSYSTEM": "1",
-        "GIT_ATTR_SOURCE": base,
-    }
-    # GIT_DIFF_OPTS can override even an explicit --unified on the command line.
-    env.pop("GIT_DIFF_OPTS", None)
+    # Inherited GIT_DIR or GIT_DIFF_OPTS can override the repository or patch options.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_NO_LAZY_FETCH="1",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_ATTR_SOURCE=base,
+    )
+    objects = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd=repo, env=env
+    )
+    # info/attributes takes precedence even over GIT_ATTR_SOURCE. Share only objects.
+    with TemporaryDirectory() as directory:
 
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=repo, env=env)
+        def git(*args: str) -> bytes:
+            return subprocess.check_output(
+                ["git", "--no-replace-objects", *args], cwd=directory, env=env
+            )
 
+        git("init", "--bare", "--quiet", "--template=")
+        (Path(directory) / "objects/info/alternates").write_bytes(objects)
+        return _diff(git, base, head, changed_files)
+
+
+def _diff(git: Callable[..., bytes], base: str, head: str, changed_files: int) -> bytes:
     try:
         ancestor = git("merge-base", base, head).decode().strip()
     except subprocess.CalledProcessError as error:

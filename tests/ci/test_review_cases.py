@@ -71,6 +71,21 @@ def test_reject_private_labels_late_evidence_and_moving_refs(
         cases.load_case(918)
 
 
+def test_prepare_rejects_nested_labels_before_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = cases.load_case(1046)
+    report = case["author_evidence"][0]
+    report["observation"] = {"text": report["observation"], "severity": "private"}
+    monkeypatch.setattr(cases, "CASES", tmp_path)
+    (tmp_path / "1046.json").write_text(json.dumps(case), encoding="utf-8")
+
+    output = tmp_path / "packet"
+    with pytest.raises(ValueError, match="observation"):
+        cases.prepare(1046, output, tmp_path)
+    assert not output.exists()
+
+
 def _init_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
     # Keep the temporary commits independent of the invoking hook's index and config.
     for name in list(os.environ):
@@ -148,7 +163,7 @@ def test_patch_ignores_blank_line_order_and_attribute_preferences(
     git = _init_git(tmp_path, monkeypatch)
     for revision in ("base", "head"):
         for name in ("a.txt", "b.txt"):
-            (tmp_path / name).write_text(f"first\n\n{revision}\n")
+            (tmp_path / name).write_bytes(f"first\n\n{revision}\n".encode())
         git("add", "a.txt", "b.txt")
         git("commit", "-qm", revision)
     base, head = git("rev-parse", "HEAD^"), git("rev-parse", "HEAD")
@@ -166,6 +181,25 @@ def test_patch_ignores_blank_line_order_and_attribute_preferences(
     attributes.write_text("*.txt -diff\n")
     git("config", "core.attributesFile", str(attributes))
     assert cases.read_patch(tmp_path, base, head, 2) == expected
+
+
+def test_patch_ignores_repository_local_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = _init_git(tmp_path, monkeypatch)
+    for revision in ("base", "head"):
+        (tmp_path / "example.py").write_bytes(f"value = '{revision}'\n".encode())
+        git("add", "example.py")
+        git("commit", "-qm", revision)
+    base, head = git("rev-parse", "HEAD^"), git("rev-parse", "HEAD")
+    expected = cases.read_patch(tmp_path, base, head, 1)
+    assert b"+value = 'head'" in expected
+
+    attributes = tmp_path / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_bytes(b"*.py -diff\n")
+    assert cases.read_patch(tmp_path, base, head, 1) == expected
+    assert attributes.read_bytes() == b"*.py -diff\n"
 
 
 def test_prepare_keeps_private_labels_separate(
