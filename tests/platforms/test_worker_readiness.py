@@ -4,6 +4,7 @@
 
 from collections import deque
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -498,14 +499,17 @@ def test_live_trie_count_is_part_of_the_worker_agreement() -> None:
 
 
 @pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
-def test_hybrid_readiness_compares_layers_independently_of_group_ids(
+def test_hybrid_readiness_checks_native_block_table_order(
     monkeypatch: pytest.MonkeyPatch,
     moe: bool,
 ) -> None:
     from tests.helpers.cuda_platform import CudaGRPlatform
     from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
     from vllm_gr.models import get_beam_model_spec
-    from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+    from vllm_gr.v1.beam.kv_cache_mapping import (
+        BeamKVCacheMapping,
+        get_beam_kv_cache_mapping,
+    )
 
     platform = CudaGRPlatform()
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
@@ -522,18 +526,44 @@ def test_hybrid_readiness_compares_layers_independently_of_group_ids(
     worker_cache = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
     runner._gr_beam_kv_cache_mapping = get_beam_kv_cache_mapping(model_spec, worker_cache)
     report = readiness.worker_backend_readiness(instance)
-    scheduler_cache = KVCacheConfig(
-        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups[1:] + groups[:1]
-    )
-    mapping = get_beam_kv_cache_mapping(model_spec, scheduler_cache)
+
+    def scheduler_mapping(ordered_groups: list[KVCacheGroup]) -> BeamKVCacheMapping:
+        cache = replace(worker_cache, kv_cache_groups=ordered_groups)
+        return get_beam_kv_cache_mapping(model_spec, cache)
+
+    # A different traversal within a block table is harmless.
+    reordered_layers = [
+        replace(group, kv_cache_specs=dict(reversed(group.kv_cache_specs.items())))
+        for group in groups
+    ]
     engine = SimpleNamespace(
         vllm_config=value,
-        scheduler=SimpleNamespace(beam_kv_cache_mapping=mapping),
+        scheduler=SimpleNamespace(beam_kv_cache_mapping=scheduler_mapping(reordered_layers)),
         model_executor=SimpleNamespace(collective_rpc=Mock(return_value=[report])),
         batch_queue=deque(maxlen=2),
         batch_queue_size=2,
     )
     assert readiness.verify_engine_backend_readiness(engine) == 1
-    report["beam_kv_cache"]["full_attention_layer_indices"].pop()
-    with pytest.raises(RuntimeError, match="disagree on the Beam KV cache"):
-        readiness.verify_engine_backend_readiness(engine)
+
+    # A 17-token prompt needs two full-attention blocks but only one GDN slot.
+    # Swapping the two GDN tables alone also changes which layers own each slot.
+    first, full, last = groups
+    block_size = first.block_size * 2
+    resized = replace(
+        first,
+        block_size=block_size,
+        kv_cache_specs={
+            name: replace(spec, block_size=block_size)
+            for name, spec in first.kv_cache_specs.items()
+        },
+    )
+    merged = replace(first, kv_cache_specs={**first.kv_cache_specs, **last.kv_cache_specs})
+    for mismatch in (
+        [full, last, first],
+        [last, full, first],
+        [resized, full, last],
+        [merged, full],
+    ):
+        engine.scheduler.beam_kv_cache_mapping = scheduler_mapping(mismatch)
+        with pytest.raises(RuntimeError, match="disagree on the Beam KV cache"):
+            readiness.verify_engine_backend_readiness(engine)

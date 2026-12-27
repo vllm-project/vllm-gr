@@ -149,8 +149,10 @@ decoders. A hybrid decoder currently requires `prefill_only`. Its frontend
 validates the single-step contract from the snapshot without discovering a
 local device. EngineCore and the Worker recheck the local platform and mode.
 The Worker validates the actual cache tensors during KV initialization.
-Readiness checks compare layer indices and full-attention block size with
-the Scheduler, allowing group IDs to differ between processes.
+The native Worker consumes `SchedulerOutput` block IDs by group position.
+At startup the Scheduler and Worker must agree on the ordered cache groups,
+including each group's kind, block size and decoder layer indices. Iteration
+order within a group can differ. A mismatch stops startup before dispatch.
 
 [v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) owns `BeamLimits`
 and the portable admission checks used by frontends and EngineCore.

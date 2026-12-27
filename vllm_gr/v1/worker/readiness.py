@@ -14,21 +14,16 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
 
 
-def beam_kv_cache_summary(mapping: BeamKVCacheMapping) -> dict[str, Any]:
-    """Compare logical layer roles across processes without exporting local group IDs."""
-    return {
-        "full_attention_block_size": mapping.full_attention_block_size,
-        "full_attention_layer_indices": [
-            layer.layer_idx
-            for layer in mapping.layers
-            if layer.kv_cache_group_id == mapping.full_attention_group_id
-        ],
-        "gdn_layer_indices": [
-            layer.layer_idx
-            for layer in mapping.layers
-            if layer.kv_cache_group_id != mapping.full_attention_group_id
-        ],
-    }
+def beam_kv_cache_summary(mapping: BeamKVCacheMapping) -> list[dict[str, Any]]:
+    """Report groups in the order used by native SchedulerOutput block IDs."""
+    return [
+        {
+            "kind": group.kind.value,
+            "block_size": group.block_size,
+            "layer_indices": list(group.layer_indices),
+        }
+        for group in mapping.groups
+    ]
 
 
 def _runtime_versions() -> dict[str, str | None]:

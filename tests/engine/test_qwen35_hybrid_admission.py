@@ -14,6 +14,7 @@ from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import SchedulerConfigStub
 from tests.helpers.qwen35_kv import qwen35_model_config
+from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.config.parser import resolve_startup_config
 from vllm_gr.models import get_beam_model_spec
@@ -162,6 +163,26 @@ def test_reject_vision_inputs(monkeypatch: pytest.MonkeyPatch, moe: bool) -> Non
     config.model_config.multimodal_config.language_model_only = False
     with pytest.raises(ValueError, match="hybrid Beam|Qwen3.5"):
         validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_reject_language_only_wrapper_with_mm_embeds(
+    monkeypatch: pytest.MonkeyPatch, moe: bool
+) -> None:
+    config = _config(monkeypatch, moe=moe)
+    model = config.model_config
+    # vLLM keeps multimodal input support when embeddings can bypass the encoder.
+    model.multimodal_config.enable_mm_embeds = True
+    model.supports_multimodal_inputs = True
+    with pytest.raises(ValueError, match="multimodal inputs"):
+        get_local_beam_limits(config, CudaGRPlatform())
+
+
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
+def test_cuda_hybrid_requires_worker_decision(monkeypatch: pytest.MonkeyPatch, moe: bool) -> None:
+    config = _config(monkeypatch, moe=moe, deployment={"worker_decision": False})
+    with pytest.raises(ValueError, match="worker_decision=True"):
+        get_local_beam_limits(config, CudaGRPlatform())
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -328,13 +349,14 @@ def test_driver_selects_mode_before_publication(monkeypatch: pytest.MonkeyPatch,
     from vllm_gr.config.scheduler import GR_ASYNC_SCHEDULER
     from vllm_gr.engine import arg_utils
 
-    config = _config(monkeypatch, moe=moe)
+    config = _config(monkeypatch, moe=moe, deployment={"worker_decision": None})
     args = SimpleNamespace(additional_config=config.additional_config.copy())
     config.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
     config.additional_config["vllm_gr_limits"] = {"execution_mode": "obsolete"}
     monkeypatch.setattr(arg_utils, "origin_create_engine_config", lambda *args: config)
     monkeypatch.setattr(arg_utils, "get_current_gr_platform", CudaGRPlatform)
     engine_config = arg_utils.create_engine_config(args)
+    assert GRConfig.from_vllm_config(engine_config).beam_worker_decision is True
     assert engine_config.scheduler_config.scheduler_cls == GR_ASYNC_SCHEDULER
     assert engine_config.additional_config["vllm_gr_limits"]["execution_mode"] == "prefill_only"
     verify_hybrid_beam_limits(engine_config)

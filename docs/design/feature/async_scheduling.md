@@ -123,6 +123,9 @@ For Gated DeltaNet (GDN), vLLM's `MambaStateShapeCalculator` determines
 the expected convolution and recurrent state shapes, including convolution
 axis order. The CUDA Worker checks the tensors against these entries and
 the dtypes from `MambaStateDtypeCalculator` before making the pools available.
+Each SSM slot must be contiguous and disjoint from the next. Backends that
+use vLLM's `scatter_states` also require a 16-byte aligned starting offset
+and stride between slots. Aligned padding between slots is valid.
 
 Prefill produces the only output token, so the reservation covers the prompt.
 The native coordinator budgets every group. Each GDN layer stores its
@@ -131,6 +134,7 @@ convolution history and recurrent state in the same native Mamba cache slot.
 The dispatch holds references to all groups until the corresponding work
 completes. Native scheduling metadata retains every group. Only the
 full-attention group's block IDs appear in `GRStageMetadata.kv_blocks`.
+The native block tables use the same group order on both sides of dispatch.
 The Worker uses decoder layer order for Beam pool indices and leaves both
 GDN states on the native Prefill path. No branch state is copied or reordered.
 

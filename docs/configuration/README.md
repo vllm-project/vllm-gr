@@ -179,6 +179,8 @@ native decoder, including expert routing for MoE models.
 Each request supplies one text prompt and returns the top `width` next
 tokens. The engine rejects longer generations before allocation.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly.
+Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
+the Top-K workspace during model loading.
 The complete prompt must fit in one scheduling iteration. Leave
 `dynamic_beam_widths` and `per_parent_beam_widths` unset, even for a one-entry
 schedule. To return fewer results without changing the search width, set
@@ -227,12 +229,15 @@ with GRLLM(
     print([(s.tokens[-1], s.cum_logprob) for s in result.sequences])
 ```
 
-Use `language_model_only=True` for the multimodal wrappers. Multimodal input,
+Use `language_model_only=True` for the multimodal wrappers and leave
+`enable_mm_embeds=False`. Precomputed embeddings keep the multimodal input
+path active even when the vision encoder is disabled. Multimodal input,
 multi-rank execution, quantization, User KV, constraint tables and graph
 replay are unsupported. The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
 reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
 and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
-be tested independently.
+be tested independently. A separate native vLLM process supplies the
+full-vocabulary logits for comparison at Beam widths 1, 4 and 20.
 
 ## ModelRunner selection
 

@@ -14,7 +14,7 @@ from vllm_gr.models.beam_model_spec import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpecKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,19 +25,27 @@ class BeamKVCacheLayer:
 
 
 @dataclass(frozen=True, slots=True)
+class BeamKVCacheGroup:
+    kind: KVCacheSpecKind
+    block_size: int
+    layer_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BeamKVCacheMapping:
     full_attention_group_id: int
-    full_attention_block_size: int
+    groups: tuple[BeamKVCacheGroup, ...]
     layers: tuple[BeamKVCacheLayer, ...]
+
+    @property
+    def full_attention_block_size(self) -> int:
+        return self.groups[self.full_attention_group_id].block_size
 
     @property
     def full_attention_layer_names(self) -> tuple[str, ...]:
         """Pool order follows decoder depth, independent of cache group order."""
-        return tuple(
-            layer.layer_name
-            for layer in self.layers
-            if layer.kv_cache_group_id == self.full_attention_group_id
-        )
+        group = self.groups[self.full_attention_group_id]
+        return tuple(self.layers[i].layer_name for i in group.layer_indices)
 
 
 def get_beam_kv_cache_mapping(
@@ -49,10 +57,10 @@ def get_beam_kv_cache_mapping(
     from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpecKind, MambaSpec
 
-    groups = kv_cache_config.kv_cache_groups
+    groups: list[BeamKVCacheGroup] = []
     full_attention_group_id = None
     layers: dict[int, BeamKVCacheLayer] = {}
-    for kv_cache_group_id, group in enumerate(groups):
+    for kv_cache_group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         kv_cache_specs = group.kv_cache_specs
         if not kv_cache_specs or group.block_size <= 0 or group.host_resident:
             raise ValueError("Beam requires nonempty device KV groups with positive block size")
@@ -61,6 +69,7 @@ def get_beam_kv_cache_mapping(
             if full_attention_group_id is not None:
                 raise ValueError("Beam can publish only one full-attention block table")
             full_attention_group_id = kv_cache_group_id
+        layer_indices = []
         for layer_name, kv_cache_spec in kv_cache_specs.items():
             layer = model_spec.get_layer(layer_name)
             if kv_cache_spec.block_size != group.block_size:
@@ -95,11 +104,15 @@ def get_beam_kv_cache_mapping(
             layers[layer.layer_idx] = BeamKVCacheLayer(
                 layer.layer_idx, layer_name, kv_cache_group_id
             )
+            layer_indices.append(layer.layer_idx)
+        # Native block IDs are positional across groups. Only layer order within a group
+        # can differ between the Scheduler and Worker.
+        groups.append(BeamKVCacheGroup(cache_kind, group.block_size, tuple(sorted(layer_indices))))
 
     if full_attention_group_id is None or len(layers) != len(model_spec.layers):
         raise ValueError("Incomplete Beam KV cache mapping")
     return BeamKVCacheMapping(
         full_attention_group_id=full_attention_group_id,
-        full_attention_block_size=groups[full_attention_group_id].block_size,
+        groups=tuple(groups),
         layers=tuple(layers[i] for i in range(len(layers))),
     )

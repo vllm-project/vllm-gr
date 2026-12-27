@@ -63,6 +63,8 @@ def validate_cuda_hybrid_beam_config(vllm_config: VllmConfig) -> None:
         or gr.attention_backend is not GRAttentionBackend.CUSTOM
     ):
         raise ValueError("Hybrid Beam requires CUDA V2 with CUSTOM attention")
+    if gr.beam_worker_decision is not True:
+        raise ValueError("CUDA hybrid Beam requires worker_decision=True")
     model_config = vllm_config.model_config
     if not model_config.enforce_eager or str(model_config.dtype) != "torch.bfloat16":
         raise ValueError("CUDA hybrid Beam requires enforce_eager=True and BF16")

@@ -157,6 +157,7 @@ def qwen35_worker(request):
             else:
                 layer = Mock(spec=QwenGatedDeltaNetAttention)
                 layer.get_attn_backend.return_value = QwenGDNAttentionBackend
+                layer.gdn_prefill_backend = "triton"
                 layer.kv_cache = tuple(
                     torch.empty((2, *shape), dtype=dtype, device=worker.device)
                     for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)
@@ -227,6 +228,8 @@ def test_qwen35_prefill_keeps_native_gdn_and_uses_full_attention_kv(qwen35_worke
         ("conv_shape", "conv_state"),
         ("ssm_dtype", "ssm_state"),
         ("ssm_device", "ssm_state"),
+        ("ssm_layout", "ssm_state slot layout"),
+        ("ssm_offset", "ssm_state requires 16-byte alignment"),
         ("full_attention", "CUDA Beam attention"),
         ("kv_blocks", "KV cache"),
         ("pool_shape", "CUDA Beam attention"),
@@ -249,6 +252,12 @@ def test_hybrid_beam_rejects_invalid_cache_at_initialization(qwen35_worker, fail
         gdn.kv_cache = (conv_state, ssm_state.bfloat16())
     elif failure == "ssm_device":
         gdn.kv_cache = (conv_state, torch.empty_like(ssm_state, device="cpu"))
+    elif failure == "ssm_layout":
+        # Preserve shape and last stride while making the slot non-contiguous.
+        gdn.kv_cache = (conv_state, ssm_state.transpose(1, 2).contiguous().transpose(1, 2))
+    elif failure == "ssm_offset":
+        storage = ssm_state.new_empty((ssm_state.numel() + 1,))
+        gdn.kv_cache = (conv_state, storage[1:].view_as(ssm_state))
     elif failure == "full_attention":
         full_attention.impl = object()
     elif failure == "kv_blocks":

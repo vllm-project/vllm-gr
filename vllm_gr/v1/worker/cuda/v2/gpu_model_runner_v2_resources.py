@@ -65,6 +65,20 @@ def get_v2_runtime(worker: Any) -> V2RuntimeState:
     return cast(V2RuntimeState, runtime)
 
 
+def _validate_gdn_ssm_layout(state: torch.Tensor, prefill_backend: str | None, name: str) -> None:
+    # Native pages can include padding between slots. Each slot holds one dense state.
+    slot = state[0]
+    if not slot.is_contiguous() or state.stride(0) < slot.numel():
+        raise ValueError(f"Invalid CUDA GDN ssm_state slot layout for {name}")
+    # FlashInfer updates the pool in place. Other vLLM GDN prefill backends
+    # call scatter_states, which requires 16-byte alignment for every row.
+    if prefill_backend != "flashinfer" and (
+        state.storage_offset() * state.element_size() % 16
+        or state.stride(0) * state.element_size() % 16
+    ):
+        raise ValueError(f"CUDA GDN ssm_state requires 16-byte alignment for {name}")
+
+
 def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCacheMapping) -> None:
     """Check the native CUDA views before publishing any Beam pool indices."""
     from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -151,6 +165,7 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
                     or state.stride(-1) != 1
                 ):
                     raise ValueError(f"Invalid CUDA GDN {component} for {name}")
+            _validate_gdn_ssm_layout(ssm_state, getattr(layer, "gdn_prefill_backend", None), name)
         else:
             raise ValueError(f"Unsupported Beam layer for {name}")
 

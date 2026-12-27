@@ -35,6 +35,10 @@ def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
             multimodal_config, "mm_encoder_only", False
         ):
             raise ValueError("Qwen3.5 Beam requires language_model_only=True")
+        # Precomputed embeddings can keep the multimodal input path active
+        # even when vLLM skips the vision encoder.
+        if getattr(model_config, "supports_multimodal_inputs", False):
+            raise ValueError("Qwen3.5 Beam does not support multimodal inputs")
     elif getattr(model_config, "is_multimodal_model", False):
         raise ValueError("Qwen3.5 Beam requires a text decoder")
 

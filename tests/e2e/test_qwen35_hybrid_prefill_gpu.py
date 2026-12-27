@@ -1,23 +1,96 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Real Qwen3.5 dense and MoE text decoders through CUDA V2 and the public Beam API."""
+"""Compare Qwen3.5 CUDA V2 Beam prefill with an independent native vLLM run."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
 from tests.helpers.qwen35_kv import qwen35_model_config
 
+if TYPE_CHECKING:
+    import torch
+
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
 
+_PROMPTS = ([4, 5], list(range(17)), list(range(128)), list(range(200)), [4, 5])
 
-def _run(model_env: str, width: int) -> None:
+
+def _engine_args(model_env: str) -> dict[str, Any]:
+    return dict(
+        model=os.environ[model_env],
+        language_model_only=True,
+        dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        enforce_eager=True,
+        async_scheduling=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        disable_hybrid_kv_cache_manager=False,
+        max_num_seqs=1,
+        max_num_batched_tokens=512,
+        max_model_len=512,
+        kv_cache_memory_bytes=1024**3,
+        seed=0,
+    )
+
+
+def _run_native(model_env: str, path: Path) -> None:
+    import torch
+    from vllm import LLM, SamplingParams
+
+    # Use the public API in a fresh process with the GR plugin disabled.
+    llm = LLM(**_engine_args(model_env), logprobs_mode="raw_logits", max_logprobs=-1)
+    try:
+        assert "vllm_gr.plugin" not in sys.modules
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        params = SamplingParams(
+            max_tokens=1, temperature=0.0, ignore_eos=True, detokenize=False, logprobs=-1
+        )
+        rows = []
+        for ids in _PROMPTS:
+            (output,) = llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
+            (completion,) = output.outputs
+            assert completion.logprobs is not None
+            (raw,) = completion.logprobs
+            assert len(raw) == vocab_size
+            # vLLM returns a map keyed by token ID, in sampling order.
+            rows.append(
+                torch.tensor([raw[i].logprob for i in range(vocab_size)], dtype=torch.float32)
+            )
+        torch.save(torch.stack(rows), path)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+def _check_parity(
+    native: torch.Tensor,
+    actual: torch.Tensor,
+    width: int,
+    tokens: list[int],
+    scores: list[float],
+) -> None:
+    import torch
+
+    # Compare every logit before testing selection, including tokens outside Top-K.
+    torch.testing.assert_close(actual.float().cpu(), native, rtol=0, atol=0)
+    # Equal logits rank by ascending token ID, including ties across the cutoff.
+    winners = native.argsort(descending=True, stable=True)[:width]
+    assert tokens == winners.tolist(), (tokens, winners.tolist())
+    expected = native.log_softmax(-1)[winners]
+    torch.testing.assert_close(
+        torch.tensor(scores, dtype=torch.float32), expected, rtol=0, atol=1e-5
+    )
+
+
+def _run_gr(model_env: str, path: Path, width: int) -> None:
     import torch
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -42,21 +115,10 @@ def _run(model_env: str, width: int) -> None:
     params = BeamSearchParams(
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
+    reference = torch.load(path, map_location="cpu", weights_only=True)
     with GRLLM(
-        model=os.environ[model_env],
-        language_model_only=True,
-        dtype="bfloat16",
-        mamba_ssm_cache_dtype="float32",
-        enforce_eager=True,
-        async_scheduling=True,
-        enable_prefix_caching=False,
-        enable_chunked_prefill=False,
-        disable_hybrid_kv_cache_manager=False,
+        **_engine_args(model_env),
         attention_config={"backend": "CUSTOM"},
-        max_num_seqs=1,
-        max_num_batched_tokens=512,
-        max_model_len=512,
-        kv_cache_memory_bytes=1024**3,
         gr=dict(
             beam_width=[width],
             candidate_width=[width],
@@ -74,15 +136,14 @@ def _run(model_env: str, width: int) -> None:
         model_config = llm.llm_engine.model_config
         assert model_config.is_moe == expected_model.is_moe
         assert list(model_config.hf_text_config.layer_types) == layer_types
-        short = [4, 5]
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
-                [{"prompt_token_ids": short}],
+                [{"prompt_token_ids": _PROMPTS[0]}],
                 BeamSearchParams(beam_width=width, max_tokens=2, ignore_eos=True),
             )
         assert not llm.llm_engine.has_unfinished_requests()
         runs = []
-        for ids in (short, list(range(128)), short):
+        for ids, native in zip(_PROMPTS, reference, strict=True):
             seen.clear()
             logits = []
             prefill = CudaStageHooksV2.prefill_logits
@@ -113,37 +174,55 @@ def _run(model_env: str, width: int) -> None:
             assert all(s.tokens[:-1] == ids and s.finish_reason == "length" for s in seqs)
             tokens = [s.tokens[-1] for s in seqs]
             scores = [s.cum_logprob for s in seqs]
-            assert len(tokens) == len(set(tokens)) == width
             (row,) = logits
-            logprobs = row[0].float().log_softmax(-1)
-            # Compare scores at the selected IDs and ranks, allowing tied logits.
-            expected = logprobs.topk(width).values
-            assert torch.equal(logprobs[tokens], expected)
-            assert scores == pytest.approx(expected.tolist(), abs=1e-5)
+            (actual,) = row
+            _check_parity(native, actual, width, tokens, scores)
             runs.append((tokens, scores))
         assert runs[0] == runs[-1]
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "model_env",
-    [
+def _run_engine(model_env: str, path: Path, width: int | None = None) -> None:
+    argv = [sys.executable, "-m", "tests.e2e.test_qwen35_hybrid_prefill_gpu", model_env, str(path)]
+    env = {**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
+    if width is None:
+        env["VLLM_PLUGINS"] = ""
+    else:
+        argv.append(str(width))
+    subprocess.run(argv, env=env, check=True, timeout=840)
+
+
+@pytest.fixture(  # type: ignore[misc]
+    scope="module",
+    params=[
         pytest.param("VLLM_GR_QWEN35_MODEL", id="0.8B"),
         pytest.param("VLLM_GR_QWEN35_MOE_MODEL", id="35B-A3B"),
     ],
 )
-@pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]
-@pytest.mark.timeout(600)  # type: ignore[misc]
-def test_qwen35_hybrid_prefill(model_env: str, width: int) -> None:
+def native_logits(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[str, Path]:
+    model_env = request.param
     if not os.environ.get(model_env):
         pytest.skip(f"Set {model_env} to the local Qwen3.5 checkpoint")
-    # Isolate distributed state and install observers in the same process as the Worker.
-    subprocess.run(
-        [sys.executable, "-m", "tests.e2e.test_qwen35_hybrid_prefill_gpu", model_env, str(width)],
-        env={**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"},
-        check=True,
-        timeout=540,
-    )
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("Qwen3.5 hybrid Beam requires CUDA")
+    # Release the native model before any GR run and reuse its logits across widths.
+    path = tmp_path_factory.mktemp("qwen35") / "native.pt"
+    _run_engine(model_env, path)
+    return model_env, path
+
+
+@pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]
+@pytest.mark.timeout(1800)  # type: ignore[misc]
+def test_qwen35_hybrid_prefill(native_logits: tuple[str, Path], width: int) -> None:
+    model_env, path = native_logits
+    _run_engine(model_env, path, width)
 
 
 if __name__ == "__main__":
-    _run(sys.argv[1], int(sys.argv[2]))
+    if len(sys.argv) == 3:
+        _run_native(sys.argv[1], Path(sys.argv[2]))
+    else:
+        _run_gr(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]))
