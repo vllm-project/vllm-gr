@@ -11,8 +11,8 @@ Lines (all prefixed ``DIAG1136``) that describe one Prefill FULL graph step:
 
     FULL_WARMUP_BEGIN    the eager warmup forward is about to be launched
     FULL_WARMUP_END      its host-side launch returned
-    FULL_INPUTS_READY    the capture inputs were rebuilt; the capture's own
-                         ``torch.cuda.synchronize()`` follows directly
+    FULL_INPUTS_READY    the capture inputs were rebuilt after warmup, or
+                         graph entry was reached without a warmup
     FULL_GRAPH_ENTER_SYNC_BEGIN / _OK   that synchronize started / returned
     LAYER_SYNC_BEGIN / _OK / _FAIL      ``layersync`` only: one attention call
 """
@@ -61,7 +61,13 @@ def install(mode: str) -> None:
     from vllm_gr.v1.attention.backends.cuda import beam_attn as cuda_beam_attn
     from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
 
-    state = {"pass_index": 0, "eager_full": False, "layer": 0, "expect_graph_enter": False}
+    state = {"pass_index": 0, "eager_full": False, "layer": 0, "pending_tokens": 0, "warmed": False}
+
+    def inputs_ready():
+        _log(
+            f"FULL_INPUTS_READY pass={state['pass_index']} "
+            f"tokens={state['pending_tokens']} {_memory()}"
+        )
 
     original_plan_capture = prefill.GRPrefillCudaGraphManager.capture
 
@@ -91,46 +97,53 @@ def install(mode: str) -> None:
         progress_bar_desc="Capturing CUDA graphs",
         stream=None,
     ):
-        def factory(desc, warmup):
-            inner = create_forward_fn(desc, warmup)
-            is_full_step = desc.cg_mode.name == "FULL"
+        if not isinstance(self, prefill.GRPrefillCudaGraphManager):
+            return original_capture(self, create_forward_fn, progress_bar_desc, stream)
+
+        def factory(desc):
+            inner = create_forward_fn(desc)
+            if desc.cg_mode.name != "FULL":
+                return inner
+
+            # vLLM 0.36 prepares inputs once, then prepares fresh inputs only
+            # if _warmup_for_capture consumed the first set in NONE mode.
+            state["pending_tokens"] = desc.num_tokens
+            if state["warmed"]:
+                inputs_ready()
+                return inner
 
             def forward_fn(cg_mode):
-                eager_full = (
-                    is_full_step
-                    and cg_mode.name == "NONE"
-                    and not torch.cuda.is_current_stream_capturing()
+                if cg_mode.name != "NONE" or torch.cuda.is_current_stream_capturing():
+                    return inner(cg_mode)
+                state["pending_tokens"] = 0
+                state["eager_full"] = True
+                state["layer"] = 0
+                _log(
+                    f"FULL_WARMUP_BEGIN pass={state['pass_index']} "
+                    f"tokens={desc.num_tokens} reqs={desc.num_reqs} warmup=True "
+                    f"{_memory()}"
                 )
-                if eager_full:
-                    state["eager_full"] = True
-                    state["layer"] = 0
-                    _log(
-                        f"FULL_WARMUP_BEGIN pass={state['pass_index']} "
-                        f"tokens={desc.num_tokens} reqs={desc.num_reqs} warmup={warmup} "
-                        f"{_memory()}"
-                    )
                 started = time.perf_counter()
                 try:
-                    return inner(cg_mode)
+                    result = inner(cg_mode)
+                    state["warmed"] = True
+                    return result
                 finally:
-                    if eager_full:
-                        state["eager_full"] = False
-                        _log(
-                            f"FULL_WARMUP_END pass={state['pass_index']} "
-                            f"tokens={desc.num_tokens} "
-                            f"host_launch_s={time.perf_counter() - started:.3f} "
-                            f"layers={state['layer']}"
-                        )
+                    state["eager_full"] = False
+                    _log(
+                        f"FULL_WARMUP_END pass={state['pass_index']} "
+                        f"tokens={desc.num_tokens} "
+                        f"host_launch_s={time.perf_counter() - started:.3f} "
+                        f"layers={state['layer']}"
+                    )
 
-            if is_full_step and not warmup:
-                state["expect_graph_enter"] = True
-                _log(
-                    f"FULL_INPUTS_READY pass={state['pass_index']} "
-                    f"tokens={desc.num_tokens} {_memory()}"
-                )
             return forward_fn
 
-        return original_capture(self, factory, progress_bar_desc, stream)
+        try:
+            return original_capture(self, factory, progress_bar_desc, stream)
+        finally:
+            # A refused shape can return to GR before entering the graph.
+            state.update(pending_tokens=0, warmed=False)
 
     cudagraph_utils.CudaGraphManager.capture = capture
 
@@ -138,9 +151,11 @@ def install(mode: str) -> None:
 
     @functools.wraps(original_enter)
     def graph_enter(self):
-        if not state["expect_graph_enter"]:
+        if not state["pending_tokens"]:
             return original_enter(self)
-        state["expect_graph_enter"] = False
+        if not state["warmed"]:
+            inputs_ready()
+        state.update(pending_tokens=0, warmed=False)
         _log("FULL_GRAPH_ENTER_SYNC_BEGIN")
         try:
             result = original_enter(self)

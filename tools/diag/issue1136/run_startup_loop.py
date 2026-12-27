@@ -25,7 +25,7 @@ memcheck reports an out-of-bounds access whether or not it faults, so it can
 name the faulting kernel in a run that passes. Without the binary, or when it
 fails to start the benchmark, the attempts run without it.
 
-Example (the diagnostic Buildkite step)::
+Example (the optional instrumented loop)::
 
     python3 tools/diag/issue1136/run_startup_loop.py
         --modes plain,trace,layersync,blocking --sanitizer-attempts 2
@@ -55,15 +55,6 @@ GATE_TASKS = ("video", "ad", "label_cond", "interactive")
 DEFAULT_MODEL = "OpenOneRec/OneRec-1.7B"
 DEFAULT_REVISION = "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
 MODES = ("plain", "trace", "layersync", "blocking")
-# Compile caches that a fresh CI pod does not have. ``--cold-first`` removes them
-# before each of the first attempts only; they are rebuilt on demand.
-COLD_CACHE_NAMES = (
-    (".cache", "vllm"),
-    (".cache", "flashinfer"),
-    (".cache", "triton"),
-    (".triton",),
-)
-COLD_CACHE_TMP = "torchinductor_root"
 SANITIZER_TOOLS = ("memcheck", "initcheck")
 
 _ILLEGAL = re.compile(r"illegal memory access|CUDA_ERROR_ILLEGAL_ADDRESS|cudaErrorIllegalAddress")
@@ -87,6 +78,9 @@ _INTERESTING = re.compile(
     r"|GR V2 graph memory"
     r"|Available KV cache memory"
     r"|GPU KV cache size"
+    r"|Extended KV cache"
+    r"|effective prefill FA"
+    r"|CUDA_VISIBLE_DEVICES=.*NVIDIA L4"
     r"|CUDA graph pool memory"
     r"|torch\.compile took"
     r"|Traceback \(most recent"
@@ -220,17 +214,15 @@ def snapshot_environment(out_dir: Path) -> None:
     _log("ENVIRONMENT " + " | ".join(line.strip() for line in lines if line))
 
 
-def clear_compile_caches() -> list[str]:
-    """Delete the compile caches below $HOME and the temp directory, nothing else."""
-    home = Path.home()
-    candidates = [home.joinpath(*name) for name in COLD_CACHE_NAMES]
-    candidates.append(Path(tempfile.gettempdir()) / COLD_CACHE_TMP)
-    removed = []
-    for path in candidates:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-            removed.append(str(path))
-    return removed
+def cold_environment(root: Path) -> dict[str, str]:
+    """Isolate compiler state without touching shared caches or model files."""
+    return {
+        "VLLM_CACHE_ROOT": str(root / "vllm"),
+        "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor"),
+        "TRITON_CACHE_DIR": str(root / "triton"),
+        "FLASHINFER_WORKSPACE_BASE": str(root / "flashinfer"),
+        "CUDA_CACHE_PATH": str(root / "cuda"),
+    }
 
 
 def find_sanitizer(explicit: str | None) -> str | None:
@@ -449,6 +441,8 @@ def gate_environment(mode: str, attempt_dir: Path) -> dict[str, str]:
         "DIAG1136_MODE": mode,
     }
     env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+    env.pop("V1_RECALL_PREFIX_CALIBRATION_PATH", None)
+    env.pop("DIAG1136_KV", None)
     env.pop("CUDA_LAUNCH_BLOCKING", None)
     if mode == "blocking":
         env["CUDA_LAUNCH_BLOCKING"] = "1"
@@ -514,14 +508,60 @@ def classify(text: str, code: int | None, timed_out: bool) -> str:
     return "OTHER"
 
 
-def timeline(lines: list[str], largest_bucket: int) -> dict[str, object]:
+def kv_for_attempt(number: int, shard: int) -> str:
+    """Alternate the first arm of each pair, starting opposite ways across pods."""
+    pair, offset = divmod(number - 1, 2)
+    return ("fixed", "extensible")[(pair + offset + shard) % 2]
+
+
+def capture_evidence(text: str, kv: str, bucket: int) -> dict[str, object]:
+    """Require the expected path rather than treating process exit as coverage."""
+    modes = re.findall(r"KV_CAPTURE requested=\w+ actual=(\w+)", text)
+    marker = f"Capturing GR Prefill FULL graph: {bucket} tokens, 4 requests"
+    starts = [m.start() for m in re.finditer(re.escape(marker), text)]
+    profile = text.find("GR V2 graph memory (profile)")
+    actual = text.find("GR V2 graph memory (actual)")
+    allocation = text.find("GPU KV cache size:")
+    target = text.rfind("Capturing GR Prefill FULL graph:")
+    if kv == "fixed":
+        reached = (
+            modes == [kv, kv] and len(starts) == 2 and starts[0] < profile < allocation < starts[1]
+        )
+    else:
+        reached = modes == [kv] and len(starts) == 1 and profile == -1
+    done = (
+        reached
+        and starts[-1] < actual
+        and (kv == "fixed" or actual < text.find("Extended KV cache to"))
+        and f"FULL capture unsupported for {bucket} tokens" not in text
+    )
+    return {
+        "kv": kv,
+        "observed_kv": modes,
+        "largest_full_count": len(starts),
+        "profile_completed": profile >= 0,
+        "target_reached": reached,
+        "capture_verified": done,
+        "target_ima": (
+            reached
+            and starts[-1] == target
+            and actual == -1
+            and bool(_ILLEGAL.search(text[starts[-1] :]))
+            and "gpu_prefill_graph_runner_v2.py" in text
+            and "cuCtxSynchronize" in text
+        ),
+    }
+
+
+def timeline(lines: list[str], largest_bucket: int, pass_number: int = 2) -> dict[str, object]:
     """Host-side timings of the real capture pass's largest Prefill FULL step."""
     info: dict[str, object] = {}
     marker = f"Capturing GR Prefill FULL graph: {largest_bucket} tokens"
     starts = [index for index, line in enumerate(lines) if marker in line]
-    if len(starts) >= 2:
-        begin = _seconds(lines[starts[1]])
-        rest = lines[starts[1] + 1 :]
+    if len(starts) >= pass_number:
+        start = starts[pass_number - 1]
+        begin = _seconds(lines[start])
+        rest = lines[start + 1 :]
         error = next((i for i, line in enumerate(rest) if "Traceback" in line), None)
         # A raw log has no timestamp on the traceback; the launcher's own line
         # follows it within milliseconds.
@@ -548,11 +588,17 @@ def timeline(lines: list[str], largest_bucket: int) -> dict[str, object]:
 
     begin_at = None
     for index, line in enumerate(diag):
-        if message(line).startswith(f"FULL_WARMUP_BEGIN pass=2 tokens={largest_bucket} "):
+        if message(line).startswith(
+            f"FULL_WARMUP_BEGIN pass={pass_number} tokens={largest_bucket} "
+        ):
             begin_at = index
     if begin_at is None or _seconds(diag[begin_at]) is None:
         return info
     step = diag[begin_at:]
+    for index, line in enumerate(step[1:], 1):
+        if message(line).startswith("FULL_WARMUP_BEGIN"):
+            step = step[:index]
+            break
     begin_s = _seconds(diag[begin_at])
 
     def first_index(prefix: str) -> int | None:
@@ -599,6 +645,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--modes", default="plain", help="comma-separated subset of the modes")
     parser.add_argument("--attempts", type=int, default=60, help="maximum number of attempts")
     parser.add_argument(
+        "--compare-kv",
+        action="store_true",
+        help="pair fixed and extensible KV cold starts on one L4, with graph estimation enabled",
+    )
+    parser.add_argument(
         "--budget-minutes", type=float, default=120.0, help="do not start attempts past this"
     )
     parser.add_argument("--attempt-timeout-minutes", type=float, default=25.0)
@@ -606,7 +657,7 @@ def parse_args() -> argparse.Namespace:
         "--cold-first",
         type=int,
         default=0,
-        help="remove the compile caches before each of the first N attempts",
+        help="use new temporary compile caches for the first N attempts",
     )
     parser.add_argument(
         "--sanitizer-attempts",
@@ -628,14 +679,29 @@ def main() -> int:
     if not modes or any(mode not in MODES for mode in modes):
         _log(f"invalid --modes {args.modes!r}; choose from {', '.join(MODES)}")
         return 2
-    out_dir = Path(args.output_dir)
+    shard = int(os.environ.get("BUILDKITE_PARALLEL_JOB") or "0")
+    out_dir = Path(args.output_dir).resolve()
+    if args.compare_kv:
+        if args.attempts < 2 or args.attempts % 2 or args.sanitizer_attempts or modes != ["plain"]:
+            _log(
+                "--compare-kv requires an even positive attempt count, plain mode and no sanitizer"
+            )
+            return 2
+        out_dir = out_dir / f"shard-{shard}"
+        args.cold_first = args.attempts
     logs_dir = out_dir / "attempts"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    work_dir = Path(args.work_dir) if args.work_dir else Path(tempfile.gettempdir()) / "diag1136"
+    if logs_dir.exists():
+        _log(f"Refusing to mix previous attempt logs in {logs_dir}")
+        return 2
+    logs_dir.mkdir(parents=True)
+    work_dir = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="diag1136-"))
     inputs_dir = work_dir / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     revision, memory, buckets = gate_settings()
+    if args.compare_kv and (memory != "0.7" or buckets != ["12288", "16384", "22808"]):
+        _log("KV comparison requires the L4 Ready memory budget and buckets")
+        return 2
     largest_bucket = max((int(bucket) for bucket in buckets), default=0)
     sanitizer = find_sanitizer(args.sanitizer)
     # The first attempt stays plain; the sanitized ones follow it.
@@ -682,11 +748,11 @@ def main() -> int:
             mode = tool
         else:
             mode = modes[(number - 1 - before) % len(modes)]
-        tag = f"{number:02d}-{mode}"
+        kv = kv_for_attempt(number, shard) if args.compare_kv else "auto"
+        tag = f"{number:02d}-{kv}-{mode}" if args.compare_kv else f"{number:02d}-{mode}"
         attempt_dir = logs_dir / tag
-        attempt_dir.mkdir(exist_ok=True)
+        attempt_dir.mkdir()
         cold = not sanitized and 0 < number - before <= args.cold_first
-        removed = clear_compile_caches() if cold else []
         command = benchmark_command(
             model_path,
             revision,
@@ -698,23 +764,33 @@ def main() -> int:
             work_dir / "scratch" / tag,
         )
         env = gate_environment("plain" if sanitized else mode, attempt_dir)
+        if args.compare_kv:
+            env["DIAG1136_KV"] = kv
+            env["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "1"
         if sanitized:
             command = sanitizer_command(tool, sanitizer, command, attempt_dir)
         cpu_before = _cpu_stat()
         load_before = _loadavg()
+        gpu_before = _gpu_sample()
         _log(
-            f"ATTEMPT_BEGIN {tag} cold={cold} removed={removed} "
-            f"elapsed_min={elapsed / 60:.1f} loadavg={load_before} gpu=[{_gpu_sample()}]"
+            f"ATTEMPT_BEGIN {tag} cold={cold} shard={shard} "
+            f"elapsed_min={elapsed / 60:.1f} loadavg={load_before} gpu=[{gpu_before}]"
         )
         attempt_started = time.monotonic()
         minutes = args.sanitizer_timeout_minutes if sanitized else args.attempt_timeout_minutes
-        code, timed_out = run_attempt(command, env, attempt_dir / "run.log", tag, minutes * 60)
+        with tempfile.TemporaryDirectory(dir=work_dir) as cache:
+            if cold:
+                env.update(cold_environment(Path(cache)))
+            code, timed_out = run_attempt(command, env, attempt_dir / "run.log", tag, minutes * 60)
         text = _read(attempt_dir / "run.log")
         clean_lines = [_ANSI.sub("", line).rstrip() for line in text.splitlines()]
         # Under the sanitizer the launcher's exit status is the tool's; its own
         # line says whether the startup completed.
         app_code = 0 if sanitized and _STARTUP_OK.search(text) else code
         result = classify(text, app_code, timed_out)
+        evidence = capture_evidence(text, kv, largest_bucket) if args.compare_kv else {}
+        if args.compare_kv and result == "OK" and not evidence["capture_verified"]:
+            result = "UNVERIFIED"
         report = sanitizer_report(tool, attempt_dir, out_dir) if sanitized else None
         if sanitized and result in ("OK", "SANITIZER", "OTHER"):
             if result == "OK" and report is not None and report["errors"]:
@@ -732,9 +808,10 @@ def main() -> int:
             "timed_out": timed_out,
             "wall_s": round(time.monotonic() - attempt_started, 1),
             "loadavg": load_before,
-            "gpu_before": _gpu_sample(),
+            "gpu_before": gpu_before,
             "cpu": _cpu_delta(cpu_before, _cpu_stat()),
-            **timeline(clean_lines, largest_bucket),
+            **evidence,
+            **timeline(clean_lines, largest_bucket, 1 if kv == "extensible" else 2),
         }
         if report is not None:
             record["sanitizer"] = report
@@ -751,16 +828,25 @@ def main() -> int:
                 for line in sanitizer_excerpt(log):
                     print(f"[{tag}] sanitizer: {line[:300]}", flush=True)
         (out_dir / "summary.json").write_text(json.dumps(records, indent=1), encoding="utf-8")
+        if (
+            args.compare_kv
+            and number == 2
+            and all(r["result"] in ("OTHER", "UNVERIFIED", "TIMEOUT") for r in records)
+        ):
+            _log("Both arms failed setup or coverage checks. Stopping this shard.")
+            break
 
     counts: dict[str, dict[str, int]] = {}
     for record in records:
-        counts.setdefault(str(record["mode"]), {})
-        per_mode = counts[str(record["mode"])]
+        arm = str(record.get("kv", record["mode"]))
+        per_mode = counts.setdefault(arm, {})
         per_mode[str(record["result"])] = per_mode.get(str(record["result"]), 0) + 1
     _log(
         f"LOOP_END attempts={len(records)} elapsed_min={(time.monotonic() - started) / 60:.1f} "
         f"counts={json.dumps(counts, sort_keys=True)}"
     )
+    if args.compare_kv:
+        return int(len(records) != args.attempts or any(r["result"] != "OK" for r in records))
     return 0 if records else 1
 
 

@@ -6,11 +6,12 @@ Selected only by ``tools/diag/issue1136/run_startup_loop.py``; product code neve
 imports it. It runs the unmodified ``benchmarks.beam_search.measure_onerec_recall``
 ``main()`` with the Decode benchmark gate's arguments, then stops at the first
 inference call, i.e. right after ``GRLLM`` finished startup (model load, the
-profiling and the real graph capture pass, and the Decode graph capture).
+optional profiling pass, real graph capture and Decode graph capture).
 
 Environment:
     DIAG1136_OUT     Directory for per-attempt diagnostics (required).
-    DIAG1136_MODE    ``plain``: no instrumentation beyond the early exit.
+    DIAG1136_KV      ``auto`` (unchanged), ``fixed`` or ``extensible``.
+    DIAG1136_MODE    ``plain``: no additional device synchronization.
                      ``trace``: host-side timestamps and free memory around the
                      Prefill FULL graph capture steps.
                      ``layersync``: ``trace`` plus a device synchronize after each
@@ -31,7 +32,9 @@ import os
 import sys
 import time
 import traceback
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 EXIT_STARTUP_FAILED = 3
 EXIT_NOT_REACHED = 4
@@ -58,6 +61,25 @@ def _log(message: str) -> None:
     millis = int(time.time() * 1000)
     stamp = f"{time.strftime('%H:%M:%S', time.localtime(millis // 1000))}.{millis % 1000:03d}"
     print(f"{_MARKER} {stamp} {message}", file=sys.stderr, flush=True)
+
+
+def _observe_kv(requested: str) -> None:
+    """Read the resolved worker config before each pass, including failed starts."""
+    from vllm_gr.v1.worker.cuda.v2 import gpu_prefill_graph_runner_v2 as prefill
+
+    _log(f"GR_MODULE {prefill.__file__}")
+    manager = prefill.GRPrefillCudaGraphManager
+    original = manager.capture
+
+    def capture(self, *args, **kwargs):
+        enabled = self.runner.vllm_config.cache_config.enable_extensible_kv_cache
+        actual = "extensible" if enabled else "fixed"
+        _log(f"KV_CAPTURE requested={requested} actual={actual}")
+        if enabled is not (requested == "extensible"):
+            raise RuntimeError(f"KV mode mismatch: requested {requested}, got {enabled!r}")
+        return original(self, *args, **kwargs)
+
+    manager.capture = capture
 
 
 def _failure_state(out: Path, error: BaseException) -> dict[str, object]:
@@ -104,7 +126,12 @@ def main() -> int:
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    if mode in ("trace", "layersync"):
+    from benchmarks.beam_search import measure_onerec_recall as benchmark
+
+    kv = os.environ.get("DIAG1136_KV", "auto")
+    if kv not in ("auto", "fixed", "extensible"):
+        raise ValueError(f"Invalid KV mode {kv!r}")
+    if kv != "auto" or mode in ("trace", "layersync"):
         # The benchmark imports vllm_gr.entrypoints.gr inside main(), after its own
         # imports and data loading. Install the hooks right after that import so
         # plain and instrumented runs share everything before the engine exists.
@@ -117,20 +144,26 @@ def main() -> int:
 
         def importing(name, globals=None, locals=None, fromlist=(), level=0):
             module = original_import(name, globals, locals, fromlist, level)
-            if name == "vllm_gr.entrypoints.gr":
-                instrument.install(mode)
+            if name == "vllm_gr.entrypoints.gr" and globals is vars(benchmark):
+                builtins.__import__ = original_import
+                if mode in ("trace", "layersync"):
+                    instrument.install(mode)
+                if kv != "auto":
+                    _observe_kv(kv)
+                    # Only the benchmark's local GRLLM binding gets the override.
+                    return SimpleNamespace(
+                        GRLLM=partial(module.GRLLM, enable_extensible_kv_cache=kv == "extensible")
+                    )
             return module
 
         builtins.__import__ = importing
-
-    from benchmarks.beam_search import measure_onerec_recall as benchmark
 
     def stop_after_startup(*args, **kwargs):
         raise _StartupDone
 
     benchmark.infer_recall_task = stop_after_startup
 
-    _log(f"STARTUP_BEGIN mode={mode} pid={os.getpid()}")
+    _log(f"STARTUP_BEGIN mode={mode} kv={kv} pid={os.getpid()}")
     started = time.perf_counter()
     try:
         benchmark.main()

@@ -6,7 +6,43 @@ intermittent `CUDA error: an illegal memory access was encountered`, raised by
 the first `torch.cuda.synchronize()` of the Prefill FULL graph capture in the
 real (second) capture pass while the Decode benchmark starts its engine on L4.
 
-It is not product code. Nothing under `vllm_gr/` imports it.
+This branch is for diagnostics only. Nothing under `vllm_gr/` imports it.
+
+## Fixed and extensible KV comparison
+
+Only PR #1213 routes Ready to [the L4 comparison](../../../.buildkite/diag-1136.yml).
+Each of four workers runs eight fresh processes. A pair uses the same GPU,
+OneRec revision, sid2pid inputs, batch size 4, beam width 128, memory budget
+and buckets. Even workers start with fixed KV, odd workers with extensible
+KV. Each worker reverses the order on every new pair. Compile caches are
+isolated per process. The comparison uses plain mode throughout.
+
+Both arms set `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=1`. The diagnostic
+launcher passes `enable_extensible_kv_cache` to the benchmark's GRLLM and
+logs what the worker resolved before each Prefill capture. Successful
+startup requires the following log evidence for 22,808 tokens and four
+requests, in addition to reaching the first inference call.
+
+| Requested KV | Evidence |
+| --- | --- |
+| Fixed | Two matching FULL starts with graph profiling and KV allocation in between, then actual capture completion. |
+| Extensible | One matching FULL start, actual capture completion and KV expansion after warmup. |
+
+Read `diag1136/shard-*/summary.json` by KV mode. `target_ima` identifies an
+illegal access reported at the target shape and synchronization point.
+Inspect the corresponding traceback. An error elsewhere still fails the
+job. Missing coverage is `UNVERIFIED`. The loop continues after an illegal
+access to collect the other arm, then fails on any error or incomplete run.
+This experiment stops before Recall evaluation and does not measure replay.
+
+Run one worker locally on an assigned L4 with a new output directory.
+
+```bash
+V1_RECALL_GPU_MEMORY_UTILIZATION=0.7 \
+V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808" \
+python3 tools/diag/issue1136/run_startup_loop.py \
+  --compare-kv --attempts 8 --output-dir "$(mktemp -d)"
+```
 
 ## What one attempt does
 
@@ -33,7 +69,7 @@ Reading the record of a failing attempt:
 
 | Field | Meaning |
 | --- | --- |
-| `full_step_to_traceback_s` | Seconds from the real pass's largest Prefill FULL step to the reported fault. The four CI failures of the issue measured 1.02 to 1.23 s; a passing step takes about 1.4 s. |
+| `full_step_to_traceback_s` | Seconds from the largest serving Prefill FULL step to the reported fault. |
 | `warmup_host_launch_s` | Host time spent launching the eager warmup forward. |
 | `sync_begin_to_fail_s` | Time the capture's own synchronize waited before the fault. `trace` and `layersync` only. |
 | `last_layer_sync_fail` | The attention call whose synchronize reported the fault. `layersync` only. |
@@ -65,10 +101,7 @@ benchmark, the remaining attempts run without it.
 
 ## Run
 
-The diagnostic branch replaces the CUDA Ready pipeline with one L4 step, so a
-`ready`-labelled pull request runs only this loop. To run it by hand on a CUDA
-host that has the gated model and dataset, from the repository root with the
-same variables the Decode benchmark step sets:
+For a separate instrumented run, use a fresh directory and the same inputs.
 
 ```bash
 VLLM_GR_TARGET_DEVICE=cuda \
@@ -77,6 +110,6 @@ V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808" \
 python3 tools/diag/issue1136/run_startup_loop.py --modes plain,layersync,blocking
 ```
 
-`--cold-first N` deletes the compile caches below `$HOME` and the temp
-directory before each of the first N attempts. Leave it at the default `0`
-unless the run should mimic a fresh pod.
+`--cold-first N` gives the first N unsanitized attempts private compile
+caches. The default is zero outside the paired comparison. Existing
+attempt directories are rejected to avoid mixing sanitizer logs.
