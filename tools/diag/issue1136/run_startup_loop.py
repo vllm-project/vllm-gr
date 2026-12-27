@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -46,6 +45,8 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import regex as re
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MARKER = "DIAG1136"

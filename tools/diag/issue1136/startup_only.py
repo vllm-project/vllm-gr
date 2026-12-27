@@ -93,7 +93,7 @@ def _failure_state(out: Path, error: BaseException) -> dict[str, object]:
         import torch
 
         if torch.cuda.is_initialized():
-            stats = torch.cuda.memory_stats()
+            stats = torch.accelerator.memory_stats()
             info["memory"] = {key: stats.get(key) for key in _MEMORY_KEYS}
             try:
                 torch.cuda.memory._dump_snapshot(str(out / "memory_snapshot.pickle"))
