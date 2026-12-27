@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
 
+_WIDTHS = (1, 4, 20)
 _PROMPTS = ([4, 5], list(range(17)), list(range(128)), list(range(200)), [4, 5])
 
 
@@ -45,6 +46,7 @@ def _engine_args(model_env: str) -> dict[str, Any]:
 def _run_native(model_env: str, path: Path) -> None:
     import torch
     from vllm import LLM, SamplingParams
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
 
     # Use the public API in a fresh process with the GR plugin disabled.
     llm = LLM(**_engine_args(model_env), logprobs_mode="raw_logits", max_logprobs=-1)
@@ -65,18 +67,24 @@ def _run_native(model_env: str, path: Path) -> None:
             rows.append(
                 torch.tensor([raw[i].logprob for i in range(vocab_size)], dtype=torch.float32)
             )
-        torch.save(torch.stack(rows), path)
+        # Score the same stable token IDs with the native V2 sampler. CPU FP32
+        # log_softmax can accumulate more than 1e-5 error over this vocabulary.
+        logits = torch.stack(rows)
+        winners = logits.argsort(dim=-1, descending=True, stable=True)[:, : max(_WIDTHS)]
+        logprobs = compute_token_logprobs(logits.cuda(), winners.contiguous().cuda())
+        torch.save((logits, logprobs.cpu()), path)
     finally:
         llm.llm_engine.engine_core.shutdown()
 
 
 def _check_parity(
     native: torch.Tensor,
+    native_logprobs: torch.Tensor,
     actual: torch.Tensor,
     width: int,
     tokens: list[int],
     scores: list[float],
-) -> None:
+) -> tuple[float, float]:
     import torch
 
     # Compare every logit before testing selection, including tokens outside Top-K.
@@ -84,10 +92,12 @@ def _check_parity(
     # Equal logits rank by ascending token ID, including ties across the cutoff.
     winners = native.argsort(descending=True, stable=True)[:width]
     assert tokens == winners.tolist(), (tokens, winners.tolist())
-    expected = native.log_softmax(-1)[winners]
-    torch.testing.assert_close(
-        torch.tensor(scores, dtype=torch.float32), expected, rtol=0, atol=1e-5
-    )
+    actual_scores = torch.tensor(scores, dtype=torch.float64)
+    expected = native_logprobs[:width].double()
+    fp64 = native.double().log_softmax(-1)[winners]
+    torch.testing.assert_close(actual_scores, expected, rtol=0, atol=1e-5)
+    torch.testing.assert_close(actual_scores, fp64, rtol=0, atol=1e-5)
+    return (actual_scores - expected).abs().max().item(), (actual_scores - fp64).abs().max().item()
 
 
 def _run_gr(model_env: str, path: Path, width: int) -> None:
@@ -115,7 +125,7 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
     params = BeamSearchParams(
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
-    reference = torch.load(path, map_location="cpu", weights_only=True)
+    reference, logprobs = torch.load(path, map_location="cpu", weights_only=True)
     with GRLLM(
         **_engine_args(model_env),
         attention_config={"backend": "CUSTOM"},
@@ -143,7 +153,8 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
             )
         assert not llm.llm_engine.has_unfinished_requests()
         runs = []
-        for ids, native in zip(_PROMPTS, reference, strict=True):
+        errors = []
+        for ids, native, expected in zip(_PROMPTS, reference, logprobs, strict=True):
             seen.clear()
             logits = []
             prefill = CudaStageHooksV2.prefill_logits
@@ -176,9 +187,15 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
             scores = [s.cum_logprob for s in seqs]
             (row,) = logits
             (actual,) = row
-            _check_parity(native, actual, width, tokens, scores)
+            errors.append(_check_parity(native, expected, actual, width, tokens, scores))
             runs.append((tokens, scores))
         assert runs[0] == runs[-1]
+        native_errors, fp64_errors = zip(*errors, strict=True)
+        print(
+            f"width={width} exact_logits={reference.numel()} exact_ids={width * len(runs)} "
+            f"max_logprob_error_native={max(native_errors):.8g} "
+            f"max_logprob_error_fp64={max(fp64_errors):.8g}"
+        )
 
 
 def _run_engine(model_env: str, path: Path, width: int | None = None) -> None:
@@ -214,7 +231,7 @@ def native_logits(
     return model_env, path
 
 
-@pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]
+@pytest.mark.parametrize("width", _WIDTHS)  # type: ignore[misc]
 @pytest.mark.timeout(1800)  # type: ignore[misc]
 def test_qwen35_hybrid_prefill(native_logits: tuple[str, Path], width: int) -> None:
     model_env, path = native_logits
