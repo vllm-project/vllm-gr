@@ -360,7 +360,7 @@ def test_cuda_supported_row_boundaries(rows: int) -> None:
     _assert_cuda_supported_shape(torch.float16, step=1, rows=rows, top_k=8)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("step", [0, 1, 2])
 @pytest.mark.parametrize("top_k", [1, 2, 4])
 def test_cuda_matches_torch_reference(dtype: torch.dtype, step: int, top_k: int) -> None:
@@ -400,7 +400,7 @@ def test_cuda_matches_torch_reference(dtype: torch.dtype, step: int, top_k: int)
     assert actual_logprobs.dtype == torch.float32
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_cuda_sliced_logits_keep_global_table_token_ids(dtype: torch.dtype) -> None:
     table = make_table()
     inputs = list(_inputs(dtype))
@@ -548,6 +548,54 @@ def test_cuda_step_zero_supports_top_k_256(dtype: torch.dtype) -> None:
     torch.testing.assert_close(logprobs, expected_logprobs, rtol=2e-3, atol=2e-3)
     assert counts.cpu().tolist() == [300, 300]
     assert valid_mask.all()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("step,top_k,degree", [(0, 257, 510), (1, 1000, 1153), (2, 1024, 513)])
+def test_cuda_wide_constrained_topk(step: int, top_k: int, degree: int) -> None:
+    inputs = _wide_window_inputs(torch.bfloat16, rows=3, vocab=4097, degree=degree)
+    logits = inputs[0]
+    # Ties at the cutoff, valid scores below INVALID_LOGIT and a noncandidate
+    # that dominates the denominator in the last projection tile.
+    logits[0].zero_()
+    logits[1].fill_(-1.0e30)
+    logits[:, -1] = 20
+    actual = rec_constrained_topk_cuda(*inputs, step, top_k, degree, degree)
+    tokens, scores, valid, counts = actual
+    selected = min(top_k, degree)
+    temperature = torch.where(inputs[-1] == 0, 1.0, inputs[-1])
+    scaled = logits.float() / temperature[:, None]
+    order = torch.argsort(scaled[:, :degree], descending=True, stable=True)[:, :selected]
+    expected = scaled.gather(1, order) - torch.logsumexp(scaled, dim=1, keepdim=True)
+    assert torch.equal(tokens[:, :selected], order.int())
+    torch.testing.assert_close(scores[:, :selected], expected, atol=2e-5, rtol=2e-5)
+    assert counts.tolist() == [degree] * 3
+    assert valid[:, :selected].all() and not valid[:, selected:].any()
+    assert (scores[:, selected:] == -1.0e20).all()
+
+    # V2 reuses fixed output buffers and dispatches the stage on device.
+    fixed = tuple(torch.empty_like(tensor) for tensor in actual)
+    _rec_constrained_topk_cuda_out_unchecked(
+        *inputs,
+        0,
+        top_k,
+        degree,
+        degree,
+        *fixed,
+        vocab_offset=0,
+        table_vocab_size=logits.shape[1],
+        out_wire_logprobs=None,
+        device_step=torch.tensor([step], dtype=torch.int32, device="cuda"),
+        specialize_steps=True,
+    )
+    for value, reference in zip(fixed, actual, strict=True):
+        torch.testing.assert_close(value, reference, atol=0, rtol=0)
+
+
+@pytest.mark.l2
+def test_cuda_constrained_topk_rejects_over_capacity() -> None:
+    with pytest.raises(ValueError, match="1024"):
+        rec_constrained_topk_cuda(*_inputs(torch.bfloat16), current_step=0, top_k=1025)
 
 
 def test_cuda_out_variant_supports_fixed_address_graph_replay() -> None:
@@ -787,9 +835,9 @@ def test_cuda_degree_less_equal_greater_than_top_k(step: int, degree: int) -> No
 
 def test_cuda_fail_fast_dtype_and_buffer_contiguity() -> None:
     inputs = list(_inputs(torch.float16))
-    with pytest.raises(TypeError, match="fp16/bf16"):
+    with pytest.raises(TypeError, match="fp16/bf16/fp32"):
         rec_constrained_topk_cuda(
-            inputs[0].float(),
+            inputs[0].double(),
             *inputs[1:],
             current_step=1,
             top_k=2,

@@ -9,6 +9,7 @@ from functools import wraps
 from typing import Any, cast
 
 from vllm_gr.config.models import runtime_constraint_table
+from vllm_gr.v1.worker.gr_context import runner_logits_dtype
 from vllm_gr.v1.worker.model_runner_contracts import (
     _CONSTRAINT_LOAD_PATCH_MARKER,
     _CONSTRAINT_SHUTDOWN_PATCH_MARKER,
@@ -132,7 +133,7 @@ def make_load_model_with_constraint_backend(
                 config=table_config,
                 device=getattr(self, "device", None),
                 vocab_size=_runner_vocab_size(self),
-                dtype=getattr(getattr(self, "model_config", None), "dtype", None),
+                dtype=runner_logits_dtype(self),
                 max_rows=max_batch * max_rows,
             )
             if backend is None:

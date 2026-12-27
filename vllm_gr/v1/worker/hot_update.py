@@ -18,6 +18,7 @@ from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
     current_backend,
 )
+from vllm_gr.v1.worker.gr_context import runner_logits_dtype
 
 
 def _sync(runner: Any) -> None:
@@ -45,7 +46,7 @@ def _load_trie(runner: Any, path: str, load_backend: Callable[..., Any]) -> Any:
         config,
         device=torch.device(runner.device),
         vocab_size=runner.model_config.get_vocab_size(),
-        dtype=runner.model_config.dtype,
+        dtype=runner_logits_dtype(runner),
         max_rows=current_backend(runner.constraint_backend).info.max_rows,
     )
     return backend

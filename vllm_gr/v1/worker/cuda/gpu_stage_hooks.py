@@ -55,6 +55,11 @@ class CudaStageHooks(ABC):
         self.worker = worker
 
     @staticmethod
+    def hybrid_prefill_layers(worker: Any) -> tuple[str, ...]:
+        """Validate native hybrid state and return the layers that own Beam pools."""
+        raise ValueError("Hybrid GR Prefill requires CUDA ModelRunner V2")
+
+    @staticmethod
     @abstractmethod
     def required_constraint_rows(batch_size: int, beam_width: int) -> int:
         """Return Backend admission rows: W for V1 and B*W for V2."""
@@ -164,6 +169,8 @@ class CudaStageHooksType(Protocol):
     def __call__(self, worker: Any) -> CudaStageHooks: ...
 
     def required_constraint_rows(self, batch_size: int, beam_width: int) -> int: ...
+
+    def hybrid_prefill_layers(self, worker: Any) -> tuple[str, ...]: ...
 
 
 def validate_stage_hooks_type(hooks: CudaStageHooks, hooks_type: CudaStageHooksType) -> None:

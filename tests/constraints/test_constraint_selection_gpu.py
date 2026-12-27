@@ -30,7 +30,8 @@ pytestmark = [
 ]
 
 
-def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
+@pytest.mark.parametrize("max_top_k", [4, 1000])  # type: ignore[misc]
+def test_cuda_loader_readiness_select_and_close(tmp_path: Path, max_top_k: int) -> None:
     path = tmp_path / "table.safetensors"
     digest = save_constraint_table_artifact(make_table(), path)
     backend = load_constraint_backend(
@@ -40,7 +41,7 @@ def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
             path=str(path),
             artifact_digest=digest,
             tokenizer_digest="sha256:" + "b" * 64,
-            max_top_k=4,
+            max_top_k=max_top_k,
         ),
         device=torch.device("cuda"),
         vocab_size=6,
@@ -49,6 +50,7 @@ def test_cuda_loader_readiness_select_and_close(tmp_path: Path) -> None:
     )
     assert backend is not None
     assert backend.info.backend is ConstraintBackendKind.CUDA
+    assert backend.info.max_top_k == max_top_k
     assert backend.info.host_memory_bytes == 0
     assert backend.info.device_memory_bytes == make_table().total_bytes
     output = backend.select(
@@ -144,10 +146,10 @@ def test_cuda_readiness_failure_closes_unpublished_backend(
         uploaded[0].tables()  # type: ignore[attr-defined]
 
 
-def test_cuda_loader_rejects_fp32_logits_before_upload(tmp_path: Path) -> None:
+def test_cuda_loader_rejects_fp64_logits_before_upload(tmp_path: Path) -> None:
     path = tmp_path / "table.safetensors"
     digest = save_constraint_table_artifact(make_table(), path)
-    with pytest.raises(ValueError, match="fp16/bf16"):
+    with pytest.raises(ValueError, match="fp16/bf16/fp32"):
         load_constraint_backend(
             ConstraintTableSpec(
                 enabled=True,
@@ -159,7 +161,7 @@ def test_cuda_loader_rejects_fp32_logits_before_upload(tmp_path: Path) -> None:
             ),
             device=torch.device("cuda"),
             vocab_size=6,
-            dtype=torch.float32,
+            dtype=torch.float64,
             max_rows=2,
         )
 
@@ -182,8 +184,15 @@ def test_cuda_loader_rejects_unsupported_table_degree_before_upload() -> None:
 
 @pytest.mark.parametrize("offset", [0, 129])  # type: ignore[misc]
 @pytest.mark.parametrize("multi_trie", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("dtype", "head_dtype"), [(torch.float16, None), (torch.bfloat16, torch.float32)]
+)
 def test_canonical_worker_enables_vocab_slice_before_first_forward(
-    tmp_path: Path, offset: int, multi_trie: bool
+    tmp_path: Path,
+    offset: int,
+    multi_trie: bool,
+    dtype: torch.dtype,
+    head_dtype: torch.dtype | None,
 ) -> None:
     from unittest.mock import MagicMock
 
@@ -230,12 +239,17 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
     )
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(additional_config={"vllm_gr": gr_config_to_mapping(config)}),
-        model_config=SimpleNamespace(dtype=torch.float16, get_vocab_size=lambda: 256),
+        model_config=SimpleNamespace(
+            dtype=dtype, head_dtype=head_dtype, get_vocab_size=lambda: 256
+        ),
         device=torch.device("cuda"),
     )
 
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
 
     from vllm_gr.v1.worker.sliced_logits_patch import (
         apply_sliced_logits_patch,
@@ -245,7 +259,7 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
     apply_sliced_logits_patch()
 
     from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
-        configure_vocab_slice,
+        _warmup_constraint_backend,
     )
     from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
         close_v2_model_runtime,
@@ -256,10 +270,13 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
         # The native model loader supplies the current config during construction.
         with set_current_vllm_config(VllmConfig()):
             self.model = torch.nn.Sequential(LogitsProcessor(256))
+        self.model[0].head_dtype = self.model_config.head_dtype
         self.model[0]._gather_logits = lambda logits: logits
 
     load = make_load_model_with_constraint_backend(
-        load_weights, prepare_backend=configure_vocab_slice, close_runtime=close_v2_model_runtime
+        load_weights,
+        prepare_backend=_warmup_constraint_backend,
+        close_runtime=close_v2_model_runtime,
     )
     shutdown = make_shutdown_with_constraint_backend(close_runtime=close_v2_model_runtime)
     try:
@@ -267,22 +284,30 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
         assert runner.model[0]._gr_vocab_slice == (offset, slice_size)
         # Exercise the existing projection with the worker-derived configuration.
         torch.manual_seed(0)
-        head = torch.nn.Linear(64, 256, bias=False, device="cuda", dtype=torch.float16)
-        hidden = torch.randn(2, 64, device="cuda", dtype=torch.float16)
-        full_logits = head(hidden)
-        head.quant_method = type(
-            "UnquantizedEmbeddingMethod",
-            (),
-            {
-                "apply": lambda self, layer, hidden, bias=None: torch.nn.functional.linear(
-                    hidden, layer.weight, bias
-                ),
-                "process_weights_after_loading": lambda self, layer: None,
-            },
-        )()
+        head = torch.nn.Linear(64, 256, bias=False, device="cuda", dtype=dtype)
+        head.quant_method = UnquantizedEmbeddingMethod()
+        head.tp_size = 1
+        hidden = torch.randn(2, 64, device="cuda", dtype=dtype)
+        if head_dtype == torch.float32:
+            # The second legal root wins by less than half a BF16 ULP at 1.
+            # Casting an already rounded BF16 projection to FP32 would tie.
+            with torch.no_grad():
+                hidden.fill_(1)
+                head.weight.zero_()
+                head.weight[:, 0] = 1
+                head.weight[offset + 2, 1] = 2**-9
+        full_logits = runner.model[0]._get_logits(hidden, head, None)
         with gr_vocab_slice():
             sliced_logits = runner.model[0]._get_logits(hidden, head, None)
+        assert full_logits.dtype == sliced_logits.dtype == (head_dtype or dtype)
         assert sliced_logits.shape == (2, slice_size)
+        if head_dtype == torch.float32:
+            reference = hidden.float() @ head.weight.float().T
+            assert not torch.equal(reference, head(hidden).float())
+            torch.testing.assert_close(full_logits, reference, atol=0, rtol=0)
+            torch.testing.assert_close(
+                sliced_logits, reference[:, offset : offset + slice_size], atol=0, rtol=0
+            )
         torch.testing.assert_close(
             sliced_logits, full_logits[:, offset : offset + slice_size], atol=2e-3, rtol=2e-3
         )
@@ -313,6 +338,8 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
             )
             expected = runner.constraint_backend.current.select(full_logits, metadata)
             actual = runner.constraint_backend.current.select(sliced_logits, metadata)
+            if head_dtype == torch.float32 and step == 0:
+                assert actual.token_ids[0].tolist() == [offset + 2, offset + 1]
             assert torch.equal(actual.token_ids, expected.token_ids)
             assert torch.equal(actual.valid_mask, expected.valid_mask)
             full_ref = score_selected_tokens(

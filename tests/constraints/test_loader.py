@@ -76,9 +76,12 @@ def test_cpu_loader_constructs_info_from_canonical_artifact(tmp_path: Path) -> N
     assert backend.info.max_rows == 7
 
 
-@pytest.mark.parametrize("backend", [ConstraintBackendKind.CUDA, ConstraintBackendKind.PLATFORM])
+@pytest.mark.parametrize(
+    ("backend", "limit"),
+    [(ConstraintBackendKind.CUDA, 1024), (ConstraintBackendKind.PLATFORM, 256)],
+)
 def test_top_k_limit_fails_before_artifact_io(
-    monkeypatch: pytest.MonkeyPatch, backend: ConstraintBackendKind
+    monkeypatch: pytest.MonkeyPatch, backend: ConstraintBackendKind, limit: int
 ) -> None:
     device = torch.device("cuda")
     if backend is ConstraintBackendKind.PLATFORM:
@@ -93,14 +96,14 @@ def test_top_k_limit_fails_before_artifact_io(
         path="/does/not/exist",
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
-        max_top_k=257,
+        max_top_k=limit + 1,
     )
     monkeypatch.setattr(
         loader,
         "load_constraint_table_artifact",
         lambda *args, **kwargs: pytest.fail("Artifact I/O must not run"),
     )
-    with pytest.raises(ValueError, match="256"):
+    with pytest.raises(ValueError, match=str(limit)):
         loader.load_constraint_backend(
             config,
             device=device,

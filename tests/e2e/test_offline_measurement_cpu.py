@@ -214,6 +214,15 @@ def test_v1_engine_kwargs_do_not_mix_canonical_and_legacy_config() -> None:
         assert legacy_key not in kwargs
 
 
+def test_gpu_schedule_accepts_fixed_wide_constrained_beams() -> None:
+    module = load_module()
+    for width in (257, 1000, 1024):
+        schedule = module.build_beam_schedule(beam_width=width, generated_steps=3)
+        assert schedule["candidate_width"] == schedule["final_width"] == width
+    with pytest.raises(ValueError, match="1024"):
+        module.build_beam_schedule(beam_width=1025, generated_steps=3)
+
+
 def test_gr_customer_config_keeps_v2_native_capture_at_16384(monkeypatch: Any) -> None:
     module = load_module()
     monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", "8192")

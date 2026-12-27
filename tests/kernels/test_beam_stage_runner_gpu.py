@@ -19,15 +19,18 @@ import torch
 from torch.cuda.streams import Event as CUDAEvent
 
 from tests.helpers.beam_requests import make_batch_request
+from tests.helpers.gr_config import update_worker_config
 from tests.helpers.paths import REPO_ROOT
+from tests.helpers.qwen35_kv import qwen35_groups
 from tests.kernels.beam_stage_test_utils import (
     admission_worker,
     dispatch,
     metadata,
     prepare_binding,
     runtime,
+    v2_prefill_state,
 )
-from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES, ConstraintConfig
 from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
     current_backend,
@@ -41,6 +44,7 @@ from vllm_gr.v1.beam.dispatch import (
     GR_WORKER_RESULT_ATTR,
     GRDeviceStateRef,
 )
+from vllm_gr.v1.beam.kv_layout import resolve_qwen35_layout
 from vllm_gr.v1.worker import gr_context as _gr_context
 from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
@@ -79,6 +83,96 @@ def test_admission_accepts_full_attention(dtype):
     done = torch.Event()
     done.record()
     owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.fixture
+def qwen35_worker(monkeypatch):
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+        QwenGDNAttentionBackend,
+    )
+
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+    worker = admission_worker(dtype=torch.bfloat16)
+    update_worker_config(worker, constraint=ConstraintConfig())
+    worker.constraint_backend = None
+    model = worker.vllm_config.model_config = worker.model_config
+    model.is_hybrid = model.enforce_eager = True
+    model.get_num_layers = lambda _: 24
+    model.get_num_layers_by_block_type = lambda _, kind: 6 if kind == "attention" else 18
+    model.get_num_kv_heads = lambda _: 2
+    model.get_head_size = lambda: 256
+    monkeypatch.setattr("vllm_gr.models.qwen3_5.is_qwen35_hybrid", lambda _: True)
+    groups = worker.kv_cache_config.kv_cache_groups = qwen35_groups()
+    layout = resolve_qwen35_layout(groups)
+    layers = worker.compilation_config.static_forward_context = {}
+    for name in layout.dense_layers:
+        impl = Mock(spec=CudaBeamAttentionImpl)
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 8, 2, 256
+        impl.sliding_window = (-1, -1)
+        layers[name] = SimpleNamespace(
+            impl=impl,
+            kv_cache=torch.empty((2, 2, 16, 512), dtype=torch.bfloat16, device=worker.device),
+        )
+    for name in layout.gdn_layers:
+        layer = Mock(spec=QwenGatedDeltaNetAttention)
+        layer.get_attn_backend.return_value = QwenGDNAttentionBackend
+        layer.kv_cache = (
+            torch.empty((2, 6144, 3), dtype=torch.bfloat16, device=worker.device),
+            torch.empty((2, 16, 128, 128), dtype=torch.float32, device=worker.device),
+        )
+        layers[name] = layer
+    return worker
+
+
+@pytest.mark.l2
+def test_qwen35_prefill_keeps_native_gdn_and_uses_dense_kv(qwen35_worker):
+    worker = qwen35_worker
+    scheduled = dispatch(metadata(n=1))
+    owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    layers = worker.compilation_config.static_forward_context
+    assert owner.inputs.block_size == 16
+    assert len(worker._beam_context.pools) == 6
+    for i in range(24):
+        if i % 4 == 3:
+            assert layers[f"model.layers.{i}.self_attn.attn"]._beam_pool_index == i // 4
+        else:
+            assert not hasattr(layers[f"model.layers.{i}.linear_attn"], "_beam_pool_index")
+
+    hidden = torch.zeros((1, 1024), dtype=torch.bfloat16, device=worker.device)
+    native = v2_prefill_state(scheduled, hidden)
+    worker.model = SimpleNamespace(compute_logits=Mock(return_value=hidden))
+    original = Mock(side_effect=lambda w, _: setattr(w, "execute_model_state", native))
+    assert owner.hooks.prefill_logits(original, scheduled) is hidden
+    original.assert_called_once_with(worker, scheduled)
+    torch.testing.assert_close(worker.model.compute_logits.call_args.args[0], hidden)
+    worker.postprocess_num_computed_tokens.assert_called_once_with(native.input_batch)
+    assert worker.execute_model_state is None
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+    assert worker._beam_context.registry.num_active_sessions == 0
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("failure", ["gdn", "state_dtype", "dense"])
+def test_qwen35_rejects_invalid_prefill_before_admission(qwen35_worker, failure):
+    worker = qwen35_worker
+    layers = worker.compilation_config.static_forward_context
+    if failure == "gdn":
+        layers["model.layers.0.linear_attn"] = object()
+    elif failure == "state_dtype":
+        layer = layers["model.layers.0.linear_attn"]
+        conv, state = layer.kv_cache
+        layer.kv_cache = (conv, state.bfloat16())
+    elif failure == "dense":
+        layers["model.layers.3.self_attn.attn"].impl = object()
+    scheduled = dispatch(metadata(n=1))
+    with pytest.raises(ValueError, match="Qwen3.5"):
+        get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+    assert not hasattr(worker, "_beam_context")
+    assert not getattr(worker, "_beam_sessions", {})
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

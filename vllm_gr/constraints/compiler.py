@@ -21,10 +21,9 @@ Layout and dtype follow the ``rec_constrained_topk`` operator contract:
 
 The compiler performs the strict validation listed in the task document:
 token-ID range, CSR offset monotonicity, pair-key ordering, dtypes, degree
-derived-consistency, and total resource size.  ``top_k <= 256`` is a runtime /
-operator constraint (validated at execution), not a compile-time limit on the
-candidate degree: a prefix may have more valid continuations than the per-row
-``top_k``, and the operator's bucketed top-k handles that.
+derived-consistency, and total resource size. A prefix may have more valid
+continuations than the per-row ``top_k``. The backend checks its own output
+width limit at load time.
 """
 
 from __future__ import annotations

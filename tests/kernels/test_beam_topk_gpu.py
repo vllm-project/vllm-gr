@@ -711,6 +711,25 @@ def test_hierarchical_topk_matches_reference(
         assert stride >= selection_width
 
 
+@pytest.mark.l2  # type: ignore[misc]
+def test_wide_constrained_merge_preserves_repeated_parents_and_ties() -> None:
+    width = 1000
+    cumulative = torch.zeros(width, device="cuda")
+    logprobs = torch.full((width, width), -1.0e20, device="cuda")
+    valid = torch.zeros_like(logprobs, dtype=torch.bool)
+    # Only two parents have children. Invalid padding outranks every valid
+    # logprob numerically, and the last parent straddles the cutoff.
+    valid[7, :600] = True
+    valid[-1, :600] = True
+    logprobs[valid] = -1.0e30
+    scratch = allocate_beam_selection_scratch(1, width, width, width, cumulative.device)
+    scores, flat, _ = _hierarchical_topk_out(
+        cumulative, logprobs, valid, 1, width, width, width, scratch, mask_invalid_indices=True
+    )
+    assert flat[0, :width].tolist() == [*range(7000, 7600), *range(999000, 999400)]
+    assert (scores[0, :width] == -1.0e30).all()
+
+
 @pytest.mark.parametrize("mask_invalid_indices", [False, True])  # type: ignore[misc]
 def test_hierarchical_top1_ties_and_invalid_candidates(mask_invalid_indices: bool) -> None:
     batch, beam_width, candidate_width = 4, 128, 3

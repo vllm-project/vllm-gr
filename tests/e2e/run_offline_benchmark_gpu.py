@@ -28,9 +28,7 @@ import torch
 from tests.e2e.gpu_offline_artifacts import write_raw
 
 # Mirrors vllm_gr.config.MAX_CANDIDATE_WIDTH / CONSTRAINT_TABLE_MAX_DECODE_STEPS.
-# The RecConstrainedTopK operator caps the per-row candidate count at 256, and a
-# constraint table serves at most three generated steps.
-MAX_CANDIDATE_WIDTH = 256
+MAX_CANDIDATE_WIDTH = 1024
 MAX_DECODE_STEPS = 3
 
 
@@ -137,10 +135,8 @@ def build_beam_schedule(
     width, and every later stage must be reachable from its predecessor:
     ``retained[i] <= retained[i-1] * per_parent[i]``.
 
-    The per-row candidate count is capped by the operator ceiling
-    (``MAX_CANDIDATE_WIDTH``), not by the beam width, which is what lets a beam
-    of 1024 run with decoupled per-parent widths. A wider beam is therefore only
-    accepted when the schedule states that candidate width explicitly.
+    Each parent can contribute up to ``MAX_CANDIDATE_WIDTH`` candidates. The
+    default uses the retained width of the corresponding step.
     """
     if not 1 <= generated_steps <= MAX_DECODE_STEPS:
         raise ValueError(
@@ -1131,7 +1127,7 @@ def main() -> int:
         metavar="K1[,K2,K3]",
         help=(
             "Candidates expanded per parent beam at each generated token (one "
-            "value per generated token, each <= 256). The first value must equal "
+            f"value per generated token, each <= {MAX_CANDIDATE_WIDTH}). The first value must equal "
             "the first retained width. This is what decouples the per-row "
             "candidate count from the beam width."
         ),
