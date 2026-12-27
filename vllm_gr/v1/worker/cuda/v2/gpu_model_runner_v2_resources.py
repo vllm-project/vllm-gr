@@ -68,6 +68,7 @@ def get_v2_runtime(worker: Any) -> V2RuntimeState:
 def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCacheMapping) -> None:
     """Check the native CUDA views before publishing any Beam pool indices."""
     from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
     from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
@@ -76,6 +77,20 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
     num_blocks = kv_cache_config.num_blocks
     if num_blocks <= 0:
         raise ValueError("Hybrid Beam requires a nonempty device KV cache")
+    model_config = runner.model_config
+    cache_config = runner.cache_config
+    # GR sizes every pool from the model-wide getters. Check the layer
+    # implementations against the same values before assigning any indices.
+    pool_shape = (
+        model_config.get_num_attention_heads(runner.parallel_config),
+        model_config.get_num_kv_heads(runner.parallel_config),
+        model_config.get_head_size(),
+    )
+    state_dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        model_config.dtype,
+        cache_config.mamba_cache_dtype,
+        cache_config.mamba_ssm_cache_dtype,
+    )
     layers = runner.compilation_config.static_forward_context
     for entry in mapping.layers:
         name = entry.layer_name
@@ -96,6 +111,7 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
             if (
                 not isinstance(impl, CudaBeamAttentionImpl)
                 or impl.sliding_window != (-1, -1)
+                or (impl.num_heads, impl.num_kv_heads, impl.head_size) != pool_shape
                 or impl.num_heads != layer_spec.total_num_attention_heads
                 or impl.num_kv_heads != spec.num_kv_heads
                 or impl.head_size != spec.head_size
@@ -116,7 +132,7 @@ def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCa
                 or not issubclass(backend, GDNAttentionBackend)
                 or not isinstance(kv_cache, tuple)
                 or len(kv_cache) != 2
-                or spec.dtypes != (torch.bfloat16, torch.float32)
+                or spec.dtypes != state_dtypes
             ):
                 raise ValueError(f"Invalid native CUDA GDN attention or state for {name}")
             conv_state, ssm_state = kv_cache

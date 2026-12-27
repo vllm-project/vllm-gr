@@ -138,7 +138,7 @@ def _add_scheduled_session(scheduler, request):
     return session
 
 
-def _hybrid_scheduler(full_attention_group_id: int = 1):
+def _hybrid_scheduler(*, moe: bool, full_attention_group_id: int = 1):
     gr, _, _ = resolve_startup_config(
         {"attention-config": {"backend": "CUSTOM"}},
         {
@@ -159,7 +159,7 @@ def _hybrid_scheduler(full_attention_group_id: int = 1):
     config = worker_config(
         gr,
         SimpleNamespace(
-            model_config=qwen35_model_config(),
+            model_config=qwen35_model_config(moe=moe),
             device_config=SimpleNamespace(device_type="cuda"),
             scheduler_config=native.scheduler_config,
             cache_config=native.cache_config,
@@ -194,8 +194,9 @@ def _hybrid_scheduler(full_attention_group_id: int = 1):
 
 
 @pytest.mark.l1
-def test_hybrid_prefill_rejects_unsupported_requests_before_registration():
-    scheduler = _hybrid_scheduler()
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_hybrid_prefill_rejects_unsupported_requests_before_registration(moe: bool):
+    scheduler = _hybrid_scheduler(moe=moe)
     with pytest.raises(GRAdmissionError, match="batch size"):
         add_gr_session(scheduler, make_multi_batch_request(1))
     with pytest.raises(GRAdmissionError, match="Decode steps"):
@@ -218,11 +219,13 @@ def test_hybrid_prefill_rejects_unsupported_requests_before_registration():
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
 @pytest.mark.parametrize("full_attention_group_id", [0, 1, 2])
 def test_hybrid_prefill_leases_all_groups_and_publishes_only_full_attention(
+    moe: bool,
     full_attention_group_id: int,
 ):
-    scheduler = _hybrid_scheduler(full_attention_group_id)
+    scheduler = _hybrid_scheduler(moe=moe, full_attention_group_id=full_attention_group_id)
     mapping = scheduler.beam_kv_cache_mapping
     assert mapping.full_attention_group_id == full_attention_group_id
     manager = scheduler.kv_cache_manager

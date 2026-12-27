@@ -117,10 +117,16 @@ success and releases the owner before admitting the next batch. See
 ## Hybrid Beam Prefill
 
 The Scheduler and Worker each build a [BeamKVCacheMapping](../../../vllm_gr/v1/beam/kv_cache_mapping.py)
-from their native cache groups. Prefill produces the only output token, so
-the reservation covers the prompt. The native coordinator budgets every
-group. Each Gated DeltaNet (GDN) layer stores its convolution history and
-recurrent state in the same native Mamba cache slot.
+from their local vLLM `KVCacheConfig`. The mapping follows decoder indices
+and the actual `AttentionSpec` and `MambaSpec` entries in each group.
+For Gated DeltaNet (GDN), vLLM's `MambaStateShapeCalculator` determines
+the expected convolution and recurrent state shapes, including convolution
+axis order. The CUDA Worker checks the tensors against these entries and
+the dtypes from `MambaStateDtypeCalculator` before making the pools available.
+
+Prefill produces the only output token, so the reservation covers the prompt.
+The native coordinator budgets every group. Each GDN layer stores its
+convolution history and recurrent state in the same native Mamba cache slot.
 
 The dispatch holds references to all groups until the corresponding work
 completes. Native scheduling metadata retains every group. Only the

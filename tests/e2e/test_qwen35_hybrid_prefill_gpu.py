@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Real, text-only Qwen3.5-0.8B through CUDA V2 and the public Beam API."""
+"""Real Qwen3.5 dense and MoE text decoders through CUDA V2 and the public Beam API."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.helpers.qwen35_kv import qwen35_model_config
+
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
 
 
-def _run(model: str, width: int) -> None:
+def _run(model_env: str, width: int) -> None:
     import torch
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -41,7 +43,7 @@ def _run(model: str, width: int) -> None:
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
     with GRLLM(
-        model=model,
+        model=os.environ[model_env],
         language_model_only=True,
         dtype="bfloat16",
         mamba_ssm_cache_dtype="float32",
@@ -67,6 +69,11 @@ def _run(model: str, width: int) -> None:
             worker_decision=True,
         ),
     ) as llm:
+        expected_model = qwen35_model_config(moe=model_env == "VLLM_GR_QWEN35_MOE_MODEL")
+        layer_types = expected_model.hf_text_config.layer_types
+        model_config = llm.llm_engine.model_config
+        assert model_config.is_moe == expected_model.is_moe
+        assert list(model_config.hf_text_config.layer_types) == layer_types
         short = [4, 5]
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
@@ -99,7 +106,8 @@ def _run(model: str, width: int) -> None:
                 (result,) = llm.beam_search(
                     [{"prompt_token_ids": ids}], params, output_mode="full", use_tqdm=False
                 )
-            assert len(seen) == 18 and full_attention.call_count == 6
+            assert len(seen) == layer_types.count("linear_attention")
+            assert full_attention.call_count == layer_types.count("full_attention")
             assert not llm.llm_engine.has_unfinished_requests()
             seqs = result.sequences
             assert all(s.tokens[:-1] == ids and s.finish_reason == "length" for s in seqs)
@@ -116,15 +124,21 @@ def _run(model: str, width: int) -> None:
         assert runs[0] == runs[-1]
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "model_env",
+    [
+        pytest.param("VLLM_GR_QWEN35_MODEL", id="0.8B"),
+        pytest.param("VLLM_GR_QWEN35_MOE_MODEL", id="35B-A3B"),
+    ],
+)
 @pytest.mark.parametrize("width", [1, 4, 20])  # type: ignore[misc]
 @pytest.mark.timeout(600)  # type: ignore[misc]
-def test_qwen35_hybrid_prefill(width: int) -> None:
-    model = os.environ.get("VLLM_GR_QWEN35_MODEL", "")
-    if not model:
-        pytest.skip("Set VLLM_GR_QWEN35_MODEL to the local Qwen3.5-0.8B checkpoint")
+def test_qwen35_hybrid_prefill(model_env: str, width: int) -> None:
+    if not os.environ.get(model_env):
+        pytest.skip(f"Set {model_env} to the local Qwen3.5 checkpoint")
     # Isolate distributed state and install observers in the same process as the Worker.
     subprocess.run(
-        [sys.executable, "-m", "tests.e2e.test_qwen35_hybrid_prefill_gpu", model, str(width)],
+        [sys.executable, "-m", "tests.e2e.test_qwen35_hybrid_prefill_gpu", model_env, str(width)],
         env={**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"},
         check=True,
         timeout=540,

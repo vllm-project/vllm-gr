@@ -87,8 +87,8 @@ def test_admission_accepts_full_attention(dtype):
     owner.release(owner.binding, consumer_done=done)
 
 
-@pytest.fixture
-def qwen35_worker():
+@pytest.fixture(params=[False, True], ids=["dense", "moe"])
+def qwen35_worker(request):
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
         QwenGDNAttentionBackend,
@@ -108,12 +108,14 @@ def qwen35_worker():
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config = worker.cache_config
     config.cache_config.enable_prefix_caching = False
+    config.cache_config.mamba_cache_dtype = "auto"
     config.cache_config.mamba_ssm_cache_dtype = "float32"
     model = config.model_config = worker.model_config
-    vars(model).update(vars(qwen35_model_config()))
+    vars(model).update(vars(qwen35_model_config(moe=request.param)))
     model.dtype = torch.bfloat16
     text = model.hf_text_config
     model.get_num_layers = lambda _: text.num_hidden_layers
+    model.get_num_attention_heads = lambda _: text.num_attention_heads
     model.get_num_kv_heads = lambda _: text.num_key_value_heads
     model.get_head_size = lambda: text.head_dim
     gr, _, _ = resolve_startup_config(
@@ -174,24 +176,34 @@ def _initialize_beam_cache(worker, *, is_profiling=False):
 def test_qwen35_prefill_keeps_native_gdn_and_uses_full_attention_kv(qwen35_worker):
     worker = qwen35_worker
     scheduled = dispatch(metadata(n=1))
+    layers = worker.compilation_config.static_forward_context
+    native_states = {
+        name: layer.kv_cache for name, layer in layers.items() if name.endswith(".linear_attn")
+    }
     _initialize_beam_cache(worker)
     mapping = worker._gr_beam_kv_cache_mapping
     assert mapping.full_attention_group_id == 1
-    layers = worker.compilation_config.static_forward_context
-    for i in range(24):
-        if i % 4 == 3:
-            assert layers[f"model.layers.{i}.self_attn.attn"]._beam_pool_index == i // 4
+    text = worker.model_config.hf_text_config
+    num_full_attention_layers = 0
+    for layer_idx, layer_type in enumerate(text.layer_types):
+        if layer_type == "full_attention":
+            layer = layers[f"model.layers.{layer_idx}.self_attn.attn"]
+            assert layer._beam_pool_index == num_full_attention_layers
+            num_full_attention_layers += 1
         else:
-            assert not hasattr(layers[f"model.layers.{i}.linear_attn"], "_beam_pool_index")
+            name = f"model.layers.{layer_idx}.linear_attn"
+            layer = layers[name]
+            assert not hasattr(layer, "_beam_pool_index")
+            assert layer.kv_cache is native_states[name]
 
     with patch(
         "vllm_gr.v1.beam.kv_cache_mapping.get_beam_kv_cache_mapping", side_effect=AssertionError
     ):
         owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
     assert owner.inputs.block_size == 16
-    assert len(worker._beam_context.pools) == 6
+    assert len(worker._beam_context.pools) == num_full_attention_layers
 
-    hidden = torch.zeros((1, 1024), dtype=torch.bfloat16, device=worker.device)
+    hidden = torch.zeros((1, text.hidden_size), dtype=torch.bfloat16, device=worker.device)
     native = v2_prefill_state(scheduled, hidden)
     worker.model = SimpleNamespace(compute_logits=Mock(return_value=hidden))
     original = Mock(side_effect=lambda w, _: setattr(w, "execute_model_state", native))
@@ -217,16 +229,20 @@ def test_qwen35_prefill_keeps_native_gdn_and_uses_full_attention_kv(qwen35_worke
         ("ssm_device", "ssm_state"),
         ("full_attention", "CUDA Beam attention"),
         ("kv_blocks", "KV cache"),
+        ("pool_shape", "CUDA Beam attention"),
     ],
 )
 def test_hybrid_beam_rejects_invalid_cache_at_initialization(qwen35_worker, failure, error):
     worker = qwen35_worker
     layers = worker.compilation_config.static_forward_context
-    gdn = layers["model.layers.22.linear_attn"]
+    gdn_name = next(name for name in layers if name.endswith(".linear_attn"))
+    gdn = layers[gdn_name]
     conv_state, ssm_state = gdn.kv_cache
-    full_attention = layers["model.layers.23.self_attn.attn"]
+    full_attention = next(
+        layer for name, layer in layers.items() if name.endswith(".self_attn.attn")
+    )
     if failure == "gdn":
-        layers["model.layers.22.linear_attn"] = object()
+        layers[gdn_name] = object()
     elif failure == "conv_shape":
         gdn.kv_cache = (conv_state[:, :-1], ssm_state)
     elif failure == "ssm_dtype":
@@ -237,10 +253,12 @@ def test_hybrid_beam_rejects_invalid_cache_at_initialization(qwen35_worker, fail
         full_attention.impl = object()
     elif failure == "kv_blocks":
         full_attention.kv_cache = full_attention.kv_cache[:1]
+    elif failure == "pool_shape":
+        worker.model_config.get_num_kv_heads = lambda _: 1
     with pytest.raises(ValueError, match=error):
         _initialize_beam_cache(worker)
     assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
-    assert not hasattr(layers["model.layers.3.self_attn.attn"], "_beam_pool_index")
+    assert all(not hasattr(layer, "_beam_pool_index") for layer in layers.values())
     assert not hasattr(worker, "_beam_context")
 
 
@@ -252,7 +270,10 @@ def test_hybrid_beam_cache_rebuilt_after_profile_and_invalidated_on_failure(qwen
         lambda runner: _initialize_beam_cache(runner, is_profiling=True)
     )
     profile(worker)
-    layer = worker.compilation_config.static_forward_context["model.layers.3.self_attn.attn"]
+    first_attention = worker.model_config.hf_text_config.layer_types.index("full_attention")
+    layer = worker.compilation_config.static_forward_context[
+        f"model.layers.{first_attention}.self_attn.attn"
+    ]
     assert not hasattr(worker, "_gr_beam_kv_cache_mapping")
     assert not hasattr(layer, "_beam_pool_index")
     groups = worker.kv_cache_config.kv_cache_groups

@@ -138,9 +138,11 @@ For hybrid Beam models, [get_beam_model_spec](../../../vllm_gr/models/__init__.p
 describes the decoder layers independently of the device. The selected
 platform must opt in via `get_hybrid_beam_execution_mode`. A platform returning
 `None` rejects the model even when it shares a device type or a Worker with a
-supported platform. CUDA V2 currently admits only the
-[Qwen3.5-0.8B text configuration](../../configuration/README.md#qwen35-08b-text-prefill-on-cuda).
-Parsing a MoE model's layer structure does not authorize execution.
+supported platform. CUDA V2 admits [Qwen3.5 dense and MoE text decoders](../../configuration/README.md#qwen35-text-prefill-on-cuda)
+by checking the layer capabilities required for eager single-rank prefill.
+The Beam pools require uniform full-attention head counts and head size.
+The native GDN layers keep their own state dimensions. vLLM selects the
+dense MLP or sparse experts independently of the attention type.
 
 The derived `execution_mode` defaults to `default` for existing uniform
 decoders. A hybrid decoder currently requires `prefill_only`. Its frontend

@@ -168,12 +168,16 @@ This changes how the compiler traces all vLLM IR operations in this engine,
 including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
 inherit vLLM defaults unless they explicitly set this option.
 
-## Qwen3.5-0.8B text prefill on CUDA
+## Qwen3.5 text prefill on CUDA
 
-Use one CUDA device and the dense Qwen3.5-0.8B checkpoint. This path runs
-the native eighteen Gated DeltaNet (GDN) layers and six full-attention layers
-in eager mode. Each request supplies one text prompt and returns the top
-`width` next tokens. The engine rejects longer generations before allocation.
+Qwen3.5 dense and MoE text decoders share the same eager CUDA ModelRunner V2
+path. Choose a checkpoint that fits on one device with its BF16 weights,
+caches and workspaces. The model configuration determines the order and
+number of full-attention and Gated DeltaNet (GDN) layers. vLLM runs the
+native decoder, including expert routing for MoE models.
+
+Each request supplies one text prompt and returns the top `width` next
+tokens. The engine rejects longer generations before allocation.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly.
 The complete prompt must fit in one scheduling iteration. Leave
 `dynamic_beam_widths` and `per_parent_beam_widths` unset, even for a one-entry
@@ -185,7 +189,7 @@ YAML setting.
 from vllm_gr.entrypoints.gr import GRLLM
 from vllm_gr.sampling_params import BeamSearchParams
 
-model = "/models/Qwen3.5-0.8B"
+model = "/models/Qwen3.5-0.8B"  # Or "/models/Qwen3.5-35B-A3B"
 width = 20
 with GRLLM(
     model=model,
@@ -223,11 +227,12 @@ with GRLLM(
     print([(s.tokens[-1], s.cum_logprob) for s in result.sequences])
 ```
 
-The wrapper runs with `language_model_only=True`. Multimodal input, MoE,
-quantization, User KV, constraint tables and graph replay are unsupported.
-Use `VLLM_GR_QWEN35_MODEL` to point the
-[CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
-at a local checkpoint.
+Use `language_model_only=True` for the multimodal wrappers. Multimodal input,
+multi-rank execution, quantization, User KV, constraint tables and graph
+replay are unsupported. The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
+reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
+and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
+be tested independently.
 
 ## ModelRunner selection
 

@@ -40,21 +40,11 @@ class BeamKVCacheMapping:
         )
 
 
-def _gdn_shapes_match(layer: GDNLayerSpec, shapes: tuple[tuple[int, ...], ...]) -> bool:
-    """A native GDN slot holds both convolution history and recurrent state."""
-    channels = 2 * layer.num_k_heads * layer.head_k_dim + layer.num_v_heads * layer.head_v_dim
-    conv_shape = (channels, layer.conv_kernel_size - 1)
-    return (
-        len(shapes) == 2
-        and shapes[0] in (conv_shape, conv_shape[::-1])
-        and shapes[1] == (layer.num_v_heads, layer.head_v_dim, layer.head_k_dim)
-    )
-
-
 def get_beam_kv_cache_mapping(
     model_spec: BeamModelSpec, kv_cache_config: KVCacheConfig
 ) -> BeamKVCacheMapping:
     """Validate the single-rank cache mapping. Beam publishes one block table."""
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpecKind, MambaSpec
@@ -90,7 +80,15 @@ def get_beam_kv_cache_mapping(
                     and cache_kind is KVCacheSpecKind.MAMBA
                     and isinstance(kv_cache_spec, MambaSpec)
                     and kv_cache_spec.mamba_type is MambaAttentionBackendEnum.GDN_ATTN
-                    and _gdn_shapes_match(layer, kv_cache_spec.shapes)
+                    and kv_cache_spec.shapes
+                    == MambaStateShapeCalculator.gated_delta_net_state_shape(
+                        tp_world_size=1,
+                        num_k_heads=layer.num_k_heads,
+                        num_v_heads=layer.num_v_heads,
+                        head_k_dim=layer.head_k_dim,
+                        head_v_dim=layer.head_v_dim,
+                        conv_kernel_size=layer.conv_kernel_size,
+                    )
                 )
             if not valid:
                 raise ValueError(f"Unexpected KV cache spec for {layer_name}")

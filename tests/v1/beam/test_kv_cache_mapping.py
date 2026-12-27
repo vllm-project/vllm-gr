@@ -4,13 +4,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
 from vllm_gr.models import get_beam_model_spec
 from vllm_gr.models.beam_model_spec import FullAttentionLayerSpec, GDNLayerSpec
-from vllm_gr.models.qwen3_5 import QWEN3_5_0_8B
 from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -29,11 +29,11 @@ def test_mapping_follows_decoder_depth_across_native_group_orders(
 ) -> None:
     model = qwen35_model_config(moe=moe)
     spec = get_beam_model_spec(model)
-    assert spec.variant == (None if moe else QWEN3_5_0_8B)
     assert spec.is_moe is moe
     assert spec.layers[0] == GDNLayerSpec(0, 16, num_v_heads, 128, 128, 4)
     assert spec.layers[3] == FullAttentionLayerSpec(3, num_heads, 2, 256)
     groups = qwen35_groups(model)
+    conv_shape = (channels, 3) if mamba_utils.is_conv_state_dim_first() else (3, channels)
     full = groups.pop(1)
     for index in range(3):
         ordered = [*groups[:index], full, *groups[index:]]
@@ -48,7 +48,7 @@ def test_mapping_follows_decoder_depth_across_native_group_orders(
             group = ordered[layer.kv_cache_group_id]
             native = group.kv_cache_specs[layer.layer_name]
             if layer.layer_idx % 4 != 3:
-                assert native.shapes == ((channels, 3), (num_v_heads, 128, 128))
+                assert native.shapes == (conv_shape, (num_v_heads, 128, 128))
 
 
 def test_nonperiodic_layers_and_per_layer_head_overrides() -> None:
@@ -60,16 +60,23 @@ def test_nonperiodic_layers_and_per_layer_head_overrides() -> None:
     )
     spec = get_beam_model_spec(model)
     assert spec.layers[3] == FullAttentionLayerSpec(3, 16, 2, 256)
-    assert spec.variant is None
 
     types = model.hf_text_config.layer_types
     types[0], types[3] = types[3], types[0]
     spec = get_beam_model_spec(model)
-    assert spec.variant is None
     mapping = get_beam_kv_cache_mapping(spec, _cache_config(qwen35_groups(model)))
     assert mapping.full_attention_layer_names[0] == "model.layers.0.self_attn.attn"
     with pytest.raises(ValueError, match="Unexpected KV cache spec"):
         get_beam_kv_cache_mapping(spec, _cache_config(qwen35_groups()))
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "layer_name", ["model.layers.self_attn", "layers.-1.attn", "layers.24.attn", "layers.0.2.attn"]
+)
+def test_invalid_decoder_layer_indices(layer_name: str) -> None:
+    spec = get_beam_model_spec(qwen35_model_config())
+    with pytest.raises(ValueError, match="Unknown Beam decoder layer"):
+        spec.get_layer(layer_name)
 
 
 def test_unknown_architecture_or_layer_type_rejected_before_mapping() -> None:
@@ -116,7 +123,13 @@ def test_invalid_cache_type_and_head_dimensions() -> None:
         group.kv_cache_specs[name] = native
 
 
-def test_conv_axis_order_and_distinct_gdn_head_dimensions() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("layout", "conv_shape"), [("SD", (3, 4096)), ("DS", (4096, 3))]
+)
+def test_conv_axis_order_and_distinct_gdn_head_dimensions(
+    monkeypatch: pytest.MonkeyPatch, layout: str, conv_shape: tuple[int, int]
+) -> None:
+    monkeypatch.setattr(mamba_utils, "get_conv_state_layout", lambda: layout)
     model = qwen35_model_config()
     model.hf_text_config.linear_key_head_dim = 64
     spec = get_beam_model_spec(model)
@@ -124,9 +137,14 @@ def test_conv_axis_order_and_distinct_gdn_head_dimensions() -> None:
     config = _cache_config(groups)
     states = groups[0].kv_cache_specs
     name = next(iter(states))
-    states[name] = replace(states[name], shapes=((3, 4096), (16, 128, 64)))
+    assert states[name].shapes == (conv_shape, (16, 128, 64))
     get_beam_kv_cache_mapping(spec, config)
-    for shapes in (((3, 4096), (16, 64, 128)), ((3, 6144), (16, 128, 64))):
+    for shapes in (
+        (conv_shape, (16, 64, 128)),
+        (conv_shape[::-1], (16, 128, 64)),
+        ((conv_shape[0], conv_shape[1] + 1), (16, 128, 64)),
+        (conv_shape, (32, 128, 64)),
+    ):
         states[name] = replace(states[name], shapes=shapes)
         with pytest.raises(ValueError, match="Unexpected KV cache spec"):
             get_beam_kv_cache_mapping(spec, config)

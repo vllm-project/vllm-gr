@@ -497,8 +497,10 @@ def test_live_trie_count_is_part_of_the_worker_agreement() -> None:
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
 
 
+@pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
 def test_hybrid_readiness_compares_layers_independently_of_group_ids(
     monkeypatch: pytest.MonkeyPatch,
+    moe: bool,
 ) -> None:
     from tests.helpers.cuda_platform import CudaGRPlatform
     from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
@@ -508,7 +510,7 @@ def test_hybrid_readiness_compares_layers_independently_of_group_ids(
     platform = CudaGRPlatform()
     monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
     value = config()
-    value.model_config = qwen35_model_config()
+    value.model_config = qwen35_model_config(moe=moe)
     value.model_config.max_model_len = 512
     model_spec = get_beam_model_spec(value.model_config)
     instance = worker(value)
@@ -516,7 +518,7 @@ def test_hybrid_readiness_compares_layers_independently_of_group_ids(
     with pytest.raises(RuntimeError, match="no bound KV cache"):
         readiness.worker_backend_readiness(instance)
 
-    groups = qwen35_groups()
+    groups = qwen35_groups(value.model_config)
     worker_cache = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
     runner._gr_beam_kv_cache_mapping = get_beam_kv_cache_mapping(model_spec, worker_cache)
     report = readiness.worker_backend_readiness(instance)

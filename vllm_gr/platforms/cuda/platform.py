@@ -18,6 +18,41 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.admission import BeamExecutionMode
 
 
+def _supports_hybrid_beam(model_spec: BeamModelSpec) -> bool:
+    """Check the shared Beam pool and the native GDN prefill kernel requirements."""
+    from vllm_gr.models.beam_model_spec import FullAttentionLayerSpec, GDNLayerSpec
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionBackend
+
+    # All Beam pools use one model-wide attention geometry. GDN layers use
+    # native state slots and may have a different number of key and value heads.
+    full_attention_shapes = set()
+    has_gdn = False
+    for layer in model_spec.layers:
+        if isinstance(layer, FullAttentionLayerSpec):
+            if (
+                layer.total_num_attention_heads % layer.total_num_kv_heads
+                or not CudaBeamAttentionBackend.supports_head_size(layer.head_size)
+                or layer.head_size & (layer.head_size - 1)
+            ):
+                return False
+            full_attention_shapes.add(
+                (layer.total_num_attention_heads, layer.total_num_kv_heads, layer.head_size)
+            )
+        elif isinstance(layer, GDNLayerSpec):
+            # Native causal_conv1d_fn accepts widths 2..7 and the FLA
+            # chunk_delta_h fallback supports key head dimensions up to 256.
+            if (
+                layer.num_v_heads % layer.num_k_heads
+                or not 2 <= layer.conv_kernel_size <= 7
+                or layer.head_k_dim > 256
+            ):
+                return False
+            has_gdn = True
+        else:
+            return False
+    return has_gdn and len(full_attention_shapes) == 1
+
+
 def validate_cuda_hybrid_beam_config(vllm_config: VllmConfig) -> None:
     from vllm_gr.config import GRAttentionBackend, GRConfig
 
@@ -71,9 +106,7 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     def get_hybrid_beam_execution_mode(
         self, vllm_config: VllmConfig, model_spec: BeamModelSpec
     ) -> BeamExecutionMode | None:
-        from vllm_gr.models.qwen3_5 import QWEN3_5_0_8B
-
-        if model_spec.variant != QWEN3_5_0_8B:
+        if not _supports_hybrid_beam(model_spec):
             return None
         validate_cuda_hybrid_beam_config(vllm_config)
         return "prefill_only"

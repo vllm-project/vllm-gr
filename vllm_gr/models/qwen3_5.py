@@ -18,21 +18,6 @@ TEXT_MODEL_TYPES = {
     "Qwen3_5MoeForConditionalGeneration": "qwen3_5_moe_text",
 }
 
-QWEN3_5_0_8B = "qwen3_5_0_8b"
-_QWEN3_5_0_8B_LAYER_TYPES = (("linear_attention",) * 3 + ("full_attention",)) * 6
-_QWEN3_5_0_8B_DIMENSIONS = {
-    "hidden_size": 1024,
-    "intermediate_size": 3584,
-    "num_attention_heads": 8,
-    "num_key_value_heads": 2,
-    "head_dim": 256,
-    "linear_num_key_heads": 16,
-    "linear_num_value_heads": 16,
-    "linear_key_head_dim": 128,
-    "linear_value_head_dim": 128,
-    "linear_conv_kernel_dim": 4,
-}
-
 
 def _dimension(config: Any, name: str) -> int:
     value = getattr(config, name, None)
@@ -42,7 +27,7 @@ def _dimension(config: Any, name: str) -> int:
 
 
 def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
-    """Describe both dense and MoE decoders. Only exact known shapes get a variant."""
+    """Describe the attention layers shared by dense and MoE text decoders."""
     architecture = model_config.architecture
     if architecture.endswith("ForConditionalGeneration"):
         multimodal_config = getattr(model_config, "multimodal_config", None)
@@ -69,14 +54,6 @@ def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
     is_moe = text_model_type == "qwen3_5_moe_text"
     if getattr(model_config, "is_moe", is_moe) != is_moe:
         raise ValueError(f"Qwen3.5 MoE configuration conflicts with {architecture}")
-    matches_0_8b = (
-        not is_moe
-        and tuple(layer_types) == _QWEN3_5_0_8B_LAYER_TYPES
-        and all(
-            getattr(text_config, name, None) == value
-            for name, value in _QWEN3_5_0_8B_DIMENSIONS.items()
-        )
-    )
     layers: list[BeamLayerSpec] = []
     for layer_idx, layer_type in enumerate(layer_types):
         if layer_type == "linear_attention":
@@ -101,12 +78,6 @@ def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
                 num_attention_heads = _dimension(layer, "total_num_attention_heads")
                 num_kv_heads = _dimension(layer, "total_num_kv_heads")
                 head_size = _dimension(layer, "head_size")
-                if matches_0_8b and (num_attention_heads, num_kv_heads, head_size) != (
-                    text_config.num_attention_heads,
-                    text_config.num_key_value_heads,
-                    text_config.head_dim,
-                ):
-                    matches_0_8b = False
             layers.append(
                 FullAttentionLayerSpec(layer_idx, num_attention_heads, num_kv_heads, head_size)
             )
@@ -115,6 +86,5 @@ def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
         architecture=architecture,
         text_model_type=text_model_type,
         is_moe=is_moe,
-        variant=QWEN3_5_0_8B if matches_0_8b else None,
         layers=tuple(layers),
     )

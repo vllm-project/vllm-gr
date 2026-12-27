@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Model-wide layer dimensions used by Beam before device cache allocation."""
 
-import re
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -33,12 +32,16 @@ class BeamModelSpec:
     architecture: str
     text_model_type: str
     is_moe: bool
-    variant: str | None
     layers: tuple[BeamLayerSpec, ...]
 
     def get_layer(self, layer_name: str) -> BeamLayerSpec:
-        """Resolve the decoder index without importing the model implementation."""
-        match = re.search(r"(?:^|\.)layers\.(\d+)\.", layer_name)
-        if match is None or (layer_idx := int(match[1])) >= len(self.layers):
+        """Use the same layer numbering as the native decoder and Beam attention."""
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        try:
+            layer_idx = extract_layer_index(layer_name)
+        except (AssertionError, IndexError) as exc:
+            raise ValueError(f"Unknown Beam decoder layer: {layer_name}") from exc
+        if not 0 <= layer_idx < len(self.layers):
             raise ValueError(f"Unknown Beam decoder layer: {layer_name}")
         return self.layers[layer_idx]
