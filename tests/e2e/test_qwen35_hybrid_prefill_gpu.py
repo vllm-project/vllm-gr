@@ -21,7 +21,67 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
 
 _WIDTHS = (1, 4, 20)
-_PROMPTS = ([4, 5], list(range(17)), list(range(128)), list(range(200)), [4, 5])
+_MAX_MODEL_LEN = 4096
+
+
+def _prompts(block_size: int) -> list[list[int]]:
+    # Cross both boundaries in one prefill. Repeat the short request after the
+    # longest one to catch stale slots or state when the cache is reused.
+    assert block_size > 1 and 2 * block_size + 1 < _MAX_MODEL_LEN
+    lengths = [17, 128, 200]
+    for boundary in (block_size, 2 * block_size):
+        lengths.extend((boundary - 1, boundary, boundary + 1))
+    lengths.append(_MAX_MODEL_LEN - 1)  # Leave room for the output token.
+    return [[4, 5], *(list(range(n)) for n in lengths), [4, 5]]
+
+
+def _full_attention_block_size(llm: Any) -> int:
+    from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
+    from vllm.v1.kv_cache_interface import KVCacheSpecKind
+
+    # The scheduler-wide block size can span multiple native cache groups.
+    scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+    (block_size,) = (
+        group.block_size
+        for group in scheduler.kv_cache_config.kv_cache_groups
+        if get_kv_cache_kind(group.manager_config, group.kv_cache_specs.values())
+        is KVCacheSpecKind.FULL_ATTENTION
+    )
+    return int(block_size)
+
+
+def _check_block_table(metadata: Any, blocks: list[int], block_size: int, num_tokens: int) -> None:
+    assert metadata.num_actual_tokens == num_tokens
+    assert metadata.block_size == block_size
+    assert len(blocks) == len(set(blocks)) == (num_tokens + block_size - 1) // block_size
+    assert metadata.block_table[0, : len(blocks)].tolist() == blocks
+    # Physical blocks need not be adjacent. Verify every write, including the
+    # last offset in one block and the first offset in the next.
+    expected = [blocks[i // block_size] * block_size + i % block_size for i in range(num_tokens)]
+    assert metadata.slot_mapping[:num_tokens].tolist() == expected
+
+
+def _check_prefill_cache(
+    mapping: Any, output: Any, metadata: dict[str, Any], num_tokens: int, block_size: int
+) -> None:
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    (request,) = output.scheduled_new_reqs
+    (stage,) = getattr(output, GR_STAGE_OUTPUT_ATTR).values()
+    assert mapping.full_attention_block_size == block_size
+    full_id = mapping.full_attention_group_id
+    blocks = list(request.block_ids[full_id])
+    assert stage.kv_blocks == (tuple(blocks),)
+    for layer in mapping.layers:
+        group_id = layer.kv_cache_group_id
+        attn = metadata[layer.layer_name]
+        if group_id == full_id:
+            _check_block_table(attn, blocks, block_size, num_tokens)
+        else:
+            # Conv and SSM share a single slot per GDN group, even for long prompts.
+            (slot,) = request.block_ids[group_id]
+            assert attn.num_prefill_tokens == num_tokens
+            assert attn.prefill_state_indices[0].item() == slot
 
 
 def _engine_args(model_env: str) -> dict[str, Any]:
@@ -36,8 +96,8 @@ def _engine_args(model_env: str) -> dict[str, Any]:
         enable_chunked_prefill=False,
         disable_hybrid_kv_cache_manager=False,
         max_num_seqs=1,
-        max_num_batched_tokens=512,
-        max_model_len=512,
+        max_num_batched_tokens=_MAX_MODEL_LEN,
+        max_model_len=_MAX_MODEL_LEN,
         kv_cache_memory_bytes=1024**3,
         seed=0,
     )
@@ -56,8 +116,9 @@ def _run_native(model_env: str, path: Path) -> None:
         params = SamplingParams(
             max_tokens=1, temperature=0.0, ignore_eos=True, detokenize=False, logprobs=-1
         )
+        block_size = _full_attention_block_size(llm)
         rows = []
-        for ids in _PROMPTS:
+        for ids in _prompts(block_size):
             (output,) = llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
             (completion,) = output.outputs
             assert completion.logprobs is not None
@@ -72,7 +133,7 @@ def _run_native(model_env: str, path: Path) -> None:
         logits = torch.stack(rows)
         winners = logits.argsort(dim=-1, descending=True, stable=True)[:, : max(_WIDTHS)]
         logprobs = compute_token_logprobs(logits.cuda(), winners.contiguous().cuda())
-        torch.save((logits, logprobs.cpu()), path)
+        torch.save((block_size, logits, logprobs.cpu()), path)
     finally:
         llm.llm_engine.engine_core.shutdown()
 
@@ -114,10 +175,13 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
 
     gdn = QwenGatedDeltaNetAttention._forward_core
     seen: set[str] = set()
+    attention: dict[str, Any] = {}
 
     def observe(layer: Any, *args: Any, **kwargs: Any) -> Any:
         # The native GDN warmup path also runs the layer but has no metadata.
-        metadata = get_forward_context().attn_metadata[layer.prefix]
+        if not seen:
+            attention.update(get_forward_context().attn_metadata)
+        metadata = attention[layer.prefix]
         assert metadata.num_prefills == 1 and metadata.num_decodes == 0
         seen.add(layer.prefix)
         return gdn(layer, *args, **kwargs)
@@ -125,7 +189,8 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
     params = BeamSearchParams(
         beam_width=width, max_tokens=1, temperature=1.0, ignore_eos=True, length_penalty=1.0
     )
-    reference, logprobs = torch.load(path, map_location="cpu", weights_only=True)
+    block_size, reference, logprobs = torch.load(path, map_location="cpu", weights_only=True)
+    prompts = _prompts(block_size)
     with GRLLM(
         **_engine_args(model_env),
         attention_config={"backend": "CUSTOM"},
@@ -139,8 +204,10 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
             prefill_graph_enabled=False,
             beam_graph_enabled=False,
             worker_decision=True,
+            dense_prefill="off",
         ),
     ) as llm:
+        assert _full_attention_block_size(llm) == block_size
         expected_model = qwen35_model_config(moe=model_env == "VLLM_GR_QWEN35_MOE_MODEL")
         layer_types = expected_model.hf_text_config.layer_types
         model_config = llm.llm_engine.model_config
@@ -148,19 +215,23 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
         assert list(model_config.hf_text_config.layer_types) == layer_types
         with pytest.raises(ValueError, match="Decode steps"):
             llm.beam_search(
-                [{"prompt_token_ids": _PROMPTS[0]}],
+                [{"prompt_token_ids": prompts[0]}],
                 BeamSearchParams(beam_width=width, max_tokens=2, ignore_eos=True),
             )
         assert not llm.llm_engine.has_unfinished_requests()
         runs = []
         errors = []
-        for ids, native, expected in zip(_PROMPTS, reference, logprobs, strict=True):
+        for ids, native, expected in zip(prompts, reference, logprobs, strict=True):
             seen.clear()
+            attention.clear()
             logits = []
             prefill = CudaStageHooksV2.prefill_logits
 
-            def record(*args: Any, **kwargs: Any) -> Any:
-                scores = prefill(*args, **kwargs)
+            def record(hooks: Any, original: Any, output: Any, *args: Any, **kwargs: Any) -> Any:
+                scores = prefill(hooks, original, output, *args, **kwargs)
+                _check_prefill_cache(
+                    hooks.worker._gr_beam_kv_cache_mapping, output, attention, len(ids), block_size
+                )
                 logits.append(scores.clone())
                 return scores
 
@@ -189,6 +260,11 @@ def _run_gr(model_env: str, path: Path, width: int) -> None:
             (actual,) = row
             errors.append(_check_parity(native, expected, actual, width, tokens, scores))
             runs.append((tokens, scores))
+            print(
+                f"width={width} tokens={len(ids)} block_size={block_size} "
+                f"kv_blocks={(len(ids) + block_size - 1) // block_size} "
+                f"native_error={errors[-1][0]:.8g} fp64_error={errors[-1][1]:.8g}"
+            )
         assert runs[0] == runs[-1]
         native_errors, fp64_errors = zip(*errors, strict=True)
         print(

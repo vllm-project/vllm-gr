@@ -4,6 +4,7 @@
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -59,3 +60,67 @@ def test_native_parity_large_vocabulary() -> None:
     native[0] = 0
     score = -math.log1p((native.numel() - 1) * math.exp(-16))
     parity._check_parity(native, torch.tensor([score]), native.bfloat16(), 1, [0], [score])
+
+
+def test_prompts_follow_full_attention_group() -> None:
+    from tests.helpers.qwen35_kv import qwen35_groups
+
+    groups = qwen35_groups()
+    scheduler = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=groups))
+    core = SimpleNamespace(scheduler=scheduler)
+    engine = SimpleNamespace(engine_core=SimpleNamespace(engine_core=core))
+    block_size = parity._full_attention_block_size(SimpleNamespace(llm_engine=engine))
+    assert block_size == groups[1].block_size == 16
+    prompts = parity._prompts(block_size)
+    assert [len(ids) for ids in prompts] == [
+        2,
+        17,
+        128,
+        200,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        parity._MAX_MODEL_LEN - 1,
+        2,
+    ]
+    assert prompts[0] == prompts[-1]
+
+
+def test_prefill_crosses_noncontiguous_blocks() -> None:
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    # GDN groups flank the full-attention group. Each has its own state slot.
+    mapping = SimpleNamespace(
+        full_attention_group_id=1,
+        full_attention_block_size=4,
+        layers=[
+            SimpleNamespace(layer_name=name, kv_cache_group_id=i)
+            for i, name in enumerate(("first", "full", "last"))
+        ],
+    )
+    request = SimpleNamespace(block_ids=([8], [5, 2, 7], [9]))
+    stage = SimpleNamespace(kv_blocks=((5, 2, 7),))
+    output = SimpleNamespace(scheduled_new_reqs=[request])
+    setattr(output, GR_STAGE_OUTPUT_ATTR, {"req": stage})
+    full = SimpleNamespace(
+        num_actual_tokens=9,
+        block_size=4,
+        block_table=torch.tensor([[5, 2, 7, 0]]),
+        slot_mapping=torch.tensor([20, 21, 22, 23, 8, 9, 10, 11, 28]),
+    )
+    metadata = {
+        "first": SimpleNamespace(num_prefill_tokens=9, prefill_state_indices=torch.tensor([8])),
+        "full": full,
+        "last": SimpleNamespace(num_prefill_tokens=9, prefill_state_indices=torch.tensor([9])),
+    }
+    parity._check_prefill_cache(mapping, output, metadata, 9, 4)
+    full.slot_mapping[4] = 24  # Incorrectly assume adjacent physical pages.
+    with pytest.raises(AssertionError):
+        parity._check_prefill_cache(mapping, output, metadata, 9, 4)
+    full.slot_mapping[4] = 8
+    metadata["last"].prefill_state_indices[0] = 8
+    with pytest.raises(AssertionError):
+        parity._check_prefill_cache(mapping, output, metadata, 9, 4)
