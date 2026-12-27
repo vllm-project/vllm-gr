@@ -225,7 +225,8 @@ def test_mcap_repair_path_is_exact_and_actually_taken() -> None:
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("top_k", [769, 1024])  # type: ignore[misc]
-def test_mcap_wide_repair_keeps_exact_order(top_k: int) -> None:
+@pytest.mark.parametrize("streamed", [False, True])  # type: ignore[misc]
+def test_mcap_wide_repair_keeps_exact_order(top_k: int, streamed: bool) -> None:
     """Exercise full-tile repair with ties, a partial tile, and short rows."""
     vocab_size = 3 * 1024 + 513
     logits = torch.full((3, vocab_size), -float("inf"), device="cuda")
@@ -241,9 +242,23 @@ def test_mcap_wide_repair_keeps_exact_order(top_k: int) -> None:
     logprobs = torch.empty((3, top_k), dtype=torch.float32, device=logits.device)
     valid = torch.empty((3, top_k), dtype=torch.bool, device=logits.device)
     counts = torch.empty(3, dtype=torch.int32, device=logits.device)
-    unconstrained_topk_mcap_out(
-        logits, temperatures, top_k, scratch, token_ids, logprobs, valid, counts
-    )
+    if streamed:
+        # Visit the short slice first so its 513-token tail must be repaired.
+        for start in (2 * LOCAL_TILE_SIZE, 0):
+            stream_slice(
+                logits[:, start : start + 2 * LOCAL_TILE_SIZE],
+                temperatures,
+                top_k,
+                scratch,
+                logits.shape[0],
+                tile_offset=start // LOCAL_TILE_SIZE,
+                first=start != 0,
+            )
+        repair_emit(logits.shape[0], top_k, scratch, token_ids, logprobs, valid, counts)
+    else:
+        unconstrained_topk_mcap_out(
+            logits, temperatures, top_k, scratch, token_ids, logprobs, valid, counts
+        )
     assert scratch.repair_flag[:2].tolist() == [1, 1]
     assert scratch.tile_flag[1, -1].item() == 1
 
@@ -567,7 +582,18 @@ def test_budget_reduced_slice_width_matches_full_scan() -> None:
 
 @pytest.mark.parametrize(
     "top_k,mode",
-    [(1, "i64"), (3, "i64"), (32, "i64"), (128, "i64"), (2, "i32"), (32, "i32")],
+    [
+        (1, "i64"),
+        (3, "i64"),
+        (32, "i64"),
+        (128, "i64"),
+        (2, "i32"),
+        (32, "i32"),
+        (513, "i64"),  # Padded selection width first reaches the full tile.
+        (1024, "i64"),
+        (1024, "i32"),
+        (1024, "flash_sliced"),
+    ],
 )  # type: ignore[misc]
 def test_mcap_streaming_slices_repair_before_buffer_reuse(
     monkeypatch: pytest.MonkeyPatch, top_k: int, mode: str
@@ -579,6 +605,10 @@ def test_mcap_streaming_slices_repair_before_buffer_reuse(
     logits[0].fill_(-10)
     logits[0, :3] = torch.tensor([1.0, 1.0, 1.0000001192092896], device="cuda")
     logits[1].zero_()  # Ties force exact repair beyond the retained prefix.
+    if mode == "i32" and top_k == LOCAL_TILE_SIZE:
+        # The last lane wins by one ULP but shares the i32 prefix of earlier lanes.
+        logits[1].fill_(1.0)
+        logits[1, 2 * slice_cols - 1] += torch.finfo(torch.float32).eps
     logits[2, -200:] = torch.linspace(10, 100, 200, device="cuda")
     logits[3].fill_(-float("inf"))
     logits[3, :2] = torch.tensor([float("nan"), float("inf")], device="cuda")
@@ -620,6 +650,8 @@ def test_mcap_streaming_slices_repair_before_buffer_reuse(
             logits[2, :200].fill_(200)
         graph.replay()
         unconstrained_topk_mcap_out(logits, temperatures, top_k, reference_scratch, *expected)
+        if mode == "i32" and top_k == LOCAL_TILE_SIZE:
+            assert result[0][1, 0].item() == 2 * slice_cols - 1
         for got, want in zip(result, expected):
             assert torch.equal(got, want)
 

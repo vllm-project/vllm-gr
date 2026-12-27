@@ -723,6 +723,9 @@ def _stream_slice_kernel(
             packed = pack_score_index(values, flat, valid)
             if TOPK_BLOCK == 1:
                 tile_top = tl.min(packed, axis=0, keep_dims=True)
+            elif TOPK_BLOCK == BLOCK:
+                # All tile keys enter the merge, which accepts unordered inputs.
+                tile_top = packed
             else:
                 tile_top = ~tl.topk(~packed, TOPK_BLOCK)
             repaired = tl.cat(current, tile_top, can_reorder=True)
