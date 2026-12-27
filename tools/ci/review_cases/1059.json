@@ -1,0 +1,29 @@
+{
+  "pr": 1059,
+  "base": "3bae7484f2d9f495ad52881703cfa6b5a70b49cb",
+  "head": "e37a0e2a09694a1a16a7de64aa46289e48482d90",
+  "cutoff_utc": "2026-12-08T12:30:35Z",
+  "changed_files": 4,
+  "scope": "Build canonical relations once when compiling raw catalog triples. Preserve the strict document compiler and table validation.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/48053285404/job/147432206323",
+    "conclusion": "success",
+    "tested_merge": "8c67486f0ab43966d7d8fc0217e28687adc0ec1a"
+  },
+  "other_ci": "Archive job 147432206050 succeeded. Build job 147432208774 was skipped.",
+  "artifacts": "The input catalog, six compiled files and individual timing samples are not included.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-06T12:19:04Z",
+      "revision": "Test SHA unspecified",
+      "observation": "The author reports 76 passes on an Ascend host with python -m pytest -q -rs --strict-test-levels -m 'not gpu_test' tests/constraints/test_artifact_compiler.py tests/constraints/test_constraint_table_compiler.py tests/constraints/test_artifact.py tests/tools/test_build_constraint_table.py, covering CSR arrays, metadata, duplicate rejection and output bytes. Ruff, isort, mypy for Python 3.11-3.13, SPDX and git diff --check passed."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-06T12:19:04Z",
+      "revision": "b014b827 vs f233b818",
+      "observation": "The offline build used a OneRec-1.7B tokenizer and 234,749 triples on Linux aarch64. Three processes per revision used a warm filesystem cache. Median time for loading, compiling and publishing fell from 19.93 s to 15.64 s (21.6%). The author reports six identical 4,927,760-byte artifacts, each reloaded and validated."
+    }
+  ]
+}

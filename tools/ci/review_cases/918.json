@@ -1,0 +1,23 @@
+{
+  "pr": 918,
+  "base": "a105884f3378af462b6c05575d2c087202c050a9",
+  "head": "319e4bfe3bd3161af1ec9f7064a0b26f7a24d2fe",
+  "cutoff_utc": "2026-11-26T13:42:14Z",
+  "changed_files": 3,
+  "scope": "Add the repository-local PR review skill, link it from AGENTS.md and document the skill directory.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/45831451660/job/139948981629",
+    "conclusion": "success",
+    "tested_merge": "09e97ee4e5bb36511bc84115b1b02bffc5f93c93"
+  },
+  "other_ci": "Device tests job 139949614935 had started. No completion at cutoff.",
+  "artifacts": "Local routing transcript and validator output are not included.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-11-26T13:41:12Z",
+      "revision": "319e4bfe on a105884f",
+      "observation": "The author reports passing markdownlint, check-characters, typos, end-of-file-fixer, trailing-whitespace and mixed-line-ending on the three changed Markdown files. quick_validate.py and relative-link checks passed. A local check followed CLAUDE.md through AGENTS.md to the review skill and documentation checks. The runtime suite was skipped for this documentation change."
+    }
+  ]
+}
