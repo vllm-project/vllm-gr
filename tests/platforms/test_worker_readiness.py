@@ -495,3 +495,43 @@ def test_live_trie_count_is_part_of_the_worker_agreement() -> None:
     del report["trie_count"]
     with pytest.raises(RuntimeError, match="Trie count"):
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+
+def test_hybrid_readiness_compares_layers_independently_of_group_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.helpers.cuda_platform import CudaGRPlatform
+    from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
+    from vllm_gr.models import get_beam_model_spec
+    from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+
+    platform = CudaGRPlatform()
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **kwargs: platform)
+    value = config()
+    value.model_config = qwen35_model_config()
+    value.model_config.max_model_len = 512
+    model_spec = get_beam_model_spec(value.model_config)
+    instance = worker(value)
+    runner = instance.model_runner
+    with pytest.raises(RuntimeError, match="no bound KV cache"):
+        readiness.worker_backend_readiness(instance)
+
+    groups = qwen35_groups()
+    worker_cache = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
+    runner._gr_beam_kv_cache_mapping = get_beam_kv_cache_mapping(model_spec, worker_cache)
+    report = readiness.worker_backend_readiness(instance)
+    scheduler_cache = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups[1:] + groups[:1]
+    )
+    mapping = get_beam_kv_cache_mapping(model_spec, scheduler_cache)
+    engine = SimpleNamespace(
+        vllm_config=value,
+        scheduler=SimpleNamespace(beam_kv_cache_mapping=mapping),
+        model_executor=SimpleNamespace(collective_rpc=Mock(return_value=[report])),
+        batch_queue=deque(maxlen=2),
+        batch_queue_size=2,
+    )
+    assert readiness.verify_engine_backend_readiness(engine) == 1
+    report["beam_kv_cache"]["full_attention_layer_indices"].pop()
+    with pytest.raises(RuntimeError, match="disagree on the Beam KV cache"):
+        readiness.verify_engine_backend_readiness(engine)

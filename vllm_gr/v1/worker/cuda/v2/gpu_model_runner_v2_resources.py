@@ -8,7 +8,13 @@ from typing import Any, cast
 
 import torch
 
+from vllm_gr.models.beam_model_spec import (
+    BeamModelSpec,
+    FullAttentionLayerSpec,
+    GDNLayerSpec,
+)
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
 
@@ -57,6 +63,84 @@ def get_v2_runtime(worker: Any) -> V2RuntimeState:
         runtime = V2RuntimeState()
         worker._gr_v2_runtime = runtime
     return cast(V2RuntimeState, runtime)
+
+
+def bind_beam_kv_cache(runner: Any, model_spec: BeamModelSpec, mapping: BeamKVCacheMapping) -> None:
+    """Check the native CUDA views before publishing any Beam pool indices."""
+    from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+
+    kv_cache_config = runner.kv_cache_config
+    num_blocks = kv_cache_config.num_blocks
+    if num_blocks <= 0:
+        raise ValueError("Hybrid Beam requires a nonempty device KV cache")
+    layers = runner.compilation_config.static_forward_context
+    for entry in mapping.layers:
+        name = entry.layer_name
+        layer = layers.get(name)
+        layer_spec = model_spec.layers[entry.layer_idx]
+        group = kv_cache_config.kv_cache_groups[entry.kv_cache_group_id]
+        spec = group.kv_cache_specs[name]
+        kv_cache = getattr(layer, "kv_cache", None)
+        if isinstance(layer_spec, FullAttentionLayerSpec):
+            impl = getattr(layer, "impl", None)
+            # The admitted single-rank CUDA backend uses [blocks, heads, tokens, K+V].
+            kv_shape = (
+                num_blocks,
+                spec.num_kv_heads,
+                group.block_size,
+                spec.head_size + spec.head_size_v,
+            )
+            if (
+                not isinstance(impl, CudaBeamAttentionImpl)
+                or impl.sliding_window != (-1, -1)
+                or impl.num_heads != layer_spec.total_num_attention_heads
+                or impl.num_kv_heads != spec.num_kv_heads
+                or impl.head_size != spec.head_size
+                or spec.dtype != torch.bfloat16
+                or not isinstance(kv_cache, torch.Tensor)
+                or kv_cache.shape != kv_shape
+                or kv_cache.dtype != spec.dtype
+                or kv_cache.device != runner.device
+                or kv_cache.stride(-1) != 1
+            ):
+                raise ValueError(f"Invalid CUDA Beam attention or KV cache for {name}")
+        elif isinstance(layer_spec, GDNLayerSpec):
+            backend = (
+                layer.get_attn_backend() if isinstance(layer, GatedDeltaNetAttention) else None
+            )
+            if (
+                not isinstance(backend, type)
+                or not issubclass(backend, GDNAttentionBackend)
+                or not isinstance(kv_cache, tuple)
+                or len(kv_cache) != 2
+                or spec.dtypes != (torch.bfloat16, torch.float32)
+            ):
+                raise ValueError(f"Invalid native CUDA GDN attention or state for {name}")
+            conv_state, ssm_state = kv_cache
+            for component, state, shape, dtype in zip(
+                ("conv_state", "ssm_state"),
+                (conv_state, ssm_state),
+                spec.shapes,
+                spec.dtypes,
+                strict=True,
+            ):
+                if (
+                    not isinstance(state, torch.Tensor)
+                    or state.shape != (num_blocks, *shape)
+                    or state.dtype != dtype
+                    or state.device != runner.device
+                    or state.stride(-1) != 1
+                ):
+                    raise ValueError(f"Invalid CUDA GDN {component} for {name}")
+        else:
+            raise ValueError(f"Unsupported Beam layer for {name}")
+
+    for pool_index, name in enumerate(mapping.full_attention_layer_names):
+        layers[name]._beam_pool_index = pool_index
+    runner._gr_beam_kv_cache_mapping = mapping
 
 
 class V2BeamDecodeGraph(BeamDecodeGraph):
@@ -151,6 +235,16 @@ def close_v2_runtime(runner: Any) -> None:
     )
 
     _require_released_v2_runtime(runner)
+    mapping = getattr(runner, "_gr_beam_kv_cache_mapping", None)
+    if mapping is not None:
+        layers = runner.compilation_config.static_forward_context
+        for name in mapping.full_attention_layer_names:
+            layer = layers.get(name)
+            if hasattr(layer, "_beam_pool_index"):
+                del layer._beam_pool_index
+        del runner._gr_beam_kv_cache_mapping
+        if hasattr(runner, "_beam_context"):
+            del runner._beam_context
     close_head_slice_workspace(runner)
     uninstall_prefill_graph_manager_v2(runner)
     graph = getattr(runner, "_beam_decode_graph", None)

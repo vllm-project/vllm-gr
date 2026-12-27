@@ -123,6 +123,7 @@ def _create_beam_context(
         )
     model_config = runner.model_config
     parallel_config = runner.parallel_config
+    mapping = getattr(runner, "_gr_beam_kv_cache_mapping", None)
 
     return context_cls(
         max_batch=max_batch,
@@ -132,8 +133,8 @@ def _create_beam_context(
         head_dim=model_config.get_head_size(),
         # Linear attention retains its native recurrent state, without a Beam pool.
         num_layers=(
-            model_config.get_num_layers_by_block_type(parallel_config, "attention")
-            if getattr(model_config, "is_hybrid", False)
+            len(mapping.full_attention_layer_names)
+            if mapping is not None
             else model_config.get_num_layers(parallel_config)
         ),
         device=runner.device,

@@ -5,6 +5,7 @@
 import asyncio
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import asdict
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, call
@@ -26,12 +27,14 @@ from vllm.v1.engine import (
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
-from tests.helpers.gr_config import publish_test_limits, worker_config
-from tests.helpers.qwen35_kv import qwen35_groups
+from tests.helpers.gr_config import publish_test_limits, test_platform, worker_config
+from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
+from vllm_gr.config.parser import resolve_startup_config
 from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
+from vllm_gr.v1.beam.admission import get_local_beam_limits
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -135,39 +138,77 @@ def _add_scheduled_session(scheduler, request):
     return session
 
 
-def _qwen35_scheduler(monkeypatch):
-    monkeypatch.setattr(
-        "vllm_gr.v1.core.sched.beam_async_scheduler.is_qwen35_hybrid", lambda _: True
+def _hybrid_scheduler(full_attention_group_id: int = 1):
+    gr, _, _ = resolve_startup_config(
+        {"attention-config": {"backend": "CUSTOM"}},
+        {
+            "beam_batch_sizes": [1],
+            "beam_width": [4],
+            "candidate_width": [4],
+            "max_decode_steps": 1,
+            "constraint_mode": "none",
+            "beam_graph_enabled": False,
+            "prefill_graph_enabled": False,
+            "worker_decision": True,
+        },
     )
-    scheduler = _scheduler()
-    scheduler.max_num_active_reqs = 2
-    scheduler.kv_cache_manager = KVCacheManager(
-        kv_cache_config=KVCacheConfig(
-            num_blocks=4, kv_cache_tensors=[], kv_cache_groups=qwen35_groups()
+    native = _scheduler()
+    native.scheduler_config.disable_hybrid_kv_cache_manager = False
+    native.cache_config.enable_prefix_caching = False
+    native.cache_config.mamba_ssm_cache_dtype = "float32"
+    config = worker_config(
+        gr,
+        SimpleNamespace(
+            model_config=qwen35_model_config(),
+            device_config=SimpleNamespace(device_type="cuda"),
+            scheduler_config=native.scheduler_config,
+            cache_config=native.cache_config,
+            use_v2_model_runner=True,
         ),
-        max_model_len=256,
-        scheduler_block_size=256,
-        hash_block_size=16,
-        enable_caching=False,
     )
-    return scheduler
+    config.additional_config["vllm_gr_limits"] = asdict(
+        get_local_beam_limits(config, test_platform("cuda"))
+    )
+    groups = qwen35_groups(config.model_config)
+    groups.insert(full_attention_group_id, groups.pop(1))
+
+    class NativeScheduler:
+        def __init__(self, vllm_config):
+            self.__dict__.update(vars(native))
+            self.vllm_config = vllm_config
+            self.max_num_active_reqs = 2
+            self.kv_cache_manager = KVCacheManager(
+                kv_cache_config=KVCacheConfig(
+                    num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+                ),
+                max_model_len=256,
+                scheduler_block_size=256,
+                hash_block_size=16,
+                enable_caching=False,
+            )
+
+    class HybridScheduler(GRSchedulerMixin, NativeScheduler):
+        pass
+
+    return HybridScheduler(config)
 
 
 @pytest.mark.l1
-def test_qwen35_prefill_rejects_unsupported_requests_before_registration(monkeypatch):
-    scheduler = _qwen35_scheduler(monkeypatch)
-    for request in (make_multi_batch_request(1), make_batch_request(2)):
-        with pytest.raises(GRAdmissionError, match="single text prompt"):
-            add_gr_session(scheduler, request)
+def test_hybrid_prefill_rejects_unsupported_requests_before_registration():
+    scheduler = _hybrid_scheduler()
+    with pytest.raises(GRAdmissionError, match="batch size"):
+        add_gr_session(scheduler, make_multi_batch_request(1))
+    with pytest.raises(GRAdmissionError, match="Decode steps"):
+        add_gr_session(scheduler, make_batch_request(2))
     request = make_batch_request(1)
     request.items[0].request.mm_features = [object()]
     with pytest.raises(GRAdmissionError, match="multimodal"):
         add_gr_session(scheduler, request)
     request = make_batch_request(1)
     request.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: {}}
-    with pytest.raises(GRAdmissionError, match="user_kv"):
+    with pytest.raises(GRAdmissionError, match="User KV"):
         add_gr_session(scheduler, request)
-    # Two dense pages and two native GDN groups cannot fit three usable pages.
+    # Two full-attention pages and two GDN groups cannot fit three usable pages.
     with pytest.raises(GRAdmissionError, match="total native KV capacity"):
         add_gr_session(scheduler, make_batch_request(1, prompt_token_ids=list(range(17))))
     scheduler.kv_cache_manager.enable_caching = True
@@ -177,8 +218,13 @@ def test_qwen35_prefill_rejects_unsupported_requests_before_registration(monkeyp
 
 
 @pytest.mark.l1
-def test_qwen35_prefill_waits_for_all_groups_leases_all_and_publishes_only_dense(monkeypatch):
-    scheduler = _qwen35_scheduler(monkeypatch)
+@pytest.mark.parametrize("full_attention_group_id", [0, 1, 2])
+def test_hybrid_prefill_leases_all_groups_and_publishes_only_full_attention(
+    full_attention_group_id: int,
+):
+    scheduler = _hybrid_scheduler(full_attention_group_id)
+    mapping = scheduler.beam_kv_cache_mapping
+    assert mapping.full_attention_group_id == full_attention_group_id
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
     native = scheduler.requests["session-0"]
@@ -196,7 +242,8 @@ def test_qwen35_prefill_waits_for_all_groups_leases_all_and_publishes_only_dense
     native.num_computed_tokens = 3
     scheduled = _scheduler_output()
     metadata = attach_gr_stage_metadata(scheduler, scheduled, session)
-    assert metadata.kv_blocks == ((blocks[1].block_id,),)
+    assert scheduler.beam_kv_cache_mapping is mapping
+    assert metadata.kv_blocks == ((blocks[full_attention_group_id].block_id,),)
     manager.free(native)
     session.status = GRSessionStatus.ABORTED
     assert all(block.ref_cnt == 1 for block in blocks)

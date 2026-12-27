@@ -5,7 +5,7 @@ import json
 import logging
 from collections.abc import Mapping
 from copy import copy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from vllm.engine.arg_utils import EngineArgs
@@ -163,12 +163,11 @@ def create_engine_config(self, usage_context=None, headless=False):
         validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
     from vllm_gr.config.scheduler import select_gr_scheduler
+    from vllm_gr.v1.beam.admission import get_local_beam_limits
 
-    select_gr_scheduler(config)
-
-    from dataclasses import asdict
-
-    config.additional_config["vllm_gr_limits"] = asdict(service.get_beam_limits(config))
+    limits = get_local_beam_limits(config, service)
+    select_gr_scheduler(config, execution_mode=limits.execution_mode)
+    config.additional_config["vllm_gr_limits"] = asdict(limits)
 
     logger.info(
         "Resolved vLLM-GR configuration: %s",

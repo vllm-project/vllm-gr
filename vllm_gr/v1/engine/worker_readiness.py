@@ -12,6 +12,7 @@ from vllm_gr.config.parser import gr_config_to_mapping
 from vllm_gr.v1.worker.readiness import (
     _checked_decode_mode,
     _runtime_versions,
+    beam_kv_cache_summary,
     worker_backend_readiness,
 )
 
@@ -155,6 +156,13 @@ def verify_engine_backend_readiness(engine: Any) -> int | None:
     else:
         reports = engine.model_executor.collective_rpc(worker_backend_readiness)
     trie_count = validate_worker_readiness(config, reports, expected_workers=expected)
+    if gr.beam_max_width is not None and getattr(config.model_config, "is_hybrid", False):
+        mapping = getattr(engine.scheduler, "beam_kv_cache_mapping", None)
+        if mapping is None:
+            raise RuntimeError("Hybrid Beam Scheduler has no KV cache mapping")
+        expected_cache = beam_kv_cache_summary(mapping)
+        if any(report.get("beam_kv_cache") != expected_cache for report in reports):
+            raise RuntimeError("Worker and Scheduler disagree on the Beam KV cache mapping")
     from vllm_gr.v1.beam.admission import engine_request_validator
 
     engine._gr_validate_platform_request = engine_request_validator(config)

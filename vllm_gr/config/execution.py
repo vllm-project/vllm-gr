@@ -8,16 +8,15 @@ from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import (
     ConstraintMode,
-    GRAttentionBackend,
     GRConfig,
     configured_constraint_mode,
 )
-from vllm_gr.models.qwen3_5 import is_qwen35_hybrid
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_gr.platforms.interface import GRPlatform
+    from vllm_gr.v1.beam.admission import BeamExecutionMode
 
 
 def require_beam_config(config: object) -> GRConfig:
@@ -27,14 +26,18 @@ def require_beam_config(config: object) -> GRConfig:
     return gr_config
 
 
-def validate_gr_execution_config(config: Any) -> None:
+def validate_gr_execution_config(
+    config: Any, *, execution_mode: BeamExecutionMode | None = None
+) -> None:
     """Reject unsupported Asynchronous scheduling runtimes before native/Worker request allocation."""
     require_beam_config(config)
-    validate_gr_execution_runtime(config)
+    validate_gr_execution_runtime(config, execution_mode=execution_mode)
 
 
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
     """Check static User KV requirements before native Worker startup."""
+    if getattr(getattr(config, "model_config", None), "is_hybrid", False):
+        raise ValueError("Hybrid Beam does not support User KV")
     platform.validate_user_kv_startup(config)
     validate_gr_execution_config(config)
 
@@ -49,30 +52,11 @@ def validate_gr_core_backend(config: Any) -> None:
         )
 
 
-def _validate_qwen35_prefill(config: Any) -> None:
-    from vllm_gr.platforms import get_current_gr_platform
-
+def validate_prefill_only_config(config: Any) -> None:
+    """Check the portable single-step contract selected by the platform."""
     gr = require_beam_config(config)
-    if (
-        config.device_config.device_type != "cuda"
-        or get_current_gr_platform().backend_id != "cuda"
-        or getattr(config, "use_v2_model_runner", True) is False
-        or gr.attention_backend is not GRAttentionBackend.CUSTOM
-    ):
-        raise ValueError("Qwen3.5 prefill requires CUDA V2 with CUSTOM attention")
-    model = config.model_config
-    if not model.enforce_eager or str(model.dtype) != "torch.bfloat16":
-        raise ValueError("Qwen3.5 prefill requires enforce_eager=True and BF16")
-    cache = config.cache_config
     if config.scheduler_config.disable_hybrid_kv_cache_manager is not False:
-        raise ValueError("Qwen3.5 prefill requires the hybrid KV cache manager")
-    if any(
-        getattr(cache, name, "auto") not in ("auto", "bfloat16")
-        for name in ("cache_dtype", "mamba_cache_dtype")
-    ):
-        raise ValueError("Qwen3.5 prefill requires BF16 attention and convolution caches")
-    if cache.mamba_ssm_cache_dtype != "float32" or getattr(cache, "use_replayssm", False):
-        raise ValueError("Qwen3.5 prefill requires FP32 SSM state without ReplaySSM")
+        raise ValueError("Prefill-only Beam requires the hybrid KV cache manager")
     deployment = gr.deployment
     if (
         gr.beam_max_decode_steps != 1
@@ -82,20 +66,20 @@ def _validate_qwen35_prefill(config: Any) -> None:
         or configured_constraint_mode(gr) is not ConstraintMode.NONE
     ):
         raise ValueError(
-            "Qwen3.5 prefill requires beam_batch_sizes=[1], max_decode_steps=1, "
+            "Prefill-only Beam requires beam_batch_sizes=[1], max_decode_steps=1, "
             "fixed candidate_width=beam_width and constraint_mode='none'"
         )
-    if cache.enable_prefix_caching or deployment.prefix_policy != "off" or gr.user_kv.enabled:
-        raise ValueError("Qwen3.5 prefill does not support prefix caching or User KV")
     if (
-        gr.beam_graph_enabled
-        or deployment.prefill_graph_enabled
-        or deployment.dense_prefill != "off"
+        config.cache_config.enable_prefix_caching
+        or deployment.prefix_policy != "off"
+        or gr.user_kv.enabled
     ):
-        raise ValueError("Qwen3.5 prefill does not support graphs or dense prefill")
+        raise ValueError("Prefill-only Beam does not support prefix caching or User KV")
 
 
-def validate_gr_execution_runtime(config: Any) -> None:
+def validate_gr_execution_runtime(
+    config: Any, *, execution_mode: BeamExecutionMode | None = None
+) -> None:
     """Validate runtime capabilities after the persistent protocol is admitted."""
     if not config.scheduler_config.async_scheduling:
         raise ValueError("Asynchronous scheduling requires async_scheduling=True")
@@ -120,11 +104,22 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if is_qwen35_hybrid(config):
-        _validate_qwen35_prefill(config)
-    elif any(
-        getattr(model, name, False)
-        for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
+    is_hybrid = getattr(model, "is_hybrid", False)
+    if is_hybrid and execution_mode is None:
+        from vllm_gr.v1.beam.admission import beam_limits
+
+        execution_mode = beam_limits(config).execution_mode
+    if (
+        is_hybrid
+        and execution_mode == "prefill_only"
+        and not getattr(model, "is_encoder_decoder", False)
+    ):
+        validate_prefill_only_config(config)
+    elif (
+        is_hybrid
+        or execution_mode == "prefill_only"
+        or getattr(model, "is_encoder_decoder", False)
+        or getattr(model, "is_multimodal_model", False)
     ):
         raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
     dtype = getattr(model, "dtype", None)

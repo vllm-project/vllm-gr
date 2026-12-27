@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.config import GRConfig
-    from vllm_gr.v1.beam.admission import BeamLimits
+    from vllm_gr.models.beam_model_spec import BeamModelSpec
+    from vllm_gr.v1.beam.admission import BeamExecutionMode, BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
@@ -112,6 +113,12 @@ class GRPlatform(Platform):
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         """Validate platform-specific settings after native configuration."""
+
+    def get_hybrid_beam_execution_mode(
+        self, vllm_config: VllmConfig, model_spec: BeamModelSpec
+    ) -> BeamExecutionMode | None:
+        """Opt in to a validated hybrid model and runner combination."""
+        return None
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         from vllm_gr.v1.beam.admission import BeamLimits

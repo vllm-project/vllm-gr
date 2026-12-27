@@ -114,11 +114,18 @@ class GREngineCore(EngineCore):
         if not has_gr_config(vllm_config):
             raise ValueError("GREngineCore requires a resolved GR configuration")
         self._gr_shutdown_started = False
-        if GRConfig.from_vllm_config(vllm_config).user_kv.enabled:
+        gr_config = GRConfig.from_vllm_config(vllm_config)
+        if gr_config.user_kv.enabled:
             from vllm_gr.config.execution import validate_user_kv_startup
             from vllm_gr.platforms import get_current_gr_platform
 
             validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
+        if gr_config.beam_max_width is not None and getattr(
+            getattr(vllm_config, "model_config", None), "is_hybrid", False
+        ):
+            from vllm_gr.v1.beam.admission import verify_hybrid_beam_limits
+
+            verify_hybrid_beam_limits(vllm_config)
         select_gr_scheduler(vllm_config)
         self._gr_owns_startup_cleanup = True
 

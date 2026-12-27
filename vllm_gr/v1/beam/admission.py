@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import (
@@ -20,7 +20,11 @@ from vllm_gr.config.models import (
 from vllm_gr.platforms.errors import GRDeviceRequestError, UnsupportedBackendError
 
 if TYPE_CHECKING:
+    from vllm_gr.models.beam_model_spec import BeamModelSpec
+    from vllm_gr.platforms.interface import GRPlatform
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+BeamExecutionMode = Literal["default", "prefill_only"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +42,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    execution_mode: BeamExecutionMode = "default"
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -60,6 +65,8 @@ class BeamLimits:
             or type(self.supports_sid_stage_vocab) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
+        if self.execution_mode not in ("default", "prefill_only"):
+            raise ValueError("Invalid Beam admission execution_mode")
         if self.runner_generation not in ("v1", "v2"):
             raise ValueError("Invalid Beam admission runner_generation")
         budget = self.max_decode_rows
@@ -78,7 +85,49 @@ def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
 
     if platform is None:
         platform = get_current_gr_platform()
+    return get_local_beam_limits(config, platform)
+
+
+def get_local_beam_limits(config: Any, platform: GRPlatform) -> BeamLimits:
+    """Resolve the active platform independently of a transported snapshot."""
+    if (
+        getattr(getattr(config, "model_config", None), "is_hybrid", False)
+        and GRConfig.from_vllm_config(config).beam_max_width is not None
+    ):
+        limits, _ = _get_hybrid_beam_limits(config, platform)
+        return limits
     return platform.get_beam_limits(config)
+
+
+def _get_hybrid_beam_limits(config: Any, platform: GRPlatform) -> tuple[BeamLimits, BeamModelSpec]:
+    from vllm_gr.models import get_beam_model_spec
+
+    model_spec = get_beam_model_spec(config.model_config)
+    execution_mode = platform.get_hybrid_beam_execution_mode(config, model_spec)
+    if execution_mode != "prefill_only":
+        raise ValueError(
+            f"{platform.backend_id} does not support hybrid Beam for {model_spec.architecture} "
+            "with this model configuration"
+        )
+    limits = platform.get_beam_limits(config)
+    return replace(limits, execution_mode=execution_mode), model_spec
+
+
+def verify_hybrid_beam_limits(config: Any) -> BeamModelSpec:
+    """Recheck local support in EngineCore and the Worker before binding caches."""
+    from vllm_gr.platforms import get_current_gr_platform
+
+    local, model_spec = _get_hybrid_beam_limits(config, get_current_gr_platform())
+    if (getattr(config, "additional_config", None) or {}).get("vllm_gr_limits") is not None:
+        published = beam_limits(config)
+        if (published.platform_class, published.execution_mode) != (
+            local.platform_class,
+            local.execution_mode,
+        ):
+            raise ValueError(
+                "Hybrid Beam platform or execution mode differs from the published limits"
+            )
+    return model_spec
 
 
 def validate_gr_generation_budget(gr_config: GRConfig, max_tokens: int) -> None:
@@ -159,7 +208,11 @@ def validate_gr_device_config(
     if platform_validator is not None and request is not None:
         # Worker readiness already bound the engine's active platform.
         platform_validator(request)
-    else:
+    elif limits.execution_mode == "default" or "vllm_gr_limits" not in (
+        getattr(config, "additional_config", None) or {}
+    ):
+        # A prefill-only frontend may have no device plugin. EngineCore
+        # applies its bound request validator independently of the frontend.
         from vllm_gr.platforms import get_current_gr_platform
 
         try:
@@ -191,10 +244,6 @@ def engine_request_validator(config: Any) -> Callable[[BeamBatchRequest], None] 
     from vllm_gr.platforms import get_current_gr_platform
 
     return partial(get_current_gr_platform().validate_gr_request, config)
-
-
-def validate_decode_token_budget(request: BeamBatchRequest, config: Any) -> None:
-    validate_beam_batch(request, beam_limits(config))
 
 
 def active_sequence_limit(scheduler_config: Any, *, default: int) -> int:

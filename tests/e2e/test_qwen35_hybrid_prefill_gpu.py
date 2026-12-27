@@ -92,14 +92,14 @@ def _run(model: str, width: int) -> None:
                     "forward",
                     autospec=True,
                     side_effect=CudaBeamAttentionImpl.forward,
-                ) as dense,
+                ) as full_attention,
                 patch.object(CudaStageHooksV2, "prefill_logits", record),
                 patch.object(CudaStageHooksV2, "decode_logits", side_effect=AssertionError),
             ):
                 (result,) = llm.beam_search(
                     [{"prompt_token_ids": ids}], params, output_mode="full", use_tqdm=False
                 )
-            assert len(seen) == 18 and dense.call_count == 6
+            assert len(seen) == 18 and full_attention.call_count == 6
             assert not llm.llm_engine.has_unfinished_requests()
             seqs = result.sequences
             assert all(s.tokens[:-1] == ids and s.finish_reason == "length" for s in seqs)

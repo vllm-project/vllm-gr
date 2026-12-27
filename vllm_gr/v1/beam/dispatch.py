@@ -171,9 +171,9 @@ class GRStageMetadata:
     session_init: BeamBatchRequest | None = None
     owner_generation: int = 0
     execution_capacity: GRExecutionCapacity | None = None
-    # One row of prompt block IDs per request_id, in the same order. GR
-    # execution supports one uniform KV cache group; for B=1 this retains
-    # the existing single-row representation used by V1 and V2 runners.
+    # One row of prompt block IDs per request_id, in the same order.
+    # Hybrid Prefill publishes the full-attention group here. The native
+    # SchedulerOutput and the dispatch lease still cover every cache group.
     # None means block IDs were not published.
     kv_blocks: tuple[tuple[int, ...], ...] | None = None
     # The batch is formed by the caller and remains ordered and immutable for

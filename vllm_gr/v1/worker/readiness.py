@@ -4,11 +4,31 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.parser import gr_config_to_mapping
 from vllm_gr.constraints.versioned_table import current_backend
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
+
+
+def beam_kv_cache_summary(mapping: BeamKVCacheMapping) -> dict[str, Any]:
+    """Compare logical layer roles across processes without exporting local group IDs."""
+    return {
+        "full_attention_block_size": mapping.full_attention_block_size,
+        "full_attention_layer_indices": [
+            layer.layer_idx
+            for layer in mapping.layers
+            if layer.kv_cache_group_id == mapping.full_attention_group_id
+        ],
+        "gdn_layer_indices": [
+            layer.layer_idx
+            for layer in mapping.layers
+            if layer.kv_cache_group_id != mapping.full_attention_group_id
+        ],
+    }
 
 
 def _runtime_versions() -> dict[str, str | None]:
@@ -75,7 +95,7 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
     )
     platform_cls = type(current_gr_platform)
     runner_cls = type(runner)
-    return {
+    report = {
         "ready": True,
         "platform": f"{platform_cls.__module__}.{platform_cls.__qualname__}",
         "runner": f"{runner_cls.__module__}.{runner_cls.__qualname__}",
@@ -92,3 +112,9 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
         ],
         "graph": runner.gr_graph_status(),
     }
+    if gr.beam_max_width is not None and getattr(config.model_config, "is_hybrid", False):
+        mapping = getattr(runner, "_gr_beam_kv_cache_mapping", None)
+        if mapping is None:
+            raise RuntimeError("Hybrid Beam Worker has no bound KV cache mapping")
+        report["beam_kv_cache"] = beam_kv_cache_summary(mapping)
+    return report

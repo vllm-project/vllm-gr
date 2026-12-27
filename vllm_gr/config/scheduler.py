@@ -16,17 +16,21 @@ from vllm_gr.config.execution import (
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_gr.v1.beam.admission import BeamExecutionMode
+
 GR_ASYNC_SCHEDULER = "vllm_gr.v1.core.sched.gr_scheduler.GRAsyncScheduler"
 
 
-def select_gr_scheduler(config: VllmConfig) -> None:
+def select_gr_scheduler(
+    config: VllmConfig, *, execution_mode: BeamExecutionMode | None = None
+) -> None:
     """Preserve native defaults outside Beam and reject unsupported Beam policies."""
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_max_width is None:
         if gr.attention_backend is GRAttentionBackend.CUSTOM:
             validate_gr_core_backend(config)
         return
-    validate_gr_execution_config(config)
+    validate_gr_execution_config(config, execution_mode=execution_mode)
 
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 

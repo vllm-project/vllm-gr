@@ -175,7 +175,11 @@ the native eighteen Gated DeltaNet (GDN) layers and six full-attention layers
 in eager mode. Each request supplies one text prompt and returns the top
 `width` next tokens. The engine rejects longer generations before allocation.
 Keep the hybrid cache manager enabled and disable prefix caching explicitly.
-The complete prompt must fit in one scheduling iteration.
+The complete prompt must fit in one scheduling iteration. Leave
+`dynamic_beam_widths` and `per_parent_beam_widths` unset, even for a one-entry
+schedule. To return fewer results without changing the search width, set
+`result_width`. The engine selects this mode at startup. There is no extra
+YAML setting.
 
 ```python
 from vllm_gr.entrypoints.gr import GRLLM

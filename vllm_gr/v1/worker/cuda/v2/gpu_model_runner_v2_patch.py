@@ -175,13 +175,29 @@ def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
 
     @wraps(original)
     def initialize_kv_cache(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(self, "_gr_beam_kv_cache_mapping", None) is not None:
+            # Reinitialization must drain borrowers before native cache replacement.
+            v2_resources.close_v2_runtime(self)
+        beam_enabled = _get_gr_config(self).beam_max_width is not None
+        model_spec = None
+        if beam_enabled and getattr(self.model_config, "is_hybrid", False):
+            from vllm_gr.config.execution import validate_gr_execution_runtime
+            from vllm_gr.v1.beam.admission import verify_hybrid_beam_limits
+
+            model_spec = verify_hybrid_beam_limits(self.vllm_config)
+            validate_gr_execution_runtime(self.vllm_config, execution_mode="prefill_only")
         result = original(self, *args, **kwargs)
-        if _get_gr_config(self).beam_max_width is not None:
+        if beam_enabled:
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
                 install_prefill_graph_manager_v2,
             )
 
             install_prefill_graph_manager_v2(self)
+        if model_spec is not None:
+            from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+
+            mapping = get_beam_kv_cache_mapping(model_spec, self.kv_cache_config)
+            v2_resources.bind_beam_kv_cache(self, model_spec, mapping)
         return result
 
     setattr(initialize_kv_cache, _WORKER_V2_KV_PATCH_MARKER, True)
@@ -202,6 +218,7 @@ def make_patched_profile_cudagraph_memory_v2(original: Any) -> Any:
         if (
             getattr(self, "_gr_gpu_stage_runner", None) is not None
             or getattr(self, "_beam_decode_graph", None) is not None
+            or getattr(self, "_gr_beam_kv_cache_mapping", None) is not None
         ):
             raise RuntimeError("V2 graph memory profiling requires an unbound GR runtime")
         context = getattr(self, "_beam_context", None)

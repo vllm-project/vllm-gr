@@ -30,6 +30,7 @@ _SELECTORS = {
 def test_shared_runtime_does_not_select_models_or_devices() -> None:
     runtime = _ROOT / "v1"
     paths = [*(runtime / "engine").rglob("*.py"), *(runtime / "core").rglob("*.py")]
+    paths.extend([_ROOT / "config" / "execution.py", runtime / "beam" / "admission.py"])
     paths.extend(
         runtime / "worker" / f"{name}.py"
         for name in (
@@ -58,6 +59,10 @@ def test_shared_runtime_does_not_select_models_or_devices() -> None:
                     _VENDORS.intersection(name.split("."))
                     or name in _SELECTORS
                     or name.startswith("vllm.model_executor.models.")
+                    or (
+                        name.startswith("vllm_gr.models.")
+                        and name != "vllm_gr.models.beam_model_spec"
+                    )
                 ):
                     line = getattr(node, "lineno", 0)
                     violations.append(f"{path.relative_to(_ROOT)}:{line}: {name}")

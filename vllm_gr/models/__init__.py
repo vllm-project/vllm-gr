@@ -4,7 +4,20 @@
 
 from typing import Any, NamedTuple
 
-from . import qwen3
+from . import qwen3, qwen3_5
+from .beam_model_spec import BeamModelSpec
+
+
+def get_beam_model_spec(model_config: Any) -> BeamModelSpec:
+    """Return a known hybrid decoder's structure independently of platform support."""
+    architecture = getattr(model_config, "architecture", None)
+    if (
+        getattr(model_config, "is_hybrid", False)
+        and not getattr(model_config, "is_encoder_decoder", False)
+        and architecture in qwen3_5.TEXT_MODEL_TYPES
+    ):
+        return qwen3_5.get_beam_model_spec(model_config)
+    raise ValueError(f"Unsupported hybrid Beam architecture: {architecture}")
 
 
 class ProjectionCapabilities(NamedTuple):

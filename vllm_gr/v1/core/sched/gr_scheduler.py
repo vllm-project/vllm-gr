@@ -13,8 +13,11 @@ from vllm.v1.request import RequestStatus
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.models import get_beam_model_spec
+from vllm_gr.v1.beam.admission import beam_limits
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
 
 if TYPE_CHECKING:
@@ -24,6 +27,8 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
+
+    from vllm_gr.v1.beam.kv_cache_mapping import BeamKVCacheMapping
 else:
     _SchedulerBase = object
 
@@ -303,9 +308,18 @@ class GRSchedulerMixin(_SchedulerBase):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         config = args[0] if args else kwargs.get("vllm_config")
+        model_config = getattr(config, "model_config", None)
+        is_hybrid = getattr(model_config, "is_hybrid", False)
         if config is not None:
-            validate_gr_execution_config(config)
+            execution_mode = beam_limits(config).execution_mode if is_hybrid else None
+            validate_gr_execution_config(config, execution_mode=execution_mode)
         super().__init__(*args, **kwargs)
+
+        self.beam_kv_cache_mapping: BeamKVCacheMapping | None = None
+        if is_hybrid:
+            self.beam_kv_cache_mapping = get_beam_kv_cache_mapping(
+                get_beam_model_spec(model_config), self.kv_cache_manager.kv_cache_config
+            )
 
         self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
         self._gr_progress = 0

@@ -9,8 +9,10 @@ from typing import Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import require_beam_config
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG
 from vllm_gr.v1.beam.admission import (
-    validate_decode_token_budget,
+    beam_limits,
+    validate_beam_batch,
     validate_gr_batch_size,
     validate_gr_device_config,
     validate_gr_generation_budget,
@@ -59,6 +61,22 @@ def _reject_candidate_width_below_dynamic_schedule(
             )
 
 
+def _validate_prefill_only_request(request: BeamBatchRequest, gr_config: GRConfig) -> None:
+    params = request.beam_params
+    if len(request.items) != 1 or params.max_tokens != 1:
+        raise ValueError("Prefill-only Beam requires a single text prompt and one output token")
+    if (
+        params.beam_width != gr_config.beam_max_width
+        or params.candidate_width not in (None, params.beam_width)
+        or params.dynamic_beam_widths is not None
+        or params.per_parent_beam_widths is not None
+    ):
+        raise ValueError("Prefill-only Beam requires fixed beam_width and candidate_width")
+    sampling_params = request.items[0].request.sampling_params
+    if USER_KV_EXTRA_ARG in (getattr(sampling_params, "extra_args", None) or {}):
+        raise ValueError("Prefill-only Beam does not support User KV")
+
+
 def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None:
     """Reject locally before registering a route or sending a GR-only message."""
     try:
@@ -79,7 +97,10 @@ def validate_gr_request(
         validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
-        validate_decode_token_budget(request, config)
+        limits = beam_limits(config)
+        if limits.execution_mode == "prefill_only":
+            _validate_prefill_only_request(request, gr_config)
+        validate_beam_batch(request, limits)
 
 
 __all__ = [

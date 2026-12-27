@@ -121,9 +121,9 @@ flowchart TD
 
 `GRConfig` is the GR settings representation in
 `VllmConfig.additional_config`. The native `parallel_config.worker_cls` selects
-the Worker. Engine configuration publishes the selected platform's
-`get_beam_limits(config)` result as the `vllm_gr_limits` mapping in
-`additional_config`. This record lets a remote frontend enforce
+the Worker. Engine configuration calls `get_local_beam_limits` and publishes
+the resulting `BeamLimits` as `additional_config["vllm_gr_limits"]`.
+This record lets a remote frontend enforce
 portable budgets and capabilities without loading the device plugin. SID stage
 vocabulary support is an explicit capability; a device name does not grant it.
 EngineCore validates the
@@ -133,6 +133,22 @@ Before publication, local callers ask the selected platform for its limits.
 Missing snapshots never grant capabilities from a device name or default to
 CUDA; a local caller without a supported integration fails discovery. Vendor
 request hooks match the snapshot's platform class, not just its device type.
+
+For hybrid Beam models, [get_beam_model_spec](../../../vllm_gr/models/__init__.py)
+describes the decoder layers independently of the device. The selected
+platform must opt in via `get_hybrid_beam_execution_mode`. A platform returning
+`None` rejects the model even when it shares a device type or a Worker with a
+supported platform. CUDA V2 currently admits only the
+[Qwen3.5-0.8B text configuration](../../configuration/README.md#qwen35-08b-text-prefill-on-cuda).
+Parsing a MoE model's layer structure does not authorize execution.
+
+The derived `execution_mode` defaults to `default` for existing uniform
+decoders. A hybrid decoder currently requires `prefill_only`. Its frontend
+validates the single-step contract from the snapshot without discovering a
+local device. EngineCore and the Worker recheck the local platform and mode.
+The Worker validates the actual cache tensors during KV initialization.
+Readiness checks compare layer indices and full-attention block size with
+the Scheduler, allowing group IDs to differ between processes.
 
 [v1/beam/admission.py](../../../vllm_gr/v1/beam/admission.py) owns `BeamLimits`
 and the portable admission checks used by frontends and EngineCore.

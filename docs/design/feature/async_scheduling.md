@@ -114,6 +114,20 @@ scheduler stops issuing stages, drains outstanding work, discards a late
 success and releases the owner before admitting the next batch. See
 [Beam state lifetime](../module/beam_state.md#streams-graphs-and-retirement).
 
+## Hybrid Beam Prefill
+
+The Scheduler and Worker each build a [BeamKVCacheMapping](../../../vllm_gr/v1/beam/kv_cache_mapping.py)
+from their native cache groups. Prefill produces the only output token, so
+the reservation covers the prompt. The native coordinator budgets every
+group. Each Gated DeltaNet (GDN) layer stores its convolution history and
+recurrent state in the same native Mamba cache slot.
+
+The dispatch holds references to all groups until the corresponding work
+completes. Native scheduling metadata retains every group. Only the
+full-attention group's block IDs appear in `GRStageMetadata.kv_blocks`.
+The Worker uses decoder layer order for Beam pool indices and leaves both
+GDN states on the native Prefill path. No branch state is copied or reordered.
+
 ## Configuration
 
 Use the [asynchronous scheduling settings and token budgets](../../configuration/README.md#asynchronous-scheduling).

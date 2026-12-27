@@ -20,7 +20,6 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
-from vllm_gr.models.qwen3_5 import is_qwen35_hybrid
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
 from vllm_gr.v1.beam.admission import validate_gr_device_config
 from vllm_gr.v1.beam.batch_contracts import (
@@ -46,7 +45,6 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageMetadata,
     GRWorkerResult,
 )
-from vllm_gr.v1.beam.kv_layout import resolve_qwen35_layout
 from vllm_gr.v1.core.sched.beam_session import (
     GRResourceStatus,
     GRSessionState,
@@ -244,19 +242,21 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def _qwen35_prefill_blocks(manager: Any, request_id: str, tokens: int, computed: int) -> int:
+def _get_num_prefill_blocks_to_allocate(
+    manager: Any, request_id: str, num_prompt_tokens: int, num_computed_tokens: int
+) -> int:
     # Each group has its own block size and allocation policy. A one-token
     # generation ends in Prefill, so the full prompt is the entire reservation.
     return manager.coordinator.get_num_blocks_to_allocate(
         request_id=request_id,
-        num_tokens=tokens,
+        num_tokens=num_prompt_tokens,
         new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
         num_encoder_tokens=0,
-        total_computed_tokens=computed,
-        num_local_computed_tokens=computed,
-        num_tokens_main_model=tokens,
-        prefill_end=tokens,
-        num_prompt_tokens=tokens,
+        total_computed_tokens=num_computed_tokens,
+        num_local_computed_tokens=num_computed_tokens,
+        num_tokens_main_model=num_prompt_tokens,
+        prefill_end=num_prompt_tokens,
+        num_prompt_tokens=num_prompt_tokens,
     )
 
 
@@ -265,8 +265,8 @@ def _first_prefill_cache_pins(
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
-    hybrid = manager.num_kv_cache_groups != 1
-    if hybrid and not is_qwen35_hybrid(getattr(scheduler, "vllm_config", None)):
+    mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
+    if mapping is None and manager.num_kv_cache_groups != 1:
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
     block_size = scheduler.block_size
@@ -278,11 +278,11 @@ def _first_prefill_cache_pins(
     prefill_tokens = 0
     for request_id in owner.request_ids:
         request = scheduler.requests[request_id]
-        if hybrid:
+        if mapping is not None:
             if request_id in holding_ids:
                 for group in manager.get_blocks(request_id).blocks:
                     held_block_ids.update(block.block_id for block in group if not block.is_null)
-            new_blocks += _qwen35_prefill_blocks(
+            new_blocks += _get_num_prefill_blocks_to_allocate(
                 manager, request_id, request.num_prompt_tokens, request.num_computed_tokens
             )
             prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
@@ -677,9 +677,6 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
     if not scheduler.scheduler_config.async_scheduling:
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     config = getattr(scheduler, "vllm_config", None)
-    hybrid = is_qwen35_hybrid(config)
-    if hybrid and (len(request.items) != 1 or request.beam_params.max_tokens != 1):
-        raise GRAdmissionError("Qwen3.5 requires a single text prompt and one output token")
     user_kv = None
     try:
         for item in request.items:
@@ -687,7 +684,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
             if extra is None or USER_KV_EXTRA_ARG not in extra:
                 continue
             cache = get_user_kv_cache(scheduler)
-            if hybrid or cache is None or len(request.items) != 1:
+            if cache is None or len(request.items) != 1:
                 raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
             params = request.beam_params
             widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
@@ -724,25 +721,22 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise GRAdmissionError(str(error)) from error
     manager = getattr(scheduler, "kv_cache_manager", None)
     if manager is not None:
-        if hybrid:
-            if manager.enable_caching:
-                raise GRAdmissionError("Qwen3.5 requires prefix caching disabled")
-            try:
-                resolve_qwen35_layout(manager.kv_cache_config.kv_cache_groups)
-            except ValueError as error:
-                raise GRAdmissionError(str(error)) from error
+        mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
+        if mapping is not None and manager.enable_caching:
+            raise GRAdmissionError("Hybrid Beam Prefill requires prefix caching disabled")
         pool = manager.block_pool
         block_size = scheduler.cache_config.block_size
         required_blocks = 0
         for engine_request in engine_requests:
-            extent = len(engine_request.prompt_token_ids) + request.beam_params.max_tokens - 1
+            num_prompt_tokens = len(engine_request.prompt_token_ids)
+            extent = num_prompt_tokens + request.beam_params.max_tokens - 1
             if extent >= manager.max_model_len:
                 raise GRAdmissionError(
                     "Asynchronous scheduling request exceeds the total native KV capacity"
                 )
-            if hybrid:
-                required_blocks += _qwen35_prefill_blocks(
-                    manager, engine_request.request_id, extent, 0
+            if mapping is not None:
+                required_blocks += _get_num_prefill_blocks_to_allocate(
+                    manager, engine_request.request_id, num_prompt_tokens, 0
                 )
             else:
                 required_blocks += (extent + block_size - 1) // block_size
@@ -909,17 +903,19 @@ def attach_gr_stage_metadata(
         touched: list[Any] = []
         lease_groups: list[tuple[Any, ...]] = []
         block_rows: list[tuple[int, ...]] = []
+        mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
         for request_id in request_ids:
             kv = manager.get_blocks(request_id)
             for group in kv.blocks:
                 touched.extend(group)
                 lease_groups.append(tuple(reversed(group)))
-            # Lease every native group, but publish only dense page IDs to Beam.
-            if len(kv.blocks) > 1 and is_qwen35_hybrid(getattr(scheduler, "vllm_config", None)):
-                layout = resolve_qwen35_layout(manager.kv_cache_config.kv_cache_groups)
-                block_rows.append(tuple(kv.get_block_ids()[layout.dense_index]))
-                continue
-            if len(kv.blocks) == 1:
+            # All groups stay leased while Beam uses just the full-attention block table.
+            if mapping is not None:
+                (full_attention_block_ids,) = kv.get_block_ids(
+                    group_ids=(mapping.full_attention_group_id,)
+                )
+                block_rows.append(tuple(full_attention_block_ids))
+            elif len(kv.blocks) == 1:
                 block_ids = getattr(kv, "get_block_ids", None)
                 if callable(block_ids):
                     groups = block_ids()
