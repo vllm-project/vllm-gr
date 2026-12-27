@@ -221,6 +221,13 @@ def _task_result(run_dir, task, device):
             "seed",
         )
     }
+    # Requested compilation settings cannot prove how the engine ran.
+    effective_wrap = metrics.get("effective_ir_enable_torch_wrap")
+    if device == "cuda" and not policy["enforce_eager"] and effective_wrap is not False:
+        raise ValueError(
+            f"{run_dir.name}/{task}: compiled CUDA OneRec requires "
+            "effective_ir_enable_torch_wrap=false; rerun Recall"
+        )
     graph_profile = metrics.get("graph_profile")
     graph_runtime = metrics.get("graph_runtime")
     effective_budget = metrics.get("effective_max_num_batched_tokens")
@@ -277,6 +284,7 @@ def _task_result(run_dir, task, device):
         "graph_profile": graph_profile,
         "graph_runtime": graph_runtime,
         "effective_max_num_batched_tokens": effective_budget,
+        "effective_ir_enable_torch_wrap": effective_wrap,
         "engine_policy": policy,
         "runtime_provenance": metrics.get("runtime_provenance"),
     }

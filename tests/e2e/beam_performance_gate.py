@@ -70,6 +70,34 @@ def latency_statistics(samples: Any) -> dict[str, float]:
     }
 
 
+def timing_protocol(record: dict[str, Any]) -> str:
+    """Compare untagged recordings only to their exact driver unless reviewed."""
+    digest = record["settings"]["benchmark_driver_sha256"]
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+    ):
+        raise ValueError("Invalid benchmark driver SHA256")
+    if "timing_protocol" in record:
+        protocol = record["timing_protocol"]
+        if not isinstance(protocol, str) or not protocol.strip():
+            raise ValueError("Invalid timing protocol")
+        return protocol
+    # The original L4 calibration timed compact output consumption, decode and sync.
+    if digest == "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb":
+        return "beam-compact-decode-sync-v1"
+    return f"untagged:{digest}"
+
+
+def same_workload_settings(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    return timing_protocol(reference) == timing_protocol(candidate) and all(
+        reference["settings"][key] == candidate["settings"][key]
+        for key in CROSS_RUNTIME_SETUP_KEYS
+        if key != "benchmark_driver_sha256"
+    )
+
+
 def _validate_measurement(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Expected a measurement object")
@@ -86,6 +114,7 @@ def _validate_measurement(value: Any) -> dict[str, Any]:
     settings = value.get("settings")
     if not isinstance(settings, dict) or set(settings) != set(CROSS_RUNTIME_SETUP_KEYS):
         raise ValueError("Incomplete benchmark settings")
+    timing_protocol(value)
     if any(
         type(settings.get(key)) is not type(expected) or settings[key] != expected
         for key, expected in FIXED_WORKLOAD.items()
@@ -152,6 +181,8 @@ def read_measurement(root: Path) -> dict[str, Any]:
             for count, case in cases.items()
         },
     }
+    if "timing_protocol" in setup:
+        measurement["timing_protocol"] = setup["timing_protocol"]
     return _validate_measurement(measurement)
 
 
@@ -165,8 +196,8 @@ def make_calibrated_baseline(measurements: list[dict[str, Any]]) -> dict[str, An
         raise ValueError("A calibrated baseline requires at least three complete measurements")
     runs = [_validate_measurement(measurement) for measurement in measurements]
     for run in runs[1:]:
-        for key in ("hardware", "settings", "fingerprints"):
-            if run[key] != runs[0][key]:
+        for key in ("hardware", "settings", "fingerprints", "timing_protocol"):
+            if run.get(key) != runs[0].get(key):
                 raise ValueError(f"Calibration measurements differ in {key}")
 
     reference = deepcopy(runs[0])
@@ -229,9 +260,10 @@ def compare_performance_baseline(baseline_file: Path, result_file: Path) -> dict
     baseline = load_baseline(baseline_file, accelerator=accelerator)
     reference = baseline["reference"]
     calibration = baseline.get("calibration", {})
-    for key in ("settings", "fingerprints"):
-        if reference[key] != candidate[key]:
-            raise ValueError(f"Measurement differs from the baseline in {key}")
+    if not same_workload_settings(reference, candidate):
+        raise ValueError("Measurement differs from the baseline in settings or timing protocol")
+    if reference["fingerprints"] != candidate["fingerprints"]:
+        raise ValueError("Measurement differs from the baseline in fingerprints")
     # Driver details are provenance. The measured accelerator model selects the profile.
     expected_device = reference["runtime"]["device"]
     actual_device = candidate["runtime"]["device"]
@@ -279,6 +311,9 @@ def compare_performance_baseline(baseline_file: Path, result_file: Path) -> dict
                 f"> +{MAX_BASELINE_REGRESSION_PERCENT:.2f}%"
             )
     return {
+        "timing_protocol": timing_protocol(candidate),
+        "baseline_driver_sha256": reference["settings"]["benchmark_driver_sha256"],
+        "candidate_driver_sha256": candidate["settings"]["benchmark_driver_sha256"],
         "baseline_commit": reference["commit"],
         "baseline_hardware": reference["runtime"]["device"],
         "candidate_commit": candidate["commit"],

@@ -21,6 +21,8 @@ from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+
     from .piecewise_graph import BeamPiecewiseDescriptor
 
 
@@ -296,7 +298,7 @@ class AscendGraphManager:
             or getattr(config, "speculative_config", None) is not None
         ):
             return None
-        from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
+        from vllm_gr.models import projection_capabilities
 
         batch, width = self.gr.beam_graph_batch_size, self.gr.beam_max_width
         if (
@@ -304,7 +306,7 @@ class AscendGraphManager:
             or batch not in self.batch_sizes
             or batch * width > config.scheduler_config.max_num_batched_tokens
             or batch * width not in (compilation.cudagraph_capture_sizes or ())
-            or not uses_direct_qwen_logits(self.runner.get_model())
+            or not projection_capabilities(self.runner.get_model()).piecewise_capture
         ):
             return None
         return batch, width
@@ -338,19 +340,31 @@ class AscendGraphManager:
         )
 
     @torch.inference_mode()
-    def reserved_bytes(self, specs):
+    def reserved_bytes(self, configs: dict[str, KVCacheLayerConfig]) -> int:
         """Budget private KV pages separately from the measured graph allocations."""
         if not self._has_capture_shapes():
             return 0
         if self.runner.kv_cache is not None or self.captured or self._has_graph_resources():
             raise RuntimeError("Ascend graph profiling requires unallocated KV and no live graphs")
 
-        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
         from .kv_cache import PagedKVCache
 
-        scratch = self.extra_blocks * sum(spec.page_size_bytes for spec in specs.values())
-        config = KVCacheConfig(0, [], [KVCacheGroupSpec(list(specs), next(iter(specs.values())))])
+        if not configs:
+            raise ValueError("Ascend graph profiling requires KV layers")
+        first = next(iter(configs.values()))
+        if any(layer != first for layer in configs.values()):
+            raise NotImplementedError("Ascend graph profiling requires homogeneous KV layers")
+        group = KVCacheGroup.from_layers(configs)
+        config = KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[group],
+            kv_cache_layout=self.runner.vllm_config.cache_config.kv_cache_layout,
+        )
+        # Decode-only profiling needs a dummy page, but persistent KV does not.
+        scratch = self.extra_blocks * group.page_size_bytes
         layers = self.runner.vllm_config.compilation_config.static_forward_context
         # Keep temporary bindings alive until close() has synchronized the device.
         restore = self._profile_cache_restore = ExitStack()
@@ -359,7 +373,7 @@ class AscendGraphManager:
             self.runner.kv_cache = PagedKVCache(
                 config, self.device, extra_blocks=max(1, self.extra_blocks)
             )
-            for name in specs:
+            for name in configs:
                 layer = layers[name]
                 restore.callback(layer.bind_kv_cache, layer.kv_cache)
                 layer.bind_kv_cache(self.runner.kv_cache.caches[name])
@@ -494,10 +508,10 @@ class AscendGraphManager:
 
         from vllm import envs
 
-        from .compilation import SUPER_KERNEL_OPTIONS
+        from .compilation import SUPER_KERNEL_OPTIONS, load_static_kernel
 
         os.environ.setdefault("LOCAL_WORLD_SIZE", "1")
-        from npugraph_ex._acl_concrete_graph import static_kernel
+        static_kernel = load_static_kernel()
 
         if not getattr(static_kernel, "_use_process_isolation", False):
             raise RuntimeError("Static Kernel requires the isolated TorchNPU compilation runtime")
@@ -813,11 +827,9 @@ class AscendGraphManager:
     def _reset_graphs(self):
         with ExitStack() as cleanup:
             if self._static_kernel_initialized:
-                from npugraph_ex._acl_concrete_graph.static_kernel import (
-                    uninstall_static_kernel,
-                )
+                from .compilation import load_static_kernel
 
-                cleanup.callback(uninstall_static_kernel)
+                cleanup.callback(load_static_kernel().uninstall_static_kernel)
             for entry in (*self.decode.values(), *self.prefill.values()):
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)

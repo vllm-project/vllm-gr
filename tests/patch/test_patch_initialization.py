@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
 from functools import wraps
 from importlib import import_module
 from unittest import mock
@@ -27,7 +26,6 @@ def test_patch_plans_preserve_process_responsibilities() -> None:
     engine_core_patches = [patch.name for patch in _engine_core_beam_patches()]
 
     assert frontend_patches == [
-        "flat_logprobs",
         "openai_beam_search",
         "chat_sampling_conversion",
         "engine_args",
@@ -40,86 +38,49 @@ def test_patch_plans_preserve_process_responsibilities() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_flat_logprobs_patch_preserves_offsets_and_optional_columns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_native_packed_logprobs_bypass_append_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
     from vllm.logprobs import FlatLogprobs
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+    from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
-    from vllm_gr.v1.engine.logprobs_patch import (
-        patch_flat_logprobs,
-        validate_flat_logprobs_patch,
+    from vllm_gr.entrypoints.beam_search.input_processor import _create_request_params
+
+    config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"beam_width": [2] * 3, "candidate_width": [2] * 3}}}
     )
-
-    monkeypatch.setattr(FlatLogprobs, "append_fast", FlatLogprobs.append_fast)
-    patch_flat_logprobs()
-    assert validate_flat_logprobs_patch() is None
-
-    def bounded_ranks() -> Iterator[int]:
-        yield 1
-        yield 1
-        raise AssertionError("append_fast consumed more ranks than token IDs")
-
-    def bounded_decoded_tokens() -> Iterator[str]:
-        yield "b"
-        yield "c"
-        raise AssertionError("append_fast consumed more decoded tokens than token IDs")
-
-    flat = FlatLogprobs()
-    flat.append_fast([], [], iter(()), iter(()))
-    flat.append_fast([2, 3], [-0.25, -0.5], bounded_ranks(), bounded_decoded_tokens())
-    flat.append_fast([7], [-1.0], None, None)
-
-    assert flat.start_indices == [0, 0, 2]
-    assert flat.end_indices == [0, 2, 3]
-    assert flat.token_ids == [2, 3, 7]
-    assert flat.logprobs == [-0.25, -0.5, -1.0]
-    assert flat.ranks == [1, 1, None]
-    assert flat.decoded_tokens == ["b", "c", None]
-
-
-def test_runtime_patch_order_preserves_ascend_initialization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm_gr.patch as runtime_patch
-    import vllm_gr.platforms as table
-    from tests.helpers.ascend_platform import AscendGRPlatform
-    from vllm_gr.platforms.ascend import config_compat
-    from vllm_gr.platforms.npu import spawn_patch
-
-    monkeypatch.setattr(table, "get_current_gr_platform", AscendGRPlatform)
-    call_order: list[str] = []
-
-    def apply_npu_spawn() -> int:
-        call_order.append("npu_spawn")
-        return 1
-
-    def sanitize(cls: object) -> int:
-        call_order.append("sanitize")
-        return 1
-
-    def apply_beam(integration: AscendGRPlatform) -> int:
-        assert isinstance(integration, AscendGRPlatform)
-        call_order.append("beam")
-        return 1
-
+    params, _, _ = _create_request_params(
+        SimpleNamespace(ignore_eos=True, max_tokens=3, temperature=0.0), None, vllm_config=config
+    )
+    assert params.flat_logprobs
+    params.prompt_logprobs = 1
     monkeypatch.setattr(
-        spawn_patch,
-        "apply_npu_spawn_patch",
-        apply_npu_spawn,
+        FlatLogprobs, "append_fast", mock.Mock(side_effect=AssertionError("unexpected append_fast"))
     )
-    monkeypatch.setattr(
-        config_compat,
-        "apply_engine_core_config_sanitizer",
-        sanitize,
+    processor = LogprobsProcessor.from_new_request(None, SimpleNamespace(sampling_params=params))
+    ids = np.array([[2, 3, 4], [7, 8, 9]], dtype=np.int32)
+    values = np.array([[-0.25, -0.5, -1.0], [-1.0, -2.0, -3.0]], dtype=np.float32)
+    ranks = np.array([3, 4], dtype=np.int32)
+    packed = LogprobsLists(ids, values, ranks, [0, 2])
+    prompt = LogprobsTensors(
+        torch.from_numpy(ids), torch.from_numpy(values), torch.from_numpy(ranks)
     )
-    monkeypatch.setattr(
-        runtime_patch,
-        "_apply_gr_beam_patches",
-        apply_beam,
+    processor.update_from_output(
+        SimpleNamespace(
+            new_token_ids=[2, 7], new_prompt_logprobs_tensors=prompt, prompt_token_id_logprobs=None
+        ),
+        packed,
     )
-
-    assert runtime_patch._apply_patches(force=True) == 2
-    assert call_order == ["npu_spawn", "sanitize", "beam"]
+    assert processor.cumulative_logprob == -1.25
+    assert isinstance(processor.logprobs, FlatLogprobs)
+    assert processor.logprobs.token_ids == [2, 3, 4, 7, 8, 9]
+    assert processor.logprobs.ranks == [3, 1, 2, 4, 1, 2]
+    assert isinstance(processor.prompt_logprobs, FlatLogprobs)
+    assert processor.prompt_logprobs.token_ids == [2, 3, 7, 8]
+    assert processor.prompt_logprobs.ranks == [3, 1, 4, 1]
 
 
 def test_optional_patch_count_tracks_actual_installation(
@@ -243,7 +204,7 @@ def test_engine_core_child_uses_minimal_authoritative_initialization_path(
 
     engine_core_patch.run_engine_core()
 
-    assert calls == ["initialize", "run"]
+    assert calls == ["run"]
     platform.prepare_gr_engine_child.assert_called_once_with()
     platform.prepare_gr_engine.assert_not_called()
 
@@ -292,7 +253,7 @@ def test_engine_core_child_prepares_vendor_delegate_before_capture(
 
     engine_core_patch.run_engine_core(dp_rank=1)
 
-    assert calls == ["prepare", "initialize", "vendor", "native"]
+    assert calls == ["prepare", "vendor", "native"]
     if wrapper_installed:
         assert EngineCoreProc.run_engine_core is engine_core_patch.run_engine_core
         assert engine_core_patch.run_engine_core._original_run_engine_core is not native_entry
@@ -353,7 +314,7 @@ def test_engine_core_child_preserves_outer_plugin_wrapper(
 
     EngineCoreProc.run_engine_core(dp_rank=1)
 
-    expected = ["outer", "prepare", "initialize"]
+    expected = ["outer", "prepare"]
     if prepare_vendor_wrapper:
         expected.append("vendor")
     assert calls == [*expected, "native"]
@@ -369,7 +330,7 @@ def test_plugin_exposes_simple_per_patch_status(
     plugin = import_module("vllm_gr.plugin")
     runtime_patch = import_module("vllm_gr.patch")
 
-    report = BeamPatchReport((BeamPatchResult("flat_logprobs", BeamPatchStatus.APPLIED),))
+    report = BeamPatchReport((BeamPatchResult("openai_beam_search", BeamPatchStatus.APPLIED),))
     integration = mock.Mock()
     monkeypatch.setattr(startup, "configure_model_runner_default", mock.Mock())
     monkeypatch.setattr(table, "get_current_gr_platform", mock.Mock(return_value=integration))
@@ -387,7 +348,7 @@ def test_plugin_exposes_simple_per_patch_status(
     reapply.assert_called_once_with(integration=integration)
     assert state == {
         "patch_count": 1,
-        "patches": {"flat_logprobs": "applied"},
+        "patches": {"openai_beam_search": "applied"},
     }
 
 
@@ -491,11 +452,7 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     [
         ("AsyncMPClient", "submit_gr_session_async"),
         ("SyncMPClient", "submit_gr_session"),
-        ("InprocClient", "submit_gr_session"),
-        ("InprocClient", "get_output"),
-        ("InprocClient", "add_request"),
-        ("InprocClient", "abort_requests"),
-        ("InprocClient", "shutdown"),
+        ("EngineCoreClient", "make_client"),
     ],
 )  # type: ignore[misc]
 def test_client_validator_rejects_missing_client_patch(

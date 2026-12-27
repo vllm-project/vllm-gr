@@ -93,8 +93,10 @@ def _get_block_table_cols(runner: Any) -> int | None:
     """Block-table column count for the pre-allocated staging buffers.
 
     Matches vLLM's InputBatch width (max_model_len / block_size, rounded up)
-    so the staged block table never reallocates per batch. None when the
-    config is unavailable (the capture path then sizes from the metadata).
+    for the single V1 cache group. If groups arrive after construction,
+    the backend capture path must provide its own table from metadata.
+    This base class does not allocate a staging table retroactively.
+    V2 uses the native runner's aligned per-group tables.
     """
     max_model_len = get_max_context_len(runner)
     if not max_model_len:
@@ -103,20 +105,12 @@ def _get_block_table_cols(runner: Any) -> int | None:
     groups = getattr(kv_cache_config, "kv_cache_groups", None) if kv_cache_config else None
     if not groups:
         return None
-    try:
-        block_size = groups[0].kv_cache_spec.block_size
-    except Exception:  # noqa: BLE001
-        return None
-    if not block_size:
-        return None
+    if len(groups) != 1:
+        raise ValueError("V1 prefill staging requires exactly one KV cache group")
+    block_size = groups[0].block_size
+    if block_size <= 0:
+        raise ValueError("KV cache block size must be positive")
     return int((max_model_len + block_size - 1) // block_size)
-
-
-def is_npu_platform() -> bool:
-    """Return True when the active vLLM platform is Ascend NPU."""
-    from vllm.platforms import current_platform
-
-    return str(current_platform.device_type).lower() == "npu"
 
 
 def is_prefill_graph_enabled(runner: Any = None) -> bool:
@@ -286,9 +280,7 @@ class BasePrefillGraphRunner:
         self.gr_settings = GRConfig.from_vllm_config(
             getattr(model_runner, "vllm_config", None)
         ).deployment
-        self.device = getattr(
-            model_runner, "device", torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        self.device = model_runner.device
         self.buckets = sorted(
             buckets or get_default_buckets(getattr(model_runner, "vllm_config", None))
         )

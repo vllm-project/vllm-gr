@@ -20,7 +20,7 @@ from packaging.version import Version
 logger = logging.getLogger("vllm_gr.setup")
 
 _VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
-VLLM_GR_BASE_VERSION = "0.34.0"
+VLLM_GR_BASE_VERSION = "0.36.0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
 
@@ -97,6 +97,16 @@ def detect_target_device() -> str:
         _cached_device = "cpu"
         return _cached_device
 
+    # An invalid non-empty value already produced a more specific warning in
+    # configured_target_device(); only warn about host probing when the
+    # variable is genuinely unset.
+    if not os.environ.get("VLLM_GR_TARGET_DEVICE"):
+        logger.warning(
+            "VLLM_GR_TARGET_DEVICE is not set; auto-detecting the target device "
+            "from the ambient torch install. Set it explicitly for reproducible "
+            "wheels."
+        )
+
     try:
         import torch
 
@@ -129,11 +139,11 @@ def get_vllm_gr_version() -> str:
     Get the vllm-gr version with optional device-specific suffix.
 
     Version format examples:
-        - 0.34.0 (cuda, no suffix)
-        - 0.34.0+npu
-        - 0.34.0+cpu
-        - 0.34.0+musa
-        - 0.34.0+mlu
+        - <version> (cuda, no suffix)
+        - <version>+npu
+        - <version>+cpu
+        - <version>+musa
+        - <version>+mlu
 
     Environment variables:
         VLLM_GR_VERSION_OVERRIDE: Override version completely

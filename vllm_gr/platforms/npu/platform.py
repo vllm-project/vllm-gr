@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Native vLLM 0.34 platform identity and single-device configuration."""
+"""Native vLLM platform identity and single-device configuration."""
 
 from __future__ import annotations
 
@@ -130,12 +130,13 @@ class AscendPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         from vllm.config import CompilationMode, CUDAGraphMode
+        from vllm.config.utils import is_runtime_default
 
         compilation = vllm_config.compilation_config
         eager = getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True)
-        if compilation.mode is None:
+        if is_runtime_default(compilation.mode):
             compilation.mode = CompilationMode.NONE if eager else CompilationMode.VLLM_COMPILE
-        if compilation.cudagraph_mode is None:
+        if is_runtime_default(compilation.cudagraph_mode):
             compilation.cudagraph_mode = (
                 CUDAGraphMode.PIECEWISE
                 if not eager and compilation.mode == CompilationMode.VLLM_COMPILE

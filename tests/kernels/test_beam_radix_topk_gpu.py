@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.helpers.topk_reference import stable_beam_topk_reference as _fp32_reference
 from tests.kernels.beam_runner_test_utils import make_request_runner as _runtime
 from tests.kernels.test_beam_search_runner_gpu import _write_kv
 from vllm_gr.ops.cuda.beam_radix_topk import (
@@ -37,43 +38,6 @@ pytestmark = [
     pytest.mark.gpu_test,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
 ]
-
-
-def _fp32_reference(
-    parent: torch.Tensor,
-    local: torch.Tensor,
-    valid: torch.Tensor | None,
-    batch: int,
-    width: int,
-    candidate_width: int,
-    winners: int,
-    *,
-    mask_invalid_indices: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    scores = parent.cpu().float().reshape(batch, width, 1) + local.cpu().float().reshape(
-        batch, width, candidate_width
-    )
-    scores = scores.reshape(batch, -1)
-    available = (
-        torch.ones_like(scores, dtype=torch.bool)
-        if valid is None
-        else valid.cpu().reshape(batch, -1)
-    )
-    scores = scores.masked_fill(scores.isnan() | ~available, -float("inf"))
-    scores = torch.where(scores == 0.0, 0.0, scores)
-    expected_scores = torch.full((batch, winners), -float("inf"), dtype=torch.float32)
-    expected_indices = torch.full((batch, winners), -1, dtype=torch.int32)
-    for request in range(batch):
-        # The input order breaks score ties by ascending request-local flat index.
-        indices = torch.arange(scores.shape[1])
-        if mask_invalid_indices:
-            indices = indices[available[request]]
-        row_scores = scores[request, indices]
-        order = torch.argsort(row_scores, descending=True, stable=True)[:winners]
-        count = order.numel()
-        expected_scores[request, :count] = row_scores[order]
-        expected_indices[request, :count] = indices[order].to(torch.int32)
-    return expected_scores, expected_indices
 
 
 def _assert_result(

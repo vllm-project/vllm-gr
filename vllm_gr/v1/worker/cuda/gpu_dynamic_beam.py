@@ -38,13 +38,13 @@ class GPUDynamicBeam:
             owner.beam.session.context, len(owner.bindings), state.max_new_tokens
         )
 
-    def activate(self, width: int) -> None:
+    def activate(self, width: int, block_size: int) -> None:
         owner = self.owner
+        batch = len(owner.bindings)
+        max_model_len = owner.worker.model_config.max_model_len
         if width not in self.buffers:
-            worker, state = owner.worker, owner.beam.state
-            batch = len(owner.bindings)
             rows = batch * width
-            device = state.device
+            device = owner.beam.state.device
             ids = torch.empty(rows, dtype=torch.int32, device=device)
             self.buffers[width] = {
                 "input_ids": ids,
@@ -54,13 +54,23 @@ class GPUDynamicBeam:
                 "prefixes": torch.empty((rows, 3), dtype=torch.int32, device=device),
                 "inputs": GRInputBuffers(
                     width,
-                    worker.model_config.max_model_len,
-                    worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
+                    max_model_len,
+                    block_size,
                     device,
                     max_batch=batch,
                 ),
             }
-        for name, value in self.buffers[width].items():
+        # Captured addresses must survive reuse. Only the logical length may shrink.
+        buffers = self.buffers[width]
+        inputs = buffers["inputs"]
+        if (
+            inputs.width != width
+            or inputs.max_batch != batch
+            or inputs.block_size != block_size
+            or inputs.max_model_len < max_model_len
+        ):
+            raise RuntimeError("GR dynamic input capacity changed during the worker lifetime")
+        for name, value in buffers.items():
             setattr(owner, name, value)
 
     def candidate_buffers(self, rows: int, width: int) -> tuple[torch.Tensor, ...]:

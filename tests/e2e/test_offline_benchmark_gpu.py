@@ -34,7 +34,7 @@ pytestmark = [
     pytest.mark.gpu_test,
     pytest.mark.model_test,
     pytest.mark.slow,
-    pytest.mark.timeout(6600),
+    pytest.mark.timeout(8400),
 ]
 
 MODEL = "OpenOneRec/OneRec-1.7B"

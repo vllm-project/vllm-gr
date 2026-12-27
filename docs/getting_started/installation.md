@@ -14,15 +14,18 @@ and vendor runtime you will use.
 
 ## Runtime compatibility
 
-The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.34.0**. The
+The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.36.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
 uses the native GR platform plugin and an empty-device vLLM build.
 
+The candidate targets CUDA 13 and native Ascend 910B. The ROCm guide
+separates prior hardware results from candidate installation steps.
+
 | Additional Ascend NPU runtime | Supported version |
 | --- | --- |
 | CANN | `9.3.0` |
-| `torch-npu` | `2.10.0.post7` |
+| `torch-npu` | `2.14.0` |
 | `triton-ascend` | `3.6.0.post2` |
 
 The executable pins live in [platform compatibility checks](../../vllm_gr/platforms/compat.py)

@@ -157,9 +157,6 @@ if target in {"cuda", "npu"}:
     if requirements.get("vllm") != {pin.removeprefix("vllm")}:
         raise SystemExit(f"{target} wheel has wrong vLLM requirement: {requirements.get('vllm')}")
 if target == "npu":
-    for name, pin in (("torch", "==2.10.0"), ("torch-npu", "==2.10.0.post7")):
-        if requirements.get(name) != {pin}:
-            raise SystemExit(f"NPU wheel has wrong {name} requirement: {requirements.get(name)}")
     if "vllm-ascend" in requirements or "triton-ascend" in requirements:
         raise SystemExit("NPU wheel depends on the legacy provider or a pinned Triton overlay")
     if not any(ep.group == "vllm.platform_plugins" and ep.name == "vllm_gr_ascend"
@@ -172,12 +169,40 @@ if target == "mlu":
     for name in ("vllm-mlu", "torch", "torch-mlu", "torch-mlu-ops", "triton"):
         if name in requirements:
             raise SystemExit(f"MLU wheel unexpectedly depends on vendor runtime {name}")
+if target in {"mlu", "npu"}:
     load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
-    target_requirements = load_requirements(source_dir / "requirements/mlu.txt")
+    target_requirements = load_requirements(source_dir / f"requirements/{target}.txt")
     try:
         wheel_checks["check_exact_pins"](target_requirements, requirements)
     except ValueError as error:
         raise SystemExit(str(error)) from None
+
+
+# The numpy pin moved across requirements files and majors over time
+# (common.txt -> per-device files, 1.26.4 -> 2.2.6 on NPU). Assert the
+# wheel's frozen numpy requirement against the current per-device file
+# to guard against packaging/metadata-generation regressions, in the
+# same spirit as the vllm pin check above. The expectation reuses
+# setup.py:load_requirements and wheel_requirements.unconditional_specifiers
+# so the comparison always mirrors what the build consumed (including -r
+# includes and PEP 503 name normalization). Skip the check when no target
+# resolves (unset env, no sdist metadata) instead of guessing a device.
+if target:
+    load_requirements = run_path(str(source_dir / "setup.py"))["load_requirements"]
+    target_specs = wheel_checks["unconditional_specifiers"](
+        load_requirements(source_dir / f"requirements/{target}.txt")
+    )
+    expected_numpy = target_specs.get("numpy")
+    actual_numpy = requirements.get("numpy")
+    if expected_numpy is None:
+        if actual_numpy is not None:
+            raise SystemExit(f"{target} wheel unexpectedly depends on numpy")
+    elif actual_numpy != expected_numpy:
+        raise SystemExit(
+            f"{target} wheel has wrong numpy requirement: "
+            f"{actual_numpy} (expected {expected_numpy})"
+        )
+
 print(f"vllm-gr {version} from {origin}")
 PY
 )

@@ -25,7 +25,10 @@ def platform_and_scheduler(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock]:
     vendor = ModuleType("vllm_mlu.platforms.mlu")
     setattr(vendor, "MLUPlatform", VendorPlatform)
     monkeypatch.setitem(sys.modules, vendor.__name__, vendor)
-    module = run_path(str(REPO_ROOT / "vllm_gr/platforms/mlu/platform.py"))
+    module = run_path(
+        str(REPO_ROOT / "vllm_gr/platforms/mlu/platform.py"),
+        run_name="vllm_gr.platforms.mlu.platform",
+    )
     platform = module["MLUGRPlatform"]()
     resolve_scheduler = Mock(return_value=sentinel.gr_scheduler_cls)
     monkeypatch.setattr(platform, "get_gr_scheduler_cls", resolve_scheduler)
@@ -63,7 +66,60 @@ def _config(**overrides: object) -> SimpleNamespace:
     )
 
 
-def test_accepts_mlu_profile_with_unset_npu_mode(platform_and_scheduler: tuple[Any, Mock]) -> None:
+def test_mlu_child_prepares_native_hooks_before_gr_launch(
+    platform_and_scheduler: tuple[Any, Mock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.v1.engine.core import EngineCoreProc
+
+    from vllm_gr import platforms
+    from vllm_gr.platforms.mlu import config_patch
+    from vllm_gr.v1.engine import engine_core_patch as entry
+
+    platform, _ = platform_and_scheduler
+    config = _config()
+    config.parallel_config = SimpleNamespace(data_parallel_size=1)
+    ordinary = SimpleNamespace(additional_config={})
+    native_entry, vendor_entry = Mock(), Mock()
+    vendor_entry.__globals__ = {"__name__": "vllm_mlu.mlu_hijack"}
+    events: list[str] = []
+
+    def hijack(module: str) -> None:
+        assert module == "vllm_mlu.mlu_hijack"
+        if EngineCoreProc.run_engine_core is vendor_entry:
+            return  # Already imported in the parent or an earlier initialization.
+        assert EngineCoreProc.run_engine_core is native_entry
+        events.append("vendor")
+        monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(vendor_entry))
+
+    monkeypatch.setattr(platforms, "get_current_gr_platform", Mock(return_value=platform))
+    monkeypatch.setitem(platform.prepare_gr_engine.__globals__, "import_module", hijack)
+    monkeypatch.setattr(config_patch, "apply_mlu_config_patch", lambda: events.append("config"))
+    launch = Mock(side_effect=lambda *args, **kwargs: events.append("launch"))
+    monkeypatch.setattr(entry, "_run_gr_core", launch)
+    for order in ("vendor_first", "gr_first", "spawn"):
+        events.clear()
+        launch.reset_mock()
+        vendor_entry.reset_mock()
+        monkeypatch.setattr(EngineCoreProc, "run_engine_core", staticmethod(native_entry))
+        monkeypatch.setattr(entry.run_engine_core, "_original_run_engine_core", None, raising=False)
+        if order == "vendor_first":
+            hijack("vllm_mlu.mlu_hijack")
+        if order != "spawn":
+            entry.patch_engine_core_process_entrypoint()
+        entry.run_engine_core(vllm_config=config)
+        assert events == ["vendor", "config", "launch"]
+        launch.assert_called_once_with(platform, dp_rank=0, local_dp_rank=0, vllm_config=config)
+        vendor_entry.assert_not_called()
+        entry.run_engine_core(vllm_config=ordinary)
+        vendor_entry.assert_called_once_with(dp_rank=0, local_dp_rank=0, vllm_config=ordinary)
+        launch.assert_called_once()
+        native_entry.assert_not_called()
+        if order != "spawn":
+            assert EngineCoreProc.run_engine_core is entry.run_engine_core
+            assert entry.validate_engine_core_entrypoint_patch() is None
+
+
+def test_accepts_mlu_beam_profile(platform_and_scheduler: tuple[Any, Mock]) -> None:
     platform, resolve_scheduler = platform_and_scheduler
     config = _config()
     platform.check_and_update_gr_config(config)
@@ -98,16 +154,6 @@ def test_rejects_unqualified_scheduler_for_mlu_beam(
     resolve_scheduler.assert_called_once_with(sentinel.native_scheduler_cls)
 
 
-@pytest.mark.parametrize("mode", ["cascade", "xllm"])  # type: ignore[misc]
-def test_rejects_explicit_npu_mode_before_scheduler_setup(
-    platform_and_scheduler: tuple[Any, Mock], mode: str
-) -> None:
-    platform, resolve_scheduler = platform_and_scheduler
-    with pytest.raises(ValueError, match=rf"gr\.npu_decode_execution.*{mode}"):
-        platform.check_and_update_gr_config(_config(npu_decode_execution=mode))
-    resolve_scheduler.assert_not_called()
-
-
 @pytest.mark.parametrize("in_process", [False, True])  # type: ignore[misc]
 def test_frontend_cache_release_requires_in_process_engine(
     platform_and_scheduler: tuple[Any, Mock], in_process: bool
@@ -122,9 +168,7 @@ def test_frontend_cache_release_requires_in_process_engine(
 
 def test_non_beam_keeps_native_validation(platform_and_scheduler: tuple[Any, Mock]) -> None:
     platform, resolve_scheduler = platform_and_scheduler
-    config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
-    )
+    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"head_slice": "auto"}}})
     platform.check_and_update_gr_config(config)
     resolve_scheduler.assert_not_called()
 

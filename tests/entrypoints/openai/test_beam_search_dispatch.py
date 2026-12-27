@@ -32,6 +32,7 @@ def _dispatch(
     params: Any = "params",
     session_id: str | None = None,
     *,
+    data_parallel_rank: int | None = None,
     trie_ids: list[int] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -52,6 +53,7 @@ def _dispatch(
                 "lora",
                 {"trace": "id"},
                 session_id=session_id,
+                data_parallel_rank=data_parallel_rank,
                 trie_ids=trie_ids,
             )
         ]
@@ -61,9 +63,12 @@ def _dispatch(
     return calls
 
 
-def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("rank", [None, 0, 1])  # type: ignore[misc]
+def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any, rank: int | None) -> None:
     assert _dispatch(
-        {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}}, monkeypatch
+        {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}},
+        monkeypatch,
+        data_parallel_rank=rank,
     ) == [
         (
             "v1",
@@ -75,6 +80,7 @@ def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any) -> None:
                 "trace_headers": {"trace": "id"},
                 "session_id": None,
                 "priority": 0,
+                "data_parallel_rank": rank,
             },
         )
     ]

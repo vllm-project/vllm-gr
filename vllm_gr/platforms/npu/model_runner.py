@@ -13,26 +13,30 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from .input_batch import RequestState, prepare_input_batch
+from .input_batch import (
+    HostVector,
+    RequestState,
+    prepare_input_batch,
+)
 from .kv_cache import PagedKVCache
 
 if TYPE_CHECKING:
     from torch.nn import Module
     from vllm.config import ModelConfig, VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
     from vllm_gr.constraints.backend import ConstraintBackend
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
     from .acl_graph import AscendGraphManager
     from .attention import AscendAttentionMetadata, BeamDecodeMetadata
-    from .beam_runner import AscendBeamExecution
+    from .beam_runner import AscendBeamExecution, SuffixMemoryBudget
+    from .input_batch import EagerInputBatch
     from .ops.beam_kernel import BeamAdvanceWorkspace
     from .ops.candidate_topk import CandidateWorkspace
 
 
-_BULK_UPLOAD_MIN_ELEMENTS = 8192
 _NUMPY_INT_DTYPES = {torch.int32: np.int32, torch.int64: np.int64}
 
 
@@ -90,12 +94,14 @@ class AscendModelRunner:
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        from vllm.config import CompilationMode
         from vllm.model_executor.model_loader import get_model_loader
         from vllm.model_executor.model_loader.utils import process_weights_after_loading
         from vllm.utils.mem_utils import DeviceMemoryProfiler
         from vllm.utils.torch_utils import set_default_torch_dtype
 
         from .ops import register_model_ops
+        from .platform import AscendPlatform
 
         self._weights_valid = False
         self._validate_model()
@@ -116,14 +122,21 @@ class AscendModelRunner:
         loader = get_model_loader(load_config)
         context = self.vllm_config.compilation_config.static_forward_context
         existing_names = set(context)
-        # vLLM 0.34's generic accelerator allocator is not registered by TorchNPU 2.10.
-        # Keep native model creation, checkpoint loading and weight post-processing.
+        # Release temporary storage through the NPU allocator between loading phases.
         try:
             with (
                 DeviceMemoryProfiler(self.device) as profile,
                 set_default_torch_dtype(model_config.dtype),
             ):
-                with target_device:
+                with target_device, ExitStack() as construction:
+                    compilation = self.vllm_config.compilation_config
+                    if (
+                        compilation.mode == CompilationMode.VLLM_COMPILE
+                        and compilation.backend == AscendPlatform.get_compile_backend()
+                    ):
+                        from .compilation import jit_model_construction
+
+                        construction.enter_context(jit_model_construction(compilation))
                     model = loader.create_model(
                         vllm_config=self.vllm_config, model_config=model_config
                     )
@@ -172,7 +185,11 @@ class AscendModelRunner:
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
         table = runtime_constraint_table(gr)
+        versioned_table = None
         if table is not None and table.enabled:
+            from .ops.warmup import validate_constraint_activation
+
+            # The runner owns the raw backend for cleanup if preparation fails.
             self.constraint_backend = load_constraint_backend(
                 table,
                 device=self.device,
@@ -180,13 +197,15 @@ class AscendModelRunner:
                 dtype=model.dtype,
                 max_rows=rows,
             )
-            self.constraint_backend = versioned_constraint_table(
+            versioned_table = versioned_constraint_table(
                 self,
                 self.constraint_backend,
                 prepare_backend=lambda runner, backend: prepare_constraint_backend(
                     runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
                 ),
+                validate_activation=validate_constraint_activation,
             )
+            self.constraint_backend = versioned_table
         tokenizer = None
         if gr.beam_sid_stage_vocab:
             from vllm.tokenizers import get_tokenizer
@@ -197,11 +216,9 @@ class AscendModelRunner:
                 trust_remote_code=model.trust_remote_code,
                 revision=model.tokenizer_revision,
             )
-        self.beam_execution = AscendBeamExecution(
-            self, gr, options, self.constraint_backend, tokenizer
-        )
+        self.beam_execution = AscendBeamExecution(self, gr, options, versioned_table, tokenizer)
         candidate_vocab = None
-        if self.constraint_backend is None:
+        if versioned_table is None:
             sid_vocab = self.beam_execution.sid_vocab
             candidate_vocab = (
                 model.get_vocab_size()
@@ -253,7 +270,7 @@ class AscendModelRunner:
     def graph_reserved_bytes(self):
         if self.graph_manager is None:
             return 0
-        return self.graph_manager.reserved_bytes(self.get_kv_cache_spec())
+        return self.graph_manager.reserved_bytes(self.get_kv_cache_layer_configs())
 
     def graph_status(self):
         if self.graph_manager is None:
@@ -336,8 +353,7 @@ class AscendModelRunner:
         if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None:
             return self.retire_gr_stage(scheduler_output)
         if getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
-            # The native 0.34 input schema differs from the shared 0.30
-            # worker_input copy contract. This runner owns native input state.
+            # This runner owns native input state.
             if self._gr_pending_stage_sample is not False:
                 raise RuntimeError("GR sampling must consume the preceding stage")
             try:
@@ -363,10 +379,6 @@ class AscendModelRunner:
         from .beam_runner import _retire_bound
 
         return _retire_bound(self, frame)
-
-    def cancel_finished_gr(self, finished):
-        assert self.beam_execution is not None
-        self.beam_execution.cancel_finished(finished)
 
     def sample_gr_stage(self, grammar_output=None):
         if grammar_output is not None:
@@ -400,16 +412,20 @@ class AscendModelRunner:
             raise RuntimeError("The Ascend model is not loaded")
         return self.model
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         from vllm.config import get_layers_from_vllm_config
         from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+        from vllm.v1.worker.utils import customize_layer_config
 
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
-        return {
-            name: spec
-            for name, layer in layers.items()
-            if (spec := layer.get_kv_cache_spec(self.vllm_config)) is not None
-        }
+        configs = {}
+        for name, layer in layers.items():
+            if layer.kv_sharing_target_layer_name:
+                continue
+            config = layer.get_kv_cache_config(self.vllm_config)
+            if config is not None:
+                configs[name] = customize_layer_config(layer.get_attn_backend(), config, name)
+        return configs
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
@@ -434,7 +450,9 @@ class AscendModelRunner:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
-        names = self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_spec()
+        names = (
+            self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_layer_configs()
+        )
         attn_metadata = dict.fromkeys(names, metadata)
         slot_mapping = (
             dict.fromkeys(names, metadata.slot_mapping) if metadata.slot_mapping is not None else {}
@@ -467,26 +485,63 @@ class AscendModelRunner:
                 inputs_embeds=None,
             )
 
-    def _upload_ints(self, values: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
         if np_dtype is None:
             raise TypeError(f"Expected int32 or int64 for Ascend inputs, got {dtype}")
-        if len(values) < _BULK_UPLOAD_MIN_ELEMENTS:
-            return torch.tensor(values, dtype=dtype, device=self.device)
-        # Stage large vectors in contiguous host memory before copying to NPU.
-        host = np.fromiter(values, dtype=np_dtype, count=len(values))
+        if isinstance(values, np.ndarray):
+            return torch.from_numpy(values).to(device=self.device, dtype=dtype)
+        # Stage integer vectors in contiguous host memory instead of
+        # torch.tensor(tuple, device=...), so a short input-ID upload never
+        # allocates a host tensor on the request critical path. np.fromiter
+        # raises OverflowError for out-of-range Python ints; surface it as
+        # RuntimeError to keep the torch.tensor error contract.
+        try:
+            host = np.fromiter(values, dtype=np_dtype, count=len(values))
+        except OverflowError as exc:
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow") from exc
         return torch.from_numpy(host).to(self.device)
+
+    def _upload_batch(self, batch: EagerInputBatch, logits_indices: tuple[int, ...]):
+        """Upload Prefill inputs together, preserving native and logical row order."""
+        n = len(batch.token_ids)
+        rows = len(batch.req_ids)
+        cols = max(map(len, batch.block_tables))
+        # Token IDs, positions and last-token indices are int64. Store the
+        # int32 slots and zero-padded page table in the remaining whole words.
+        split = 2 * n + rows
+        host = np.zeros(split + (n + rows * cols + 1) // 2, dtype=np.int64)
+        host[:n] = batch.token_ids
+        host[n : 2 * n] = batch.positions
+        host[2 * n : split] = logits_indices
+        tail = host[split:].view(np.int32)
+        tail[:n] = batch.slot_mapping
+        table = tail[n : n + rows * cols].reshape(rows, cols)
+        for i, pages in enumerate(batch.block_tables):
+            table[i, : len(pages)] = pages
+
+        packed = torch.from_numpy(host).to(self.device)
+        words = packed[split:].view(torch.int32)
+        return (
+            packed[:n],
+            packed[n : 2 * n],
+            packed[2 * n : split],
+            words[:n],
+            words[n : n + rows * cols].view(rows, cols),
+        )
 
     def _forward(
         self,
-        token_ids: tuple[int, ...] | torch.Tensor,
-        positions: tuple[int, ...] | torch.Tensor,
+        token_ids: HostVector | torch.Tensor,
+        positions: HostVector | torch.Tensor,
         logits_indices: tuple[int, ...],
         metadata: AscendAttentionMetadata | BeamDecodeMetadata,
         *,
         logits_projection=None,
+        device_logits_indices: torch.Tensor | None = None,
         user_kv_prefill_tokens=None,
         require_full_decode=False,
+        profiling=False,
     ) -> torch.Tensor:
         from vllm.config import set_current_vllm_config
 
@@ -507,13 +562,14 @@ class AscendModelRunner:
         all_rows = len(logits_indices) == len(input_ids) and all(
             row == i for i, row in enumerate(logits_indices)
         )
-        indices = (
-            None if all_rows else torch.tensor(logits_indices, dtype=torch.long, device=self.device)
-        )
+        indices = None if all_rows else device_logits_indices
+        if not all_rows and indices is None:
+            indices = torch.tensor(logits_indices, dtype=torch.long, device=self.device)
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = None
             if (
-                self.graph_manager is not None
+                not profiling
+                and self.graph_manager is not None
                 and self.beam_execution is not None
                 and self.beam_execution.session is not None
             ):
@@ -567,13 +623,18 @@ class AscendModelRunner:
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
         states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
-        if output_request_ids is not None and output_request_ids != batch.req_ids:
-            if len(output_request_ids) != len(batch.req_ids) or set(output_request_ids) != set(
-                batch.req_ids
-            ):
+        req_ids = batch.req_ids
+        logits_indices = batch.logits_indices
+        if output_request_ids is not None and output_request_ids != req_ids:
+            if len(output_request_ids) != len(req_ids) or set(output_request_ids) != set(req_ids):
                 raise ValueError(
                     "Output request IDs must be a permutation of scheduled request IDs"
                 )
+            # Pack last-token indices in logical Beam order. The page table
+            # and model inputs must stay in the native scheduler's order.
+            indices_by_request = dict(zip(req_ids, logits_indices, strict=True))
+            logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
+            req_ids = output_request_ids
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         user_kv_prefill_tokens = None
@@ -593,33 +654,20 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
-        max_blocks = max(map(len, batch.block_tables))
-        block_table = torch.tensor(
-            [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables],
-            dtype=torch.int32,
-            device=self.device,
-        )
+        tokens, positions, indices, slots, block_table = self._upload_batch(batch, logits_indices)
         if prepare_prefix_table is not None:
-            # The native Prefill table is already uploaded and maps the same
-            # complete prompt pages that the following Beam Decode consumes.
+            # The native Prefill table maps the same complete prompt pages
+            # that the following Beam Decode consumes.
             prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
-        slots = self._upload_ints(batch.slot_mapping, torch.int32)
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
-        req_ids = batch.req_ids
-        logits_indices = batch.logits_indices
-        if output_request_ids is not None and output_request_ids != req_ids:
-            # Select last hidden rows directly in logical Beam request order,
-            # instead of transferring/gathering a second index after forward.
-            indices_by_request = dict(zip(req_ids, logits_indices, strict=True))
-            logits_indices = tuple(indices_by_request[rid] for rid in output_request_ids)
-            req_ids = output_request_ids
         logits = self._forward(
-            batch.token_ids,
-            batch.positions,
+            tokens,
+            positions,
             logits_indices,
             metadata,
+            device_logits_indices=indices,
             logits_projection=logits_projection,
             user_kv_prefill_tokens=user_kv_prefill_tokens,
         )
@@ -654,11 +702,107 @@ class AscendModelRunner:
 
             warmup_beam_ops(self)
 
-    def _profile_tokens(self, total: int) -> None:
+    @torch.inference_mode()
+    def profile_full_logits(self, rows: int) -> torch.Tensor:
+        """Exercise the model's head cast, projection and vocabulary slicing."""
+        from vllm.config import set_current_vllm_config
+
+        model = self.vllm_config.model_config
+        hidden = torch.zeros((rows, model.get_hidden_size()), device=self.device, dtype=model.dtype)
+        with set_current_vllm_config(self.vllm_config):
+            logits = self.get_model().compute_logits(hidden)
+        if logits is None:
+            raise RuntimeError("Single-rank Ascend model did not produce logits")
+        return logits
+
+    def profile_constraint_prefill(self, backend) -> None:
+        """Check eager Prefill with the incoming and retained weights resident."""
+        from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+
+        assert self.beam_execution is not None
+        scheduler = self.vllm_config.scheduler_config
+        # Admission reserves the full SID depth and schedules Prefill in one frame.
+        prompt_limit = self.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        budget = scheduler.max_num_batched_tokens
+        scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
+        if scheduled:
+            budget = min(budget, scheduled)
+        limit = min(beam_execution_batch_limit(scheduler), budget)
+        sizes = self.beam_execution.gr_config.deployment.beam_batch_sizes
+        batch = max((size for size in sizes if size <= limit), default=0)
+        if not batch or prompt_limit <= 0:
+            return
+        total = min(budget, prompt_limit * batch)
+        projection = backend.stage_projection
+        self._profile_tokens(
+            total,
+            batch=batch,
+            logits_projection=(
+                None if projection is None else lambda hidden: projection.compute_logits(hidden, 0)
+            ),
+        )
+
+    def profile_constraint_decode(self, budget: SuffixMemoryBudget) -> None:
+        """Check eager Decode with the suffix bank and any reorder scratch live."""
+        from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
+
+        history = budget.history
+        prefix = self.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        if prefix < 1:
+            return
+        graph = self.graph_manager
+        for (stage, batch), profiles in budget.shapes.items():
+            if not stage:
+                continue
+            for profile in profiles:
+                width = profile.width
+                if graph is not None and graph.decode_bank(batch, width, history) is not None:
+                    continue
+                self._profile_decode_shape(
+                    batch, width, history, stage - 1, prefix, profile.selection
+                )
+
+    def _profile_decode_shape(self, batch, width, history, step, prefix, blocks) -> None:
+        from .attention import BeamDecodeMetadata
+
+        cache = self.kv_cache
+        assert cache is not None
+        paged = next(iter(cache.caches.values()))
+        heads, dim = paged.shape[-2:]
+        # Each layer overwrites the same isolated scratch. Its contents are
+        # irrelevant to profiling, and no active or graph-owned KV is mutated.
+        # Reuse a reservation block when available instead of adding a bank.
+        size = 2 * batch * width * heads * history * dim * paged.element_size()
+        reserved = [torch.empty(n, dtype=torch.uint8, device=self.device) for n in blocks]
+        storage = next((buf for buf in reserved if buf.nbytes >= size), None)
+        if storage is None:
+            storage = torch.empty(size, dtype=torch.uint8, device=self.device)
+        scratch = storage[:size].view(paged.dtype).view(2, batch, width, heads, history, dim)
+        scratch.zero_()
+        # Page zero is read-only, as in FULL Decode graph capture.
+        cols = (prefix + cache.block_size - 1) // cache.block_size
+        metadata = BeamDecodeMetadata(
+            torch.zeros((batch, cols), dtype=torch.int32, device=self.device),
+            torch.full((batch,), prefix, dtype=torch.int32, device=self.device),
+            dict.fromkeys(cache.caches, (scratch[0], scratch[1])),
+            step,
+        )
+        rows = batch * width
+        self._forward(
+            torch.zeros(rows, dtype=torch.int32, device=self.device),
+            torch.full((rows,), prefix + step, dtype=torch.long, device=self.device),
+            tuple(range(rows)),
+            metadata,
+            logits_projection=lambda hidden: hidden,
+            profiling=True,
+        )
+
+    def _profile_tokens(self, total: int, *, batch=None, logits_projection=None) -> None:
         from .attention import AscendMetadataBuilder
 
         config = self.vllm_config
-        num_reqs = min(config.scheduler_config.max_num_seqs, total)
+        num_reqs = min(config.scheduler_config.max_num_seqs, total) if batch is None else batch
         uniform, extra = divmod(total, num_reqs)
         lengths = [uniform + (i < extra) for i in range(num_reqs)]
         starts = [0]
@@ -669,10 +813,17 @@ class AscendModelRunner:
         metadata = AscendMetadataBuilder.build_native(
             tuple(starts), tuple(lengths), None, None, self._mask()
         )
+        # No page table or slot mapping: this cannot write live KV. Never replay
+        # a leased session's graphs with synthetic inputs during a reload.
         self._forward(
-            (0,) * starts[-1], tuple(positions), tuple(end - 1 for end in starts[1:]), metadata
+            (0,) * starts[-1],
+            tuple(positions),
+            tuple(end - 1 for end in starts[1:]),
+            metadata,
+            logits_projection=logits_projection,
+            profiling=True,
         )
-        torch.npu.synchronize(self.device)
+        self.synchronize()
 
     def _release_layer_registrations(self) -> None:
         if not self._registered_layers:

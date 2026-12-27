@@ -18,10 +18,16 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache
 
+from tests.kernels.attention.cascade_beam_attn_cases import (
+    GPU_CASCADE_CASES,
+    GPU_PARAM_NAMES,
+    gpu_case_id,
+)
 from vllm_gr.v1.attention.backends.beam_attn_gpu import reshape_and_cache
 from vllm_gr.v1.attention.backends.cuda.beam_attn import (
     CudaBeamAttentionBackend as BeamAttentionBackend,
@@ -39,8 +45,6 @@ from vllm_gr.v1.beam.session import BeamSearchSession
 
 try:
     from tests.kernels.attention.cascade_beam_attn_utils import (
-        GPU_CASES,
-        NUM_HEADS,
         BeamAttnInputs,
         iter_beam_segments,
         prepare_inputs,
@@ -64,8 +68,6 @@ except ImportError:
         allow_module_level=True,
     )
 
-HEAD_SIZES = [128, 256]
-BLOCK_SIZES = [16, 32]
 DTYPES = [torch.float16, torch.bfloat16]
 
 
@@ -115,15 +117,15 @@ def run_reference_attention(inputs: BeamAttnInputs) -> torch.Tensor:
     return output
 
 
-@pytest.mark.parametrize("batch_size", [1, 4])  # type: ignore[misc]
-@pytest.mark.parametrize("beam_width", [16, 32])  # type: ignore[misc]
-@pytest.mark.parametrize("seq_lens_and_common_prefix", GPU_CASES)  # type: ignore[misc]
-@pytest.mark.parametrize("num_heads", NUM_HEADS)  # type: ignore[misc]
-@pytest.mark.parametrize("head_size", HEAD_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("dtype", DTYPES)  # type: ignore[misc]
-@pytest.mark.parametrize("block_size", BLOCK_SIZES)  # type: ignore[misc]
-@pytest.mark.parametrize("soft_cap", [None, 50])  # type: ignore[misc]
-@pytest.mark.parametrize("fa_version", [2, 3])  # type: ignore[misc]
+# Every case and head layout runs every dtype, soft cap and FA version; batch, beam,
+# head size and block size rotate through all 16 shapes (see cascade_beam_attn_cases).
+@pytest.mark.parametrize(  # type: ignore[misc]
+    GPU_PARAM_NAMES,
+    [
+        pytest.param(*case[:5], getattr(torch, case[5]), *case[6:], id=gpu_case_id(case))
+        for case in GPU_CASCADE_CASES
+    ],
+)
 @torch.inference_mode()  # type: ignore[misc]
 def test_beam_cascade(
     batch_size: int,
@@ -191,15 +193,17 @@ def _native_layer_caches(
     layout: KVCacheLayout, dtype: torch.dtype, num_blocks: int
 ) -> dict[str, torch.Tensor]:
     """Use the engine's placement and worker allocation, with three real layers."""
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=128, dtype=dtype)
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=128, dtype=dtype)
     config = VllmConfig(cache_config=CacheConfig(block_size=16))
     record_kv_cache_layout(config.cache_config, layout.name)
-    group = KVCacheGroupSpec(layer_names=["layer0", "layer1", "layer2"], kv_cache_spec=spec)
-    cache_config = get_kv_cache_config_from_groups(
-        config, [group], available_memory=3 * num_blocks * spec.page_size_bytes
-    )
+    layers = {f"layer{i}": FullAttentionManager.layer_config(spec) for i in range(3)}
+    group = KVCacheGroup.from_layers(layers)
+    cache_config = get_kv_cache_config_from_groups(config, [group], num_blocks=num_blocks)
     assert cache_config.num_blocks == num_blocks
     caches: dict[str, torch.Tensor] = allocate_kv_cache(cache_config, torch.device("cuda"), layout)
+    assert caches.keys() == layers.keys()
+    for cache in caches.values():
+        assert cache.shape == (num_blocks, 2, 16, 256)
     return caches
 
 

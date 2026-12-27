@@ -244,6 +244,13 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
 
     apply_sliced_logits_patch()
 
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import (
+        configure_vocab_slice,
+    )
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        close_v2_model_runtime,
+    )
+
     def load_weights(self: SimpleNamespace) -> None:
         self.model_memory_usage = 0
         # The native model loader supplies the current config during construction.
@@ -251,8 +258,10 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
             self.model = torch.nn.Sequential(LogitsProcessor(256))
         self.model[0]._gather_logits = lambda logits: logits
 
-    load = make_load_model_with_constraint_backend(load_weights)
-    shutdown = make_shutdown_with_constraint_backend()
+    load = make_load_model_with_constraint_backend(
+        load_weights, prepare_backend=configure_vocab_slice, close_runtime=close_v2_model_runtime
+    )
+    shutdown = make_shutdown_with_constraint_backend(close_runtime=close_v2_model_runtime)
     try:
         load(runner)
         assert runner.model[0]._gr_vocab_slice == (offset, slice_size)

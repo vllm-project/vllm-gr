@@ -37,6 +37,7 @@ def test_xllm_fixed_width_admission() -> None:
     assert not group(128, 128, (128, 64, 128), None, 128)
     assert not group(128, 128, None, (128, 64, 128), 128)
     assert not group(128, 128, None, None, 64)
+    assert not group(8, 8, None, None, 16)
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -50,6 +51,9 @@ def test_xllm_fixed_width_admission() -> None:
         (True, 256, 8, False, True),
         (True, 16, 8, True, False),
         (True, 15, 8, False, False),
+        (True, 8, 8, True, False),
+        (True, 7, 8, False, False),
+        (True, 0, 8, False, False),
     ],
 )  # type: ignore[misc]
 def test_xllm_decode_stage_limits(

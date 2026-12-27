@@ -140,6 +140,11 @@ before recording samples.
 
 ## Controlled Beam latency
 
+Both checkouts in a Beam A/B run must provide the current GR configuration,
+the public `beam_search` method with compact output, and the same SID validator.
+The CUDA driver disables IR wrapping for compiled OneRec on both sides.
+It records the installed vLLM version and effective setting in `offline.json`.
+
 Use `vllm bench beam-performance MODE --gr` on CUDA to prepare one fixed
 workload, record an offline baseline, and replay the same prompts over HTTP.
 Use the same model, triples, prompt file, and output directory for each stage.
@@ -160,6 +165,7 @@ Start the HTTP server in a separate terminal using the generated configuration.
 
 ```bash
 vllm serve /models/OneRec --gr --port 7001 \
+  --compilation-config '{"ir_enable_torch_wrap":false}' \
   --config /results/beam-performance/gr-config.yaml \
   --seed 0 --async-scheduling --max-logprobs 32 --max-num-seqs 4 \
   --max-num-batched-tokens 8192 --max-model-len 8192 \

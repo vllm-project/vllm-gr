@@ -15,7 +15,7 @@ import math
 import sys
 from dataclasses import dataclass
 from itertools import repeat
-from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, TypeGuard
 
 import msgspec
 import numpy as np
@@ -46,6 +46,14 @@ GR_BATCH_RESULT_PARAM = "gr_batch_result"
 
 class GRAdmissionError(ValueError):
     """An expected request rejection before Scheduler/Worker registration."""
+
+
+class GRLocalAdmissionError(GRAdmissionError):
+    """A frontend refusal before any Core handoff. Never abort by ID."""
+
+
+class GRDuplicateRequestError(GRLocalAdmissionError):
+    """The frontend route belongs to another submission and must not be aborted."""
 
 
 class BeamContractError(ValueError):
@@ -490,6 +498,25 @@ def _validate_output_options(options: BeamOutputOptions, *, beam_width: int) -> 
     )
 
 
+def validate_gr_batch_routing(request: BeamBatchRequest, *, parallel_config: Any = None) -> None:
+    """A single send routes the entire batch using its first member."""
+    if not request.items:
+        raise ValueError("GR batch session must not be empty")
+    limit = getattr(parallel_config, "data_parallel_size", None)
+    if getattr(parallel_config, "local_engines_only", False):
+        limit = parallel_config.data_parallel_size_local
+    leader = request.items[0].request.data_parallel_rank
+    for item in request.items:
+        rank = item.request.data_parallel_rank
+        if rank is not None:
+            if type(rank) is not int or rank < 0:
+                raise ValueError("data_parallel_rank must be a non-negative integer or None")
+            if limit is not None and rank >= limit:
+                raise ValueError(f"data_parallel_rank {rank} is out of range [0, {limit})")
+        if rank != leader:
+            raise ValueError("GR batch session members must share the same data_parallel_rank")
+
+
 def validate_beam_batch_request(request: BeamBatchRequest) -> None:
     """Validate a backend-neutral Beam batch request."""
 
@@ -877,12 +904,15 @@ __all__ = [
     "BeamOutputSequence",
     "BeamRequestOutput",
     "GRAdmissionError",
+    "GRDuplicateRequestError",
+    "GRLocalAdmissionError",
     "materialize_beam_result",
     "sequence_columns",
     "to_int64_tokens",
     "validate_complete_sequences",
     "validate_beam_batch_limits",
     "validate_beam_batch_request",
+    "validate_gr_batch_routing",
     "validate_beam_batch_request_limits",
     "validate_beam_batch_result",
     "validate_terminal_beam_batch_result",

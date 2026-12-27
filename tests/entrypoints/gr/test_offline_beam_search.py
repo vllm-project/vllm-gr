@@ -52,10 +52,11 @@ def _run_offline_beam_search(
             worker_extension_cls="tests.e2e.test_onerec_scheduler_gpu.OneRecSchedulerWorkerExtension"
         )
     )
+    probe["compilation_config"] = {"ir_enable_torch_wrap": False}
     if full_prefill:
         # Cover B1=1024 tokens and the non-aligned B4 total=4102, including
         # padding to 4224 in the native capture grid.
-        probe["compilation_config"] = {"cudagraph_capture_sizes": [1, 4, 128, 512, 1024, 4224]}
+        probe["compilation_config"]["cudagraph_capture_sizes"] = [1, 4, 128, 512, 1024, 4224]
     rows = []
     with (
         GRLLM(

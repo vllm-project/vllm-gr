@@ -7,7 +7,7 @@ matrix to choose settings for your device.
 The [ModelRunner selection reference](../configuration/README.md#modelrunner-selection)
 describes the ModelRunner V2 that each platform uses for a Python integration or server.
 CPU packages support packaging and host checks only.
-CUDA, ROCm, and Ascend require vLLM 0.34.0.
+CUDA, ROCm, and Ascend require vLLM 0.36.0.
 ROCm reuses the CUDA-placement Worker and ModelRunner V2 path, with a ROCm
 FlashAttention backend. The ROCm installation guide records the hardware that
 has been validated and the features that remain unvalidated.
@@ -29,7 +29,7 @@ single-rank Beam requests. Ordinary generation is unsupported.
 | Multi-Trie selection per request | Supported | Supported | Supported | [Constraint tables](../configuration/constraint_tables.md) |
 | gRPC transport | Experimental, requires the `grpc` extra | Experimental and not validated in the ROCm guide | Experimental; Ascend-specific validation remains to be documented | [gRPC token inputs and CUDA example](../serving/grpc.md) |
 | Checkpoint updates on running instances | Drain the instance; requires gRPC and an admin listener | Not validated in the ROCm guide | Drain the instance; gRPC deployment validation remains undocumented | [Serving prerequisites](weight_update.md#serving-prerequisites) |
-| Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Not validated in the ROCm guide | Compile and load the new table at startup | [Serving prerequisites](weight_update.md#serving-prerequisites) |
+| Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Not validated in the ROCm guide | Asynchronous Beam with a platform table. Active sessions retain their version. | [Serving prerequisites](weight_update.md#serving-prerequisites) |
 | NPU Decode | Not applicable | Not applicable | xLLM XAttention only | [Decode execution](../design/feature/npu_decode_execution.md) |
 | SID stage projection for catalog-free generation | Not applicable | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
 | Caller-owned XAttention output binding | Not applicable | Not applicable | The native path copies into the caller's output tensor | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |

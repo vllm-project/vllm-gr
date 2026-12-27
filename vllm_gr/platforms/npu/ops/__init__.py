@@ -16,7 +16,9 @@ def register_compilation_ops() -> None:
 
 def register_model_ops(model_type: str) -> None:
     """Register the model's operators before native model construction."""
+    from vllm_gr.models import model_features
+
     register_ir_ops()
     register_compilation_ops()
-    if model_type == "qwen3_moe":
+    if model_features(model_type).unquantized_moe:
         from . import moe  # noqa: F401 - register the native OOT MoE method

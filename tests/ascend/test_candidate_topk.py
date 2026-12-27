@@ -31,11 +31,16 @@ def _reference(
     count = min(top_k, vocab)
     selected = scores[:, :count]
     valid = torch.isfinite(selected)
+    selected_ids = torch.where(valid, ids[:, :count], 0).to(torch.int32)
+    logprobs = (selected - normalizer).masked_fill(~valid, -float("inf"))
+    if count == top_k:
+        return selected_ids, logprobs, valid
+
     out_ids = torch.zeros((rows, top_k), dtype=torch.int32, device=logits.device)
     out_probs = torch.full((rows, top_k), -float("inf"), dtype=torch.float32, device=logits.device)
     out_valid = torch.zeros((rows, top_k), dtype=torch.bool, device=logits.device)
-    out_ids[:, :count] = torch.where(valid, ids[:, :count], 0).to(torch.int32)
-    out_probs[:, :count] = (selected - normalizer).masked_fill(~valid, -float("inf"))
+    out_ids[:, :count] = selected_ids
+    out_probs[:, :count] = logprobs
     out_valid[:, :count] = valid
     return out_ids, out_probs, out_valid
 
@@ -43,6 +48,9 @@ def _reference(
 def _check(logits: torch.Tensor, temperatures: torch.Tensor, top_k: int) -> None:
     expected = _reference(logits, temperatures, top_k)
     actual = select_unconstrained_candidates(logits, temperatures, top_k)
+    assert all(
+        t.is_contiguous() for t in (*expected, actual.token_ids, actual.logprobs, actual.valid_mask)
+    )
     torch.testing.assert_close(actual.token_ids, expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual.valid_mask, expected[2], atol=0, rtol=0)
     torch.testing.assert_close(actual.logprobs, expected[1], atol=1e-5, rtol=1.3e-6)
@@ -97,6 +105,24 @@ def test_exact_candidates_ties_invalid_padding_and_temperature(
         t = torch.tensor(temps, dtype=torch.float32, device=device)
         for k in (1, 3, 5, 12):
             _check(strided[:, ::2], t, k)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device",
+    [
+        pytest.param("cpu", marks=[pytest.mark.l1, pytest.mark.cpu_test]),
+        pytest.param("npu", marks=[pytest.mark.l2, pytest.mark.npu_test]),
+    ],
+    indirect=True,
+)
+def test_unconstrained_preserves_finite_fp32_tail(device: torch.device) -> None:
+    limit = torch.finfo(torch.float32).max
+    logits = torch.tensor([[limit, -(2.0**126)], [limit, -limit]], device=device)
+    result = select_unconstrained_candidates(logits, torch.tensor([1.25], device=device), 2)
+    assert result.valid_mask.tolist() == [[True, True], [True, False]]
+    assert result.token_ids.tolist() == [[0, 1], [0, 0]]
+    expected = (logits.cpu().double() / 1.25).log_softmax(1).float()
+    torch.testing.assert_close(result.logprobs.cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.npu_test  # type: ignore[misc]

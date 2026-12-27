@@ -15,7 +15,8 @@ import venv
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
-from typing import Protocol, cast
+from types import ModuleType, SimpleNamespace
+from typing import Any, Protocol, cast
 
 import pytest
 from packaging.requirements import Requirement
@@ -71,7 +72,7 @@ def _load_setup_module() -> _SetupModule:
     [
         (
             "cpu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -82,6 +83,7 @@ def _load_setup_module() -> _SetupModule:
                 "regex",
                 "safetensors>=0.6.2",
                 "PyYAML>=6.0",
+                "numpy==2.2.6",
             },
             {"msgspec", "regex", "safetensors", "pyyaml", "vllm"},
             set(),
@@ -94,9 +96,9 @@ def _load_setup_module() -> _SetupModule:
                 "safetensors>=0.6.2",
                 "PyYAML>=6.0",
                 "numpy==2.2.6",
-                "vllm==0.34.0",
-                "torch==2.10.0",
-                "torch-npu==2.10.0.post7",
+                "vllm==0.36.0",
+                "torch==2.14.0",
+                "torch-npu==2.14.0",
             },
             {"msgspec", "regex", "safetensors", "pyyaml", "vllm", "torch", "torch-npu"},
             {"vllm-ascend", "triton-ascend"},
@@ -104,12 +106,12 @@ def _load_setup_module() -> _SetupModule:
         (
             "musa",
             {"numpy<2", "msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
-            {"numpy", "msgspec", "regex", "safetensors", "pyyaml"},
+            {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm", "torch", "opencv-python-headless"},
         ),
         (
             "mlu",
-            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0", "numpy==2.2.6"},
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
@@ -232,12 +234,18 @@ def _assert_version(module: _SetupModule, expected: str) -> None:
 def test_release_version_by_device(version_source: _SetupModule, device: str) -> None:
     version_source._cached_device = device
     suffix = "" if device == "cuda" else f"+{device}"
-    _assert_version(version_source, f"0.34.0{suffix}")
+    _assert_version(version_source, f"0.36.0{suffix}")
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("release_tag", "next_release"),
-    [(None, "0.34.0"), ("0.30.0", "0.34.0"), ("0.34.0", "0.34.1"), ("0.34.0rc1", "0.34.0rc2")],
+    [
+        (None, "0.36.0rc0"),
+        ("0.34.0", "0.36.0rc0"),
+        ("0.36.0", "0.36.1"),
+        ("0.36.0rc0", "0.36.0rc1"),
+        ("0.37.0rc0", "0.37.0rc1"),
+    ],
 )
 def test_git_version_source(
     version_source: _SetupModule, release_tag: str | None, next_release: str
@@ -250,20 +258,28 @@ def test_git_version_source(
         _assert_version(version_source, f"{release_tag}+npu")
 
     versions = []
-    for step in (1, 2):
+    # The vLLM pin moves from RC to final between consecutive GR builds.
+    for step, base in enumerate(("0.36.0rc0", version_source.VLLM_GR_BASE_VERSION), 1):
+        version_source.VLLM_GR_BASE_VERSION = base
         _git(root, "commit", "--allow-empty", "-qm", f"Development commit {step}")
         node = _git_output(root, "rev-parse", "--short=12", "HEAD").strip()
         distance = step if release_tag else step + 1
         expected = f"{next_release}.dev{distance}+g{node}.npu"
         _assert_version(version_source, expected)
         versions.append(Version(expected))
-    assert versions[0] < versions[1]
+    assert versions[0] < versions[1] < Version(next_release.partition("rc")[0])
+    if release_tag:
+        assert Version(release_tag) < versions[0]
     (root / ".gitignore").write_text("vllm_gr/_version.py\n*.log\n")
     _assert_version(version_source, expected.removesuffix(".npu") + ".dirty.npu")
 
 
 def test_repeated_version_generation_does_not_leak_override(version_source: _SetupModule) -> None:
-    for device, expected in [("cpu", "0.34.0+cpu"), ("npu", "0.34.0+npu"), ("cuda", "0.34.0")]:
+    for device, expected in [
+        ("cpu", "0.36.0+cpu"),
+        ("npu", "0.36.0+npu"),
+        ("cuda", "0.36.0"),
+    ]:
         version_source._cached_device = device
         _assert_version(version_source, expected)
 
@@ -347,7 +363,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     shutil.copytree(REPO_ROOT / "requirements", source / "requirements")
     (source / "vllm_gr").mkdir()
     (source / "vllm_gr" / "__init__.py").write_text("from ._version import __version__\n")
-    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/ascend/environment.py"):
+    for name in ("vllm_gr/platforms/compat.py", "vllm_gr/platforms/npu/runtime.py"):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / name, target)
@@ -370,6 +386,7 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     [
         ("cuda", "cuda"),
         ("npu", "npu"),
+        ("npu", None),
         ("mlu", "mlu"),
         ("mlu", None),
         ("mlu", "cuda"),
@@ -467,11 +484,13 @@ def test_sdist_wheel_metadata(
     assert direct == unconditional_specifiers(expected_requirements)
     if wheel_device == "mlu":
         assert direct["pandas"] == {"==2.3.3"}
+    if wheel_device in {"cuda", "npu"}:
+        assert direct["vllm"] == {"==0.36.0"}
+    else:
         assert "vllm" not in direct
     if wheel_device == "npu":
-        assert direct["vllm"] == {"==0.34.0"}
-        assert direct["torch"] == {"==2.10.0"}
-        assert direct["torch-npu"] == {"==2.10.0.post7"}
+        assert direct["torch"] == {"==2.14.0"}
+        assert direct["torch-npu"] == {"==2.14.0"}
         assert "vllm-ascend" not in direct and "triton-ascend" not in direct
     if wheel_device == "musa":
         assert direct["numpy"] == {"<2"}
@@ -479,15 +498,17 @@ def test_sdist_wheel_metadata(
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("unexpected_vllm", [False, True])  # type: ignore[misc]
-def test_wheel_smoke_for_implicit_mlu_sdist(
-    monkeypatch: pytest.MonkeyPatch, package_source: Path, unexpected_vllm: bool
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
+)
+def test_wheel_smoke_for_implicit_sdist(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, device: str, unexpected_vllm: bool
 ) -> None:
     source = package_source
     monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
     monkeypatch.setenv("PIP_NO_INDEX", "1")
     (source / "PKG-INFO").write_text(
-        f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+mlu\n"
+        f"Metadata-Version: 2.1\nName: vllm-gr\nVersion: {FIXTURE_RELEASE}+{device}\n"
     )
     if unexpected_vllm:
         with (source / "requirements/mlu.txt").open("a", encoding="utf-8") as requirements:
@@ -508,10 +529,9 @@ def test_wheel_smoke_for_implicit_mlu_sdist(
         'build_sdist("dist"); build_wheel("dist")\'\n'
     )
     # Each metadata lane must exclude the parent conftest and run its own tests.
-    metadata_files = [
-        source / "tests/packaging/test_install_metadata.py",
-        source / "tests/mlu/packaging/test_mlu_wheel_requirements.py",
-    ]
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    if device == "mlu":
+        metadata_files.append(source / "tests/mlu/packaging/test_mlu_wheel_requirements.py")
     for path in metadata_files:
         path.parent.mkdir(parents=True)
         path.write_text(
@@ -536,6 +556,102 @@ def test_wheel_smoke_for_implicit_mlu_sdist(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert all(path.with_suffix(".ran").exists() for path in metadata_files)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("env_target", [None, "CPU"])  # type: ignore[misc]
+def test_wheel_smoke_runs_without_resolvable_target(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path, env_target: str | None
+) -> None:
+    """Default invocation (unset env, git checkout without PKG-INFO) and an
+    uppercase target must not crash the numpy requirement check: with no
+    resolvable target the check is skipped, with CPU it runs normally."""
+    source = package_source
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    if env_target is None:
+        monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", env_target)
+
+    shutil.copytree(
+        REPO_ROOT / "vllm_gr",
+        source / "vllm_gr",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
+    )
+    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
+        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    (source / "scripts").mkdir()
+    (source / "scripts/build_wheel.sh").write_text(
+        '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
+        'build_sdist("dist"); build_wheel("dist")\'\n'
+    )
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    for path in metadata_files:
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "from pathlib import Path\n"
+            "def test_metadata_lane():\n"
+            "    Path(__file__).with_suffix('.ran').touch()\n"
+        )
+    (source / "tests/conftest.py").write_text("raise AssertionError('parent conftest loaded')\n")
+    result = subprocess.run(
+        ["bash", "tools/packaging/run_wheel_smoke_test.sh", "--python", sys.executable],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(path.with_suffix(".ran").exists() for path in metadata_files)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_wheel_smoke_rejects_stale_numpy_pin(
+    monkeypatch: pytest.MonkeyPatch, package_source: Path
+) -> None:
+    """A wheel built with numpy 2.2.6 must be rejected once the source pin
+    moves to 1.26.4: this proves the check compares wheel metadata against the
+    current requirements instead of passing vacuously."""
+    source = package_source
+    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "cpu")
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+
+    shutil.copytree(
+        REPO_ROOT / "vllm_gr",
+        source / "vllm_gr",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "_version.py"),
+    )
+    for name in ("run_wheel_smoke_test.sh", "wheel_requirements.py"):
+        shutil.copy2(REPO_ROOT / "tools/packaging" / name, source / "tools/packaging" / name)
+    (source / "scripts").mkdir()
+    # Build the wheel with the declared pin, then mutate the source requirement
+    # after the build so the smoke check sees a stale wheel.
+    (source / "scripts/build_wheel.sh").write_text(
+        '"$2" -c \'from setuptools.build_meta import build_sdist, build_wheel; '
+        'build_sdist("dist"); build_wheel("dist")\'\n'
+        'sed -i "s/numpy==2.2.6/numpy==1.26.4/" requirements/cpu.txt\n'
+    )
+    metadata_files = [source / "tests/packaging/test_install_metadata.py"]
+    for path in metadata_files:
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "from pathlib import Path\n"
+            "def test_metadata_lane():\n"
+            "    Path(__file__).with_suffix('.ran').touch()\n"
+        )
+    (source / "tests/conftest.py").write_text("raise AssertionError('parent conftest loaded')\n")
+    result = subprocess.run(
+        ["bash", "tools/packaging/run_wheel_smoke_test.sh", "--python", sys.executable],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "cpu wheel has wrong numpy requirement" in result.stderr, result.stdout + result.stderr
+    assert not any(path.with_suffix(".ran").exists() for path in metadata_files)
 
 
 def test_tagged_editable_install_runtime_verify(
@@ -658,3 +774,53 @@ def test_warn_deprecated_extra_install_emits_warning() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+# ---------------------------------------------------------------------------
+# Unset VLLM_GR_TARGET_DEVICE: detection contract and build isolation parity.
+# ---------------------------------------------------------------------------
+
+
+def _detect_with_torch_stub(gr_setup: Any, monkeypatch: pytest.MonkeyPatch, stub: Any) -> str:
+    monkeypatch.setattr(gr_setup, "_cached_device", None)
+    monkeypatch.delenv("VLLM_GR_TARGET_DEVICE", raising=False)
+    monkeypatch.delenv("READTHEDOCS", raising=False)
+    monkeypatch.setattr(gr_setup, "_sdist_version", lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", stub)
+    return str(gr_setup.detect_target_device())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_warns_and_defaults_to_cuda_without_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PEP 517 build isolation has no torch: unset targets select cuda."""
+    gr_setup = _load_setup_module()
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, None) == "cuda"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_reports_cpu_for_cpu_only_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A CPU-only host torch silently downgrades to a CPU wheel: warn + cpu."""
+    gr_setup = _load_setup_module()
+    cpu_only_torch = ModuleType("torch")
+    setattr(cpu_only_torch, "version", SimpleNamespace(cuda=None))
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, cpu_only_torch) == "cpu"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_detect_target_device_reports_cuda_for_cuda_torch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    gr_setup = _load_setup_module()
+    cuda_torch = ModuleType("torch")
+    setattr(cuda_torch, "version", SimpleNamespace(cuda="12.4"))
+    with caplog.at_level("WARNING", logger="vllm_gr.setup"):
+        assert _detect_with_torch_stub(gr_setup, monkeypatch, cuda_torch) == "cuda"
+    assert any("VLLM_GR_TARGET_DEVICE is not set" in record.message for record in caplog.records)

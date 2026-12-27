@@ -122,7 +122,7 @@ def test_runner_identity_accepts_native_and_gr_runners_without_silent_fallback(
     "classes",
     [
         [],
-        ["vllm_gr.v1.worker.npu.model_runner.AscendGRModelRunner"],
+        ["vllm_gr.platforms.npu.model_runner.AscendModelRunner"],
         ["unrelated.CudaGRModelRunnerV2"],
         ["vllm_gr.v1.worker.cuda.v2.model_runner.UnknownRunner"],
         [
@@ -272,6 +272,7 @@ def test_gr_customer_config_keeps_v2_native_capture_at_16384(monkeypatch: Any) -
     assert gr["constraint_table"]["digests"] == {"artifact": "artifact", "tokenizer": "tokenizer"}
     assert gr["prefill_token_buckets"] is None
     assert gr["prefill_kv_bound"] == 4096
+    assert kwargs["compilation_config"]["ir_enable_torch_wrap"] is False
     capture_sizes = kwargs["compilation_config"]["cudagraph_capture_sizes"]
     assert capture_sizes == graphs["prefill_token_buckets"] == [1, 2, 4, 8, 16, 32, 64, 128, 16384]
     assert graphs["prefill_graph_max_bucket"] == 16384

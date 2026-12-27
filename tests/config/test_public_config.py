@@ -37,7 +37,7 @@ def test_decode_gate_configuration_reaches_public_loader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tests.e2e.test_onerec_video_benchmark import build_gr_overrides
+    from tests.e2e.test_onerec_video_benchmark import build_gr_overrides, server_command
 
     digests = ("sha256:" + "a" * 64, "sha256:" + "b" * 64)
     monkeypatch.setitem(
@@ -56,6 +56,12 @@ def test_decode_gate_configuration_reaches_public_loader(
     assert config.deployment.candidate_width == (128, 128, 128)
     assert config.beam_graph_enabled is (backend == "cuda")
     assert config.deployment.beam_only is (backend == "npu")
+    command = server_command("model", 8000, overrides)
+    if backend == "cuda":
+        value = command[command.index("--compilation-config") + 1]
+        assert json.loads(value) == {"ir_enable_torch_wrap": False}
+    else:
+        assert "--compilation-config" not in command
 
 
 def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Path) -> None:
@@ -420,6 +426,27 @@ def test_cli_and_python_apply_one_document_once(
     assert cli.max_model_len == args.max_model_len
 
 
+def test_onerec_compilation_settings_are_scoped_to_deployment(tmp_path: Path) -> None:
+    from vllm.config.utils import is_runtime_default
+
+    from tests.helpers.gr_config import prepared_engine_args
+    from vllm_gr.entrypoints.cli.serve import GRServeSubcommand
+    from vllm_gr.entrypoints.cli.serve_config import GRArgumentParser
+
+    path = tmp_path / "onerec.yaml"
+    path.write_text("compilation-config:\n  ir_enable_torch_wrap: false\ngr: {}\n")
+    parser = GRArgumentParser()
+    GRServeSubcommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    previous = parser.parse_args(["serve", "other"]).compilation_config
+    cli = parser.parse_args(["serve", "onerec", "--config", str(path)])
+    assert cli.compilation_config["ir_enable_torch_wrap"] is False
+    args = prepared_engine_args(model=str(tmp_path), config=path)
+    assert args.compilation_config.ir_enable_torch_wrap is False
+    other = prepared_engine_args(model=str(tmp_path))
+    assert is_runtime_default(other.compilation_config.ir_enable_torch_wrap)
+    assert parser.parse_args(["serve", "other"]).compilation_config == previous
+
+
 def test_python_explicit_arguments_override_file(tmp_path: Path) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -466,12 +493,7 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
 
 
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A requested native CUSTOM backend reaches the worker through GR settings.
-
-    The native field is not the carrier: vLLM-Ascend resets it to None while
-    creating the configuration, and the GR Worker writes it back from these
-    settings before building its runner.
-    """
+    """A requested native CUSTOM backend reaches the worker through GR settings."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from vllm_gr.config import GRAttentionBackend

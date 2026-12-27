@@ -27,7 +27,7 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256_cbor
     from vllm.utils.network_utils import get_distributed_init_method, get_open_port
-    from vllm.v1.attention.backends.utils import record_kv_cache_layout
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_planning import (
         get_kv_cache_config_from_groups,
@@ -44,7 +44,6 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         NewRequestData,
         SchedulerOutput,
     )
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
     from vllm.v1.outputs import AsyncModelRunnerOutput
     from vllm.v1.request import Request
 
@@ -123,16 +122,20 @@ def test_qwen3_moe_beam_eager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
         runner = worker.model_runner
         runner.beam_workspace = BeamAdvanceWorkspace(2, 32, 32, 3, runner.device)
-        memory = worker.determine_available_memory()
-        register_all_kvcache_specs(config)
-        specs = worker.get_kv_cache_spec()
-        record_kv_cache_layout(config.cache_config, "LBNHC")
-        groups = get_kv_cache_groups(config, specs)
-        kv = get_kv_cache_config_from_groups(
-            config,
-            groups,
-            available_memory=min(memory, 16 * sum(s.page_size_bytes for s in specs.values())),
+        layers = worker.get_kv_cache_layer_configs()
+        assert len(layers) == 1
+        layout = resolve_kv_cache_layout(
+            config, [worker.get_supported_kv_cache_layouts()], layers.values()
         )
+        assert layout.name == "LBNHC"
+        worker.set_kv_cache_layout(layout.name, config.parallel_config.cp_kv_cache_interleave_size)
+        memory = worker.determine_available_memory()
+        groups = get_kv_cache_groups(config, layers)
+        page_bytes = sum(layer.spec.page_size_bytes for layer in layers.values())
+        num_blocks = min(16, memory // page_bytes)
+        assert num_blocks > 0
+        kv = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
+        assert kv.num_blocks == num_blocks
         kv.kv_cache_layout = config.cache_config.kv_cache_layout
         block_size, hash_size = resolve_kv_cache_block_sizes(kv, config)
         kv.hash_block_size = hash_size

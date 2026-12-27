@@ -63,7 +63,10 @@ class CudaStageHooksV2(CudaStageHooks):
         )
 
         worker, beam = self.worker, owner.beam
-        block_size = worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        groups = worker.kv_cache_config.kv_cache_groups
+        if len(groups) != 1:
+            raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
+        block_size = groups[0].block_size
         runtime = get_v2_runtime(worker)
         inputs = runtime.inputs
         if inputs is None:

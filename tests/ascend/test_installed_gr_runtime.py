@@ -243,7 +243,6 @@ def test_installed_onerec_user_kv_graph(monkeypatch: pytest.MonkeyPatch) -> None
             "worker_decision": True,
             "beam_graph_enabled": True,
             "decode_graph_batch_size": 1,
-            "npu_decode_execution": "xllm",
             "npu_bsnd_capture_specs": "",
             "prefill_token_buckets": [128, 256],
             "constraint_mode": "none",

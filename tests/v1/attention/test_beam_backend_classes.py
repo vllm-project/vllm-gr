@@ -11,14 +11,15 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import set_current_vllm_config
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import CommonAttentionMetadata, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
+from tests.helpers.gr_config import attention_test_config
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.platforms.interface import GRPlatform
 from vllm_gr.v1.attention.backends.beam_attn import (
@@ -116,7 +117,7 @@ def test_plugin_can_choose_its_own_attention_family(monkeypatch: pytest.MonkeyPa
         beam_attention_backend_cls = f"{__name__}._PluginBackend"
 
     monkeypatch.setattr(sys.modules[__name__], "_PluginBackend", PluginBackend, raising=False)
-    config = VllmConfig()
+    config = attention_test_config()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(config)
     with set_current_vllm_config(config):
         assert PluginPlatform.get_attn_backend_cls(
@@ -175,7 +176,7 @@ def _common_metadata() -> CommonAttentionMetadata:
 def test_native_group_preserves_metadata_family_and_resource_ownership(
     backend: Any, metadata_cls: Any, private_field: str, foreign_field: str
 ) -> None:
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     group = AttentionGroup(backend, ["layer.0", "layer.1"], spec, 0)
     group.create_metadata_builders(_metadata_config(), torch.device("cpu"), num_metadata_builders=2)
     common = _common_metadata()
@@ -263,7 +264,7 @@ def test_plugin_can_build_and_execute_without_flash_attention() -> None:
     cache_write, beam_write = Mock(), Mock()
     impl = PluginBackend.get_impl_cls()(2, 64, 0.125, 1, None, None, "auto")
     assert not hasattr(impl, "vllm_flash_attn_version")
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = PluginBackend.get_builder_cls()(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )
@@ -303,7 +304,7 @@ def test_validation_respects_native_block_size_declaration(
         ) -> list[int | MultipleOf]:
             return [MultipleOf(8)]
 
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     assert (
         select_common_block_size(
             16,
@@ -429,7 +430,7 @@ def test_cuda_impl_supplies_real_kernel_signature_arguments(
     for name, function in vars(execution).items():
         monkeypatch.setattr(beam_attn_gpu, name, function)
     impl = CudaBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = CudaBeamAttentionMetadataBuilder(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )
@@ -489,7 +490,7 @@ def test_pure_prefill_runs_vendor_metadata_finalizer(capture: bool) -> None:
             metadata.finalized = True
             return metadata
 
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = PluginBuilder(spec, ["layer.0"], _metadata_config(), torch.device("cpu"))
     metadata = (
         builder.build_for_cudagraph_capture(_common_metadata())
@@ -507,7 +508,7 @@ def test_cuda_pure_prefill_finalizes_split_policy(
     from vllm import envs
 
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     builder = CudaBeamAttentionMetadataBuilder(
         spec, ["layer.0"], _metadata_config(), torch.device("cpu")
     )

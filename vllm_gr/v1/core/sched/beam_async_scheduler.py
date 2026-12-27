@@ -12,11 +12,16 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue, PriorityRequestQueue
+from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
+    RequestQueue,
+    SchedulingPolicy,
+)
 from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.v1.beam.admission import validate_gr_device_config
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -47,10 +52,7 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRStageCompletion,
 )
 from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
-from vllm_gr.v1.engine.beam_admission import (
-    validate_gr_device_config,
-    validate_gr_request,
-)
+from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 if TYPE_CHECKING:
     from vllm_gr.v1.core.user_kv_cache import UserKVCache
@@ -157,7 +159,11 @@ def _admit_owner(scheduler: Any) -> GRSessionState | None:
 
 @contextmanager
 def _isolate_waiting_requests(
-    queues: Sequence[Any], owner_ids: Collection[str], requests: Mapping[str, Request]
+    queues: Sequence[RequestQueue],
+    owner_ids: Collection[str],
+    requests: Mapping[str, Request],
+    *,
+    policy: SchedulingPolicy,
 ) -> Iterator[None]:
     """Suspend only queues containing other batches, keeping the native objects."""
 
@@ -185,28 +191,49 @@ def _isolate_waiting_requests(
         yield
     finally:
         for queue, original, hidden in reversed(suspended):
-            if type(queue) is FCFSRequestQueue and not queue:
-                queue.extend(filter(can_restore, hidden))
-            elif isinstance(queue, PriorityRequestQueue) or not queue:
-                for request in hidden:
-                    if can_restore(request):
-                        queue.add_request(request)
-            else:
-                # Keep preemptions at the front and native cached-prefix order
-                # in the surviving owner slots. Do not resurrect consumed owners.
-                remaining = set(queue)
-                initial = set(original)
-                survivors = iter([r for r in queue if r in initial])
-                added = [r for r in queue if r not in initial]
-                queue.clear()
-                queue.extend(r for r in added if r.request_id in owner_ids)
-                for request in original:
-                    if request.request_id in owner_ids:
-                        if request in remaining:
-                            queue.append(next(survivors))
-                    elif can_restore(request):
-                        queue.append(request)
-                queue.extend(r for r in added if r.request_id not in owner_ids)
+            _restore_waiting_queue(queue, original, hidden, owner_ids, can_restore, policy)
+
+
+def _restore_waiting_queue(
+    queue: RequestQueue,
+    original: list[Request],
+    hidden: list[Request],
+    owner_ids: Collection[str],
+    can_restore: Callable[[Request], bool],
+    policy: SchedulingPolicy,
+) -> None:
+    if type(queue) is FCFSRequestQueue and not queue:
+        queue.extend(filter(can_restore, hidden))
+        return
+
+    # A tally can wrap the heap without changing its ordering policy.
+    if policy == SchedulingPolicy.PRIORITY or not queue:
+        for request in hidden:
+            if can_restore(request):
+                queue.add_request(request)
+        return
+
+    # Keep preemptions at the front and native cached-prefix order
+    # in the surviving owner slots. Do not resurrect consumed owners.
+    current = list(queue)
+    remaining = set(current)
+    initial = set(original)
+    survivors = (r for r in current if r in initial)
+    added = [r for r in current if r not in initial]
+    # Tallied queues must see every removal and insertion.
+    queue.remove_requests(remaining)
+    for request in added:
+        if request.request_id in owner_ids:
+            queue.add_request(request)
+    for request in original:
+        if request.request_id in owner_ids:
+            if request in remaining:
+                queue.add_request(next(survivors))
+        elif can_restore(request):
+            queue.add_request(request)
+    for request in added:
+        if request.request_id not in owner_ids:
+            queue.add_request(request)
 
 
 def _prefill_token_budget(scheduler: Any) -> int:
@@ -459,7 +486,10 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
                 yield
             else:
                 with _isolate_waiting_requests(
-                    (waiting, holding, loading), owner_id_set, scheduler.requests
+                    (waiting, holding, loading),
+                    owner_id_set,
+                    scheduler.requests,
+                    policy=scheduler.policy,
                 ):
                     yield
         finally:
@@ -600,18 +630,27 @@ def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
 
 
 def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
-    """Validate admission without mutating session, owner or capacity state."""
-    if not scheduler.scheduler_config.async_scheduling:
-        raise RuntimeError("beam_search requires vLLM async_scheduling")
-    user_kv = None
+    """Standalone Scheduler calls must check the complete wire and deployment contract."""
+    config = getattr(scheduler, "vllm_config", None)
     try:
-        config = getattr(scheduler, "vllm_config", None)
         validate_gr_request(
             request, config=config, trie_count=getattr(scheduler, "_gr_trie_count", None)
         )
         if config is not None:
             validate_gr_execution_config(config)
             validate_gr_device_config(config, request)
+    except ValueError as error:
+        raise GRAdmissionError(str(error)) from error
+    return _prepare_validated_session(scheduler, request)
+
+
+def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
+    """Check live scheduler limits before any native member is registered."""
+    if not scheduler.scheduler_config.async_scheduling:
+        raise RuntimeError("beam_search requires vLLM async_scheduling")
+    config = getattr(scheduler, "vllm_config", None)
+    user_kv = None
+    try:
         for item in request.items:
             extra = getattr(item.request.sampling_params, "extra_args", None)
             if extra is None or USER_KV_EXTRA_ARG not in extra:
@@ -698,7 +737,7 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
 
 
 def _register_gr_session(scheduler: Any, session: GRSessionState) -> None:
-    """Publish validated state after the native ADD succeeds on the core thread."""
+    """Publish once all native members have been accepted by the Core."""
     _install_gr_prompt_cache_guard(scheduler)
     if getattr(scheduler, "_gr_execution_capacity", None) is None:
         scheduler._gr_execution_capacity = GRExecutionCapacity(

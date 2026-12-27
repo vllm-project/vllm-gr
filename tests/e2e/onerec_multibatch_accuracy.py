@@ -212,7 +212,10 @@ def run(args: argparse.Namespace) -> int:
         "enable_prefix_caching": True,
         "gpu_memory_utilization": 0.7,
         "enforce_eager": False,
-        "compilation_config": {"cudagraph_capture_sizes": capture_sizes},
+        "compilation_config": {
+            "ir_enable_torch_wrap": False,
+            "cudagraph_capture_sizes": capture_sizes,
+        },
         "worker_extension_cls": "tests.e2e.model_runner_policy_isolation.PolicyWorkerExtension",
     }
     expected_rows, expected_batches = startup_expectations(

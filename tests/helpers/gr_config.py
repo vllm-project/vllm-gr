@@ -23,6 +23,24 @@ from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.platforms.interface import GRPlatform
 
 
+def attention_test_config(**kwargs: Any) -> Any:
+    """Build a native host test config without chunked Prefill or graph capture."""
+    from vllm.config import (
+        CompilationConfig,
+        CUDAGraphMode,
+        SchedulerConfig,
+        VllmConfig,
+    )
+
+    return VllmConfig(
+        scheduler_config=SchedulerConfig.default_factory(
+            enable_chunked_prefill=False, max_num_batched_tokens=8192
+        ),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        **kwargs,
+    )
+
+
 def test_platform(device: str | None) -> GRPlatform:
     """Supply native defaults for the platform simulated by an EngineArgs test."""
     from tests.helpers.cuda_platform import CudaGRPlatform
@@ -234,7 +252,6 @@ def npu_dynamic_engine_args(
         "beam_graph_enabled": False,
         "decode_graph_batch_size": 2,
         "decode_graph_widths": [8, 16, 32],
-        "npu_decode_execution": "xllm",
         "constraint_mode": "table",
         "constraint_table": {
             "backend": "platform",

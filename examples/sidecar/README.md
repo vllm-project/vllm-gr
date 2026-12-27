@@ -5,7 +5,8 @@ Use Sidecar to roll out new checkpoints or Trie tables to running
 Each instance exposes a separate HTTP management endpoint at its configured
 `gr.admin_port`. For example, add `--gr.admin_port 9100` to a gRPC server
 command and keep its inference port on `--port`. Online Trie switching
-requires CUDA asynchronous Beam Search.
+requires asynchronous Beam Search with a canonical constraint table. Check
+the [serving prerequisites](../../docs/user_guide/weight_update.md#serving-prerequisites).
 
 ## Configure the instances and storage
 

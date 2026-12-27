@@ -166,17 +166,6 @@ def test_sid_stage_vocab_rejects_mixed_canonical_and_legacy_inputs(
         parse_gr_config(host)
 
 
-@_parametrize("device", ["npu", "npu:0", "npu:7"])
-def test_sid_stage_vocab_admits_supported_snapshot_without_device_runtime(device: str) -> None:
-    validate_gr_device_config(_device_config(device, supports_sid_stage_vocab=True))
-
-
-@_parametrize("device", ["cuda", "cuda:0", None])
-def test_sid_stage_vocab_rejects_unsupported_snapshot(device: str | None) -> None:
-    with pytest.raises(ValueError, match=r"does not support beam.sid_stage_vocab"):
-        validate_gr_device_config(_device_config(device))
-
-
 @_parametrize("device", ["cuda", "cuda:0", "npu", "npu:0", None])
 def test_full_vocabulary_default_keeps_snapshot_admission(device: str | None) -> None:
     validate_gr_device_config(_device_config(device, enabled=False))
@@ -186,9 +175,24 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@_parametrize("device", ["cuda", "npu", "vendor"])
-@_parametrize("supported", [False, True])
-def test_remote_sid_stage_admission_uses_platform_capability(device: str, supported: bool) -> None:
+@_parametrize(
+    "device,supported",
+    [
+        ("cuda", False),
+        ("cuda", True),
+        ("cuda:0", False),
+        ("npu", False),
+        ("npu", True),
+        ("npu:0", True),
+        ("npu:7", True),
+        ("vendor", False),
+        ("vendor", True),
+        (None, False),
+    ],
+)
+def test_remote_sid_stage_admission_uses_platform_capability(
+    device: str | None, supported: bool
+) -> None:
     config = _device_config(device, supports_sid_stage_vocab=supported)
     if supported:
         validate_gr_device_config(config)

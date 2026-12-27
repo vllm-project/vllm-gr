@@ -47,6 +47,17 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
     config = VllmConfig(
         compilation_config=CompilationConfig(cudagraph_mode=Mode.FULL_AND_PIECEWISE)
     )
+    monkeypatch.setattr(
+        config,
+        "model_config",
+        SimpleNamespace(
+            max_model_len=1024,
+            enforce_eager=False,
+            supports_multimodal_inputs=False,
+            enable_prompt_embeds=False,
+            sleep_mode_offload_cudagraph=False,
+        ),
+    )
     config.scheduler_config.max_num_seqs = 1
     config.scheduler_config.max_num_batched_tokens = 256
     config.compilation_config.prefill_cudagraph_capture_token_sizes = [1, 16, 128, 256]
@@ -81,7 +92,7 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
         cudagraph_manager=original,
         vllm_config=config,
         scheduler_config=config.scheduler_config,
-        model_config=SimpleNamespace(max_model_len=1024, enforce_eager=False),
+        model_config=config.model_config,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             data_parallel_size=1,
@@ -122,11 +133,13 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
             input_ids: torch.Tensor,
             positions: torch.Tensor,
             intermediate_tensors: Any = None,
+            inputs_embeds: torch.Tensor | None = None,
         ) -> torch.Tensor:
+            assert inputs_embeds is None
             if (
                 self.failure
                 and input_ids.numel() == 128
-                and get_forward_context().cudagraph_runtime_mode == Mode.NONE
+                and get_forward_context().cudagraph_runtime_mode == Mode.FULL
                 and torch.cuda.is_current_stream_capturing()
             ):
                 if self.failure == "invalidated":
@@ -142,10 +155,10 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
     with torch.inference_mode():
         if fail_full == "invalidated":
             with pytest.raises(RuntimeError, match="previous error during capture"):
-                manager.capture(model, state, inputs, None, None, [], None)
+                manager.capture(model, state, inputs, None, None, [], None, pp_handler=None)
             assert not manager._graphs_captured
             return
-        manager.capture(model, state, inputs, None, None, [], None)
+        manager.capture(model, state, inputs, None, None, [], None, pp_handler=None)
         address = manager.hidden_states.data_ptr()
         assert manager.hidden_states.shape == (256, 4)
         assert len(partition.concrete_cudagraph_entries) == 4
@@ -202,7 +215,7 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
         with reloaded.prefill_scope(SimpleNamespace(num_scheduled_tokens={"r": 128})):
             assert reloaded.dispatch(1, 128, None).cg_mode == Mode.NONE
 
-        reloaded.capture(runner.model, state, inputs, None, None, [], None)
+        reloaded.capture(runner.model, state, inputs, None, None, [], None, pp_handler=None)
         assert reloaded.hidden_states is not old_storage
         assert reloaded.hidden_states.data_ptr() != old_storage.data_ptr()
         assert not reloaded.full_capture_failures

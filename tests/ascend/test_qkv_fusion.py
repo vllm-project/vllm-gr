@@ -70,6 +70,7 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     import torch_npu
 
     import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the real NPU operator
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
     if not torch.npu.is_available():
         pytest.skip("NPU required")
@@ -106,9 +107,13 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     # FP16 has eight times smaller machine epsilon; tighten proportionally.
     tolerance_scale = torch.finfo(dtype).eps / torch.finfo(torch.bfloat16).eps
     tolerance = {"atol": 0.05 * tolerance_scale, "rtol": 0.005 * tolerance_scale}
+    exact = dtype == torch.float16 or torch.npu.get_soc_version() == ASCEND_950_SOC
     for actual, native, reference in zip(fused[:2], (q_ref, k_ref), cpu[:2]):
         assert actual.dtype == dtype and actual.shape == native.shape
-        torch.testing.assert_close(actual.float(), native.float(), **tolerance)
+        if exact:
+            torch.testing.assert_close(actual, native, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual.float(), native.float(), **tolerance)
         torch.testing.assert_close(actual.float().cpu(), reference.float(), **tolerance)
     torch.testing.assert_close(fused[2], v, atol=0, rtol=0)
 
@@ -148,10 +153,10 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens = qkv.shape[0]
         q, k, v = qkv.split([2048, 1024, 1024], dim=-1)
-        q_norm = torch.ops.npu.npu_rms_norm.default(q.reshape(tokens, 16, 128), q_weight.detach())[
+        q_norm = torch.ops.npu.npu_rms_norm.default(q.view(tokens, -1, 128), q_weight.detach())[
             0
         ].reshape(tokens, 2048)
-        k_norm = torch.ops.npu.npu_rms_norm.default(k.reshape(tokens, 8, 128), k_weight.detach())[
+        k_norm = torch.ops.npu.npu_rms_norm.default(k.view(tokens, -1, 128), k_weight.detach())[
             0
         ].reshape(tokens, 1024)
         if neox:

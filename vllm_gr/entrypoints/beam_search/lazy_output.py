@@ -4,47 +4,67 @@
 """Lazy public Beam output fields shared by the V1 frontend."""
 
 from dataclasses import dataclass
-from typing import Any
+from types import MemberDescriptorType
+from typing import TYPE_CHECKING, Any, SupportsIndex
 
 from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
 
 
 class _LazyBeamField:
-    """Data descriptor deferring ``tokens``/``logprobs``/``text`` materialization.
+    """Materialize on first public read or write, then use the upstream slot."""
 
-    Assignments land directly in the instance ``__dict__`` (the same place a
-    plain dataclass field lives), so construction and in-place updates are
-    unchanged.  A read first hands the beam to the per-request materializer
-    exactly once; afterwards the field behaves like an ordinary attribute.
-    """
-
-    __slots__ = ("name",)
+    __slots__ = ("slot",)
 
     def __set_name__(self, owner: type, name: str) -> None:
-        self.name = name
+        self.slot = getattr(BeamSearchSequence, name)
+
+    @staticmethod
+    def _materialize_if_pending(obj: Any) -> None:
+        # copy.copy can restore slots on an uninitialized lazy instance.
+        try:
+            pending = BeamSearchSequence.text.__get__(obj)
+        except AttributeError:
+            return
+        if isinstance(pending, tuple):
+            materialize, suffix = pending
+            materialize(obj, suffix)
 
     def __get__(self, obj: Any, objtype: type | None = None) -> Any:
         if obj is None:
             return self
-        materializer = obj.__dict__.get("_lazy_materializer")
-        if materializer is not None:
-            obj.__dict__["_lazy_materializer"] = None
-            materializer(obj)
-        return obj.__dict__.get(self.name)
+        self._materialize_if_pending(obj)
+        return self.slot.__get__(obj)
 
     def __set__(self, obj: Any, value: Any) -> None:
-        obj.__dict__[self.name] = value
+        self._materialize_if_pending(obj)
+        self.slot.__set__(obj, value)
 
 
-@dataclass
-class _LazyMaterializedBeamSequence(BeamSearchSequence):  # type: ignore[misc]
-    """Beam whose final fields materialize on first access.
+# The vendor 0.34 layout may be an ordinary dataclass. Its fields have no
+# slot descriptors for _LazyBeamField.__set_name__ to bind to.
+if TYPE_CHECKING or all(
+    isinstance(getattr(BeamSearchSequence, name, None), MemberDescriptorType)
+    for name in ("tokens", "logprobs", "text")
+):
 
-    The class body rebinds the three expensive fields to descriptors without
-    redeclaring them as dataclass fields (no annotations), so ``fields()``,
-    ``replace()`` and the generated ``__init__`` keep working unchanged.
-    """
+    @dataclass
+    class _LazyMaterializedBeamSequence(BeamSearchSequence):  # type: ignore[misc]
+        """Keep the exact layout of the slotted upstream sequence for promotion.
 
-    tokens = _LazyBeamField()
-    logprobs = _LazyBeamField()
-    text = _LazyBeamField()
+        Until first access, the text slot holds (materializer, suffix). A public
+        text value can only be a string or None. No side table retains the beam.
+        """
+
+        __slots__ = ()
+
+        tokens = _LazyBeamField()
+        logprobs = _LazyBeamField()
+        text = _LazyBeamField()
+
+        def __reduce_ex__(self, protocol: SupportsIndex) -> Any:
+            # Reading slots can promote this object. Pick the reconstruction class afterwards.
+            _LazyBeamField._materialize_if_pending(self)
+            return BeamSearchSequence.__reduce_ex__(self, protocol)
+else:
+    # Also preserve the old import path used by pickled outputs.
+    _LazyMaterializedBeamSequence = BeamSearchSequence

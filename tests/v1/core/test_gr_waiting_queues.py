@@ -3,15 +3,19 @@
 """Native queue identity and cleanup during atomic GR admission."""
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import TypeVar
+from unittest.mock import patch
 
 import msgspec
 import pytest
 from vllm.v1.core.sched.request_queue import (
     FCFSRequestQueue,
+    RequestQueue,
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request, RequestStatus
 
 from tests.helpers.beam_requests import make_batch_request
@@ -50,7 +54,7 @@ def test_suspension_preserves_native_queue_objects_and_hidden_requests(
     classes = tuple(map(type, queues))
 
     def run() -> None:
-        with _isolate_waiting_requests(queues, ("a", "b"), requests):
+        with _isolate_waiting_requests(queues, ("a", "b"), requests, policy=policy):
             assert tuple(map(id, queues)) == identities
             assert tuple(map(type, queues)) == classes
             assert list(queue) == [owner_a, owner_b]
@@ -74,7 +78,9 @@ def test_existing_owner_can_drain_before_new_higher_priority_waiter() -> None:
     queue.add_request(owner)
     queue.add_request(next_request)
     assert queue.peek_request() is next_request
-    with _isolate_waiting_requests((queue,), ("owner",), {"next": next_request}):
+    with _isolate_waiting_requests(
+        (queue,), ("owner",), {"next": next_request}, policy=SchedulingPolicy.PRIORITY
+    ):
         assert queue.peek_request() is owner
         assert queue.pop_request() is owner
     assert list(queue) == [next_request]
@@ -94,31 +100,82 @@ def test_exception_while_hiding_second_queue_restores_first(
     monkeypatch.setattr(second, "remove_requests", fail)
     with (
         pytest.raises(RuntimeError, match="second queue failure"),
-        _isolate_waiting_requests((first, second), ("owner",), {"first": a, "second": b}),
+        _isolate_waiting_requests(
+            (first, second), ("owner",), {"first": a, "second": b}, policy=SchedulingPolicy.FCFS
+        ),
     ):
         pytest.fail("incomplete suspension entered native scheduling")
     assert list(first) == [a] and list(second) == [b]
 
 
-def test_fcfs_restore_preserves_interleaved_waiters_and_new_arrivals() -> None:
-    a, b, c, d, e, f = [request(name) for name in "abcdef"]
-    queue = FCFSRequestQueue([a, b, c, d])
-    with _isolate_waiting_requests((queue,), ("b", "d", "f"), {"a": a, "c": c}):
-        assert queue.pop_request() is b
-        queue.add_request(e)
-        assert list(queue) == [d, e]
-        queue.prepend_request(f)
-    assert list(queue) == [f, a, c, d, e]
+def _assert_drain(
+    queue: RequestQueue, expected: list[Request], tally: QueuedWorkloadTally | None
+) -> None:
+    assert list(queue) == expected
+    for index in range(len(expected) + 1):
+        if tally is not None:
+            summary = tally.summary()
+            assert summary.num_prefill_requests == len(expected) - index
+            assert summary.sum_prefill_tokens == sum(r.num_tokens for r in expected[index:])
+        if index < len(expected):
+            assert queue.pop_request() is expected[index]
+    assert not queue
 
 
 @_parametrize("raises", [False, True])
-def test_native_cached_prefix_reorder_survives_restoration(raises: bool) -> None:
+def test_tallied_priority_restores_only_hidden_requests(raises: bool) -> None:
+    tally = QueuedWorkloadTally()
+    queue = create_request_queue(SchedulingPolicy.PRIORITY, tally)
+    owner, hidden = request("owner"), request("hidden", priority=-1)
+    queue.add_request(owner)
+    queue.add_request(hidden)
+    with patch.object(queue, "add_request", wraps=queue.add_request) as add:
+        with pytest.raises(RuntimeError, match="interrupted pass") if raises else nullcontext():
+            with _isolate_waiting_requests(
+                (queue,), ("owner",), {"hidden": hidden}, policy=SchedulingPolicy.PRIORITY
+            ):
+                assert list(queue) == [owner]
+                if raises:
+                    raise RuntimeError("interrupted pass")
+        add.assert_called_once_with(hidden)
+    _assert_drain(queue, [hidden, owner], tally)
+
+
+@_parametrize("tallied", [False, True])
+@_parametrize("raises", [False, True])
+def test_fcfs_restore_preserves_interleaved_waiters_and_new_arrivals(
+    tallied: bool, raises: bool
+) -> None:
+    a, b, c, d, e, f = [request(name) for name in "abcdef"]
+    tally = QueuedWorkloadTally() if tallied else None
+    queue = create_request_queue(SchedulingPolicy.FCFS, tally)
+    for value in (a, b, c, d):
+        queue.add_request(value)
+    with pytest.raises(RuntimeError, match="interrupted pass") if raises else nullcontext():
+        with _isolate_waiting_requests(
+            (queue,), ("b", "d", "f"), {"a": a, "c": c}, policy=SchedulingPolicy.FCFS
+        ):
+            assert queue.pop_request() is b
+            queue.add_request(e)
+            assert list(queue) == [d, e]
+            queue.prepend_request(f)
+            if raises:
+                raise RuntimeError("interrupted pass")
+    _assert_drain(queue, [f, a, c, d, e], tally)
+
+
+@_parametrize("tallied", [False, True])
+@_parametrize("raises", [False, True])
+def test_native_cached_prefix_reorder_survives_restoration(tallied: bool, raises: bool) -> None:
     from types import SimpleNamespace
 
     from vllm.v1.core.sched.scheduler import Scheduler
 
     a, b, hidden = request("a"), request("b"), request("hidden")
-    queue = FCFSRequestQueue([a, hidden, b])
+    tally = QueuedWorkloadTally() if tallied else None
+    queue = create_request_queue(SchedulingPolicy.FCFS, tally)
+    for value in (a, hidden, b):
+        queue.add_request(value)
     scheduler = SimpleNamespace(
         waiting=queue,
         cache_aware_window=2,
@@ -129,7 +186,9 @@ def test_native_cached_prefix_reorder_survives_restoration(raises: bool) -> None
     )
 
     def run() -> None:
-        with _isolate_waiting_requests((queue,), ("a", "b"), {"hidden": hidden}):
+        with _isolate_waiting_requests(
+            (queue,), ("a", "b"), {"hidden": hidden}, policy=SchedulingPolicy.FCFS
+        ):
             Scheduler._reorder_waiting_by_cached_prefix(scheduler)
             assert list(queue) == [b, a]
             if raises:
@@ -140,7 +199,7 @@ def test_native_cached_prefix_reorder_survives_restoration(raises: bool) -> None
             run()
     else:
         run()
-    assert list(queue) == [b, hidden, a]
+    _assert_drain(queue, [b, hidden, a], tally)
 
 
 @_parametrize("policy", list(SchedulingPolicy))
@@ -153,7 +212,7 @@ def test_native_queue_methods_stay_unchanged(policy: SchedulingPolicy, has_waite
     owner = request("owner")
     with (
         pytest.raises(RuntimeError, match="native failure"),
-        _isolate_waiting_requests((queue,), ("owner",), {"waiting": other}),
+        _isolate_waiting_requests((queue,), ("owner",), {"waiting": other}, policy=policy),
     ):
         assert "add_request" not in vars(queue)
         assert not queue
@@ -169,7 +228,7 @@ def test_fcfs_decode_restores_only_live_waiters_after_failure() -> None:
     requests = {r.request_id: r for r in waiters}
     with (
         pytest.raises(RuntimeError, match="interrupted decode"),
-        _isolate_waiting_requests((queue,), ("running",), requests),
+        _isolate_waiting_requests((queue,), ("running",), requests, policy=SchedulingPolicy.FCFS),
     ):
         assert not queue
         del requests["1"]

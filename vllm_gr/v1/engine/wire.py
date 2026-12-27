@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from vllm.v1.engine import EngineCoreRequestType
 
-# Retired legacy protocol values. Reserve these bytes; never register or reuse.
-ADD_BATCH_WIRE_VALUE = b"\x06"
+# Native FT_PAUSE owns 0x06. Keep the remaining retired GR bytes reserved.
 BEAM_REQUEST_STEP_UPDATE_WIRE_VALUE = b"\x07"
 # Retired standalone template message: reserve its byte; never renumber/reuse.
 BEAM_SESSION_TEMPLATE_WIRE_VALUE = b"\x08"

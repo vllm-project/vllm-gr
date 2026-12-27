@@ -19,7 +19,7 @@ from vllm_gr.v1.worker.gr_context import (
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def runner(mode: str = "cascade") -> SimpleNamespace:
+def runner() -> SimpleNamespace:
     return SimpleNamespace(
         device=torch.device("cpu"),
         model_config=SimpleNamespace(
@@ -29,7 +29,7 @@ def runner(mode: str = "cascade") -> SimpleNamespace:
             dtype=torch.float16,
         ),
         parallel_config=SimpleNamespace(),
-        vllm_config=SimpleNamespace(additional_config={}, _gr_npu_decode_execution=mode),
+        vllm_config=SimpleNamespace(additional_config={}),
     )
 
 

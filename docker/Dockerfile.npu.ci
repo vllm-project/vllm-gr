@@ -5,7 +5,7 @@
 # This is a CANN development image, not a vLLM-Ascend distribution.
 ARG CANN_BASE_IMAGE=swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:0c0f6ecdadeb4477e4da0fb06426863dc4bbebbadd20b835be904ed54515fb0e
 ARG NATIVE_VLLM_IMAGE=native-vllm
-ARG PYPI_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple
+ARG PYPI_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
 FROM ${CANN_BASE_IMAGE} AS native-vllm
 
@@ -24,21 +24,22 @@ ENV VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH \
     PYTHONNOUSERSITE=1
 
+COPY docker/ascend/pip-install.sh /opt/pip-install.sh
 COPY docker/ascend/runtime-constraints.txt /opt/vllm-native-constraints.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH python3 -m pip install \
-        --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu' \
-    && env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+    env -u PYTHONPATH python3 -m pip download --no-deps -d /tmp/torch-wheels \
+        --index-url https://download.pytorch.org/whl/cpu 'torch==2.14.0+cpu' 'torchvision==0.29.0+cpu' \
+    && bash /opt/pip-install.sh python3 -m pip install \
         -c /opt/vllm-native-constraints.txt \
-        'torch-npu==2.10.0.post7' 'torchvision==0.25.0' 'protobuf>=5.29.6' \
+        /tmp/torch-wheels/*.whl 'torch-npu==2.14.0' 'protobuf>=5.29.6' \
         'cmake>=3.26.1' ninja 'packaging>=24.2' 'setuptools>=77.0.3,<81' \
-        'setuptools-scm>=8' 'setuptools-rust>=1.9' wheel jinja2
+        'setuptools-scm>=8' 'setuptools-rust>=1.9' wheel jinja2 \
+    && rm -rf /tmp/torch-wheels
 
-RUN git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git /opt/vllm-src \
-    && test "$(git -C /opt/vllm-src rev-parse HEAD)" = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+RUN git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm.git /opt/vllm-src \
+    && test "$(git -C /opt/vllm-src rev-parse HEAD)" = "770a0d5eab903ce8c34f7fd24334cb190dabae94"
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
-        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 bash /opt/pip-install.sh python3 -m pip install --no-build-isolation \
         -c /opt/vllm-native-constraints.txt /opt/vllm-src
 
 # Keep the pinned source retrieval separate from the expensive compilation.
@@ -60,17 +61,18 @@ ENV VLLM_TARGET_DEVICE=empty \
     VLLM_GR_TARGET_DEVICE=npu \
     VLLM_PLUGINS=vllm_gr_ascend,vllm_gr
 
+COPY docker/ascend/pip-install.sh /opt/pip-install.sh
 COPY docker/ascend/runtime-constraints.txt /opt/vllm-native-constraints.txt
 RUN python3 -c "from importlib.metadata import version; \
-    assert version('vllm') == '0.34.0+empty'; \
-    assert version('torch') == '2.10.0+cpu'; \
-    assert version('torch-npu') == '2.10.0.post7'"
+    assert version('vllm') == '0.36.0+empty'; \
+    assert version('torch') == '2.14.0+cpu'; \
+    assert version('torch-npu') == '2.14.0'"
 
 # The CANN te/opc_tool compiler uses the active Python environment. Install
 # its declared runtime requirements before building custom operators.
 ARG PYPI_INDEX_URL
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+    bash /opt/pip-install.sh python3 -m pip install \
         -c /opt/vllm-native-constraints.txt \
         'attrs==24.2.0' 'decorator==5.1.1' 'psutil==6.0.0' 'scipy==1.13.1' \
     && source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
@@ -111,28 +113,25 @@ COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
 ARG PYPI_INDEX_URL
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
-        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 bash /opt/pip-install.sh python3 -m pip install --no-build-isolation \
         -c /opt/vllm-native-constraints.txt -e .
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
-        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 bash /opt/pip-install.sh python3 -m pip install --no-build-isolation \
         -c /opt/vllm-native-constraints.txt -e '.[dev]'
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m pip install \
-        --index-url "${PYPI_INDEX_URL}" --no-build-isolation \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 bash /opt/pip-install.sh python3 -m pip install --no-build-isolation \
         -c /opt/vllm-native-constraints.txt -e '.[grpc]'
 
-# Keep the upgraded vLLM 0.34 CLI contract used by both backends.
-COPY docs/cli/patches/vllm-0.34.0-gr-cli.patch docs/cli/patches/
+# Keep the upgraded vLLM 0.36 CLI contract used by both backends.
+COPY docs/cli/patches/vllm-0.36.0-gr-cli.patch docs/cli/patches/
 COPY tools/packaging/apply_gr_cli_patch.py tools/packaging/
 RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/packaging/apply_gr_cli_patch.py
 
 # Triton-Ascend is an overlay of upstream Triton. Install its compatible
 # dependencies before the overlay, retaining GR's NumPy 2 ABI: the vendor
-# wheel's NumPy 1.26.4 pin conflicts with vLLM 0.34's OpenCV requirement.
+# wheel's NumPy 1.26.4 pin conflicts with vLLM 0.36's OpenCV requirement.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH python3 -m pip install --index-url "${PYPI_INDEX_URL}" \
+    bash /opt/pip-install.sh python3 -m pip install \
         -c /opt/vllm-native-constraints.txt \
         triton pybind11 'pyelftools>=0.29' \
         'pytest>=8.3.2,<9' 'pytest-xdist==3.6.1'
@@ -140,6 +139,23 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     env -u PYTHONPATH python3 -m pip install --no-deps \
         --index-url https://triton-ascend.osinfra.cn/pypi/simple \
         -c /opt/vllm-native-constraints.txt triton-ascend
+
+# Torch 2.14 headers require C++20. The overlay supplies its own final
+# -std flag, so CXXFLAGS cannot select the standard for these JIT builds.
+COPY docker/ascend/triton-torch-cxx20.patch /opt/ascend-build/
+RUN python3 - <<'PY'
+from importlib.metadata import distribution
+import subprocess
+
+overlay = distribution("triton-ascend")
+if overlay.version != "3.6.0.post2":
+    raise RuntimeError("Recheck the Torch launcher standard before changing Triton-Ascend")
+subprocess.run(
+    ["git", "apply", "/opt/ascend-build/triton-torch-cxx20.patch"],
+    cwd=overlay.locate_file(""),
+    check=True,
+)
+PY
 
 # Build-time smoke tests do not initialize an NPU or require a host driver.
 RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
@@ -157,7 +173,7 @@ from triton.backends import backends
 pins = dict(line.split('==', 1) for line in
             Path('/opt/vllm-native-constraints.txt').read_text().splitlines()
             if line and not line.startswith('#'))
-pins['vllm'] = '0.34.0+empty'
+pins['vllm'] = '0.36.0+empty'
 actual = {name: version(name) for name in pins}
 assert actual == pins, (actual, pins)
 assert find_spec('vllm_ascend') is None
@@ -185,8 +201,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libjemalloc2 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
-    && /opt/vllm-gr-cpu-monitor/bin/python -I -m pip install --no-cache-dir \
-       -r requirements/ci-cpu-monitor.txt \
+    && bash /opt/pip-install.sh /opt/vllm-gr-cpu-monitor/bin/python -I -m pip install \
+       --no-cache-dir -r requirements/ci-cpu-monitor.txt \
     && /opt/vllm-gr-cpu-monitor/bin/python -I -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot"
 
 ENTRYPOINT []

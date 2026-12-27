@@ -85,8 +85,9 @@ client flags configure the request. Library defaults can differ.
 
 ## Start the server
 
-CUDA uses ModelRunner V2. For Ascend A2, use the
-[matching vendor stack](../../../docs/getting_started/installation/npu.md).
+CUDA uses ModelRunner V2. On Ascend A2, enable the
+[native Ascend runtime](../../../docs/getting_started/installation/npu.md#verify-the-runtime)
+in the server shell with `export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend`.
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec

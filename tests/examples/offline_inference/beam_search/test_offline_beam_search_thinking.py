@@ -261,6 +261,7 @@ def test_thinking_uses_unconstrained_generate_and_exports_utf8_results(
     assert len(state.engine_calls) == 1
     kwargs = state.engine_calls[0]
     config = kwargs["gr"]
+    assert kwargs["compilation_config"] == {"ir_enable_torch_wrap": False}
     assert kwargs["attention_config"] == {"backend": "CUSTOM"}
     assert config["constraint_mode"] == "none"
     assert config["beam_width"] is config["candidate_width"] is None

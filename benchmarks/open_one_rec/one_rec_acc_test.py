@@ -423,6 +423,13 @@ def main() -> int:
             "gpu_memory_utilization": 0.7,
         }
 
+        # A supplied deployment YAML owns its native compilation settings.
+        if not args.config:
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda():
+                engine_kwargs["compilation_config"] = {"ir_enable_torch_wrap": False}
+
     # 3. Prepare Data
     logger.info(f"Loading real data from {args.dataset_path}...")
     from transformers import AutoTokenizer

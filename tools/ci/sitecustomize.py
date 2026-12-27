@@ -27,21 +27,27 @@ if os.environ.get("CI_CUDA_MAPPING_FILE"):
                 )
             return int(gpus[device_id]["physical_index"])
 
-        # CUDA_VISIBLE_DEVICES stays numeric and unchanged. Only the NVML platform's
-        # logical-to-physical conversion uses the independently verified UUID mapping.
+        def control_id_to_physical_id(cls: Any, device_id: str) -> int:
+            # vLLM also resolves each CUDA_VISIBLE_DEVICES entry when converting
+            # between a logical rank and a process-visible CUDA device.
+            ordinals = devices.indices(device_id)
+            if len(ordinals) == 1:
+                for gpu in devices.verified_devices():
+                    if gpu["index"] == ordinals[0]:
+                        return int(gpu["physical_index"])
+            raise devices.DeviceError(f"CUDA ordinal outside verified allocation: {device_id!r}")
+
         platform.device_id_to_physical_device_id = classmethod(physical_id)
+        platform.device_control_id_to_physical_device_id = classmethod(control_id_to_physical_id)
         connectivity = getattr(platform, "is_fully_connected", None)
         if connectivity is not None:
 
             def is_fully_connected(cls: Any, physical_device_ids: list[int]) -> bool:
-                # vLLM's CUDA all-reduce callers pass ordinals taken from
-                # CUDA_VISIBLE_DEVICES, despite naming the argument "physical".
-                targets = {
-                    gpu["index"]: int(gpu["physical_index"]) for gpu in devices.verified_devices()
-                }
-                if any(index not in targets for index in physical_device_ids):
+                # Custom all-reduce gathers IDs from visible_device_id_to_physical_device_id.
+                assigned = {int(gpu["physical_index"]) for gpu in devices.verified_devices()}
+                if not assigned.issuperset(physical_device_ids):
                     raise devices.DeviceError("NVLink query outside verified CUDA allocation")
-                return bool(connectivity([targets[index] for index in physical_device_ids]))
+                return bool(connectivity(physical_device_ids))
 
             platform.is_fully_connected = classmethod(is_fully_connected)
 

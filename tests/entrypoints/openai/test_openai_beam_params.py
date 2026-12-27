@@ -82,7 +82,8 @@ def test_gr_beam_preflight_counts_prompt_rows(monkeypatch: pytest.MonkeyPatch) -
     async def check_model(request: Any) -> None:
         await asyncio.sleep(0)
 
-    async def render(request: Any) -> Any:
+    async def render(request: Any, *, skip_mm_cache: bool = False, tok_params: Any = None) -> Any:
+        assert not skip_mm_cache and tok_params is None
         return request
 
     serving = SimpleNamespace(
@@ -221,3 +222,62 @@ def test_chat_http_handles_replaced_usage_info(
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("rank", [False, True, 0.0, -1, 2])  # type: ignore[misc]
+def test_direct_serving_rejects_invalid_dp_rank(rank: Any) -> None:
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_gr.entrypoints.openai.serving_engine import _resolve_data_parallel_rank
+
+    parallel = SimpleNamespace(data_parallel_size=2)
+    client = SimpleNamespace(vllm_config=SimpleNamespace(parallel_config=parallel))
+    with pytest.raises(VLLMValidationError):
+        asyncio.run(_resolve_data_parallel_rank(client, rank))
+    assert asyncio.run(_resolve_data_parallel_rank(client, 0)) == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("count", [False, True])  # type: ignore[misc]
+def test_non_beam_anthropic_render_arguments(monkeypatch: pytest.MonkeyPatch, count: bool) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from vllm.entrypoints.anthropic import serving
+    from vllm.entrypoints.anthropic.api_router import router
+    from vllm.entrypoints.anthropic.protocol import AnthropicMessagesResponse
+
+    patch_beam_render_admission()
+    chat = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": "hello"}])
+    params = object()
+    monkeypatch.setattr(serving, "apply_max_tokenize_tokens", lambda *_: params)
+    monkeypatch.setattr(ChatCompletionRequest, "build_tok_params", lambda *_: params)
+    handler: Any = serving.AnthropicServingMessages.__new__(serving.AnthropicServingMessages)
+    handler.disabled_thinking_effort_resolver = AsyncMock()
+    handler._merge_inline_system = False
+    handler.to_chat_completion_request = Mock(return_value=chat)
+    handler.model_config = SimpleNamespace()
+    handler.max_tokenize_tokens = 128
+    handler._check_model = AsyncMock(return_value=None)
+    handler._preflight = Mock()
+    render = AsyncMock(return_value=([], [{"prompt_token_ids": [1, 2]}]))
+    handler.online_renderer = SimpleNamespace(render_chat=render)
+
+    async def complete(request: ChatCompletionRequest, raw_request: Request) -> Any:
+        await handler.render_chat_request(request)
+        return AnthropicMessagesResponse.model_construct(id="msg_test")
+
+    handler.create_chat_completion = complete
+    app = FastAPI()
+    app.include_router(router)
+    app.state.anthropic_serving_messages = handler
+    payload: dict[str, Any] = {"model": "test", "messages": [{"role": "user", "content": "hello"}]}
+    if not count:
+        payload["max_tokens"] = 4
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/messages/count_tokens" if count else "/v1/messages", json=payload
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens" if count else "id"] == (2 if count else "msg_test")
+    render.assert_awaited_once_with(chat, tok_params=params if count else None, skip_mm_cache=count)

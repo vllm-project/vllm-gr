@@ -18,7 +18,11 @@ import pytest
 
 from tests.e2e import run_beam_performance_npu as driver
 from tests.e2e import test_beam_search_performance_npu as gate
-from tests.e2e.beam_performance_gate import load_baseline, make_calibrated_baseline
+from tests.e2e.beam_performance_gate import (
+    load_baseline,
+    make_calibrated_baseline,
+    same_workload_settings,
+)
 from tests.helpers import baseline
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import read_json, write_json
@@ -45,19 +49,13 @@ def test_checked_in_npu_latency_baseline() -> None:
     profiles = document.get("hardware_baselines")
     assert isinstance(profiles, dict)
     assert "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner" not in path.read_text()
-    shared = REPO_ROOT / "benchmarks/beam_search/measure_latency.py"
-    npu = REPO_ROOT / "tests/e2e/run_beam_performance_npu.py"
-    digest = hashlib.sha256(hashlib.sha256(shared.read_bytes()).digest() + npu.read_bytes())
     workload = cuda_profile()["reference"]
     for device in profiles:
         profile = load_baseline(path, accelerator=device)
         gate._validate_profile(profile)
         reference = profile["reference"]
         assert reference["fingerprints"] == workload["fingerprints"]
-        assert reference["settings"] == {
-            **workload["settings"],
-            "benchmark_driver_sha256": digest.hexdigest(),
-        }
+        assert same_workload_settings(workload, reference)
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -72,9 +70,9 @@ def recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]
         "worker_identities": [WORKER.copy()],
         "cann": "9.3.0",
         "python": "3.12",
-        "torch": "2.10",
-        "vllm": "0.34",
-        "vllm_gr": "0.34",
+        "torch": "2.14.0",
+        "vllm": "0.36.0rc0",
+        "vllm_gr": "0.36.0rc0",
     }
     cases = {
         count: {
@@ -424,11 +422,11 @@ def test_only_reviewed_device_calibrations(
         ({"platform": "vllm_gr.platforms.npu.platform.OtherPlatform"}, "native Ascend"),
         (
             {
-                "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
-                "runner_classes": ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"],
+                "runner": "other.model_runner.AscendModelRunner",
+                "runner_classes": ["other.model_runner.AscendModelRunner"],
                 "worker_identities": [
                     {
-                        "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
+                        "runner": "other.model_runner.AscendModelRunner",
                         "device": "npu:0",
                         "native_v2": True,
                     }
@@ -605,10 +603,10 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     def installed(name: str) -> str:
         if name == "vllm-ascend":
             raise PackageNotFoundError(name)
-        return "0.34"
+        return "0.36.0rc0"
 
     for name, module in {
-        "torch_npu": SimpleNamespace(__version__="2.10", npu=npu),
+        "torch_npu": SimpleNamespace(__version__="2.14.0", npu=npu),
         "torch_npu.utils": SimpleNamespace(
             get_cann_version=lambda name: "9.3.0" if name == "CANN" else None
         ),
@@ -670,6 +668,8 @@ def test_prepare_uses_cuda_l4_hardware_profile(
         },
     )
     setup = {**reference["settings"], **reference["runtime_identities"]}
+    setup["timing_protocol"] = "beam-compact-decode-sync-v1"
+    setup["benchmark_driver_sha256"] = "f" * 64
     write_json(tmp_path / "setup.json", setup)
     monkeypatch.setattr(gate, "prepare_triples", lambda _: tmp_path / "triples.json")
     monkeypatch.setattr(gate, "_run", Mock())
@@ -679,13 +679,22 @@ def test_prepare_uses_cuda_l4_hardware_profile(
     inputs = gate._prepare(tmp_path, tmp_path / "out")
     assert inputs["fingerprints"] == reference["fingerprints"]
     assert "cases" not in inputs
+    driver = REPO_ROOT / "tests/e2e/run_beam_performance_npu.py"
+    assert inputs["timing_protocol"] == setup["timing_protocol"]
+    assert (
+        inputs["settings"]["benchmark_driver_sha256"]
+        == hashlib.sha256(
+            bytes.fromhex(setup["benchmark_driver_sha256"]) + driver.read_bytes()
+        ).hexdigest()
+    )
 
 
-@pytest.mark.parametrize("changed", ["settings", "constraints"])  # type: ignore[misc]
+@pytest.mark.parametrize("changed", ["settings", "constraints", "timing"])  # type: ignore[misc]
 def test_calibration_rejects_workload_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
     setup = cuda_profile()["reference"]["settings"]
+    setup["timing_protocol"] = "other" if changed == "timing" else "beam-compact-decode-sync-v1"
     if changed == "settings":
         setup["warmup_runs"] = 0
     write_json(tmp_path / "setup.json", setup)

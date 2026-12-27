@@ -22,6 +22,7 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend"
     )
     canonical_constraint_backend = cuda_family.CANONICAL_CONSTRAINT_BACKEND
+    supports_online_trie_reload = True
     default_worker_decision = cuda_family.DEFAULT_WORKER_DECISION
     supports_unconstrained = cuda_family.SUPPORTS_UNCONSTRAINED
     supports_dynamic_width = cuda_family.SUPPORTS_DYNAMIC_WIDTH

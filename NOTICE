@@ -240,8 +240,9 @@ The root license of that repository carries a separate "Copyright 2025
 JD.com" statement; it does not replace the test files' own xLLM Authors
 notices below.
 
-Local files adapted from xllm-ops, with the upstream file(s) under
-test/python_test/ and their copyright statement:
+Current and historical test adaptations from xllm-ops, with the upstream
+file(s) under test/python_test/ and their copyright statement. The local
+paths ending in _npu.py below identify retired tests.
   tests/kernels/test_beam_search_group_npu.py
     test_beam_search_group.py  (Copyright 2025 The xLLM Authors. All Rights Reserved.)
   tests/kernels/test_beam_search_rec_final_select_npu.py

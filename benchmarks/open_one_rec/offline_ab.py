@@ -128,16 +128,6 @@ def runtime_source() -> dict[str, str | None]:
     return {"package_path": str(package), "git_sha": sha}
 
 
-def resolve_beam_search(llm: Any) -> Any:
-    """Select the public Beam method exposed by the loaded runtime.
-
-    Older checkouts expose ``beam_search_v1``. Newer checkouts expose
-    ``beam_search``. Prefer the older public method when it is available.
-    """
-    method = getattr(llm, "beam_search_v1", None)
-    return method if method is not None else llm.beam_search
-
-
 def prefix_cache_counters(llm: Any) -> tuple[int, int] | None:
     """Read queried and reused token totals for the single offline engine."""
     queries = "vllm:prefix_cache_queries"
@@ -165,7 +155,7 @@ def measure_e2e(llm: Any, prompt_token_ids: list[int], params: Any) -> dict[str,
     """
     before = prefix_cache_counters(llm)
     started = time.perf_counter_ns()
-    outputs = resolve_beam_search(llm)(
+    outputs = llm.beam_search(
         [{"prompt_token_ids": prompt_token_ids}], params, concurrency_limit=1, output_mode="full"
     )
     for output in outputs:
@@ -239,6 +229,7 @@ def create_v1_llm(
         with GRLLM(
             model=args.model,
             trust_remote_code=True,
+            compilation_config={"ir_enable_torch_wrap": False},
             attention_config={"backend": "CUSTOM"},
             gr=config,
             async_scheduling=True,
@@ -341,6 +332,7 @@ def main() -> int:
     artifact_digests: dict[str, str] = {}
     with create_v1_llm(args, max_tokens, artifact_digests) as llm:
         effective = llm.llm_engine.vllm_config
+        ir_wrap = effective.compilation_config.ir_enable_torch_wrap
         prefix_caching = effective.cache_config.enable_prefix_caching
         chunked_prefill = effective.scheduler_config.enable_chunked_prefill
         for prompt_token_ids in prompt_token_ids_list[: args.warmup_requests]:
@@ -446,6 +438,7 @@ def main() -> int:
             "internal_stages": "not measured by this frontend E2E benchmark",
         },
         "engine_config": {
+            "ir_enable_torch_wrap": ir_wrap,
             "attention_backend": "CUSTOM",
             "beam_graph_enabled": True,
             "beam_max_width": args.beam_width,

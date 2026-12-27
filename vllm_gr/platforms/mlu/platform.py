@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ from vllm_gr.config import (
 )
 from vllm_gr.config.models import GRConfig, runtime_constraint_table
 from vllm_gr.logger import init_logger
+from vllm_gr.platforms.attention import collect_legacy_attention_by_kind
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform, _building_gr_attention_engine
 from vllm_gr.platforms.mlu.profile import MLU_BEAM_STEPS, MLU_BEAM_WIDTH
@@ -44,6 +46,8 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     )
     default_worker_decision = True
     enable_sliced_logits_patch = False
+
+    collect_attention_by_kind = staticmethod(collect_legacy_attention_by_kind)
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.mlu.worker.MLUGRWorker"
@@ -72,8 +76,17 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
 
         return apply_mlu_config_patch()
 
-    def prepare_gr_engine_child(self) -> None:
+    def prepare_gr_engine_child(self) -> Callable[..., object] | None:
+        from vllm.v1.engine.core import EngineCoreProc
+
         self.prepare_gr_engine()
+        entry = EngineCoreProc.run_engine_core
+        # The vendor registers its entry by side effect in mlu_hijack.
+        # Use the defining module even when functools.wraps copied vLLM's name.
+        module = getattr(entry, "__globals__", {}).get("__name__", "")
+        if module.startswith("vllm_mlu."):
+            return entry
+        return None
 
     def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
         if not in_process:
@@ -94,11 +107,6 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             and table is None
         ):
             return
-        if gr.npu_decode_execution is not None:
-            raise ValueError(
-                "MLU GR does not support gr.npu_decode_execution; "
-                f"leave it unset (got {gr.npu_decode_execution.value!r})"
-            )
         if (
             table is None
             or not table.enabled

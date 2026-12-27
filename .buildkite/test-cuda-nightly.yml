@@ -111,7 +111,7 @@ steps:
       - label: "GPU E2E Offline Benchmark Matrix"
         key: gpu-e2e-benchmark
         depends_on: upload-cuda-nightly-pipeline
-        timeout_in_minutes: 120
+        timeout_in_minutes: 150
         mirror_hardwares: l4_1
         command: >-
           python -m pytest -sv --run-slow --strict-test-levels

@@ -202,14 +202,9 @@ def _worker_model(worker: Any, weight: torch.Tensor, head_dtype: torch.dtype | N
     worker.parallel_config = SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1)
     if not hasattr(worker, "model_config"):
         worker.model_config = SimpleNamespace()
-    worker.model = SimpleNamespace(
-        lm_head=head,
-        logits_processor=processor,
-        compute_logits=lambda hidden: processor(head, hidden, skip_gather=True),
-    )
-    if head_dtype == torch.float32:
-        head.tp_size = 1
-        worker.model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(worker.model)
+    head.tp_size = 1
+    worker.model = SimpleNamespace(lm_head=head, logits_processor=processor)
+    worker.model.compute_logits = Qwen3ForCausalLM.compute_logits.__get__(worker.model)
 
 
 def _test_weight(vocab: int) -> torch.Tensor:
@@ -287,6 +282,35 @@ def _table_for_reload(degree: int, vocab: int, first_count: int = 1) -> Any:
     )
     validate_constraint_table(table)
     return table
+
+
+@torch.inference_mode()
+def test_custom_logits_preserve_normalization_with_slicing_enabled() -> None:
+    from tests.kernels.beam_stage_test_utils import runtime
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import _hidden_logits
+
+    device, vocab = torch.device("cuda"), 24576
+    owner = runtime(torch.bfloat16, unconstrained=True, gr_options={"head_slice": 8192})
+    _worker_model(owner.worker, _test_weight(vocab))
+    backend, _ = _upload_cuda_backend(
+        _table_for_reload(8, vocab), device=device, max_top_k=4, max_rows=4
+    )
+    try:
+        backend.vocab_slice = None
+        backend.mark_ready()
+        owner.backend = backend
+        hidden = torch.full((4, 1), 2.0, dtype=torch.bfloat16, device=device)
+        assert owner._streaming_head_for(hidden) is not None
+        model = owner.worker.model
+        native = model.compute_logits
+        model.compute_logits = lambda h: native(torch.nn.functional.normalize(h, dim=-1))
+        actual = _hidden_logits(owner, hidden)
+        assert actual is not None and owner.hidden is None
+        torch.testing.assert_close(actual, native(torch.ones_like(hidden)))
+        assert not torch.equal(actual, native(hidden))
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -424,6 +448,7 @@ def test_streamed_sampling_rebuilds_after_same_manager_reload(
     from vllm_gr.v1.worker import hot_update
     from vllm_gr.v1.worker.cuda import streaming_constrained_head as streaming
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import _hidden_logits
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import prewarm_replacement
 
     vocab = 24576
     owner = runtime(torch.bfloat16, gr_options={"head_slice": 16384})
@@ -455,7 +480,9 @@ def test_streamed_sampling_rebuilds_after_same_manager_reload(
 
     monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
     monkeypatch.setattr(streaming, "prewarm_streaming_constrained_head", record_warmup)
-    manager = hot_update.versioned_constraint_table(owner.worker, original)
+    manager = hot_update.versioned_constraint_table(
+        owner.worker, original, before_publish=prewarm_replacement
+    )
     owner.backend = manager
     owner.worker.constraint_backend = manager
     owner.admit(dispatch(metadata()))
@@ -635,6 +662,7 @@ def test_multi_trie_reload_warms_mixed_selectors_and_device_steps(
         _stream_constraint_logits_kernel,
     )
     from vllm_gr.v1.worker import hot_update
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_patch import prewarm_replacement
 
     device, vocab, k, rows = torch.device("cuda"), 24577, 4, 4
     runner = SimpleNamespace(device=device, vllm_config=engine_config(head_slice=8192))
@@ -651,7 +679,7 @@ def test_multi_trie_reload_warms_mixed_selectors_and_device_steps(
 
     old, replacement = load(2), load(8)
     monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
-    manager = hot_update.versioned_constraint_table(runner, old)
+    manager = hot_update.versioned_constraint_table(runner, old, before_publish=prewarm_replacement)
     runner.constraint_backend = manager
     hidden = torch.ones((rows, 1), dtype=torch.bfloat16, device=device)
     temperatures = torch.ones(rows, dtype=torch.float32, device=device)

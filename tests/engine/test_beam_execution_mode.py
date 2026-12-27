@@ -41,17 +41,21 @@ def test_v1_requires_native_async() -> None:
 
 def test_wrong_mode_rejected_before_core_preprocessing() -> None:
     from tests.helpers.beam_requests import make_batch_request
-    from vllm_gr.v1.engine.core import _handle_submit_gr_session
+    from vllm_gr.v1.engine.core import GREngineCore
 
     preprocess = Mock()
     error = Mock()
     core = SimpleNamespace(
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True)),
+        scheduler=SimpleNamespace(gr_trie_count=1),
+        vllm_config=SimpleNamespace(
+            additional_config={}, scheduler_config=SimpleNamespace(async_scheduling=False)
+        ),
         preprocess_add_request=preprocess,
         _handle_request_preproc_error=error,
     )
+    GRConfig(beam_max_width=4).write_to_vllm_config(core.vllm_config)
     request = make_batch_request(3)
-    _handle_submit_gr_session(core, request)
+    GREngineCore.submit_gr_session(core, request)
     preprocess.assert_not_called()
     error.assert_called_once_with(request.items[0].request)
 
@@ -65,7 +69,7 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     backend: str,
     override: bool | None,
 ) -> None:
-    from vllm.config import CompilationConfig
+    from vllm.config import CompilationConfig, SchedulerConfig, VllmConfig
     from vllm.config.utils import hash_config
 
     from vllm_gr.engine import arg_utils_gr
@@ -73,7 +77,17 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     settings = {"combo_kernels": True}
     if override is not None:
         settings["dynamic_scale_rblock"] = override
-    compilation = CompilationConfig(backend=backend, inductor_compile_config=settings)
+
+    def resolve(compilation: CompilationConfig) -> CompilationConfig:
+        # Both cache keys must use the same complete-Prefill scheduler policy.
+        return VllmConfig(
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=8192, enable_chunked_prefill=False
+            ),
+            compilation_config=compilation,
+        ).compilation_config
+
+    compilation = resolve(CompilationConfig(backend=backend, inductor_compile_config=settings))
     previous = dict(compilation.inductor_compile_config)
     original_hash = hash_config(compilation)
     config = SimpleNamespace(
@@ -103,6 +117,7 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
         backend=backend,
         inductor_compile_config=json.loads(json.dumps(compilation.inductor_compile_config)),
     )
+    restored = resolve(restored)
     assert hash_config(restored) == original_hash
     config.additional_config = {}  # upstream returns a fresh transport on each setup
     arg_utils_gr.create_engine_config(args)

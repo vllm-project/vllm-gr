@@ -145,17 +145,23 @@ def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
         slots=torch.empty(rows),
         execution_mask=torch.empty(rows, dtype=torch.bool),
     )
-    spec = SimpleNamespace(block_size=16)
+    group = SimpleNamespace(block_size=16)
     worker = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=4096),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
     )
-    get_v2_runtime(worker).inputs = inputs
     beam = SimpleNamespace(
         state=SimpleNamespace(beam_width=width), workspace=SimpleNamespace(max_batch=4)
     )
     hooks = CudaStageHooksV2(worker)
     first, second = SimpleNamespace(beam=beam), SimpleNamespace(beam=beam)
+    for groups in ([], [group, group]):
+        worker.kv_cache_config.kv_cache_groups = groups
+        with pytest.raises(RuntimeError, match="one uniform KV cache group"):
+            hooks.initialize_inputs(first, width)
+        assert get_v2_runtime(worker).inputs is None
+    worker.kv_cache_config.kv_cache_groups = [group]
+    get_v2_runtime(worker).inputs = inputs
     hooks.initialize_inputs(first, width)
 
     worker.model_config.max_model_len = 3072
@@ -165,6 +171,10 @@ def test_v2_retains_fixed_input_storage_after_model_length_shrinks() -> None:
     assert len(second.input_ids) == rows
     assert second.inputs.max_model_len == 4096
 
+    group.block_size = 32
+    with pytest.raises(RuntimeError, match="fixed input capacity changed"):
+        hooks.initialize_inputs(second, rows)
+    group.block_size = 16
     worker.model_config.max_model_len = 4097
     with pytest.raises(RuntimeError, match="fixed input capacity changed"):
         hooks.initialize_inputs(second, rows)

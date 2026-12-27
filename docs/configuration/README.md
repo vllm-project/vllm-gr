@@ -146,11 +146,33 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
 
+## OneRec on CUDA
+
+For compiled BF16 OneRec on CUDA, use native RoPE with IR wrapping disabled
+to stabilize Beam candidate ordering. Set this native option at the top
+level of the OneRec deployment YAML, alongside `gr`:
+
+```yaml
+compilation-config:
+  ir_enable_torch_wrap: false
+```
+
+For Python, pass `compilation_config={"ir_enable_torch_wrap": False}` to
+`GRLLM`. For HTTP or gRPC, pass
+`--compilation-config '{"ir_enable_torch_wrap":false}'` to `vllm serve`
+or use the generated [OneRec YAML](../../examples/online_serving/catalog/README.md).
+Merge this field with any existing graph settings and rebuild cached AOT
+artifacts after changing it.
+
+This changes how the compiler traces all vLLM IR operations in this engine,
+including RMSNorm and RoPE. CUDA graphs remain available. Other deployments
+inherit vLLM defaults unless they explicitly set this option.
+
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
 on CUDA and ROCm. On Ascend, set `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend` to
-select the native GR Worker and ModelRunner V2. vLLM 0.34.0 has removed Model
+select the native GR Worker and ModelRunner V2. vLLM 0.36.0 does not support Model
 Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.
@@ -208,6 +230,12 @@ Beam execution requires `async-scheduling: true` and
 corresponding arguments are `async_scheduling=True` and
 `enable_chunked_prefill=False`. See the [catalog-constrained example](constraint_tables.md#validate-and-troubleshoot)
 or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
+
+Keep the default data parallel backend (`data_parallel_backend="mp"`
+in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
+`CUSTOM` attention reject the Ray data parallel backend even at DP=1.
+The native Ray actor bypasses GR worker readiness checks, engine controls
+and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
 
 ### Beam graph execution
 
@@ -288,20 +316,26 @@ See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
 ### xLLM fixed-width Beam decision
 
-On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to
-`true`. Set it to `false` to use the standard V2 decision path for all
-shapes. Ascend V2 prefers xLLM operators for eligible steps. Intermediate
-Decode uses `beam_search_group` and `select_unshared_kv` for fixed widths
-that are multiples of 8 up to 128, with the same per-parent candidate count.
-The largest copy of the physical BF16 suffix bank must fit in the
-`select_unshared_kv` buffer for each K/V plane. Wider middle-step shapes use
-standard V2 pending device validation. The final Decode uses
-`beam_search_rec_final_select` for aligned result widths (multiples of 32)
-and candidate counts (multiples of 8) that fit its merge buffer. Prefill,
-dynamic schedules, and unsupported shapes use the standard decision path.
+Ascend Beam Decode always uses xLLM XAttention. After the forward pass,
+`gr.npu_xllm_beam_decision` (default `true`) lets the runner use xLLM to
+select surviving beams and reorder their suffix KV. Set it to `false` to
+use the standard ModelRunner V2 decision for every step.
 
-xLLM groups intermediate results by parent. Exact score ties at the selection
-boundary can retain different candidates from the standard stable V2 ordering.
+The xLLM decision operators require 1 to 48 requests and a fixed Beam width
+W. Every step must use the same W and take W candidates per parent. The
+request must also return W sequences. The runner checks each Decode step
+separately against these additional limits.
+
+| Decode step | Width and storage requirements |
+| --- | --- |
+| Intermediate | W is a multiple of 8 up to 128. Each copy of the full physical suffix history must fit in 95 KiB per K/V plane. |
+| Final | W is a multiple of 32 up to 1024. There is no KV copy. |
+
+Prefill and ineligible steps use the standard decision. For example, with
+W = 16 and enough buffer space, xLLM can select intermediate beams while
+the standard decision selects the final results. Exact score ties can
+change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
+for the operator sequence.
 
 ### Full-vocabulary generation
 
@@ -313,12 +347,10 @@ Beam width and increase `gr.max_decode_steps` up to 6. A request's `max_tokens`
 selects its length within that capacity; raising the capacity does not lengthen
 shorter requests.
 
-The Ascend V2 runner reorders suffix KV in workspace buffers sized for the
-configured capacity. See
-[Ascend validation scope](../design/feature/npu_decode_execution.md#validation)
-for the measured model geometry and
-[candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
-for normalization and tie handling.
+See [candidate scores](../design/feature/npu_decode_execution.md#candidate-selection)
+for normalization and tie handling, and
+[Ascend validation](../design/feature/npu_decode_execution.md#validation)
+for the OneRec checks.
 
 ### SID token families without a catalog
 
@@ -382,6 +414,23 @@ artifact, write `table.yaml` and select a catalog per prompt.
 
 For driver/worker serialization and resolved capacities, see the
 [configuration lifecycle](../design/architecture_overview.md#configuration-lifecycle).
+
+## Upgrade saved configurations and Python calls
+
+Ascend Beam Decode needs no backend selector. When upgrading an existing
+deployment, check saved settings on every device, including CUDA snapshots.
+
+- Delete `gr.npu_decode_execution` from YAML and serialized mappings. The
+  parser rejects the key even if the value is `null`. No replacement is needed.
+- Move `additional_config.ascend_gr.stage_lm_head` to `gr.npu_stage_lm_head`
+  in the startup configuration.
+- If an older `GRConfig(...)` call passed the Decode selector as its fifth
+  positional argument, remove it and name the remaining options to prevent
+  a silent shift. For example, replace
+  `GRConfig(None, False, 16, 2, None, False)` with
+  `GRConfig(None, False, 16, 2, npu_xllm_beam_decision=False)`.
+- Remove the `enable_npu_stage_vocab` and `stage_lm_head` arguments from
+  `load_constraint_backend()`, even when their value is `False`.
 
 ## Migrate from `configs/`
 

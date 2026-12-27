@@ -38,8 +38,6 @@ def test_decode_capture_and_clean_fallback(failure: str | None) -> None:
     update_worker_config(worker, beam_worker_decision=True)
 
     worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=1)
-    for group in worker.kv_cache_config.kv_cache_groups:
-        group.kv_cache_spec = SimpleNamespace(block_size=16)
     invalidations = []
 
     def forward(ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:

@@ -254,6 +254,7 @@ def test_dynamic_beam_example_wires_graphs_and_benchmark(
     assert params_kwargs["beam_width"] == 8
     assert params_kwargs["dynamic_beam_widths"] == widths
     assert params_kwargs["result_width"] == 2
+    assert "compilation_config" not in engine_kwargs
     config = engine_kwargs["gr"]
     assert config["beam_width"] == config["candidate_width"] == [8, 8, 8]
     assert config["decode_graph_widths"] == graph_widths

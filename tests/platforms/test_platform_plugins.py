@@ -615,10 +615,9 @@ def test_external_canonical_table_load_and_reload(
 
         blocked = (
             "vllm_gr.constraints.cuda_backend",
-            "vllm_gr.constraints.npu_backend",
-            "vllm_gr.constraints.npu_tables",
             "vllm_gr.ops.cuda",
-            "vllm_gr.ops.npu",
+            "vllm_gr.platforms.npu.candidates",
+            "vllm_gr.platforms.npu.ops",
         )
 
         def is_builtin_backend(name):

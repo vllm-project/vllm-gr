@@ -28,6 +28,7 @@ from tests.e2e.beam_performance_gate import (
     make_baseline,
     make_calibrated_baseline,
     prepare_triples,
+    same_workload_settings,
 )
 from tests.e2e.run_offline_benchmark_npu import verify_graph_execution
 from tests.helpers.baseline import get_baseline_path, read_baseline
@@ -99,7 +100,8 @@ def _prepare(tmp_path: Path, output: Path) -> dict[str, Any]:
         get_baseline_path("beam_v1_performance.json"), accelerator="NVIDIA L4"
     )["reference"]
     settings = {k: setup[k] for k in CROSS_RUNTIME_SETUP_KEYS}
-    if settings != workload["settings"]:
+    inputs = {"settings": settings, "timing_protocol": setup.get("timing_protocol")}
+    if not same_workload_settings(workload, inputs):
         raise ValueError("Beam performance setup differs from the fixed workload")
     if artifact_workload_digest(tmp_path, setup) != workload["fingerprints"]["constraints"]:
         raise ValueError("Beam performance constraints differ from the fixed workload")
@@ -112,7 +114,7 @@ def _prepare(tmp_path: Path, output: Path) -> dict[str, Any]:
         "commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
         ).strip(),
-        "settings": settings,
+        **inputs,
         "fingerprints": workload["fingerprints"],
         "runtime_identities": {k: setup[k] for k in ("artifact_digest", "tokenizer_digest")},
     }

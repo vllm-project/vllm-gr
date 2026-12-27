@@ -38,7 +38,7 @@ def profile_non_kv_memory(
     gc.collect()
     torch.npu.empty_cache()
     after = npu_memory_snapshot(device)
-    # vLLM 0.34 uses actual device consumption plus transient allocator
+    # vLLM uses actual device consumption plus transient allocator
     # peak headroom, avoiding double-counting persistent weight allocations.
     consumed = baseline.free_memory - after.free_memory
     peak_headroom = after.torch_peak - after.torch_allocated

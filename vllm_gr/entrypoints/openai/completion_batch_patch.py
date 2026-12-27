@@ -36,9 +36,9 @@ from vllm_gr.v1.beam.admission import (
     active_sequence_limit,
     beam_limits,
     decode_budget_error,
+    validate_gr_batch_size,
 )
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
-from vllm_gr.v1.engine.beam_admission import validate_gr_batch_size
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -178,6 +178,7 @@ async def _create_completion_batched(
         trace_headers=trace_headers,
         session_id=self._get_session_id(request, raw_request),
         priority=self._get_priority(request, raw_request),
+        data_parallel_rank=self._get_data_parallel_rank(raw_request),
         trie_ids=(getattr(request, "vllm_xargs", None) or {}).get("trie_ids"),
     )
     try:
@@ -374,6 +375,7 @@ def validate_completion_batch_patch() -> str | None:
             "_get_trace_headers",
             "_get_session_id",
             "_get_priority",
+            "_get_data_parallel_rank",
             "beam_search",
         )
         if not hasattr(OpenAIServingCompletion, name)

@@ -86,6 +86,8 @@ def prepare_serving_config(
                 },
             },
         }
+        if backend == "cuda":
+            config["compilation-config"] = {"ir_enable_torch_wrap": False}
         pending_config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
         publishing = True
         pending_config.replace(config_path)

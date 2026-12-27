@@ -32,12 +32,16 @@ from tests.benchmarks.beam_search.beam_recall import (
 from tests.e2e import beam_recall_gate as gate
 from tests.e2e import test_beam_search_recall_npu as ascend
 from tests.helpers.result import write_json
+from vllm_gr.config import gr_config_from_mapping
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
+RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
 
-def test_ascend_recall_config(tmp_path: Path) -> None:
-    config = recall_gr_config(
+
+def test_ascend_recall_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("V1_RECALL_PREFIX_CALIBRATION_PATH", str(tmp_path / "cuda.yaml"))
+    options = recall_gr_config(
         beam_width=128,
         batch_sizes=[1, 2, 4],
         buckets=[],
@@ -46,14 +50,16 @@ def test_ascend_recall_config(tmp_path: Path) -> None:
         tokenizer_digest="sha256:" + "b" * 64,
         device="npu",
     )
-    table = config["constraint_table"]
-    assert isinstance(table, dict) and table["backend"] == "platform"
-    assert config["beam_batch_sizes"] == [1, 2, 4]
-    assert config["decode_graph_batch_size"] == 4
-    assert config["decode_graph_widths"] == [128]
-    assert config["prefill_graph_enabled"] is False
-    assert "prefill_token_buckets" not in config
-    assert config["beam_width"] == config["candidate_width"] == [128] * 3
+    assert "prefill_token_buckets" not in options
+    assert "prefix_calibration_path" not in options
+    config = gr_config_from_mapping({"gr": options, "attention-config": {"backend": "CUSTOM"}})
+    table = config.constraint_config.table
+    assert table is not None and table.backend.value == "platform"
+    assert config.deployment.beam_batch_sizes == (1, 2, 4)
+    assert config.beam_graph_batch_size == 4
+    assert config.beam_graph_widths == (128,)
+    assert config.deployment.prefill_graph_enabled is False
+    assert config.deployment.beam_width == config.deployment.candidate_width == (128,) * 3
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -111,9 +117,14 @@ def recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, An
         metrics = json.loads(path.read_text())
         metrics["runtime_provenance"] = {
             "accelerator": "Ascend test",
-            "runner_classes": ["AscendGRModelRunner"],
+            "vllm": "0.36.0rc0",
+            "runner_classes": [RUNNER],
             "worker_identities": [
-                {"runner": "AscendGRModelRunner", "device": "npu:0", "native_v2": True}
+                {
+                    "runner": RUNNER,
+                    "device": "npu:0",
+                    "native_v2": True,
+                }
             ],
         }
         metrics["batch_counts"] = {"4": 250}
@@ -178,6 +189,8 @@ def test_ascend_recall_gate(
         / ("beam_v1_recall.json" if device == "cuda" else "beam_v1_recall_npu.json"),
     )
     monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(output))
+    # A CUDA experiment requested in the parent environment must not split Ascend.
+    monkeypatch.setenv("V1_RECALL_PARALLEL_GROUPS", "1")
     monkeypatch.setenv("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     monkeypatch.setenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", "12288 16384 22808")
@@ -260,9 +273,21 @@ def test_ascend_rejects_metrics_from_a_different_commit(recording: tuple[Path, A
     "identity",
     [
         None,
-        [{"runner": "LegacyV1", "device": "npu:0", "native_v2": True}],
-        [{"runner": "AscendGRModelRunner", "device": "cuda:0", "native_v2": True}],
-        [{"runner": "AscendGRModelRunner", "device": "npu:0", "native_v2": False}],
+        [{"runner": "other.Runner", "device": "npu:0", "native_v2": True}],
+        [
+            {
+                "runner": RUNNER,
+                "device": "cuda:0",
+                "native_v2": True,
+            }
+        ],
+        [
+            {
+                "runner": RUNNER,
+                "device": "npu:0",
+                "native_v2": False,
+            }
+        ],
     ],
 )
 def test_ascend_rejects_worker_identities_that_contradict_the_replay(

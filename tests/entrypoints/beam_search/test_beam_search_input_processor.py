@@ -88,6 +88,7 @@ def _make_engine(
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, async_scheduling=True),
         watermark_config=None,
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
         parallel_config=parallel_config
         or SimpleNamespace(
             data_parallel_size=1, data_parallel_size_local=1, local_engines_only=False
@@ -97,6 +98,7 @@ def _make_engine(
     # Use native request construction/rank validation without loading a model.
     native: Any = object.__new__(InputProcessor)
     native.vllm_config = config
+    native.lora_config = None
     native.model_config = config.model_config
     native.generation_config_fields = {}
     # Keep native prompt parsing and request construction. Stub the rendering
@@ -118,6 +120,25 @@ def _make_engine(
         abort_gr_session=AsyncMock(),
         release_gr_session=AsyncMock(),
     )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_online_batch_preserves_explicit_zero_on_every_member() -> None:
+    engine = _make_engine()
+    serving = SimpleNamespace(
+        input_processor=SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    )
+    call = OnlineBeamSearchRequest(
+        prompts=([1, 2], [3, 4]),
+        request_id="cmpl-0",
+        params=BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True),
+        data_parallel_rank=0,
+    )
+    batch = asyncio.run(BeamSearchInputProcessor(engine).process_online_inputs(serving, call))
+    requests = [item.request for item in batch.items]
+    assert [request.data_parallel_rank for request in requests] == [0, 0]
+    assert [request.external_req_id for request in requests] == ["cmpl-0", "cmpl-0"]
+    assert requests[0].request_id == batch.batch_id != requests[1].request_id
 
 
 @pytest.mark.parametrize("disable_randomization", ["0", "1"])  # type: ignore[misc]
@@ -152,7 +173,7 @@ def test_online_request_preserves_native_external_id_routing(
     batches = asyncio.run(prepare())
     internal_ids = [batch.batch_id for batch in batches]
     assert len(set(internal_ids)) == 3
-    output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
     for batch in batches:
         request = batch.items[0].request
         assert request.request_id == batch.batch_id

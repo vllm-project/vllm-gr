@@ -16,7 +16,7 @@ this deployment path; Ascend-specific gRPC validation remains undocumented.
 | Resource | Update behavior |
 | --- | --- |
 | Checkpoint | Pause and drain each group of instances, load compatible weights, then resume. |
-| Catalog | Switch the constraint table while the CUDA asynchronous Beam service stays online. |
+| Catalog | Replace the canonical table during asynchronous Beam serving on CUDA or Ascend. See [when requests use the new version](../design/feature/weight_update.md#online-catalog-replacement). |
 
 <a id="user-configuration-example"></a>
 

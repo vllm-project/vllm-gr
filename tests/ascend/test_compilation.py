@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -18,7 +19,7 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
 def test_platform_uses_native_compilation_without_acl_graph() -> None:
-    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     from vllm_gr.platforms.npu import compilation
     from vllm_gr.platforms.npu.platform import AscendPlatform
@@ -35,14 +36,13 @@ def test_platform_uses_native_compilation_without_acl_graph() -> None:
         ),
         cache_config=SimpleNamespace(user_specified_block_size=False, block_size=128),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
-        compilation_config=SimpleNamespace(
+        compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE,
-            cudagraph_mode=None,
-            backend=AscendPlatform.get_compile_backend(),
             use_inductor_graph_partition=False,
             splitting_ops=[],
         ),
     )
+    config.compilation_config.backend = AscendPlatform.get_compile_backend()
     AscendPlatform.apply_config_platform_defaults(config)
     AscendPlatform.check_and_update_config(config)
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
@@ -54,19 +54,35 @@ def test_platform_uses_native_compilation_without_acl_graph() -> None:
 
 
 def test_non_eager_native_defaults_to_piecewise() -> None:
-    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
     from vllm_gr.platforms.npu.platform import AscendPlatform
 
     config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=False),
-        compilation_config=SimpleNamespace(mode=None, cudagraph_mode=None),
+        compilation_config=CompilationConfig(),
     )
     AscendPlatform.apply_config_platform_defaults(config)
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
     assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
     assert AscendPlatform.support_static_graph_mode()
     assert AscendPlatform.get_static_graph_wrapper_cls().endswith("AscendPiecewiseGraphWrapper")
+
+
+def test_native_defaults_preserve_explicit_graph_mode() -> None:
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
+    from vllm_gr.platforms.npu.platform import AscendPlatform
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+    )
+    AscendPlatform.apply_config_platform_defaults(config)
+    assert config.compilation_config.mode == CompilationMode.NONE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
 
 
 def test_piecewise_platform_preserves_native_attention_splitting() -> None:
@@ -137,6 +153,55 @@ def vendor(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     return observed
 
 
+def test_jit_only_applies_to_vllm_compiled_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from vllm.compilation import wrapper
+    from vllm.config import CompilationMode
+
+    from vllm_gr.platforms.npu import compilation
+
+    class Wrapped(torch.nn.Module, wrapper.TorchCompileWithNoGuardsWrapper):  # type: ignore[misc]
+        def __init__(self, config: Any) -> None:
+            torch.nn.Module.__init__(self)
+            self.compilation_config = config
+            self._allow_aot_compile = True
+            wrapper.TorchCompileWithNoGuardsWrapper.__init__(self)
+
+    def config_for(backend: str) -> Any:
+        return SimpleNamespace(
+            backend=backend,
+            mode=CompilationMode.VLLM_COMPILE,
+            init_backend=Mock(return_value="eager"),
+            dynamic_shapes_config=SimpleNamespace(evaluate_guards=False, type=None),
+        )
+
+    target = config_for(compilation.COMPILER_PATH)
+    other = config_for("eager")
+    current = SimpleNamespace(
+        compilation_config=target,
+        observability_config=SimpleNamespace(enable_layerwise_nvtx_tracing=False),
+    )
+    monkeypatch.setattr(wrapper, "get_current_vllm_config", lambda: current)
+    monkeypatch.setattr(wrapper.envs, "VLLM_USE_BYTECODE_HOOK", False)
+    monkeypatch.setattr(wrapper.envs, "VLLM_USE_STANDALONE_COMPILE", False)
+    monkeypatch.setattr(wrapper.envs, "VLLM_USE_AOT_COMPILE", True)
+    monkeypatch.setattr(torch, "compile", Mock())
+    cls = wrapper.TorchCompileWithNoGuardsWrapper
+    original = cls.__init__
+    with compilation.jit_model_construction(target):
+        assert not Wrapped(target)._allow_aot_compile
+        assert target.init_backend.call_args.kwargs["use_aot_compile"] is False
+        current.compilation_config = other
+        assert Wrapped(other)._allow_aot_compile
+        assert other.init_backend.call_args.kwargs["use_aot_compile"] is True
+    assert cls.__init__ is original
+    with pytest.raises(RuntimeError, match="load failed"):
+        with compilation.jit_model_construction(target):
+            raise RuntimeError("load failed")
+    assert cls.__init__ is original
+
+
 def test_compiler_keeps_live_inputs_without_disk_artifacts(
     tmp_path: Path, vendor: list[Any]
 ) -> None:
@@ -182,6 +247,7 @@ def test_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
     factors = compilation.AscendCompiler().compile_factors(None)
     assert factors["torch_npu"] == "2.10.0.post7"
     assert factors["triton_ascend"] == "3.6.0.post2"
+    assert "soc.py" in factors["qkv_fusion_sources"]
     assert factors["cann"] == "9.3.0"
     assert factors["compiler_options"] == compilation.COMPILER_OPTIONS
 
@@ -233,11 +299,71 @@ def test_fixed_compile_range_preserves_concrete_fake_tensor_geometry() -> None:
         assert all(type(dim) is int for dim in geometry)
         assert geometry == (7, 9, 11, 1, 2)
 
+    # Torch 2.14 preserves concrete dimensions across fake modes. Start
+    # with a symbolic tensor for the dynamic range, as Dynamo does.
+    symbolic = source.from_tensor(torch.empty(7, 9))
+    assert isinstance(symbolic.shape[0], torch.SymInt)
     dynamic_target = FakeTensorMode(shape_env=ShapeEnv())
     with dynamic_target:
-        dynamic = compilation._normalize_inputs([value], Range(start=1, end=8))[0]
+        dynamic = compilation._normalize_inputs([symbolic], Range(start=1, end=8))[0]
         assert dynamic.fake_mode is dynamic_target
         assert isinstance(dynamic.shape[0], torch.SymInt)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "soc,dtype,head_size,enabled",
+    [
+        (220, torch.float16, 128, True),
+        (225, torch.bfloat16, 128, True),
+        (260, torch.bfloat16, 128, True),
+        (260, torch.float16, 128, True),
+        (260, torch.float32, 128, False),
+        (260, torch.bfloat16, 256, False),
+        (250, torch.bfloat16, 128, False),
+        (None, torch.bfloat16, 128, False),
+    ],
+)
+def test_qkv_fusion_registration(
+    monkeypatch: pytest.MonkeyPatch,
+    soc: int | None,
+    dtype: torch.dtype,
+    head_size: int,
+    enabled: bool,
+) -> None:
+    from vllm.config import CompilationConfig
+
+    from vllm_gr.platforms.npu import compilation, qkv_fusion
+
+    npu = SimpleNamespace(
+        is_initialized=lambda: soc is not None, get_soc_version=Mock(return_value=soc)
+    )
+    monkeypatch.setattr(compilation, "torch", SimpleNamespace(npu=npu))
+    layer = SimpleNamespace(num_heads=16, num_kv_heads=8, head_size=head_size)
+    layers = Mock(return_value={"attn": layer})
+    register = Mock()
+    monkeypatch.setattr(qkv_fusion, "get_layers_from_vllm_config", layers)
+    monkeypatch.setattr(qkv_fusion, "register_qkv_pattern", register)
+
+    text = SimpleNamespace(model_type="qwen3", rms_norm_eps=1e-6)
+    device = torch.device("cpu")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=dtype, hf_text_config=text),
+        compilation_config=CompilationConfig(),
+        device_config=SimpleNamespace(device=device),
+    )
+    manager = compilation.AscendPassManager()
+    manager.configure(config)
+    if soc is None:
+        npu.get_soc_version.assert_not_called()
+    if not enabled:
+        assert not manager.passes
+        register.assert_not_called()
+        return
+
+    (fusion,) = manager.passes
+    assert isinstance(fusion, qkv_fusion.QkNormRopeFusionPass)
+    assert fusion.geometries == ((2048, 1024),)
+    register.assert_called_once_with(fusion.patterns, 2048, 1024, 1e-6, dtype, device)
 
 
 def test_post_grad_manager_accepts_vendor_hook_contract(vendor: list[Any]) -> None:

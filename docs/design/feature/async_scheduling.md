@@ -27,8 +27,7 @@ so the EngineCore recheck is idempotent. Return `None` for other classes.
 GR writes the path to an engine-local scheduler config. Keep the mixin first
 and inherit its `schedule()` so GR admission wraps one vendor pass through
 `super()`. Verify the vendor's queue, cancellation and completion behavior
-before opting in. Undeclared custom schedulers, including Ascend's
-batch-job-aware and short-request-first policies, fail at Beam startup.
+before opting in. Undeclared custom schedulers fail at Beam startup.
 
 ### Batch ownership
 
@@ -101,8 +100,10 @@ rows. See [Ascend Decode execution](npu_decode_execution.md).
 
 EngineCore delivers the terminal result after issued stages drain and the
 worker confirms release for the matching session and owner generation. On
-Ascend, final sampling builds the result, releases the Beam state and sets
-`resources_released` in the same receipt. If stages have drained but the worker
+Ascend, final sampling starts the device-to-host copy. When the consumer calls
+[`get_output()`](../../../vllm_gr/platforms/npu/async_output.py), it waits for
+the copy event, formats the result, releases the session and sets
+`resources_released` in the receipt. If stages have drained but the worker
 still owns resources, the scheduler issues a zero-token cleanup and waits for
 its acknowledgement. The native member requests are then finished and
 suppressed; the frontend-visible finish reason is synthesized as `LENGTH` on

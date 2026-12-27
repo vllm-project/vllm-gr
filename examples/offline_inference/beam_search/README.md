@@ -17,8 +17,9 @@ or download the snapshot. On CUDA, use the default backend.
 python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-CUDA uses ModelRunner V2. On Ascend A2, add
-`--constraint-backend npu --execution eager` in the native Ascend environment.
+CUDA uses ModelRunner V2. On Ascend A2,
+[enable the native plugins](../../../docs/getting_started/installation/npu.md#verify-the-runtime)
+and add `--constraint-backend npu --execution eager` to the command.
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -243,6 +244,9 @@ Save the same mapping as YAML for other applications. On native Ascend,
 ```yaml
 attention-config:
   backend: CUSTOM
+# CUDA OneRec only. Omit this block on Ascend.
+compilation-config:
+  ir_enable_torch_wrap: false
 gr:
   beam_graph_enabled: true
   worker_decision: true
@@ -505,13 +509,9 @@ hands off token IDs and performs a fresh Beam Prefill, without cross-phase KV
 reuse. The JSON output includes raw generated thinking IDs, effective handed-off
 IDs, truncation status, per-row context lengths and final Beam results.
 
-These are functional examples, with no performance threshold or recommendation
-quality improvement claimed. Optional existing timing/profiling arguments are
-diagnostics. Change `--execution eager` to `--execution graph` to request the
-existing NPU graph path; normal runtime fallbacks remain applicable. A graph
-configuration or a SID Decode replay does not prove FULL Prefill replay, and
-this feature does not extend Prefill graph coverage. CUDA hardware validation
-of the combined workflow is not included.
+These examples demonstrate the workflow. Use timing and profiling for
+diagnostics only. CUDA hardware validation of the combined workflow is
+not included.
 
 ### NPU graph correctness regression
 
@@ -526,7 +526,9 @@ The focused CPU tests cover flat EngineArgs B=1/2/4 preservation, Prefill-only
 example output, native NONE/PIECEWISE/FULL shape misses, and captured-context
 reuse across B=2 -> B=1 -> B=2. They do not load a model or execute NPU kernels.
 
-On a configured Ascend server, run the opt-in public-API regression:
+With the [Ascend runtime and plugins enabled](../../../docs/getting_started/installation/npu.md#verify-the-runtime),
+run the opt-in
+[public API regression](../../../tests/e2e/test_onerec_public_api_npu.py).
 
 ```bash
 VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
@@ -534,20 +536,22 @@ VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
   tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
 ```
 
-This test uses W=8, N=3 and a small catalog, loads eager, native-without-Beam-FULL
-and graph engines sequentially, then checks B=2 -> B=1 -> B=2 on the same graph
-Worker. By default it uses two **different raw 127-token prompts**. The API adds
-one SID begin token to each, giving **128+128=256 actual Prefill tokens** (not
-two raw 128-token prompts, which would give 258). The test subprocess enables
-independent Prefill graphs with buckets `[128, 256]`, overriding inherited
-Prefill bucket settings for this bounded regression. It checks actual input
-IDs/positions, request lengths, and a real `{"256": 1}` Prefill replay delta;
-native compilation and Beam FULL Decode remain enabled. Captured B=2 outputs must
-match the eager B=2 baseline (ordered tokens; scores within `abs=1e-4, rel=1e-5`).
-The uncaptured B=1 must remain valid without Beam FULL replay; cross-B exact
-determinism is not asserted. Captured context/KV/state-buffer addresses must stay
-unchanged, replay must resume for the final B=2, and N=1 must finish without Decode
-dispatches. This is a correctness test, not a profile or performance measurement.
+The test runs OneRec in FP16 with beam width 8 and a three-level catalog.
+It starts eager, PIECEWISE Decode and FULL Decode engines in sequence. The
+default Prefill token buckets are `[128, 165, 256]`.
+
+- For B=2 -> B=1 -> B=2, the API adds one SID begin token to each distinct
+  127-token prompt. The test checks input IDs, positions and lengths. It
+  expects TND Prefill replay at 256, 128 and 256 tokens, with stable captured
+  buffer addresses across the switches.
+- For B=5 and B=8, each prompt has 33 tokens including the SID begin token.
+  B=5 replays the 165-token Prefill graph. B=8 exceeds the largest bucket
+  and runs Prefill without TND replay.
+- For each batch size, both Decode steps on the FULL engine must replay
+  without fallback. Ordered tokens must match eager execution at the same
+  batch size, with score tolerances of `abs=1e-4` and `rel=1e-5`.
+- The table requires three generated tokens. The engine rejects requests
+  for one or two tokens before dispatch.
 
 #### Open precision limitation: NPU-PREFILL-PADDING-001
 
@@ -566,8 +570,8 @@ VLLM_GR_TEST_PADDED_PREFILL=1 \
   tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
 ```
 
-The padded test sets `gr.prefill_token_buckets: [384]`.
-The default regression exercises a different, exact 256-token batch.
+The padded test uses a 384-token bucket for the 290-token B=2 batch.
+It runs in FP16, so it cannot establish BF16 parity.
 
 ### Measure latency without profiling
 

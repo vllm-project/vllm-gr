@@ -28,18 +28,17 @@ def unexpected_platform_resolution():
     raise AssertionError("shared attention import must not resolve hardware")
 
 vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
-import vllm_gr.ops.npu
+import vllm_gr.platforms.npu.ops
 import vllm_gr.v1.attention.backends.beam_attn
-import vllm_gr.v1.worker.npu.v2.beam_state
-import vllm_gr.v1.worker.npu.v2.candidates
+import vllm_gr.platforms.npu.beam_state
+import vllm_gr.platforms.npu.candidates
 
-assert "vllm_gr.ops.npu.beam_kernel" not in sys.modules
-assert "vllm_gr.ops.npu.candidate_topk" not in sys.modules
+assert "vllm_gr.platforms.npu.ops.beam_kernel" not in sys.modules
+assert "vllm_gr.platforms.npu.ops.candidate_topk" not in sys.modules
 assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
-assert "vllm_gr.v1.attention.backends.ascend_v2" not in sys.modules
+assert "vllm_gr.platforms.npu.attention" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
-assert "vllm_gr.v1.attention.backends.ascend.cascade" not in sys.modules
-assert "vllm_gr.v1.attention.backends.ascend.xattention" not in sys.modules
+assert "vllm_gr.platforms.npu.ops.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -48,21 +47,6 @@ assert "vllm_gr.v1.attention.backends.ascend.xattention" not in sys.modules
         capture_output=True,
         text=True,
     )
-
-
-def test_ascend_decode_choices_are_engine_local(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
-
-    auto = SimpleNamespace(additional_config={})
-    explicit = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
-    )
-    monkeypatch.setattr(beam_ops, "is_available", lambda: True)
-    assert engine_mode(auto) == "xllm"
-    assert engine_mode(explicit) == "cascade"
-    assert engine_mode(None) == "cascade"
-    assert engine_mode(auto) == "xllm"
 
 
 def test_forward_preserves_cache_and_attention_arguments(

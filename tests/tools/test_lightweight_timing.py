@@ -25,7 +25,6 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
         "vllm_gr/__init__.py": "",
         "vllm_gr/v1/__init__.py": "",
         "vllm_gr/v1/beam/__init__.py": "",
-        "vllm_gr/v1/worker/__init__.py": "",
         "vllm_gr/v1/beam/beam_decision.py": (
             "def run_beam_decision_candidates():\n    return 'legacy'\n"
         ),
@@ -36,6 +35,7 @@ def test_beam_worker_decision_probe(tmp_path: Path, scenario: str) -> None:
         "assert run_beam_decision_candidates() == 'legacy'\n"
     )
     if scenario == "preloaded-runner":
+        files["vllm_gr/v1/worker/__init__.py"] = ""
         files["vllm_gr/v1/worker/npu/__init__.py"] = ""
         files["vllm_gr/v1/worker/npu/beam_decision.py"] = files.pop(
             "vllm_gr/v1/beam/beam_decision.py"
@@ -79,12 +79,7 @@ for kind, fused in [('prefill', False), ('decode', False), ('decode', True)]:
 runner.shutdown()
 """
     elif scenario == "dependency-absent":
-        files.update(
-            {
-                "vllm_gr/v1/worker/npu/__init__.py": "",
-                "vllm_gr/v1/worker/npu/beam_decision.py": "import missing_timing_probe_dependency\n",
-            }
-        )
+        files["vllm_gr/v1/beam/decision.py"] = "import missing_timing_probe_dependency\n"
     for name, source in files.items():
         path = checkout / name
         path.parent.mkdir(parents=True, exist_ok=True)

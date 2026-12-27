@@ -9,7 +9,7 @@ import torch
 
 from vllm_gr.logger import init_logger
 
-logger = init_logger("vllm_gr.utils.npu_adapter")
+logger = init_logger(__name__)
 
 
 def is_npu_available() -> bool:

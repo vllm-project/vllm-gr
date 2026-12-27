@@ -150,20 +150,9 @@ def test_catalog_rejects_invalid_or_empty_input_without_overwriting_output(
 
 
 def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
-    before: list[dict[str, Any]] = [{"gr_prefill_dispatches": {}}]
-    after: list[dict[str, Any]] = [
-        {
-            "runner": "GPURunner",
-            "gr_prefill_buckets": [16],
-            "gr_prefill_captures": [[16, 4]],
-            "gr_prefill_kv_bounds": {"16:4": 8192},
-            "gr_prefill_dispatches": {"replay:4": 2},
-        }
-    ]
-    assert graph_delta(before, after, 2)["expected_b4_replays"] == 2
-    after[0]["gr_prefill_dispatches"] = {"replay:4": 1, "fallback:4:no_graph": 1}
-    with pytest.raises(RuntimeError, match="expected 2 replays"):
-        graph_delta(before, after, 2)
+    missing_shapes = {"gr_prefill_dispatches": {"replay:4": 2}}
+    with pytest.raises(RuntimeError, match="native V2"):
+        graph_delta([missing_shapes], [missing_shapes], 2)
 
     v2: dict[str, Any] = {
         "runner": "CudaGRModelRunnerV2",
@@ -275,12 +264,8 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     token_budget = 22808
     buckets = recall_prefill_buckets(token_budget)
     assert buckets[-2:] == [22528, 23040]
-    assert recall_runtime_prefill_buckets(buckets, token_budget, "0.30.0") == buckets
-    assert recall_runtime_prefill_buckets(buckets, token_budget, "0.34.0+cu130") == [
-        *buckets[:-1],
-        token_budget,
-    ]
-    assert recall_runtime_prefill_buckets([16, 4352], 8192, "0.34.0") == [16, 4352]
+    assert recall_runtime_prefill_buckets(buckets, token_budget) == [*buckets[:-1], token_budget]
+    assert recall_runtime_prefill_buckets([16, 4352], 8192) == [16, 4352]
     artifact = tmp_path / "catalog.safetensors"
     options = recall_gr_config(
         beam_width=128,

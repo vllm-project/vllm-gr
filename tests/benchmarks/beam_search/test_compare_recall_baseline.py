@@ -368,4 +368,32 @@ def test_different_tasks_dipping_in_different_rounds_do_not_fail(
     assert failures == []
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("version", ["0.36.0rc0+cu130", "0.36.0", "0.37.0"])  # type: ignore[misc]
+def test_compiled_cuda_recall_requires_effective_ir_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    from benchmarks.beam_search.compare_recall_baseline import _task_result
+
+    make_repeated_results(tmp_path, monkeypatch, native_v2=True)
+    run = tmp_path / "runs/run-01"
+    path = next((run / "video").glob("*_bs4_1000.json"))
+    metrics = json.loads(path.read_text())
+    metrics["engine_config"]["compilation_config"] = {"ir_enable_torch_wrap": False}
+    metrics.pop("effective_ir_enable_torch_wrap", None)
+    metrics["runtime_provenance"]["vllm"] = version
+    for override in (
+        {},
+        {"effective_ir_enable_torch_wrap": True},
+        {"effective_ir_enable_torch_wrap": None},
+        {"effective_ir_enable_torch_wrap": 0},
+    ):
+        path.write_text(json.dumps({**metrics, **override}))
+        with pytest.raises(ValueError, match="effective_ir_enable_torch_wrap"):
+            _task_result(run, "video", "cuda")
+    metrics["effective_ir_enable_torch_wrap"] = False
+    path.write_text(json.dumps(metrics))
+    assert _task_result(run, "video", "cuda")["effective_ir_enable_torch_wrap"] is False
+
+
 pytestmark = pytest.mark.cpu_test

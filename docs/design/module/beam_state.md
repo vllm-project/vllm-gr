@@ -16,7 +16,7 @@ dispatch and retirement.
 | Component | Responsibility |
 | --- | --- |
 | `BeamSearchState` | Request-local counters, active masks, current token and parent indices, append-only per-layer history and completed records. |
-| `BeamDecisionBuffers` | Sequence and score allocations aliased by Beam state, plus `group_token_num` and the host-side `worker_decode_steps`. |
+| `BeamDecisionBuffers` | Sequence and score buffers shared with Beam state, plus `group_token_num` for CUDA group prefix sums. |
 | `BeamPostprocessWorkspace` | Candidate selection and state update scratch. Prewarmed once after model load; device bytes count toward `model_memory_usage`. |
 | `BeamAttentionContext` | Worker-level singleton owning KV pools, the session registry, suffix buffers and device step buffers. |
 | `BeamSearchSession` | Per-request facade exposing `is_active`, `beam_width`, `decode_step`, `pools` and the suffix buffers. |
@@ -41,12 +41,12 @@ cumulative scores, request-local parent history and validity masks in
 request-major order, with no host token readback. The standard path uses
 `advance_beams` and gathers parent KV before the next Decode.
 
-On non-terminal fixed-width xLLM Decode steps, `select_xllm_beams` groups
-survivors by parent and returns their parent indices and group prefix sums
-in a `BeamDecision`. The runner passes those values to `reorder_xllm_suffix`
-to reorder the suffix KV bank in place. The terminal step returns paths in
-score order and skips KV reordering.
-The terminal output includes parent Beam indices when requested.
+On [eligible intermediate Decode steps](../../configuration/README.md#xllm-fixed-width-beam-decision),
+`select_xllm_beams` groups survivors by parent and returns their parent
+indices and group prefix sums in a `BeamDecision`. The runner passes those
+values to `reorder_xllm_suffix` to reorder the suffix KV bank in place.
+The final step skips KV reordering and returns paths in score order,
+including parent Beam indices when requested.
 
 ## Stage ordering and completion
 
@@ -77,11 +77,11 @@ The worker starts with one row per request in Prefill and expands each
 request into its retained beam rows for Decode. Candidate selection returns
 the next tokens and their request-local parents. Fixed-width and dynamic
 width execution both apply the needed KV reorder before the next Decode.
-The runner constructs terminal output in request order. See
-[Ascend Beam Decode execution](../feature/npu_decode_execution.md#kv-reorder)
-for the suffix KV gather and
-[attention backend selection](../feature/npu_decode_execution.md#attention-backend-selection)
-for the fused and cascade paths.
+The runner constructs terminal output in request order. See how
+[XAttention](../feature/npu_decode_execution.md#attention-backend-selection)
+reads the shared prompt and each beam's suffix, and how
+[KV reorder](../feature/npu_decode_execution.md#kv-reorder) preserves parent
+history.
 
 ## Streams, graphs and retirement
 

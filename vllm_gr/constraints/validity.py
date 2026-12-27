@@ -33,25 +33,49 @@ def constraint_candidate_counts(
             device=device,
         )
 
+    _, counts = constraint_prefix_ranges(
+        rows,
+        prefix1_offsets,
+        prefix1_pair_keys,
+        prefix2_value_offsets,
+        current_step=current_step,
+        vocab_size=vocab_size,
+    )
+    return counts.to(torch.int64)
+
+
+def constraint_prefix_ranges(
+    rows: torch.Tensor,
+    prefix1_offsets: torch.Tensor,
+    prefix1_pair_keys: torch.Tensor,
+    prefix2_value_offsets: torch.Tensor,
+    *,
+    current_step: int,
+    vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return CSR starts and lengths for flattened prefixes, with zero length for invalid rows."""
     first = rows[:, 0].to(torch.int64)
     first_valid = (first >= 0) & (first < vocab_size)
-    safe_first = first.clamp(0, max(vocab_size - 1, 0))
     if current_step == 1:
-        counts = prefix1_offsets[safe_first + 1] - prefix1_offsets[safe_first]
-        return torch.where(first_valid, counts, torch.zeros_like(counts)).to(torch.int64)
+        positions = first.clamp(0, max(vocab_size - 1, 0))
+        offsets = prefix1_offsets
+        valid = first_valid
+    else:
+        if prefix1_pair_keys.numel() == 0 or prefix2_value_offsets.numel() < 2:
+            empty = torch.zeros_like(first)
+            return empty, empty
+        # Invalid tokens can encode the same key as a valid pair.
+        second = rows[:, 1].to(torch.int64)
+        valid = first_valid & (second >= 0) & (second < vocab_size)
+        queries = row_pair_keys(first, second, vocab_size)
+        positions = torch.searchsorted(prefix1_pair_keys, queries)
+        positions = positions.clamp_max(prefix1_pair_keys.numel() - 1)
+        valid = valid & (prefix1_pair_keys.index_select(0, positions) == queries)
+        offsets = prefix2_value_offsets
 
-    second = rows[:, 1].to(torch.int64)
-    prefix_valid = first_valid & (second >= 0) & (second < vocab_size)
-    if prefix1_pair_keys.numel() == 0:
-        return torch.zeros(row_count, dtype=torch.int64, device=device)
-
-    queries = row_pair_keys(first, second, vocab_size)
-    positions = torch.searchsorted(prefix1_pair_keys, queries, right=False)
-    in_range = positions < prefix1_pair_keys.numel()
-    safe_positions = positions.clamp(0, prefix1_pair_keys.numel() - 1)
-    found = in_range & (prefix1_pair_keys[safe_positions] == queries)
-    counts = prefix2_value_offsets[safe_positions + 1] - prefix2_value_offsets[safe_positions]
-    return torch.where(prefix_valid & found, counts, torch.zeros_like(counts)).to(torch.int64)
+    begins = offsets.index_select(0, positions)
+    counts = offsets.index_select(0, positions + 1) - begins
+    return begins, counts.masked_fill(~valid, 0)
 
 
 def valid_mask_from_counts(counts: torch.Tensor, top_k: int) -> torch.Tensor:
@@ -65,4 +89,4 @@ def valid_mask_from_counts(counts: torch.Tensor, top_k: int) -> torch.Tensor:
     return positions.unsqueeze(0).lt(counts.clamp(min=0, max=top_k).unsqueeze(1)).contiguous()
 
 
-__all__ = ["constraint_candidate_counts", "valid_mask_from_counts"]
+__all__ = ["constraint_candidate_counts", "constraint_prefix_ranges", "valid_mask_from_counts"]

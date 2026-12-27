@@ -454,7 +454,7 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 def test_piecewise_decode_positions_fit_short_context(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from vllm_gr.ops import sliced_logits
+    from vllm_gr.models import qwen3
     from vllm_gr.platforms.npu import piecewise_graph
 
     manager = _multi_batch_graph_manager(
@@ -476,7 +476,7 @@ def test_piecewise_decode_positions_fit_short_context(
         is_attention_compiled_piecewise=lambda: True,
         cudagraph_capture_sizes=[32],
     )
-    monkeypatch.setattr(sliced_logits, "uses_direct_qwen_logits", lambda _: True)
+    monkeypatch.setattr(qwen3, "uses_native_qwen3_logits", lambda _: True)
     monkeypatch.setattr(piecewise_graph, "capture_piecewise", lambda *_: nullcontext())
     manager.piecewise_shape = manager._piecewise_shape(config)
     assert manager.piecewise_shape == (1, 32)
@@ -521,9 +521,11 @@ def test_prefill_capacity_is_batched_but_user_kv_is_single_request(graph_module:
 
 
 def _profile_setup(manager: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float16)
+    manager.runner.vllm_config.cache_config = SimpleNamespace(kv_cache_layout="LBNHC")
     npu = Mock()
     npu.mem_get_info.side_effect = [(4096, 8192), (3584, 8192)]
     monkeypatch.setattr(torch, "npu", npu, raising=False)
@@ -533,7 +535,7 @@ def _profile_setup(manager: Any, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
     manager.runner.vllm_config.compilation_config = SimpleNamespace(
         static_forward_context={"layer": layer}
     )
-    return spec, layer
+    return FullAttentionManager.layer_config(spec), layer
 
 
 @pytest.mark.parametrize(
@@ -543,7 +545,7 @@ def test_profile_counts_capture_once_and_restores_kv(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch, decode: str | None, prefill: bool
 ) -> None:
     manager = _multi_batch_graph_manager(graph_module, prefill=prefill)
-    spec, layer = _profile_setup(manager, monkeypatch)
+    config, layer = _profile_setup(manager, monkeypatch)
     if decode != "full":
         manager.decode_shapes = ()
     if decode == "piecewise":
@@ -563,7 +565,8 @@ def test_profile_counts_capture_once_and_restores_kv(
 
     manager._capture = capture
     assert (
-        manager.reserved_bytes({"layer": spec}) == manager.extra_blocks * spec.page_size_bytes + 512
+        manager.reserved_bytes({"layer": config})
+        == manager.extra_blocks * config.spec.page_size_bytes + 512
     )
     assert len(captured) == len(manager.decode_shapes) + len(manager.bsnd_specs) + len(
         manager.buckets
@@ -578,6 +581,58 @@ def test_profile_counts_capture_once_and_restores_kv(
     assert not manager._has_graph_resources() and not manager.captured
     with pytest.raises(RuntimeError, match="persistent KV"):
         manager.capture_startup()
+
+
+def test_profile_binds_every_layer_and_restores_after_failure(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _multi_batch_graph_manager(graph_module, prefill=True)
+    config, first = _profile_setup(manager, monkeypatch)
+    previous = object()
+    second = SimpleNamespace(kv_cache=previous)
+    second.bind_kv_cache = lambda value: setattr(second, "kv_cache", value)
+    manager.runner.vllm_config.compilation_config.static_forward_context["second"] = second
+    configs = {"layer": config, "second": config}
+
+    def capture() -> None:
+        cache = manager.runner.kv_cache
+        assert cache.num_blocks == 0
+        assert first.kv_cache is cache.caches["layer"]
+        assert second.kv_cache is cache.caches["second"]
+        assert first.kv_cache is not second.kv_cache
+        assert first.kv_cache.nbytes == manager.extra_blocks * config.spec.page_size_bytes
+
+    manager._capture_graphs = capture
+    assert (
+        manager.reserved_bytes(configs)
+        == 2 * manager.extra_blocks * config.spec.page_size_bytes + 512
+    )
+    assert first.kv_cache is None and second.kv_cache is previous
+    getattr(torch, "npu").mem_get_info.side_effect = [(4096, 8192)]
+    manager._capture_graphs = Mock(side_effect=RuntimeError("capture failed"))
+    with pytest.raises(RuntimeError, match="capture failed"):
+        manager.reserved_bytes(configs)
+    assert first.kv_cache is None and second.kv_cache is previous
+    assert manager.runner.kv_cache is None and not manager._has_graph_resources()
+
+
+def test_profile_rejects_incompatible_layers_before_binding(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    manager = _multi_batch_graph_manager(graph_module, prefill=True)
+    config, layer = _profile_setup(manager, monkeypatch)
+    with pytest.raises(ValueError, match="requires KV layers"):
+        manager.reserved_bytes({})
+    other = replace(config, spec=replace(config.spec, num_kv_heads=2))
+    with pytest.raises(NotImplementedError, match="homogeneous"):
+        manager.reserved_bytes({"layer": config, "other": other})
+    manager.runner.vllm_config.cache_config.kv_cache_layout = "HND"
+    with pytest.raises(NotImplementedError, match="LBNHC"):
+        manager.reserved_bytes({"layer": config})
+    assert layer.kv_cache is None and manager.runner.kv_cache is None
+    assert not manager._has_graph_resources()
 
 
 def test_native_startup_plan_reuses_only_a_completed_matching_budget(
@@ -609,7 +664,7 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
         w.init_snapshot = SimpleNamespace(free_memory=free)
         w.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
         w._kv_budget, w._save_kv_plan = None, False
-        w.model_runner = Mock(graph_manager=manager)
+        w.model_runner = Mock(graph_manager=manager, constraint_backend=None)
         w.model_runner.postprocessing_memory_bytes.return_value = 32
         w.model_runner.beam_execution.suffix_memory_bytes.return_value = 50
         w.model_runner.graph_reserved_bytes.return_value = 40
@@ -667,7 +722,7 @@ def test_failed_profile_sync_keeps_temporary_kv_until_safe(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = _multi_batch_graph_manager(graph_module)
-    spec, layer = _profile_setup(manager, monkeypatch)
+    config, layer = _profile_setup(manager, monkeypatch)
     graph = Mock()
 
     def capture(entry: Any, metadata: Any) -> None:
@@ -680,7 +735,7 @@ def test_failed_profile_sync_keeps_temporary_kv_until_safe(
         side_effect=[None, RuntimeError("sync failed"), RuntimeError("still busy")]
     )
     with pytest.raises(RuntimeError, match="sync failed"):
-        manager.reserved_bytes({"layer": spec})
+        manager.reserved_bytes({"layer": config})
     assert layer.kv_cache is manager.runner.kv_cache.caches["layer"]
     graph.reset.assert_not_called()
     manager.runner.synchronize.side_effect = None

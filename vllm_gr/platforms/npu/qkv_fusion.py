@@ -14,6 +14,8 @@ from vllm.config import get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_gr.models import model_features
+
 
 def _fused_qkv(
     qkv: torch.Tensor,
@@ -81,8 +83,6 @@ def _trace_qkv_pattern(*args, **kwargs):
 
 
 def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
-    q_heads, kv_heads = q_size // 128, kv_size // 128
-
     def pattern(qkv, q_weight, k_weight, cos_sin_cache, positions):
         try:
             q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -97,8 +97,10 @@ def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
                 return torch.ops.npu.npu_rms_norm.default(x, weight)[0]
             return torch.ops.npu.npu_rms_norm.default(x, weight, eps)[0]
 
-        q_norm = norm(q.reshape(tokens, q_heads, 128), q_weight).reshape(tokens, q_size)
-        k_norm = norm(k.reshape(tokens, kv_heads, 128), k_weight).reshape(tokens, kv_size)
+        # Match Qwen3's view before RMSNorm. Tracing reshape here resolves -1
+        # to a concrete head count, unlike the inferred dimension in the FX graph.
+        q_norm = norm(q.view(tokens, -1, 128), q_weight).reshape(tokens, q_size)
+        k_norm = norm(k.view(tokens, -1, 128), k_weight).reshape(tokens, kv_size)
         q_rot, k_rot = torch.ops.npu.npu_mrope.default(
             positions,
             q_norm.reshape(tokens, -1),
@@ -193,9 +195,9 @@ class QkNormRopeFusionPass(VllmInductorPass):
         self.eps = None
         model = config.model_config
         dtype = model.dtype
-        if dtype not in (torch.bfloat16, torch.float16) or model.hf_text_config.model_type not in (
-            "qwen3",
-            "qwen3_moe",
+        if (
+            dtype not in (torch.bfloat16, torch.float16)
+            or not model_features(model.hf_text_config.model_type).fused_qkv
         ):
             return
         self.geometries = tuple(

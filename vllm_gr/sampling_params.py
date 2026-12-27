@@ -40,15 +40,8 @@ class BeamSearchParams(
     per_parent_beam_widths: list[int] | None = None
 
     def __post_init__(self) -> None:
-        # GR pins vLLM 0.34.0, whose BeamSearchParams.__post_init__ only
-        # validates beam_width; the finite length_penalty check landed in
-        # newer upstream (vLLM #59506). Align with that newer upstream
-        # validation here, while keeping this module's beam_width error
-        # contract (the upstream _verify_num_sequences uses a different
-        # bound). The batch validator (vllm_gr.v1.beam.batch_contracts)
-        # already rejects non-finite penalties before dispatch on the normal
-        # request path; this check surfaces the error earlier, at
-        # BeamSearchParams construction time.
+        # Match vLLM's finite penalty check while keeping GR's beam width
+        # bounds and validation errors independent of _verify_num_sequences.
         if not math.isfinite(self.length_penalty):
             raise VLLMValidationError(
                 f"length_penalty must be finite, got {self.length_penalty}.",

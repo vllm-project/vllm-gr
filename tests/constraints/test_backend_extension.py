@@ -66,7 +66,7 @@ class _NonReadyBackend(CPUConstraintBackend):  # type: ignore[misc]
 
 
 class FixtureGRPlatform:
-    """A vendor-shaped platform: one hook, no core changes."""
+    """A vendor-shaped platform without a vLLM runtime dependency."""
 
     backend_id = "fixture"
     capabilities = Capabilities()
@@ -75,6 +75,12 @@ class FixtureGRPlatform:
         self.created: list[CPUConstraintBackend] = []
         self.override: Callable[[ConstraintBackendInfo], ConstraintBackendInfo] | None = None
         self.state_override: BackendState | None = None
+
+    def validate_constraint_backend(
+        self, *, device: torch.device, dtype: torch.dtype, max_rows: int, max_top_k: int
+    ) -> None:
+        assert device.type == "cpu" and dtype == torch.float32
+        assert max_rows > 0 and max_top_k > 0
 
     def create_constraint_backend(
         self, table: Any, *, device: torch.device, dtype: torch.dtype, max_rows: int, max_top_k: int

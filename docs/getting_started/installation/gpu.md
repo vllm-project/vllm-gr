@@ -27,10 +27,10 @@ python -m pip --version
 
 ### Install vLLM-GR
 
-The CUDA install resolves the [supported vLLM version](../installation.md#runtime-compatibility)
-from the [CUDA requirements](../../../requirements/cuda.txt). Set the target
-explicitly so the build selects the CUDA dependencies even when the build
-environment lacks Torch.
+Set `VLLM_GR_TARGET_DEVICE=cuda` to select the CUDA dependencies even when
+the build environment lacks Torch. By default, pip installs the
+[supported vLLM version](../installation.md#runtime-compatibility) from PyPI
+using the pin in [requirements/cuda.txt](../../../requirements/cuda.txt).
 
 ```bash
 VLLM_GR_TARGET_DEVICE=cuda python -m pip install -e .
@@ -62,6 +62,10 @@ dispatch to vLLM-GR.
 ```bash
 vllm check-env --gr
 ```
+
+To roll back, drain active requests and restore the previous GR checkout
+with its matching vLLM environment, CLI patch and constraint tables.
+Keep the startup plan cache separate for each deployment.
 
 ## Upgrade from 0.30
 

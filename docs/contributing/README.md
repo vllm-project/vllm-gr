@@ -26,6 +26,7 @@ Use this guide to set up a checkout, validate a change and open a pull request.
 | Change a dependency or verify a package | [Dependency and packaging policy](dependency_policy.md) |
 | <a id="pull-request-ci"></a>Prepare a PR, read CI results, or request a retry | [Pull request checks](ci/pr_merge_loop.md) |
 | Reproduce a OneRec benchmark gate or review its baseline | [OneRec benchmark acceptance](ci/benchmark_acceptance.md) |
+| Run or review the GPU nightly offline matrix | [GPU offline matrix](ci/gpu_offline_matrix.md) |
 
 <a id="change-and-validation-workflow"></a>
 <a id="issues-and-design-proposals"></a>
@@ -45,6 +46,16 @@ documentation and examples, then fill in the [PR template](../../.github/PULL_RE
 1. In **Purpose**, describe who is affected and what changes for them. Link a related issue or RFC when one exists.
 2. In **Test Plan**, identify the behavior to cover and the hardware it requires.
 3. In **Test Result**, give the commands you ran and their outcomes, including failures, skips and outstanding checks. For performance or accuracy comparisons, include the revisions, model, device, workload and configuration.
+
+## Committer nominations
+
+| Nominee | Proposed review areas |
+| --- | --- |
+| [@parallel-star8](https://github.com/parallel-star8) | Engine integration, Beam scheduling, Worker and ModelRunner V2 |
+| [@candanzg](https://github.com/candanzg) | Constrained decoding, Ascend NPU support (including Beam Search), CI and regression testing |
+
+Both nominees would review changes to the Ascend NPU Worker.
+See [CODEOWNERS](../../.github/CODEOWNERS) for the paths assigned to each reviewer.
 
 <a id="ai-coding-tools"></a>
 

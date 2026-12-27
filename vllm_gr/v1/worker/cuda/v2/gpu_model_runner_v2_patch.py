@@ -34,10 +34,43 @@ _WORKER_V2_KV_PATCH_MARKER = "_vllm_gr_beam_kv_v2_patch"
 _WORKER_V2_PROFILE_PATCH_MARKER = "_vllm_gr_beam_profile_v2_patch"
 
 
+def configure_vocab_slice(runner: Any, backend: Any) -> None:
+    """Bind processors on model load only. Reload candidates cannot mutate live weights."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_gr.v1.worker.model_runner_patch import _runner_vocab_size
+
+    parallel = getattr(runner.vllm_config, "parallel_config", None)
+    if getattr(parallel, "tensor_parallel_size", 1) != 1:
+        # Preserve the full-logits collective on every rank, including reloads.
+        backend.disable_vocab_slice()
+    if getattr(runner, "constraint_backend", None) is not None:
+        return
+    window = backend.vocab_slice
+    if window == (0, _runner_vocab_size(runner)):
+        window = None
+    processors = tuple(m for m in runner.model.modules() if isinstance(m, LogitsProcessor))
+    runner._gr_vocab_slice_processors = processors
+    for processor in processors:
+        processor._gr_vocab_slice = window
+
+
+def prewarm_replacement(runner: Any, candidate: Any) -> None:
+    from vllm_gr.config import GRConfig, resolve_candidate_width
+    from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+        prewarm_streaming_constrained_head,
+    )
+
+    config = GRConfig.from_vllm_config(runner.vllm_config)
+    if config.beam_max_width is not None:
+        prewarm_streaming_constrained_head(runner, candidate, resolve_candidate_width(config))
+
+
 def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
     from vllm_gr.config import ConstraintBackendKind
 
     if backend.info.backend is ConstraintBackendKind.CUDA:
+        configure_vocab_slice(runner, backend)
         backend.warmup_stage_topk(runner.model_config.dtype)
         head_dtype = getattr(runner.model_config, "head_dtype", None)
         if head_dtype is not None and head_dtype != runner.model_config.dtype:
@@ -198,12 +231,21 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
         # The Engine admits only beam_search for V2 Beam engines. The
         # execution layer checks whether Beam is enabled, not its protocol.
         if _get_gr_config(self).beam_max_width is not None:
+            from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
+                ensure_prefix_calibration,
+            )
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
                 GRPrefillCudaGraphManager,
                 install_prefill_graph_manager_v2,
             )
 
             install_prefill_graph_manager_v2(self)
+            # Destroy temporary calibration graphs before Prefill captures a
+            # cuBLAS workspace on a stream they may reuse. Decode startup
+            # consumes the same worker-local result, even without profiling.
+            if v2_resources.startup_decode_batches(self):
+                with torch.inference_mode():
+                    ensure_prefix_calibration(self)
             manager = self.cudagraph_manager
             if profile_only and isinstance(manager, GRPrefillCudaGraphManager):
                 # GR's token/request grid has nonuniform per-graph costs.

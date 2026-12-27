@@ -34,14 +34,6 @@ class SlicedLMHeadProxy(nn.Module):
         self.num_embeddings_per_partition = sliced_num_embeddings
         self.org_vocab_size = sliced_num_embeddings
         self.tp_size = 1
-        # AscendLogitsProcessor routes by the source head's layout enum. Reuse
-        # that enum's replicated value: this proxy owns its entire slice and
-        # performs no vocabulary-parallel communication. Reading the existing
-        # head avoids importing an unselected vendor runtime at module import.
-        parallel_mode = getattr(original_lm_head, "parallel_mode", None)
-        replicated_mode = getattr(type(parallel_mode), "REPLICATED", None)
-        if replicated_mode is not None:
-            self.parallel_mode = replicated_mode
 
 
 def get_rank_vocab_bounds(lm_head: Any) -> Tuple[int, int]:
@@ -89,18 +81,6 @@ def is_supported_unquantized_lm_head(lm_head: Any) -> bool:
         "UnquantizedLinearMethod",
         "UnquantizedBaseMethod",
     )
-
-
-def uses_direct_qwen_logits(model: Any) -> bool:
-    """Check the native logits implementations supported by direct projection."""
-    compute_logits = getattr(getattr(model, "compute_logits", None), "__func__", None)
-    if compute_logits is None:
-        return False
-
-    from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
-    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
-
-    return compute_logits in (Qwen2ForCausalLM.compute_logits, Qwen3ForCausalLM.compute_logits)
 
 
 def _get_sliced_head(

@@ -272,26 +272,22 @@ def inventory() -> dict[str, str]:
 
 
 def check_versions(expected: dict[str, str], installed: dict[str, str]) -> list[str]:
-    def matches(name: str, expected_version: str) -> bool:
-        actual = installed.get(name, "")
-        if name.replace("_", "-") == "vllm-gr":
-            # Only verification needs PEP 440 normalization. Resolution runs
-            # before build dependencies are installed and records the raw source.
-            from packaging.version import InvalidVersion, Version
+    # Declaration mode runs before build dependencies are installed.
+    from packaging.version import InvalidVersion, Version
 
-            try:
-                observed = Version(actual)
-                wanted = Version(expected_version)
-                if wanted.local is None:
-                    return observed.public == wanted.public
-                # The source identity includes the commit. The wheel may
-                # append its build target to that same local version.
-                return observed == wanted or any(
-                    observed == Version(f"{wanted}.{device}") for device in ("cpu", "npu")
-                )
-            except InvalidVersion:
-                return False
-        return actual.partition("+")[0] == expected_version
+    def matches(name: str, expected_version: str) -> bool:
+        try:
+            observed = Version(installed.get(name, ""))
+            wanted = Version(expected_version)
+        except InvalidVersion:
+            return False
+        if wanted.local is None:
+            return observed.public == wanted.public
+        # GR wheels can append a build target to the source commit identity.
+        return observed == wanted or (
+            name.replace("_", "-") == "vllm-gr"
+            and any(observed == Version(f"{wanted}.{device}") for device in ("cpu", "npu"))
+        )
 
     return [
         f"{name}: expected {version}, found {installed.get(name, 'not installed')}"

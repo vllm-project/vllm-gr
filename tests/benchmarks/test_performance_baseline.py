@@ -3,7 +3,6 @@
 """Check the fixed latency gate using recorded measurements, without a GPU."""
 
 import copy
-import hashlib
 import json
 import subprocess
 import sys
@@ -14,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from benchmarks.beam_search.measure_latency import OFFLINE_TIMING_PROTOCOL
 from tests.benchmarks.beam_search.test_beam_v1_performance_ab import (
     BASE_SHA,
     PR_SHA,
@@ -21,11 +21,13 @@ from tests.benchmarks.beam_search.test_beam_v1_performance_ab import (
     write_pass,
 )
 from tests.e2e.beam_performance_gate import (
+    FIXED_WORKLOAD,
     compare_performance_baseline,
     load_baseline,
     make_baseline,
     make_calibrated_baseline,
     read_measurement,
+    timing_protocol,
 )
 from tests.helpers import baseline as baseline_helpers
 from tests.helpers import result as result_helpers
@@ -231,7 +233,7 @@ def test_json_baseline_rejects_changed_settings_or_workload(tmp_path: Path, fiel
     root = record(tmp_path / "current", PR_SHA, [100] * 3)
     if field == "settings":
         setup = json.loads((root / "setup.json").read_text(encoding="utf-8"))
-        setup["benchmark_driver_sha256"] = "f" * 64
+        setup["max_model_len"] += 1
         write_json(root / "setup.json", setup)
     elif field == "prompt":
         (root / "prompt_token_ids.json").write_text('"different"', encoding="utf-8")
@@ -263,10 +265,39 @@ def test_driver_version_is_provenance_and_gpu_model_remains_blocking(tmp_path: P
 def test_checked_in_l4_performance_baseline_matches_measure_latency() -> None:
     path = baseline_helpers.get_baseline_path("beam_v1_performance.json")
     baseline = load_baseline(path, accelerator="NVIDIA L4")
-    driver = REPO_ROOT / "benchmarks/beam_search/measure_latency.py"
-    digest = hashlib.sha256(driver.read_bytes()).hexdigest()
-    assert baseline["reference"]["settings"]["benchmark_driver_sha256"] == digest
-    assert baseline["reference"]["runtime"]["device"] == "NVIDIA L4"
+    reference = baseline["reference"]
+    assert timing_protocol(reference) == OFFLINE_TIMING_PROTOCOL
+    assert reference["settings"] == {
+        **FIXED_WORKLOAD,
+        "max_model_len": 8192,
+        "gpu_memory_utilization": 0.7,
+        "benchmark_driver_sha256": reference["settings"]["benchmark_driver_sha256"],
+    }
+    assert reference["runtime"]["device"] == "NVIDIA L4"
+
+
+def test_driver_changes_preserve_threshold_and_calibration_integrity(tmp_path: Path) -> None:
+    reference = read_measurement(record(tmp_path / "base", BASE_SHA, [100] * 3))
+    root = record(tmp_path / "current", PR_SHA, [104] * 3)
+    setup = json.loads((root / "setup.json").read_text(encoding="utf-8"))
+    setup["benchmark_driver_sha256"] = "f" * 64
+    setup["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
+    write_json(root / "setup.json", setup)
+    candidate = read_measurement(root)
+    with pytest.raises(ValueError, match="timing protocol"):
+        compare_recordings(tmp_path, make_baseline(reference), candidate)
+    reference["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
+    report = compare_recordings(tmp_path, make_baseline(reference), candidate)
+    assert report["baseline_driver_sha256"] != report["candidate_driver_sha256"]
+    assert len(report["failures"]) == 9
+    with pytest.raises(ValueError, match="settings"):
+        make_calibrated_baseline([reference, reference, candidate])
+    candidate["timing_protocol"] = "changed"
+    with pytest.raises(ValueError, match="timing protocol"):
+        compare_recordings(tmp_path, make_baseline(reference), candidate)
+    candidate["settings"]["benchmark_driver_sha256"] = "invalid"
+    with pytest.raises(ValueError, match="SHA256"):
+        make_baseline(candidate)
 
 
 def test_json_baseline_preserves_normalized_constraint_identity_across_runtimes(

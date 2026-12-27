@@ -40,8 +40,8 @@ python -m pytest -sv --run-slow --strict-test-levels \
 matrix by 1, 2 or 4. `GPU_BENCHMARK_SCENARIO_TIMEOUT` defaults to 1500 seconds.
 `VLLM_GR_TEST_MODEL` can supply a local model directory.
 
-The Buildkite job timeout is 120 minutes. The matrix test timeout is 110
-minutes, leaving time for job teardown and artifact upload.
+The Buildkite job timeout is 150 minutes. The matrix test timeout is 140
+minutes, leaving 10 minutes for job teardown and artifact upload.
 
 Each scenario starts a separate driver process. On timeout or exit, its process
 group is cleaned up. Failed scenarios do not stop the remaining matrix, but

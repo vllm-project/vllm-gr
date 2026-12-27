@@ -19,6 +19,7 @@ import pytest
 
 from tests.helpers.paths import REPO_ROOT
 from tools.ci import resolve_runtime as runtime
+from vllm_gr.platforms import compat
 
 ROOT = REPO_ROOT
 
@@ -41,26 +42,30 @@ class TestRuntimeResolution(unittest.TestCase):
             self.assertIsNotNone(runtime.check_origin("vllm", shadow, root, [prefix], npu=True))
             self.assertIsNotNone(
                 runtime.check_origin(
-                    "vllm_ascend", source / "vllm_ascend/__init__.py", root, [prefix], npu=True
+                    "torch_npu", source / "torch_npu/__init__.py", root, [prefix], npu=True
                 )
             )
 
     def test_shipped_runtime_declarations_match_both_platforms(self) -> None:
-        gr_version = runtime.package_version(ROOT, "0.34.0")
-        self.assertEqual(
-            runtime.declarations(ROOT, "cuda"),
-            {"vllm": "0.34.0", "vllm-gr": gr_version},
+        base = compat.SUPPORTED_VLLM_VERSION
+        common = {"vllm": base, "vllm-gr": runtime.package_version(ROOT, base)}
+        self.assertEqual(runtime.declarations(ROOT, "cuda"), common)
+
+        # Compare the image's local wheel pins with the public runtime guards.
+        image = runtime._read_exact_pins(
+            ROOT / "docker/ascend/runtime-constraints.txt", ("torch", "torch-npu", "triton")
         )
+        self.assertEqual(image["torch"], f"{compat.SUPPORTED_NPU_TORCH_VERSION}+cpu")
+        self.assertEqual(image["torch-npu"], compat.SUPPORTED_TORCH_NPU_VERSION)
         self.assertEqual(
             runtime.declarations(ROOT, "npu"),
             {
-                "vllm": "0.34.0",
-                "vllm-gr": gr_version,
-                "torch": "2.10.0",
-                "torch-npu": "2.10.0.post7",
-                "triton": "3.6.0",
-                "triton-ascend": "3.6.0.post2",
-                "numpy": "2.2.6",
+                **common,
+                "torch": compat.SUPPORTED_NPU_TORCH_VERSION,
+                "torch-npu": compat.SUPPORTED_TORCH_NPU_VERSION,
+                "triton": image["triton"],
+                "triton-ascend": compat.SUPPORTED_TRITON_ASCEND_VERSION,
+                **runtime._read_exact_pins(ROOT / "requirements/cpu.txt", ("numpy",)),
             },
         )
 
@@ -73,9 +78,7 @@ class TestRuntimeResolution(unittest.TestCase):
             "setup.py": 'VLLM_GR_BASE_VERSION = "0.29.0"\n',
             "pyproject.toml": '[tool.setuptools_scm]\nfallback_version = "0.29.0"\n',
             "vllm_gr/_env_check.py": (
-                '_SUPPORTED_VLLM_VERSION = "0.29.0"\n'
-                '_SUPPORTED_VLLM_ASCEND_VERSION = "0.29.0rc1"\n'
-                '_SUPPORTED_TRITON_ASCEND_VERSION = "3.2.1"\n'
+                '_SUPPORTED_VLLM_VERSION = "0.29.0"\n_SUPPORTED_TRITON_ASCEND_VERSION = "3.2.1"\n'
             ),
             "requirements/cuda.txt": "-r common.txt\nvllm==0.29.0\n",
             "requirements/npu.txt": "vllm==0.29.0\ntorch==2.11.0\ntorch-npu==2.11.0\n",
@@ -116,7 +119,8 @@ class TestRuntimeResolution(unittest.TestCase):
         setup = self.repo / "setup.py"
         setup.write_text(
             setup.read_text().replace(
-                'VLLM_GR_BASE_VERSION = "0.34.0"', 'VLLM_GR_BASE_VERSION = "0.29.0"'
+                f'VLLM_GR_BASE_VERSION = "{compat.SUPPORTED_VLLM_VERSION}"',
+                'VLLM_GR_BASE_VERSION = "0.29.0"',
             )
         )
         (self.repo / "pyproject.toml").write_text("[tool.setuptools_scm]\n")
@@ -262,12 +266,23 @@ class TestRuntimeResolution(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must agree"):
             runtime.resolve(self.repo, "cuda")
 
+    @pytest.mark.l1  # type: ignore[misc]
+    def test_exact_local_build_constraint(self) -> None:
+        expected = {"torch-npu": "2.13.0.post1+dev20261216"}
+        self.assertEqual(runtime.check_versions(expected, expected), [])
+        for version in (
+            "2.13.0.post1+dev20261217",
+            "2.13.0.post1",
+            "2.13.0.post2+dev20261216",
+            "invalid",
+        ):
+            self.assertTrue(runtime.check_versions(expected, {"torch-npu": version}))
+        self.assertTrue(runtime.check_versions(expected, {}))
+
     def test_local_build_suffix_is_allowed_but_rc_is_not_stable(self) -> None:
         self.assertEqual(runtime.check_versions({"vllm": "0.30.0"}, {"vllm": "0.30.0+cu130"}), [])
         self.assertTrue(runtime.check_versions({"vllm": "0.30.0"}, {"vllm": "0.30.0rc2"}))
-        self.assertTrue(
-            runtime.check_versions({"vllm-ascend": "0.30.0rc2"}, {"vllm-ascend": "0.30.0"})
-        )
+        self.assertTrue(runtime.check_versions({"vllm": "0.30.0rc2"}, {"vllm": "0.30.0"}))
 
     def test_cache_isolated_by_python_architecture_and_dependencies(self) -> None:
         original = runtime.resolve(self.repo, "cuda")["cache_key"]

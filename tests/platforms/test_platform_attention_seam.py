@@ -360,11 +360,7 @@ def test_platform_requires_an_explicit_beam_backend() -> None:
 
 @pytest.fixture  # type: ignore[misc]
 def attention_family(seam_host: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Validate the shared Beam families without requiring either vendor runtime.
-
-    The active Ascend V2 backend extends the vendor class and is covered in
-    test_attention_backend_custom_npu.py with the Ascend runtime installed.
-    """
+    """Exercise the shared Beam attention contracts with a synthetic host."""
     from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     path = "vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend"

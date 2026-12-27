@@ -30,7 +30,7 @@ def test_onerec_prefix_cache_and_explicit_decode(monkeypatch: pytest.MonkeyPatch
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256_cbor
     from vllm.utils.network_utils import get_distributed_init_method, get_open_port
-    from vllm.v1.attention.backends.utils import record_kv_cache_layout
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_planning import (
         get_kv_cache_config_from_groups,
@@ -47,7 +47,6 @@ def test_onerec_prefix_cache_and_explicit_decode(monkeypatch: pytest.MonkeyPatch
         NewRequestData,
         SchedulerOutput,
     )
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
     from vllm.v1.request import Request
 
     from vllm_gr.platforms.npu.attention import AscendAttentionMetadata
@@ -89,16 +88,21 @@ def test_onerec_prefix_cache_and_explicit_decode(monkeypatch: pytest.MonkeyPatch
     try:
         worker.init_device()
         worker.load_model()
-        memory = worker.determine_available_memory()
-        register_all_kvcache_specs(config)
-        specs = worker.get_kv_cache_spec()
-        assert len(specs) == 28
-        record_kv_cache_layout(config.cache_config, "LBNHC")
-        groups = get_kv_cache_groups(config, specs)
-        page_bytes = sum(spec.page_size_bytes for spec in specs.values())
-        kv = get_kv_cache_config_from_groups(
-            config, groups, available_memory=min(memory, 16 * page_bytes)
+        layers = worker.get_kv_cache_layer_configs()
+        assert len(layers) == 28
+        assert all(layer.spec.page_size_bytes == 2 * 128 * 8 * 128 * 2 for layer in layers.values())
+        layout = resolve_kv_cache_layout(
+            config, [worker.get_supported_kv_cache_layouts()], layers.values()
         )
+        assert layout.name == "LBNHC"
+        worker.set_kv_cache_layout(layout.name, config.parallel_config.cp_kv_cache_interleave_size)
+        memory = worker.determine_available_memory()
+        groups = get_kv_cache_groups(config, layers)
+        page_bytes = sum(layer.spec.page_size_bytes for layer in layers.values())
+        num_blocks = min(16, memory // page_bytes)
+        assert num_blocks > 0
+        kv = get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
+        assert kv.num_blocks == num_blocks
         kv.kv_cache_layout = config.cache_config.kv_cache_layout
         block_size, hash_size = resolve_kv_cache_block_sizes(kv, config)
         kv.hash_block_size = hash_size
@@ -108,6 +112,11 @@ def test_onerec_prefix_cache_and_explicit_decode(monkeypatch: pytest.MonkeyPatch
         worker.initialize_from_config(kv)
         runner = worker.model_runner
         layer_caches = runner.kv_cache.caches
+        assert layer_caches.keys() == layers.keys()
+        assert sum(cache.nbytes for cache in layer_caches.values()) == num_blocks * page_bytes
+        assert block_size == 128
+        assert config.cache_config.hash_block_size == hash_size
+        assert config.cache_config.cache_hit_alignment_tokens == kv.cache_hit_alignment_tokens
         prefix_snapshot: dict[str, tuple[torch.Tensor, ...]] = {}
         init_none_hash(sha256_cbor)
         hasher = get_request_block_hasher(hash_size, sha256_cbor)

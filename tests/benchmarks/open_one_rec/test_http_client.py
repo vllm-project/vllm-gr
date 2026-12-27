@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 def test_serving_adapter_is_scoped_to_onerec() -> None:
     run_vllm_script(
         "from tests.benchmarks.open_one_rec.test_http_client import _assert_serving_adapter_scope\n"
-        "_assert_serving_adapter_scope()"
+        "_assert_serving_adapter_scope()",
     )
 
 
@@ -62,6 +62,7 @@ def _assert_serving_adapter_scope() -> None:
         )
 
     session = SimpleNamespace(post=post)
+    native_init = RequestFuncInput.__init__
     baseline = asyncio.run(native_handler(request(), session))
     assert baseline.success, baseline.error
     baseline_payload = payloads.pop()
@@ -69,6 +70,7 @@ def _assert_serving_adapter_scope() -> None:
     from benchmarks.open_one_rec import one_rec_patch
 
     # Importing the extension must preserve native and third-party handler identity.
+    assert RequestFuncInput.__init__ is native_init
     assert ASYNC_REQUEST_FUNCS["openai"] is native_handler
     serve = import_module("vllm.benchmarks.serve")
 
@@ -81,7 +83,7 @@ def _assert_serving_adapter_scope() -> None:
         return asyncio.run(
             serve.benchmark(
                 endpoint_type=args.backend,
-                extra_body={"use_beam_search": True} if args.dataset_name == "onerec" else None,
+                extra_body=getattr(args, "extra_body", None),
             )
         )
 
@@ -92,12 +94,16 @@ def _assert_serving_adapter_scope() -> None:
         # Run a native workload before and after OneRec in the same process.
         for dataset in ("random", "onerec", "random"):
             args = SimpleNamespace(
-                dataset_name=dataset, backend="openai", endpoint="/v1/completions"
+                dataset_name=dataset, backend="openai", endpoint="/v1/completions", output_len=9
             )
+            if dataset == "onerec":
+                args.extra_body = {"use_beam_search": True}
             result = serve.main(args)
             assert result.success, result.error
             payload = payloads.pop()
             if dataset == "onerec":
+                assert payload["n"] == 1
+                assert payload["max_tokens"] == 9
                 assert payload["add_special_tokens"] is False
                 assert payload["vllm_xargs"] == {
                     "begin_token": "<|sid_begin|>",
@@ -110,6 +116,44 @@ def _assert_serving_adapter_scope() -> None:
                 assert "add_special_tokens" not in payload
                 assert "vllm_xargs" not in payload
         assert selected_backends == ["openai", "onerec-openai", "openai"]
+
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        parser = one_rec_patch.patched_serve_add_cli_args(FlexibleArgumentParser())
+        for flags in (["--n", "0"], ["--n=-1"]):
+            args = parser.parse_args(["--dataset-name", "onerec", "--use-beam-search", *flags])
+            calls = main.call_count
+            with pytest.raises(ValueError, match="--n must be a positive integer"):
+                serve.main(args)
+            with pytest.raises(ValueError, match="--n must be a positive integer"):
+                one_rec_patch.patched_main(args)
+            assert main.call_count == calls
+            assert not payloads
+
+        args.n = None
+        args.port = args.base_url = None
+        assert serve.main(args).success
+        assert payloads.pop()["n"] == 1
+        args.extra_body = {"n": 0}
+        with pytest.raises(ValueError, match="--n must be a positive integer"):
+            serve.main(args)
+        assert not payloads
+
+        for flags, width, length in (
+            (["--n=8", "--output-len=9"], 8, 9),
+            (["--n", "4", "--output-len", "7"], 4, 7),
+        ):
+            args = parser.parse_args(["--dataset-name", "onerec", "--use-beam-search", *flags])
+            args.port = None
+            args.base_url = None
+            assert serve.main(args).success
+            payload = payloads.pop()
+            assert payload["use_beam_search"] is True
+            assert (payload["n"], payload["max_tokens"]) == (width, length)
+        args.extra_body = {"n": 2, "max_tokens": 3}
+        assert serve.main(args).success
+        payload = payloads.pop()
+        assert (payload["n"], payload["max_tokens"]) == (2, 3)
 
         main.side_effect = RuntimeError("benchmark failed")
         with pytest.raises(RuntimeError, match="benchmark failed"):
@@ -212,9 +256,6 @@ def test_beam_completion_passes_native_streaming_guard() -> None:
     run_vllm_script(
         "from tests.benchmarks.open_one_rec.test_http_client import _assert_beam_completion\n"
         "_assert_beam_completion()",
-        "--use-beam-search",
-        "--n",
-        "128",
     )
 
 
@@ -259,7 +300,6 @@ def _assert_beam_completion() -> None:
                     text=mock.AsyncMock(return_value=str(error)),
                 )
 
-        # Import-time CLI flags above match the gate's --use-beam-search --n 128.
         request = one_rec_patch.RequestFuncInput(
             api_url="http://localhost/v1/completions",
             prompt="rendered SID prompt",
@@ -269,13 +309,20 @@ def _assert_beam_completion() -> None:
             extra_body=extra_body,
         )
         with (
+            mock.patch.object(
+                one_rec_patch,
+                "original_serve_main",
+                lambda _: asyncio.run(
+                    one_rec_patch.patched_async_request_openai_completions(
+                        request, SimpleNamespace(post=post)
+                    )
+                ),
+            ),
             mock.patch.object(one_rec_patch.time, "perf_counter", side_effect=[100.0, 102.0]),
             mock.patch.object(one_rec_patch.logger, "warning") as warning,
         ):
-            result = asyncio.run(
-                one_rec_patch.patched_async_request_openai_completions(
-                    request, SimpleNamespace(post=post)
-                )
+            result = one_rec_patch.patched_serve_main(
+                SimpleNamespace(dataset_name="onerec", use_beam_search=True, n=128)
             )
         assert warning.call_count == expected_warnings
         assert result.success, result.error

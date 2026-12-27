@@ -309,7 +309,7 @@ def test_native_cpu_lengths_avoid_device_read(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "source", ["missing", "short", "speculative", "v1-mirror", "short-v1-mirror"]
+    "source", ["missing", "short", "speculative", "exact", "padded"]
 )
 def test_native_cpu_length_fallback_preserves_exact_lengths(
     monkeypatch: pytest.MonkeyPatch, source: str
@@ -318,15 +318,13 @@ def test_native_cpu_length_fallback_preserves_exact_lengths(
     builder = _make_builder()
     if source == "short":
         common.seq_lens_cpu_upper_bound = torch.empty(0, dtype=torch.int32)
-    elif source in ("speculative", "v1-mirror"):
+    elif source == "speculative":
         # Async speculation may overestimate the actual context length.
         common.seq_lens_cpu_upper_bound = torch.tensor([11], dtype=torch.int32)
         builder.vllm_config.speculative_config = SimpleNamespace()
-        if source == "v1-mirror":
-            common._seq_lens_cpu = torch.tensor([8], dtype=torch.int32)
-    elif source == "short-v1-mirror":
-        common._seq_lens_cpu = torch.empty(0, dtype=torch.int32)
-        common.seq_lens_cpu_upper_bound = torch.tensor([8], dtype=torch.int32)
+    elif source in ("exact", "padded"):
+        lengths = [8] if source == "exact" else [8, 0]
+        common.seq_lens_cpu_upper_bound = torch.tensor(lengths, dtype=torch.int32)
 
     reads = []
     original_cpu = torch.Tensor.cpu
@@ -339,7 +337,7 @@ def test_native_cpu_length_fallback_preserves_exact_lengths(
     metadata = builder.build(0, common)
 
     assert metadata.seq_lens_cpu == [8]
-    assert len(reads) == (0 if source in ("v1-mirror", "short-v1-mirror") else 1)
+    assert len(reads) == (0 if source in ("exact", "padded") else 1)
     if reads:
         assert reads[0] is common.seq_lens
 
@@ -1524,7 +1522,9 @@ def test_beam_builder_rejects_invalid_decode_step(step: Any) -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_cached_geometry_does_not_accept_multi_token_beam_queries() -> None:
+def test_cached_geometry_skips_length_reads_and_validates_beam_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     builder = _make_builder()
     session = SimpleNamespace(
         is_active=True, context=SimpleNamespace(registry=SimpleNamespace(get_slot=lambda rid: 0))
@@ -1540,8 +1540,18 @@ def test_cached_geometry_does_not_accept_multi_token_beam_queries() -> None:
     }
     token = BEAM_DATA_VAR.set({"req_ids": ["beam"], "beam_data": data, "beam_session": session})
     try:
-        builder.build(0, _common_metadata([0, 2], [6], [[0, 1, 2]]))
+        common = _common_metadata([0, 2], [6], [[0, 1, 2]])
+        original_cpu = torch.Tensor.cpu
+
+        def guard_cpu(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            assert tensor is not common.seq_lens
+            return original_cpu(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "cpu", guard_cpu)
+        builder.build(0, common)
         assert builder._geometry_cache()["layout"]
+        data["beam"]["decode_step"] = 1
+        builder.build(0, common)
         with pytest.raises(ValueError, match="one query token per beam"):
             builder.build(0, _common_metadata([0, 4], [8], [[0, 1, 2]]))
     finally:
@@ -1567,3 +1577,10 @@ def test_interleaved_standard_rows_preserve_beam_indices() -> None:
     assert metadata.std_indices.tolist() == [2]
     assert metadata.prefix_seqlens_q_cpu == [2, 2]
     assert metadata.suffix_seqlens_kv_cpu == [2] * 4
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_exact_length_fallback_excludes_padding() -> None:
+    common = _common_metadata([0, 1], [6], [[0, 1, 2]])
+    common.seq_lens = torch.tensor([6, 0], dtype=torch.int32)
+    assert _make_builder().build(0, common).seq_lens_cpu == [6]

@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
+import logging
 import traceback
+import weakref
 from collections.abc import Callable
 from typing import Any
 
-from vllm.v1.engine import EngineCoreRequestType
+from vllm.config import VllmConfig
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.executor import Executor
 
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
+from vllm_gr.v1.engine.core import GREngineCore
+
+logger = logging.getLogger(__name__)
 
 
 async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
     """Submit the whole GR session once; Decode stages stay inside EngineCore."""
-    requests = tuple(item.request for item in batch_request.items)
-    if not requests:
-        raise ValueError("GR batch session must not be empty")
-    for request in requests:
+    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
+    for item in batch_request.items:
+        request = item.request
         request.client_index = self.client_index
         if hasattr(self, "current_wave"):
             request.current_wave = self.current_wave
@@ -24,8 +33,10 @@ async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None
         ensure_stats_task()
     engine = None
     if hasattr(self, "get_core_engine_for_request"):
-        engine = self.get_core_engine_for_request(requests[0])
+        engine = self.get_core_engine_for_request(batch_request.items[0].request)
     to_await = self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request, engine)
+    # Legacy vendor clients wake DP peers here. In rc0 EngineCore publishes
+    # start_wave from add_request instead.
     if hasattr(self, "first_req_send_socket") and not self.engines_running:
         import msgspec
 
@@ -34,15 +45,10 @@ async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None
     self._ensure_output_queue_task()
 
 
-# Native InprocClient methods wrapped by the engine-dead guard, captured once.
-_INPROC_NATIVE: dict[str, Callable[..., Any]] = {}
-
-
 def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> None:
-    requests = tuple(item.request for item in batch_request.items)
-    if not requests:
-        raise ValueError("GR batch session must not be empty")
-    for request in requests:
+    validate_gr_submission_route(batch_request, getattr(self, "vllm_config", None))
+    for item in batch_request.items:
+        request = item.request
         request.client_index = getattr(self, "client_index", 0)
         if hasattr(self, "current_wave"):
             request.current_wave = self.current_wave
@@ -54,45 +60,6 @@ def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> Non
 def inproc_engine_failure(client: Any) -> BaseException | None:
     """Return the exception that ended an in-process EngineCore, if any."""
     return getattr(client, "_gr_engine_failure", None)
-
-
-def _inproc_ensure_alive(self: Any) -> None:
-    # The multiprocess clients raise EngineDeadError once EngineCore has died.
-    # In-process, a failed step leaves EngineCore in place with work that will
-    # never drain, so later calls must fail the same way instead of waiting.
-    failure = inproc_engine_failure(self)
-    if failure is not None:
-        from vllm.v1.engine.exceptions import EngineDeadError
-
-        raise EngineDeadError() from failure
-
-
-def inproc_get_output(self: Any) -> Any:
-    from vllm.v1.engine.exceptions import EngineDeadError
-
-    _inproc_ensure_alive(self)
-    try:
-        return _INPROC_NATIVE["get_output"](self)
-    except EngineDeadError as exc:
-        self._gr_engine_failure = exc
-        raise
-    except Exception as exc:
-        # A multiprocess EngineCore busy loop treats any step exception as fatal.
-        self._gr_engine_failure = exc
-        raise EngineDeadError() from exc
-
-
-def inproc_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
-    _inproc_ensure_alive(self)
-    return _INPROC_NATIVE["add_request"](self, *args, **kwargs)
-
-
-def inproc_abort_requests(self: Any, request_ids: Any) -> Any:
-    # SyncMPClient aborts nothing, without raising, once EngineCore has died;
-    # an empty list is a no-op in both native clients.
-    if not request_ids or inproc_engine_failure(self) is not None:
-        return None
-    return _INPROC_NATIVE["abort_requests"](self, request_ids)
 
 
 def _release_failure_frames(failure: BaseException) -> None:
@@ -111,15 +78,73 @@ def _release_failure_frames(failure: BaseException) -> None:
         pending.extend((exc.__cause__, exc.__context__))
 
 
-def inproc_shutdown(self: Any, *args: Any, **kwargs: Any) -> Any:
-    try:
-        return _INPROC_NATIVE["shutdown"](self, *args, **kwargs)
-    finally:
+class GRInprocClient(InprocClient):
+    """Use the native in-process protocol with one explicitly constructed GR Core."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        executor_class: type[Executor],
+        collect_stats: bool,
+        *,
+        executor_fail_callback: Callable[[], None] | None = None,
+    ) -> None:
+        # InprocClient.__init__ hardcodes EngineCore and would load a second model.
+        self.engine_core = GREngineCore(
+            vllm_config,
+            executor_class,
+            collect_stats,
+            executor_fail_callback=executor_fail_callback,
+        )
+        try:
+            # The callback must not retain the client. Native shutdown detaches it.
+            self._finalizer = weakref.finalize(self, self.engine_core.shutdown)
+        except BaseException:
+            try:
+                self.engine_core.shutdown()
+            except Exception:
+                logger.exception("Failed to close GR Core after finalizer registration failed")
+            raise
+
+    def _ensure_alive(self) -> None:
         failure = inproc_engine_failure(self)
         if failure is not None:
-            _release_failure_frames(failure)
+            raise EngineDeadError() from failure
 
+    def get_output(self) -> EngineCoreOutputs:
+        self._ensure_alive()
+        try:
+            return super().get_output()
+        except EngineDeadError as exc:
+            self._gr_engine_failure = exc
+            raise
+        except Exception as exc:
+            # As in MP, a failed step is fatal. Its pending dispatches cannot drain.
+            self._gr_engine_failure = exc
+            raise EngineDeadError() from exc
 
-def inproc_submit_gr_session(self, batch_request):
-    _inproc_ensure_alive(self)
-    self.engine_core._handle_submit_gr_session(batch_request)
+    def add_request(self, request: EngineCoreRequest) -> None:
+        self._ensure_alive()
+        super().add_request(request)
+
+    def submit_gr_session(self, batch_request: BeamBatchRequest) -> None:
+        self._ensure_alive()
+        from vllm_gr.v1.core.sched.gr_scheduler import GRBatchRollbackError
+
+        try:
+            self.engine_core.submit_gr_session(batch_request)
+        except GRBatchRollbackError as exc:
+            self._gr_engine_failure = exc
+            raise EngineDeadError() from exc
+
+    def abort_requests(self, request_ids: list[str]) -> None:
+        if inproc_engine_failure(self) is None:
+            super().abort_requests(request_ids)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        try:
+            super().shutdown(timeout)
+        finally:
+            failure = inproc_engine_failure(self)
+            if failure is not None:
+                _release_failure_frames(failure)

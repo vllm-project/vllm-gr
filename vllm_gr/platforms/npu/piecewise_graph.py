@@ -148,7 +148,7 @@ def capture_piecewise(descriptor: BeamPiecewiseDescriptor, pool: Any) -> Iterato
 
 
 class AscendPiecewiseGraphWrapper:
-    """vLLM 0.34 AbstractStaticGraphWrapper for PIECEWISE mode only.
+    """vLLM AbstractStaticGraphWrapper for PIECEWISE mode only.
 
     A matching forward context selects a graph owned by the GR runner.
     NONE/FULL contexts execute the underlying fragment, including inside

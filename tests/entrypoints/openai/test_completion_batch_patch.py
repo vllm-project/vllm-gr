@@ -92,6 +92,7 @@ class _BatchSelf:
         del request
 
     _get_session_id = staticmethod(OpenAIServingCompletion._get_session_id)
+    _get_data_parallel_rank = staticmethod(OpenAIServingCompletion._get_data_parallel_rank)
     _get_priority = staticmethod(OpenAIServingCompletion._get_priority)
 
     async def _get_trace_headers(self, headers: Any) -> None:
@@ -329,6 +330,7 @@ def test_a_batch_renders_and_submits_once_at_capacity(
     assert serving.render_calls == 1
     assert [call["prompt"] for call in serving.beam_calls] == [[0, 1, 2, 3]]
     to_params.assert_called_once_with(990, serving.default_sampling_params)
+    assert serving.beam_calls[0]["data_parallel_rank"] is None
     assert serving.beam_calls[0]["params"].max_tokens == 990
     assert serving.logged == [f"cmpl-request-0-{i}" for i in range(4)]
     assert len(serving.response_calls) == 1
@@ -468,6 +470,56 @@ def test_different_lengths_can_share_the_real_generation_budget(
 
     assert len(serving.beam_calls) == 1
     assert serving.beam_calls[0]["params"].max_tokens == 5
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("header, rank", [(b"0", 0), (b"1", 1), (b"bad", None)])  # type: ignore[misc]
+def test_batch_uses_native_rank_header(
+    make_serving: Callable[..., _BatchSelf],
+    make_request: Callable[..., Any],
+    header: bytes,
+    rank: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+    delegate: list[Any],
+) -> None:
+    from starlette.requests import Request
+    from vllm.exceptions import VLLMValidationError
+
+    import vllm_gr.entrypoints.beam_search as beam
+    from vllm_gr.entrypoints.openai import serving_engine
+    from vllm_gr.entrypoints.openai.beam_search_patch import beam_search_dispatch
+
+    calls: list[Any] = []
+
+    async def record(client: object, call: Any) -> list[Any]:
+        calls.append(call)
+        return [SimpleNamespace(prompt=None) for _ in call.prompts]
+
+    # A list of integers denotes a single token prompt.
+    serving = make_serving(engine_inputs=list("abcd"), prompt_lengths=dict.fromkeys("abcd", 10))
+    config = serving.engine_client.vllm_config
+    config.parallel_config = SimpleNamespace(data_parallel_size=1)
+    config.additional_config["vllm_gr"] = {
+        "gr": {"beam_width": [128] * 3, "candidate_width": [128] * 3}
+    }
+    monkeypatch.setattr(serving, "beam_search", MethodType(beam_search_dispatch, serving))
+    monkeypatch.setattr(serving_engine, "create_online_beam_search_client", lambda self: object())
+    monkeypatch.setattr(serving_engine, "schedule_frontend_gc_freeze", lambda: None)
+    monkeypatch.setattr(beam, "run_beam_search_async", record)
+    raw = Request({"type": "http", "headers": [(b"x-data-parallel-rank", header)]})
+    response = create_completion_batch_dispatch(serving, make_request(priority=-10), raw)
+    if rank == 1:
+        with pytest.raises(VLLMValidationError, match="data_parallel_rank 1"):
+            asyncio.run(response)
+        assert not calls and not delegate
+        return
+    assert asyncio.run(response) == "response-for-4"
+    (call,) = calls
+    assert call.prompts == tuple("abcd")
+    assert call.data_parallel_rank == rank
+    assert call.priority == -10
+    assert call.request_id == "cmpl-request-0"
+    assert serving.logged == [f"cmpl-request-0-{i}" for i in range(4)]
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

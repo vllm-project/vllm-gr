@@ -16,7 +16,10 @@ The [pre-commit workflow](../../../.github/workflows/pre-commit.yaml)
 runs static checks on non-draft PRs without requiring a `ready` label.
 It also checks documentation: Markdown, YAML, spelling, allowed characters,
 filenames, line endings and whitespace. It checks all tracked files, including
-documentation in mixed code changes. These checks do not require an accelerator. The
+documentation in mixed code changes. After the text checks, it builds the
+complete site with `mkdocs build --strict`, so missing pages, broken internal
+links and stale legacy redirect anchors fail the PR. These checks do not
+require an accelerator. The
 [wheel contents](../../../.github/workflows/wheel-contents.yml) and
 [wheel build](../../../.github/workflows/build_wheel.yml) workflows have
 their own triggers. Maintainers apply any required labels and arrange
@@ -45,10 +48,57 @@ The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
 parity case on their respective devices. Both start separate engines with
 separate compile caches and compare ordered beam tokens and scores for one
 prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
-default capture batch sizes. The NPU case uses the vendor ModelRunner V2 with Ascend
-graph replay. Broader OneRec coverage runs in L3 Merge.
+default capture batch sizes. The NPU case uses the native `AscendModelRunner`
+with graph replay. Broader OneRec coverage runs in L3 Merge.
 
 See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
+
+### CUDA image canary
+
+Set `VLLM_GR_CUDA_CI_LAYERED=1` at the Buildkite build level to try
+[the layered CUDA recipe](../../../docker/Dockerfile.ci.candidate).
+The image builder, L4 jobs and CPU parity job use `vllm-gr-<commit>-layered`
+for the trial. Leave the flag unset for the original `vllm-gr-<commit>` image.
+Both builds can use the same image repository, including on retries. NPU
+builds ignore the flag.
+
+On a fresh builder, check that both recipes install the same runtime and
+provide the same FlashInfer kernels. With a warm cache, edit a GR source file
+and check that the `cuda-deps` install stays cached while the wheel rebuilds.
+A change to a CUDA requirement must invalidate the install. Compare selected
+test IDs, skips, outcomes and benchmark evidence before promotion.
+
+#### Shared BuildKit cache
+
+The layered build starts without a remote cache. To try sharing one, provision
+a separate registry repository and set `VLLM_GR_CUDA_CACHE_REPOSITORY` to its
+untagged path at build level, for example `registry.example.org/gr/cuda-cache`.
+Keep `VLLM_GR_CUDA_CI_LAYERED=1` for producers and consumers.
+
+1. Enforce the boundary at the registry before enabling the trial. Give PR
+   agents pull access to the cache and push access to the test image repository.
+   Grant cache writes only to the protected `main` image job through a trusted
+   agent identity. Keep that identity out of PR jobs, including forks. Verify
+   that a PR identity cannot push a cache tag even with a modified build script.
+2. On a push to `main`, the uploader resolves the CUDA base and serializes
+   publishers with the same dependency key. The key covers the target platform,
+   base digest, recipe (including Python and the wheel hash), ignore file,
+   requirements and project metadata. The worker checks the key again. PRs,
+   rebuilds and comment jobs can only import. Every build pushes its own
+   commit-tagged image.
+3. Check the `CUDA cache` JSON line in the image job. Compare the digest used
+   for import with the publisher's export digest. Check `import_status`
+   separately from `stages` because local hits can mask a failed registry
+   import. For a cached step, `phases` spans the earliest start through the
+   final completion, including download and extraction. Compare timestamps on
+   a shared timeline because cache export and image push can overlap.
+   Missing byte counters or export metadata appear as `null`. Use registry
+   transfer logs when BuildKit omits byte counts.
+
+If lookup fails the job builds from the checkout. A late cache blob read
+failure triggers one cold retry. Cache export is best effort. To stop sharing,
+unset `VLLM_GR_CUDA_CACHE_REPOSITORY`. Unset the layered flag to restore the
+original CUDA build and cache namespace.
 
 ### Additional Ready tests for runtime changes
 
@@ -60,9 +110,9 @@ existing Ready tests still run.
 | Changed code | Additional Ready coverage |
 | --- | --- |
 | Scheduler, engine, configuration, runtime initialization or shared Beam, worker, attention, operator or constraint code | Both jobs below |
-| Beam requests and sessions under `vllm_gr/entrypoints/beam_search/` or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
+| The public Beam API in `vllm_gr/entrypoints/llm.py`, requests and sessions under `vllm_gr/entrypoints/beam_search/`, or sampling parameters in `vllm_gr/sampling_params.py` | Both jobs below |
 | CUDA worker, backend, operator, platform or Beam prefix calibration and policy | [OneRec scheduler](../../../.buildkite/test-cuda-merge.yml) on L4 |
-| Ascend or NPU worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2B3 |
+| Ascend worker, backend, operator, platform or NPU build tools | [NPU E2E](../../../.buildkite/test-npu-merge.yml) on A2 |
 
 For example, a change to `vllm_gr/v1/core/sched/scheduler_patch.py` selects
 both jobs. A change under `vllm_gr/v1/worker/cuda/` selects only the extra
@@ -75,6 +125,20 @@ but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests
 already covers the NPU Merge tests. Ready still adds the CUDA scheduler job
 for CUDA or shared changes because CUDA Nightly omits it.
 
+### Ready coverage experiment
+
+Set `VLLM_GR_READY_SHADOW=1` to add an advisory Buildkite annotation for
+webhook PR builds with only the `ready` label. The selector lists proposed
+skips and their reasons. It always uploads the original steps, including
+CPU L1 on the CUDA image and any additional L3 jobs. An annotation failure
+does not block the upload.
+
+Both sides of a rename and every other changed path must match the same
+explicit `SHADOW_PATHS` allowlist. Unresolved diffs and unlisted paths
+produce no proposed skips. Drafts, rebuilds, retries, combined labels and
+nightly builds are outside the experiment. Compare the proposed job keys
+with actual failures on the same revision before considering a routing change.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
@@ -82,6 +146,9 @@ The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and
 device tests by directory, with separate jobs for full-model E2E tests.
 CUDA tests that inspect the in-process engine run in a separate kernel job.
 The E2E jobs upload JSON results from their pytest temporary directories.
+The dedicated [NPU offline benchmark](../../../tests/e2e/test_npu_offline_benchmark.py)
+job checks for a visible device before starting pytest. A missing runtime
+or unavailable device fails the job. Local host runs can still skip the test.
 
 Both pipelines run on `main` builds with `NIGHTLY=1`, or non-draft PRs
 targeting `main` with the `nightly-test` label. Nightly uploads depend on

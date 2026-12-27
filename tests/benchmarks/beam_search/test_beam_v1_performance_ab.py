@@ -28,21 +28,18 @@ PR_SHA = "b" * 40
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "legacy_base,change,rejected",
+    "change,rejected",
     [
-        (True, None, None),
-        (False, None, None),
-        (True, "copyright", None),
-        (True, "validator", "sid_validation.py"),
-        (False, "validator", "sid_validation.py"),
-        (True, "license", "sid_validation.py"),
-        (False, "prompt", "single_one_rec_prompt.txt"),
+        (None, None),
+        ("copyright", None),
+        ("validator", "sid_validation.py"),
+        ("license", "sid_validation.py"),
+        ("prompt", "single_one_rec_prompt.txt"),
     ],
 )
-def test_workload_verification_across_validator_rename(
+def test_workload_verification(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    legacy_base: bool,
     change: str | None,
     rejected: str | None,
 ) -> None:
@@ -70,14 +67,13 @@ def test_workload_verification_across_validator_rename(
         ).strip()
 
     validator = tmp_path / "benchmarks/beam_search/sid_validation.py"
-    base_validator = validator.with_name("v1_sid_validation.py") if legacy_base else validator
-    base_validator.parent.mkdir(parents=True)
+    validator.parent.mkdir(parents=True)
     content = (
         "# SPDX-License-Identifier: Apache-2.0\n"
         "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project\n"
         "CHECK = True\n"
     )
-    base_validator.write_text(content, encoding="utf-8")
+    validator.write_text(content, encoding="utf-8")
     prompt = tmp_path / "tests/resources/single_one_rec_prompt.txt"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("fixed prompt\n", encoding="utf-8")
@@ -86,8 +82,6 @@ def test_workload_verification_across_validator_rename(
     git("commit", "-qm", "base")
     base_sha = git("rev-parse", "HEAD")
 
-    if legacy_base:
-        base_validator.rename(validator)
     if change in {"copyright", "validator"}:
         content = content.replace("vLLM project", "vLLM-GR project")
     if change == "validator":
@@ -289,13 +283,14 @@ def test_ab_allows_offline_changes_within_one_percent(tmp_path: Path) -> None:
     assert "Overall: **PASS**" in report
 
 
-def test_ab_rejects_different_benchmark_drivers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("key", ["benchmark_driver_sha256", "timing_protocol"])  # type: ignore[misc]
+def test_ab_rejects_different_benchmark_drivers(tmp_path: Path, key: str) -> None:
     base, pr = tmp_path / "base", tmp_path / "pr"
     write_run(base, BASE_SHA, [100.0, 100.0, 100.0])
     write_run(pr, PR_SHA, [100.0, 100.0, 100.0])
     path = pr / "2/setup.json"
     setup = json.loads(path.read_text())
-    setup["benchmark_driver_sha256"] = "e" * 64
+    setup[key] = "e" * 64
     path.write_text(json.dumps(setup))
     with pytest.raises(ValueError, match="benchmark settings differ"):
         compare(base, pr, BASE_SHA, PR_SHA)

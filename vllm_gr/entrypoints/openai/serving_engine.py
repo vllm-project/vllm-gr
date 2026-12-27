@@ -43,6 +43,7 @@ async def beam_search(
     trace_headers: Mapping[str, str] | None = None,
     session_id: str | None = None,
     priority: int = 0,
+    data_parallel_rank: int | None = None,
     *,
     trie_ids: list[int] | tuple[int, ...] | None = None,
 ) -> AsyncGenerator[RequestOutput, None]:
@@ -82,7 +83,7 @@ async def beam_search(
     params = copy(params)
     params.ignore_eos = True
 
-    rank = await _next_data_parallel_rank(self.engine_client)
+    rank = await _resolve_data_parallel_rank(self.engine_client, data_parallel_rank)
 
     call = OnlineBeamSearchRequest(
         prompts=prompts,
@@ -114,19 +115,26 @@ _dp_rank_counter = 0
 _dp_rank_lock = asyncio.Lock()
 
 
-async def _next_data_parallel_rank(engine_client) -> int | None:
-    """Round-robin over the ranks accepted by the native input processor."""
+async def _resolve_data_parallel_rank(engine_client, data_parallel_rank: int | None) -> int | None:
+    """Choose one rank per session, advancing round-robin only for unpinned requests."""
     global _dp_rank_counter
 
     vllm_config = getattr(engine_client, "vllm_config", None)
     parallel_config = getattr(vllm_config, "parallel_config", None)
-    data_parallel_size = getattr(parallel_config, "data_parallel_size", 1)
+    data_parallel_size = getattr(parallel_config, "data_parallel_size", None)
+    num_ranks = 1 if data_parallel_size is None else data_parallel_size
+    if parallel_config is not None and getattr(parallel_config, "local_engines_only", False):
+        num_ranks = parallel_config.data_parallel_size_local
+    if data_parallel_rank is not None:
+        if type(data_parallel_rank) is not int or not 0 <= data_parallel_rank < num_ranks:
+            raise VLLMValidationError(
+                f"data_parallel_rank {data_parallel_rank} is out of range [0, {num_ranks})."
+            )
+        return data_parallel_rank
     if data_parallel_size is None or data_parallel_size <= 1:
         return None
-    if parallel_config is not None and getattr(parallel_config, "local_engines_only", False):
-        data_parallel_size = parallel_config.data_parallel_size_local
 
     async with _dp_rank_lock:
-        rank = _dp_rank_counter % data_parallel_size
+        rank = _dp_rank_counter % num_ranks
         _dp_rank_counter += 1
         return rank

@@ -40,10 +40,18 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> Any:
         module = ModuleType(module_name)
         setattr(module, symbol, value)
         monkeypatch.setitem(sys.modules, module_name, module)
-    source = run_path(
-        str(REPO_ROOT / "vllm_gr/v1/worker/mlu/model_runner.py"),
-        run_name="vllm_gr.v1.worker.mlu._test_model_runner",
-    )
+    from vllm.v1 import outputs
+
+    class VendorOutput(outputs.ModelRunnerOutput):  # type: ignore[misc]
+        # The paired 0.34 runtime allows dynamic receipt attributes.
+        pass
+
+    with monkeypatch.context() as vendor:
+        vendor.setattr(outputs, "ModelRunnerOutput", VendorOutput)
+        source = run_path(
+            str(REPO_ROOT / "vllm_gr/v1/worker/mlu/model_runner.py"),
+            run_name="vllm_gr.v1.worker.mlu._test_model_runner",
+        )
     result = source["MLUGRModelRunner"]()
     result._gr_ready = True
     result.device = torch.device("cpu")

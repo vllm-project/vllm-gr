@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,46 @@ from tests.helpers.baseline import read_baseline
 from tests.helpers.datasets import download_datasets
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import write_json
+from tools.ci import cuda_devices
+
+GROUPS = {
+    "sid2pid": ("video", "ad", "label_cond", "interactive"),
+    "sid2iid": ("product",),
+}
+
+
+def _parallel_cuda_envs(tmp_path: Path) -> dict[str, dict[str, str]]:
+    """Narrow a verified allocation to one independent CUDA process per group."""
+    if os.environ.get("V1_RECALL_PARALLEL_GROUPS") != "1":
+        return {}
+    devices = cuda_devices.verified_devices()
+    if len(devices) != len(GROUPS):
+        raise cuda_devices.DeviceError("Parallel Recall requires exactly two assigned GPUs")
+    envs = {}
+    for group, gpu in zip(GROUPS, devices, strict=True):
+        visible = str(gpu["index"])
+        # The CI site hook checks the mapping against the child visibility mask.
+        # Each process now sees its assigned device as logical CUDA device zero.
+        mapping = tmp_path / f"{group}-mapping.json"
+        write_json(
+            mapping,
+            {
+                "selection_source": "cuda_driver_uuid",
+                "cuda_device_order": "PCI_BUS_ID",
+                "cuda_visible_devices": visible,
+                "devices": [{**gpu, "logical_id": 0}],
+            },
+        )
+        envs[group] = {
+            "CUDA_VISIBLE_DEVICES": visible,
+            cuda_devices.MAPPING_ENV: str(mapping),
+            "VLLM_CACHE_ROOT": str(tmp_path / group / "vllm"),
+            "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / group / "inductor"),
+            "TRITON_CACHE_DIR": str(tmp_path / group / "triton"),
+            # Same-model GPUs share a calibration key. Keep each group's file across repeats.
+            "V1_RECALL_PREFIX_CALIBRATION_PATH": str(tmp_path / group / "prefix_calibration.yaml"),
+        }
+    return envs
 
 
 def _run_logged(command: list[str], env: dict[str, str], log: Path) -> None:
@@ -116,6 +157,7 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
     if repeats == 2:
         pytest.fail("A configured Recall gate requires one screening run or at least three runs")
 
+    parallel_envs = {} if npu else _parallel_cuda_envs(tmp_path)
     model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     if Path(model).is_dir():
         pytest.fail("A calibrated Recall gate requires the pinned model snapshot")
@@ -161,6 +203,7 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
         "V1_RECALL_DIAGNOSTICS": "1",
     }
     env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+    env.pop("V1_RECALL_PREFIX_CALIBRATION_PATH", None)
     platform_args: list[str] = []
     prefill_buckets: list[str] = []
     if npu:
@@ -180,10 +223,9 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
     def run_once(number: int) -> None:
         run_dir = output_dir / "runs" / f"run-{number:02d}"
         run_start = time.monotonic()
-        for group, tasks in (
-            ("sid2pid", ("video", "ad", "label_cond", "interactive")),
-            ("sid2iid", ("product",)),
-        ):
+
+        def measure(group: str) -> float:
+            tasks = GROUPS[group]
             group_dir = run_dir / "groups" / group
             group_dir.mkdir(parents=True)
             group_start = time.monotonic()
@@ -217,7 +259,7 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
                     "--result-dir",
                     str(run_dir),
                 ],
-                env,
+                {**env, **parallel_envs.get(group, {})},
                 log,
             )
             if not npu:
@@ -230,7 +272,31 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
                     },
                 )
             write_seconds(group_dir / "wall_seconds.txt", group_start)
+            return time.monotonic() - group_start
+
+        if parallel_envs:
+            # Threads only supervise the existing fresh measurement subprocesses.
+            # Join both and propagate failures before we summarize or confirm.
+            with ThreadPoolExecutor(max_workers=len(GROUPS)) as pool:
+                durations = list(pool.map(measure, GROUPS))
+        else:
+            durations = [measure(group) for group in GROUPS]
         write_seconds(run_dir / "total_wall_seconds.txt", run_start)
+        if not npu:
+            elapsed = time.monotonic() - run_start
+            write_json(
+                run_dir / "group_timing.json",
+                {
+                    "parallel": bool(parallel_envs),
+                    "wall_seconds": elapsed,
+                    "group_seconds": dict(zip(GROUPS, durations, strict=True)),
+                    "group_device_minutes": sum(durations) / 60,
+                    "allocated_device_minutes": elapsed * (len(parallel_envs) or 1) / 60,
+                    "group_devices": {
+                        key: value["CUDA_VISIBLE_DEVICES"] for key, value in parallel_envs.items()
+                    },
+                },
+            )
 
     def compare(count: int) -> tuple[dict[str, Any], list[str]]:
         write_seconds(output_dir / "total_wall_seconds.txt", started)

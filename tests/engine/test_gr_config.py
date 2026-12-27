@@ -403,7 +403,7 @@ def test_engine_creation_writes_enabled_canonical_config(
 def test_canonical_input_paths_share_serialization_and_compile_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_defaults: bool
 ) -> None:
-    from vllm.config import VllmConfig
+    from vllm.config import SchedulerConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
 
     from vllm_gr.engine import arg_utils_gr
@@ -425,8 +425,17 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
         raw = gr_config_to_mapping(expected)
     original_raw = deepcopy(raw)
     unrelated = {"enabled": True}
-    offline = VllmConfig(additional_config={"other_plugin": unrelated})
-    online = VllmConfig(additional_config={"other_plugin": unrelated})
+
+    def host_config() -> VllmConfig:
+        return VllmConfig(
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=8192, enable_chunked_prefill=False
+            ),
+            additional_config={"other_plugin": unrelated},
+        )
+
+    offline = host_config()
+    online = host_config()
     # Isolate configuration normalization from accelerator startup policy.
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
     for host, engine_args in (
@@ -446,7 +455,6 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
             arg_utils_gr, "origin_create_engine_config", mock.Mock(return_value=host)
         )
         host.scheduler_config.async_scheduling = True
-        host.scheduler_config.enable_chunked_prefill = False
         assert arg_utils_gr.create_engine_config(engine_args) is host
         assert GRConfig.from_vllm_config(host) == expected
         assert isinstance(host.additional_config, dict)
@@ -639,6 +647,18 @@ def test_native_yaml_types_match_cli_and_python(
     assert from_cli.model == str(tmp_path)
 
 
+@pytest.mark.parametrize("selector", ["flash_wide", "flash_sliced"])  # type: ignore[misc]
+def test_topk_selection_reaches_cli_and_python_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    settings = {"constraint_mode": "none", "topk_select": selector}
+    cli = _parser().parse_args(["serve", str(tmp_path), "--gr-config", json.dumps(settings)])
+    cli_args = _serve_engine_args(monkeypatch, cli)
+    python_args = prepared_engine_args(model=str(tmp_path), gr=settings)
+    for args in (cli_args, python_args):
+        assert GRConfig.from_vllm_config(args).deployment.topk_select == selector
+
+
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:
     base = tmp_path / "base.yaml"
     base.write_text("max-model-len: 4k\n")
@@ -829,3 +849,14 @@ def test_driver_rejects_inline_settings(extra: Any) -> None:
 
     with pytest.raises(ValueError, match="--config"):
         prepare_engine_settings(None, {"additional_config": extra}, {})
+
+
+def test_gr_runtime_rejects_multimodal_models() -> None:
+    from vllm_gr.config.execution import validate_gr_execution_runtime
+
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        model_config=SimpleNamespace(is_multimodal_model=True),
+    )
+    with pytest.raises(ValueError, match="uniform text decoder"):
+        validate_gr_execution_runtime(config)

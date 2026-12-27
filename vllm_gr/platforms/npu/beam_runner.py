@@ -4,13 +4,17 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, NamedTuple
 
+import numpy as np
 import torch
-from vllm.v1.outputs import ModelRunnerOutput
 
+from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    runtime_constraint_table,
+)
 from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -27,7 +31,10 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
+from .admission import beam_capacity as beam_capacity
+from .admission import candidate_capacity
 from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
 from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
@@ -44,16 +51,83 @@ from .ops.xllm_beam import (
     supports_xllm_beam,
 )
 
+if TYPE_CHECKING:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.v1.beam.dispatch import GRDispatchSession, GRStageMetadata
 
-def beam_capacity(gr, scheduler) -> tuple[int, int]:
-    """Size logical Beam state separately from the physical Decode input rows."""
-    budget = scheduler.max_num_batched_tokens
-    limit = min(beam_execution_batch_limit(scheduler), budget)
-    sizes = gr.deployment.beam_batch_sizes
-    batch = max((size for size in sizes if size <= limit), default=0)
-    if not batch:
-        raise ValueError(f"No gr.beam_batch_sizes={list(sizes)} fit the scheduler limit {limit}")
-    return batch, min(batch * gr.beam_max_width, budget)
+    from .beam_state import BeamState
+    from .candidates import AscendConstraintBackend
+
+
+class _SuffixProfile(NamedTuple):
+    width: int
+    selection: tuple[int, ...]
+    resize: tuple[int, ...] = ()
+
+    @property
+    def peak(self) -> int:
+        return max(sum(self.selection), sum(self.resize))
+
+
+_SuffixShapes = tuple[_SuffixProfile, ...]
+
+
+class SuffixMemoryBudget(NamedTuple):
+    """Keep the exact allocations credited against a reload's suffix requirement."""
+
+    bank: PackedSuffixKV | None
+    scratch: torch.Tensor | None
+    shapes: dict[tuple[int, int], _SuffixShapes]
+    history: int
+
+    @property
+    def missing_bytes(self) -> int:
+        return max((p.peak for shapes in self.shapes.values() for p in shapes), default=0)
+
+    def stage_shapes(self, step: int, batch: int) -> _SuffixShapes:
+        """Return input widths and individual allocations from widest to narrowest."""
+        return self.shapes.get((step, batch), ())
+
+    def stage_missing_bytes(self, step: int, batch: int) -> int:
+        return max((p.peak for p in self.stage_shapes(step, batch)), default=0)
+
+
+def _suffix_shapes(
+    required: list[tuple[int, ...]],
+    live: int,
+    banks: list[tuple[int, ...]],
+    resize: list[tuple[int, ...]] | None = None,
+) -> _SuffixShapes:
+    """Keep narrower projections only when a phase needs more suffix storage."""
+
+    def shortfall(blocks: tuple[int, ...]) -> tuple[int, ...]:
+        # Separate blocks keep allocator rounding for KV, offsets and scratch.
+        credit = live
+        missing = []
+        for size in blocks:
+            if size > credit:
+                missing.append(size - credit)
+            credit = max(0, credit - size)
+        return tuple(missing)
+
+    profiles = []
+    selection_peak = resize_peak = eager_peak = -1
+    for width in range(len(required) - 1, 0, -1):
+        selection = shortfall(required[width])
+        target = shortfall(resize[width]) if resize else ()
+        before, after = sum(selection), sum(target)
+        # A captured width cannot cover an eager forward. Even if live
+        # buffers cover both reservations, retain the eager fallback.
+        eager = bool(banks[width])
+        covered = not eager or before <= eager_peak
+        if covered and before <= selection_peak and after <= resize_peak:
+            continue
+        if eager:
+            eager_peak = max(eager_peak, before)
+        selection_peak = max(selection_peak, before)
+        resize_peak = max(resize_peak, after)
+        profiles.append(_SuffixProfile(width, selection, target if after > before else ()))
+    return tuple(profiles)
 
 
 def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
@@ -80,38 +154,15 @@ def _retire_bound(runner, frame):
     return result
 
 
-def _logical_output(ids=(), *, rejected=False):
-    output = ModelRunnerOutput(
-        req_ids=list(ids), sampled_token_ids=[[] if rejected else [0] for _ in ids]
-    )
-    # The GR core's 0.30 accounting interface still names this lookup;
-    # native vLLM 0.34 constructs it from req_ids at the scheduler boundary.
-    output.req_id_to_index = {rid: index for index, rid in enumerate(ids)}
-    return output
-
-
-def _validation_frame(frame):
-    """View the 0.34 native schedule through GR's current shared validator.
-
-    There is no resumed-request path in this owned runner. Keep the small
-    schema bridge local until the upstream GR 0.34 migration lands.
-    """
-    cached = frame.scheduled_cached_reqs
-    return SimpleNamespace(
-        gr_stage_metadata=getattr(frame, GR_STAGE_OUTPUT_ATTR),
-        num_scheduled_tokens=frame.num_scheduled_tokens,
-        total_num_scheduled_tokens=frame.total_num_scheduled_tokens,
-        scheduled_new_reqs=frame.scheduled_new_reqs,
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=cached.req_ids,
-            num_computed_tokens=cached.num_computed_tokens,
-            resumed_req_ids=(),
-        ),
-    )
-
-
 class AscendBeamExecution:
-    def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+    def __init__(
+        self,
+        runner,
+        gr_config,
+        options,
+        constraint_backend: VersionedConstraintTable | None = None,
+        tokenizer=None,
+    ):
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -126,40 +177,35 @@ class AscendBeamExecution:
             self.sid_vocab = build_sid_stage_vocab(
                 tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
             )
-        if constraint_backend is not None:
-            from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
-            if not isinstance(constraint_backend, VersionedConstraintTable):
-                prepare_constraint_backend(
-                    runner, constraint_backend, stage_lm_head=self.stage_lm_head
-                )
-        elif self.stage_lm_head:
+        if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
-        self.session = None
-        self.owner_generation = None
-        self.previous = None
-        self.pending = None
-        self.beams = None
-        self.suffix = None
-        self._suffix_scratch = None
-        self._temperatures = None
-        self._prefix_lens = None
+        self.session: GRDispatchSession | None = None
+        self.owner_generation: int | None = None
+        self.previous: GRStageMetadata | None = None
+        self.pending: (
+            tuple[GRStageMetadata, BeamBatchExecutionView, torch.Tensor | None, bool] | None
+        ) = None
+        self.beams: BeamState | None = None
+        self.suffix: PackedSuffixKV | None = None
+        self._suffix_scratch: torch.Tensor | None = None
+        self._temperatures: torch.Tensor | None = None
+        self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
         self._prompt_block_rows = ()
-        self._decode_block_table = None
+        self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement = None
         self._failed = False
-        self._active_version = None
-        self._active_backend = None
-        self._terminal_pending = None
-        self._terminal_copy_stream = None
-        self._terminal_host_buffer = None
-        self._terminal_source = None
-        self._rejected_stage = None
+        self._active_version: str | None = None
+        self._active_backend: AscendConstraintBackend | None = None
+        self._terminal_pending: AscendAsyncBeamOutput | None = None
+        self._terminal_copy_stream: torch.Stream | None = None
+        self._terminal_host_buffer: torch.Tensor | None = None
+        self._terminal_source: torch.Tensor | None = None
+        self._rejected_stage: tuple[int, BeamBatchResult] | None = None
 
     def assert_drained(self):
         if (
@@ -171,50 +217,174 @@ class AscendBeamExecution:
 
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-
         self.assert_drained()
         if not self.stage_lm_head:
             return
-        if isinstance(self.constraint_backend, VersionedConstraintTable):
+        if self.constraint_backend is not None:
             for backend in self.constraint_backend.tables.values():
                 prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
-        elif self.constraint_backend is not None:
-            prepare_constraint_backend(self.runner, self.constraint_backend, stage_lm_head=True)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:
                 self.projection.close()
             self.projection = projection
 
-    def suffix_memory_bytes(self):
-        """Budget the active suffix plus a second bank during parent reorder."""
+    def _suffix_constraint(self):
+        """Constraint mode active for suffix planning and its per-parent K cap."""
+        table = runtime_constraint_table(self.gr_config)
+        configured = table is not None and table.enabled
+        top_k = table.max_top_k if configured and table is not None else None
+        backend = self.constraint_backend
+        constrained = configured or backend is not None
+        if top_k is None and backend is not None:
+            info = getattr(backend, "info", None)
+            if info is None:
+                tables = getattr(backend, "tables", None)
+                if isinstance(tables, Mapping):
+                    caps = []
+                    for candidate in tables.values():
+                        cap = getattr(getattr(candidate, "info", None), "max_top_k", None)
+                        if type(cap) is int:
+                            caps.append(cap)
+                    top_k = min(caps) if caps else None
+            else:
+                top_k = getattr(info, "max_top_k", None)
+                if type(top_k) is not int:
+                    top_k = None
+        return constrained, top_k
+
+    def _suffix_history_steps(self, *, startup=False):
+        """History slots used by Decode for every reachable session."""
+        constrained, _ = self._suffix_constraint()
+        max_tokens = (
+            CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            if constrained
+            else self.gr_config.beam_max_decode_steps
+        )
+        steps = max(0, max_tokens - 1)
+        graph = getattr(self.runner, "graph_manager", None)
+        graph_steps = getattr(graph, "steps", None)
+        # Startup precedes capture. Any planned FULL Decode shape makes _decode
+        # use graph history for the entire session, including eager fallback widths.
+        planned = startup and getattr(graph, "decode_shapes", ())
+        if steps and type(graph_steps) is int and (planned or getattr(graph, "decode", None)):
+            return max(steps, graph_steps)
+        return steps
+
+    def _suffix_bank_row_bytes(self, steps):
+        """Bytes of one batch/width suffix bank for every row and width."""
         model = self.runner.vllm_config.model_config
         hf = model.hf_config
-        _, rows = beam_capacity(self.gr_config, self.runner.vllm_config.scheduler_config)
-        steps = max(0, self.gr_config.beam_max_decode_steps - 1)
         return (
-            4
+            2
             * hf.num_hidden_layers
-            * rows
             * hf.num_key_value_heads
             * steps
             * hf.head_dim
             * torch.empty((), dtype=model.dtype).element_size()
         )
 
-    def execute(self, frame):
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    def _suffix_requirements(self, steps, captured, live=0):
+        """Pair each reachable projection shape with its own suffix allocations."""
+        if steps <= 0:
+            return {}
+        gr = self.gr_config
+        scheduler = self.runner.vllm_config.scheduler_config
+        max_batch, _ = beam_capacity(gr, scheduler)
+        width_limit = gr.beam_max_width or 0
+        k = candidate_capacity(gr)
+        constrained, top_k = self._suffix_constraint()
+        if constrained:
+            if top_k is not None:
+                k = min(k, top_k)
+            max_tokens = CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        else:
+            max_tokens = gr.beam_max_decode_steps
+        if max_tokens < 2:
+            return {}
+        k = max(1, k)
+        row_bytes = self._suffix_bank_row_bytes(steps)
+        budget = scheduler.max_num_batched_tokens
+        requirements: dict[tuple[int, int], _SuffixShapes] = {}
+        for batch in gr.deployment.beam_batch_sizes:
+            if batch > max_batch:
+                continue
+            max_width = min(width_limit, budget // batch)
+            if max_width <= 0:
+                continue
+            source_limit = min(max_width, k)
+            target_limit = min(max_width, source_limit * k)
+            # Each uncaptured bank owns one int64 offset per request.
+            # Same-width scratch only duplicates the KV storage.
+            banks: list[tuple[int, ...]] = [()] * (target_limit + 1)
+            largest: list[tuple[int, ...]] = [()] * (target_limit + 1)
+            for width in range(1, target_limit + 1):
+                if not captured(batch, width, steps):
+                    banks[width] = (batch * width * row_bytes, batch * 8)
+                largest[width] = banks[width] or largest[width - 1]
+            requirements[0, batch] = (_SuffixProfile(1, ()),)
+            if max_tokens == 2:
+                requirements[1, batch] = _suffix_shapes(banks[: source_limit + 1], live, banks)
+                continue
+            # A resize keeps both banks during reorder, then drops the source.
+            # An equal-width reorder retains its scratch through the last step.
+            reorder: list[tuple[int, ...]] = [()] * (source_limit + 1)
+            terminal = banks.copy()
+            for w0 in range(1, source_limit + 1):
+                resized = largest[min(target_limit, w0 * k)]
+                if resized == banks[w0]:
+                    resized = largest[w0 - 1]
+                terminal[w0] += (batch * w0 * row_bytes,)
+                reorder[w0] = banks[w0] + resized
+            requirements[1, batch] = _suffix_shapes(
+                terminal[: source_limit + 1], live, banks, reorder
+            )
+            requirements[2, batch] = _suffix_shapes(terminal, live, banks)
+        return requirements
 
+    def suffix_memory_bytes(self):
+        """Budget the reachable simultaneous suffix buffers."""
+        steps = self._suffix_history_steps(startup=True)
+
+        def gathered(batch, width, history):
+            return False
+
+        requirements = self._suffix_requirements(steps, gathered)
+        return SuffixMemoryBudget(None, None, requirements, steps).missing_bytes
+
+    def suffix_memory_budget(self) -> SuffixMemoryBudget:
+        """Pin live suffix buffers while reserving the next session's peak."""
+        bank, scratch = self.suffix, self._suffix_scratch
+        live = scratch.nbytes if scratch is not None else 0
+        graph = getattr(self.runner, "graph_manager", None)
+        if bank is not None:
+            persistent = (
+                graph is not None
+                and graph.decode_bank(bank.batch_size, bank.beam_width, bank.steps) is bank
+            )
+            if not persistent:
+                live += bank.storage.nbytes + bank.batch_size * 8
+
+        def captured(batch, width, history):
+            return (
+                graph is not None
+                and bool(getattr(graph, "decode", None))
+                and graph.decode_bank(batch, width, history) is not None
+            )
+
+        history = self._suffix_history_steps()
+        requirements = self._suffix_requirements(history, captured, live)
+        return SuffixMemoryBudget(bank, scratch, requirements, history)
+
+    def execute(self, frame):
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
         if self._terminal_pending is not None:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        validation = _validation_frame(frame)
-        session = self.session or validate_dispatch_session(validation)
-        (metadata,) = validate_dispatch_step(validation, session, previous=self.previous)
+        session = self.session or validate_dispatch_session(frame)
+        (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
@@ -229,10 +399,8 @@ class AscendBeamExecution:
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
-                if isinstance(self.constraint_backend, VersionedConstraintTable):
+                if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
-                else:
-                    self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
@@ -274,21 +442,39 @@ class AscendBeamExecution:
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
         device = self.runner.device
-        self._temperatures = torch.tensor([params.temperature], dtype=torch.float32, device=device)
         if params.max_tokens == 1:
+            self._temperatures = torch.tensor(
+                [params.temperature], dtype=torch.float32, device=device
+            )
             return
-        # The shared stage contract freezes prompt lengths, logical order,
-        # temperature and the per-stage width schedule for this session.
+
+        # Prompt lengths and widths are fixed for this session, in logical request order.
         lengths = view.num_prompt_tokens_by_request
-        self._prefix_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+        batch = len(lengths)
         widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
-        positions = [
-            tuple(p + step for p in lengths for _ in range(width))
-            for step, width in enumerate(widths[: params.max_tokens - 1])
-        ]
-        self._decode_positions = torch.tensor(
-            tuple(p for stage in positions for p in stage), dtype=torch.long, device=device
-        ).split(tuple(map(len, positions)))
+        rows = tuple(batch * width for width in widths[:-1])
+        num_positions = sum(rows)
+
+        # One upload: int64 positions, then a float32 temperature and int32 lengths.
+        # Round the tail up to a whole int64 and leave any padding zeroed.
+        tail_words = (1 + batch + 1) // 2
+        host = np.zeros(num_positions + tail_words, dtype=np.int64)
+        tail = host[num_positions:].view(np.int32)
+        tail.view(np.float32)[0] = params.temperature
+        prefix_lens = tail[1 : 1 + batch]
+        prefix_lens[:] = lengths
+
+        offset = 0
+        for step, count in enumerate(rows):
+            positions = host[offset : offset + count].reshape(batch, -1)
+            np.add(prefix_lens[:, None], step, out=positions, dtype=np.int64)
+            offset += count
+
+        packed = torch.from_numpy(host).to(device)
+        device_tail = packed[num_positions:].view(torch.int32)
+        self._temperatures = device_tail[:1].view(torch.float32)
+        self._prefix_lens = device_tail[1 : 1 + batch]
+        self._decode_positions = packed[:num_positions].split(rows)
 
     def _prepare_prefix_table(self, req_ids, rows, table):
         # Native Prefill uses its own scheduled order. Reuse the same device
@@ -423,12 +609,13 @@ class AscendBeamExecution:
             failed_dispatch, failure = self._rejected_stage
             self.previous = metadata
             return attach_stage_receipt(
-                _logical_output(view.request_ids, rejected=True),
+                GRModelRunnerOutput.logical(view.request_ids, rejected=True),
                 metadata,
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
             )
         temperatures = self._temperatures
+        assert logits is not None and temperatures is not None
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -486,10 +673,11 @@ class AscendBeamExecution:
             decision = BeamDecision(state, parents)
         self.beams = decision.state
         self.previous = metadata
-        output = _logical_output(view.request_ids)
+        output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
         if metadata.kind is GRStageKind.DECODE:
+            assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
         return attach_stage_receipt(output, metadata)
 
@@ -517,16 +705,11 @@ class AscendBeamExecution:
             if stop_aware
             else self.beams.results(min(options.num_return_sequences, self.beams.width))
         )
-        # A single typed payload preserves exact token IDs and float32 score
-        # bits without converting integer metadata through floating point.
-        fields = [result.sequences.to(torch.int32)]
-        if options.include_parent_beam_indices:
-            assert result.parent_history is not None
-            fields.append(result.parent_history.to(torch.int32))
-        if options.include_cumulative_logprob or stop_aware:
-            fields.append(result.scores.view(torch.int32).unsqueeze(-1))
-        fields.append(result.valid_mask.to(torch.int32).unsqueeze(-1))
-        return torch.cat(fields, dim=-1), result.steps
+        packed = result.pack(
+            include_parents=options.include_parent_beam_indices,
+            include_scores=options.include_cumulative_logprob or stop_aware,
+        )
+        return packed, result.steps
 
     def _copy_terminal(self, packed):
         if self._terminal_copy_stream is None:
@@ -595,6 +778,7 @@ class AscendBeamExecution:
         version, self._active_version = self._active_version, None
         self._active_backend = None
         if version is not None:
+            assert self.constraint_backend is not None
             self.constraint_backend.release(version)
 
     def retire(self, frame):
@@ -620,7 +804,7 @@ class AscendBeamExecution:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
             self.last_retirement = metadata
-        output = _logical_output()
+        output = GRModelRunnerOutput.logical()
         setattr(
             output,
             GR_RETIRE_RESULT_ATTR,

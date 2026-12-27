@@ -26,7 +26,6 @@ logger = logging.getLogger("vllm_gr.patch")
 # rationale in docs/design/runtime_patch_inventory.md.
 CORE_PATCH_IDS = (
     "GR-PATCH-000",
-    "GR-PATCH-003",
     "GR-PATCH-004",
     "GR-PATCH-005",
     "GR-PATCH-007",
@@ -141,12 +140,6 @@ def _required_beam_patches() -> tuple[BeamPatch, ...]:
 
     return (
         _module_patch(
-            "flat_logprobs",
-            "vllm_gr.v1.engine.logprobs_patch",
-            "patch_flat_logprobs",
-            "validate_flat_logprobs_patch",
-        ),
-        _module_patch(
             "openai_beam_search",
             "vllm_gr.entrypoints.openai.beam_search_patch",
             "patch_beam_search",
@@ -179,7 +172,7 @@ def _engine_core_beam_patches() -> tuple[BeamPatch, ...]:
         _module_patch(
             "engine_core_requests",
             "vllm_gr.v1.engine.engine_core_patch",
-            "apply_engine_core_request_patches",
+            "register_engine_core_request_types",
             "validate_engine_core_request_group",
         ),
     )
@@ -275,9 +268,6 @@ def _apply_patches(force: bool = False, *, integration: "GRPlatform | None" = No
             f"Runtime patches for backend {integration.backend_id!r} failed; "
             "initialization may be partial, restart the process"
         ) from exc
-    from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
-
-    install_async_output_guard()
     beam_count = _apply_gr_beam_patches(integration)
     return backend_count + beam_count
 

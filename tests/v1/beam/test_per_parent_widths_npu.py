@@ -91,7 +91,7 @@ def _scalar_select(
 def test_independent_k_selection_and_parent_kv_match_scalar_reference(
     batch: int, widths: tuple[int, ...], ks: tuple[int, ...]
 ) -> None:
-    from vllm_gr.v1.worker.npu.v2.beam_state import PackedSuffixKV, advance_beams
+    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV, advance_beams
 
     scores = [[-(beam + 1) / 8 for beam in range(widths[0])] for _ in range(batch)]
     tokens = [[1000 * row + beam for beam in range(widths[0])] for row in range(batch)]

@@ -37,6 +37,10 @@ to set `ONEREC_MODEL`.
 
 ## Model configuration
 
+The CUDA examples use [OneRec compilation settings](../configuration/README.md#onerec-on-cuda)
+to stabilize BF16 Beam candidate ordering. If you maintain a deployment
+YAML, add `ir_enable_torch_wrap: false` under the top-level `compilation-config`.
+
 Use the checkpoint's tokenizer when preparing prompts and compiling the
 [constraint table](../configuration/constraint_tables.md). Keep the raw
 catalog and business-ID mapping with the model deployment. The

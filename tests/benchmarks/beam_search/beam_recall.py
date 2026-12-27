@@ -85,6 +85,7 @@ def make_repeated_results(
                     "dispatches": {"replay:4": 250},
                     "expected_b4_replays": 250,
                 },
+                "effective_ir_enable_torch_wrap": False,
                 "runtime_provenance": {
                     "accelerator": accelerator,
                     "cuda": "test",

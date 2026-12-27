@@ -57,7 +57,10 @@ git diff --check
 ```
 
 [Pre-commit CI](../../.github/workflows/pre-commit.yaml) checks all tracked files,
-including filenames for deletion-only PRs. Verify changed links, anchors, and example commands as
+including filenames for deletion-only PRs. The workflow also installs
+`requirements/docs.txt` and runs `python -m mkdocs build --strict`, which
+validates navigation, internal links and the legacy redirect map for the
+complete site. Verify changed links, anchors, and example commands as
 described in the [documentation guide](docs_guide.md#checks).
 
 ## Runtime imports
@@ -68,9 +71,8 @@ existing pickle and regex checks keep their own scope. Tests, examples and
 download tools can prepare datasets without these library restrictions.
 
 - Use `pybase64` for fast encoding and decoding in the runtime.
-- Use `vllm.tilelang_utils` for platform-specific TileLang loading. On CUDA,
-  vLLM 0.34.0 imports TileLang when the helper is imported. Keep that import
-  in the code path that needs TileLang.
+- Use `vllm.tilelang_utils` for platform-specific TileLang loading. Keep the
+  import in the code path that needs TileLang.
 - Use `vllm.triton_utils` in shared modules. Direct Triton imports are
   confined to `ops/cuda/` and the individual kernels listed in
   [the hook](../../tools/pre_commit/check_runtime_imports.py). These kernels

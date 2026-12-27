@@ -152,21 +152,6 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         self.num_kv_heads = num_kv_heads or num_heads
         self.head_size = head_size
         self.scale = scale
-        self._gr_execution = None
-
-    def validate_execution(self, execution):
-        from .ops import xattention
-
-        if execution is not xattention or not execution.is_available():
-            raise RuntimeError("Ascend Beam requires XAttention")
-
-    def bind_gr_attention_execution(self, execution):
-        self.validate_execution(execution)
-        self._gr_execution = execution
-
-    def release_gr_attention_execution(self, execution):
-        if self._gr_execution is execution:
-            self._gr_execution = None
 
     def forward(
         self,
@@ -185,9 +170,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         if isinstance(attn_metadata, BeamDecodeMetadata):
             from .ops import xattention
 
-            execution = self._gr_execution or xattention
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
-            result = execution.xattention_decode(
+            result = xattention.xattention_decode(
                 query,
                 key,
                 value,
@@ -231,9 +215,15 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
 
-        if metadata.graph_prefill is not None:
-            entry = metadata.graph_prefill
-            if entry.layout == "BSND":
+        entry = metadata.graph_prefill
+        # Per-request BNSD and batched TND round differently in FP16. Use
+        # the replay layout for paged eager Prefill as well.
+        if entry is not None or (
+            query.dtype == torch.float16
+            and block_table is not None
+            and metadata.causal_mask is not None
+        ):
+            if entry is not None and entry.layout == "BSND":
                 shape = (entry.batch, entry.capacity // entry.batch)
                 kwargs = {
                     "query": query.reshape(*shape, self.num_heads, query.shape[-1]).contiguous(),
@@ -261,7 +251,11 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 softmax_scale=self.scale,
                 sparse_mode=3,
             )
-            entry.fia(kwargs, graph_output)
+            if entry is None:
+                result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
+                output.copy_(result)
+            else:
+                entry.fia(kwargs, graph_output)
             return output
 
         mask = metadata.causal_mask

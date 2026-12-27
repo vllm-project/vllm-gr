@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.platforms.interface import Platform
+
+from vllm_gr.platforms.attention import collect_attention_by_kind
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -14,6 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.executor.abstract import Executor
 
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
@@ -59,6 +63,13 @@ class GRPlatform(Platform):
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
 
+    collect_attention_by_kind = staticmethod(collect_attention_by_kind)
+
+    @staticmethod
+    def requested_decode_mode(gr: GRConfig) -> str | None:
+        """Return a mode only if the platform requires an exact worker selection."""
+        return None
+
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
 
@@ -82,8 +93,16 @@ class GRPlatform(Platform):
     def prepare_gr_engine(self) -> int:
         return 0
 
-    def prepare_gr_engine_child(self) -> None:
-        """Prepare native hooks before the spawned EngineCore captures its delegate."""
+    def prepare_gr_engine_child(self) -> Callable[..., object] | None:
+        """Prepare child hooks and identify the vendor entry GR can replace.
+
+        Return the actual callable only if GR startup covers its single-rank
+        prerequisites. An ordinary engine still invokes the installed entry.
+        """
+        return None
+
+    def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
+        """Run vendor configuration before constructing a local GR process."""
 
     def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
         """Release idle frontend allocator cache after native shutdown and GC."""
@@ -176,6 +195,9 @@ class GRPlatform(Platform):
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )
+
+    def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k) -> None:
+        """Optionally reject unsupported device settings before reading the artifact."""
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         """Build a worker-owned canonical constraint operator from a validated table."""

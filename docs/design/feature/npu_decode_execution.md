@@ -37,36 +37,35 @@ request's Decode steps; when the graph manager has captured Decode graphs
 and those steps fit the captured capacity, the bank is sized to the captured
 step capacity instead. The standard path uses `PackedSuffixKV.reorder_to`,
 which gathers the parent rows for all layers and both K and V in one
-operation, so it does not depend on the Decode mode or on the order of the
-parent indices.
+operation. If the width stays the same, it gathers into scratch space and
+copies the result back to the original bank so its address stays stable.
+If the width changes, it gathers directly into a bank sized for the new width.
 
-With XAttention, `gr.npu_xllm_beam_decision` defaults to `true` and enables
-xLLM selection and reorder on eligible steps.
-A fixed-width middle XAttention step can use
-`beam_search_group` at aligned widths up to 128. It passes request-local
-parent indices and prefix sums to `select_unshared_kv` if the largest copy
-fits its 95 KiB buffer per K/V plane. The capacity check uses the full
-physical suffix axis in the active bank. In-place reorder keeps the graph's
-suffix bank at the same address. The terminal step uses
-`beam_search_rec_final_select` for aligned result and candidate widths and
-skips KV reorder. Unsupported steps use the standard V2 decision and gather
-path. Set `gr.npu_xllm_beam_decision: false` to use that path for all shapes.
-xLLM's parent grouping and exact-tie selection may differ from the standard
-V2 order.
+On [eligible intermediate steps](../../configuration/README.md#xllm-fixed-width-beam-decision),
+[`beam_search_group`](../../../vllm_gr/platforms/npu/ops/xllm_beam.py)
+groups winners by parent. The runner subtracts each request's row offset
+from both parent indices and cumulative child counts before passing them
+to `select_unshared_kv` for in-place reorder. Two winners with the same
+parent inherit the same history and can append distinct tokens on the next
+step.
 
-Two winners with the same parent inherit the same suffix so far and can
-append distinct tokens at the next step; both still read the request's paged
-prompt KV. On the standard gather path, keeping the retained width writes to
-a separate scratch bank before it replaces the active one, and changing the
-width writes directly into a bank sized for the new width. The last stage
-skips the reorder.
+The final step skips KV reorder. It uses `beam_search_rec_final_select`
+when eligible and the standard decision otherwise.
 
 If the reorder raises, the worker marks the session as failed and propagates
 the error. The session cannot resume and must be retired.
 
 ### Candidate selection
 
-In the default full-vocabulary mode, each parent row is normalized in FP32 over
+With a [constraint table](../module/constraint_tables.md#ascend), the fused
+operator selects legal continuations in the requested Trie. The runner
+rescores those IDs in FP32 over the shared logits window so children from
+different parents are comparable. A compact stage uses the union of its
+tokens across Tries and excludes alignment padding.
+The session keeps the table version it acquired at Prefill across an
+[online reload](weight_update.md#online-catalog-replacement).
+
+In full-vocabulary mode, each parent row is normalized in FP32 over
 its complete finite model vocabulary before Top-K truncation. A temperature
 of zero uses unscaled logits. Positive temperatures scale the logits before
 normalization. A token's log probability stays the same when only the
@@ -90,13 +89,14 @@ they do not imply bitwise parity across different model kernels or devices.
 With [SID token families enabled](../../configuration/README.md#sid-token-families-without-a-catalog),
 Prefill selects SA, the first Decode selects SB, and the second selects SC.
 The engine validates the tokenizer's family IDs and retains all members;
-family sizes and ID continuity are not hardcoded. A checkpoint with 8192
-tokens per family projects to 8192 columns per stage. This path constructs no
+family sizes and ID continuity are not hardcoded. This path constructs no
 catalog artifact or fully connected triples and does not call constrained TopK.
 
-The NPU stage projection owns three weight caches and refreshes them through
-the weight-update lifecycle. Startup dummy calls use
-the full LM head.
+With `gr.npu_stage_lm_head` enabled on a supported model, each stage projects
+only its family. A family of 8192 tokens produces 8192 columns. The runner
+refreshes the three weight caches on weight updates. When stage projection
+is disabled or unsupported, the runner selects the family from full-head
+logits. Startup dummy calls use the full LM head.
 
 Each parent is normalized across the complete current SID family before Top-K.
 This matches a full projection with other families masked before softmax;
@@ -133,9 +133,9 @@ capture size, no LoRA adapters and no speculative decoding.
 
 ## Configuration
 
-Native Ascend uses the xLLM XAttention operator for Beam Decode.
-Setting `gr.npu_xllm_beam_decision: false` changes selection and KV reorder
-while retaining XAttention. See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
+See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits)
+for supported requests and [Beam decision settings](../../configuration/README.md#xllm-fixed-width-beam-decision)
+for the steps that can use xLLM selection after XAttention.
 
 ## Performance
 
@@ -149,22 +149,25 @@ Run the following checks in a [native Ascend environment](../../getting_started/
 with an assigned device and a local OneRec checkpoint in `ONEREC_MODEL`.
 
 ```bash
+export VLLM_GR_TARGET_DEVICE=npu
 export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
 python -m pytest -c tests/ascend/pytest.ini tests/ascend/test_npu_xattention.py \
-  tests/ascend/test_onerec_gr_beam.py
+  tests/ascend/test_xllm_beam.py tests/ascend/test_onerec_gr_beam.py
 ```
 
 The [XAttention tests](../../../tests/ascend/test_npu_xattention.py)
-compare Decode and suffix reorder against independent CPU results.
+compare Decode and suffix reorder against independent CPU results. The
+[Beam decision tests](../../../tests/ascend/test_xllm_beam.py) cover width
+limits, grouped reorder and final selection.
 The [OneRec tests](../../../tests/ascend/test_onerec_gr_beam.py) check
 Prefill, Decode, graph replay and table reload. Test the installed wheel
-separately with `bash tools/ci/run_native_npu_tests.sh merge`.
+separately with `bash tools/ci/run_npu_wheel_tests.sh -v`.
 
 ## Source map
 
 | Component | Responsibility |
 | --- | --- |
-| [xllm Decode](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode through XAttention and checks the Beam geometry. |
+| [XAttention](../../../vllm_gr/platforms/npu/ops/xattention.py) | Runs fused Decode and checks the Beam geometry. |
 | [Ascend Beam runner](../../../vllm_gr/platforms/npu/beam_runner.py) | Executes and samples each stage, selects candidates and reorders suffix KV. |
 | [Suffix KV bank](../../../vllm_gr/platforms/npu/beam_state.py) | Holds Beam state and gathers parent suffix KV. |
 | [Ascend graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Captures and replays Prefill and Beam Decode graphs. |

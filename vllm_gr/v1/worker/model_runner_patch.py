@@ -6,21 +6,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import wraps
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
-from vllm.logger import init_logger
-
-from vllm_gr.config import ConstraintBackendKind
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.v1.worker.model_runner_contracts import (
     _CONSTRAINT_LOAD_PATCH_MARKER,
     _CONSTRAINT_SHUTDOWN_PATCH_MARKER,
 )
-
-if TYPE_CHECKING:
-    from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
-
-logger = init_logger(__name__)
 
 
 def close_constraint_backend(runner: object) -> None:
@@ -35,9 +27,6 @@ def close_constraint_backend(runner: object) -> None:
         errors.append(exc)
     backend = getattr(runner, "constraint_backend", None)
     setattr(runner, "constraint_backend", None)
-    for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
-        processor._gr_vocab_slice = None
-    setattr(runner, "_gr_vocab_slice_processors", ())
     if backend is not None:
         try:
             backend.close()
@@ -85,6 +74,7 @@ def make_load_model_with_constraint_backend(
     max_batch: int = 1,
     close_runtime: Any = None,
     prepare_backend: Callable[[Any, Any], None] | None = None,
+    before_publish: Callable[[Any, Any], None] | None = None,
 ) -> Any:
     """Load weights first, then atomically publish a ready canonical Backend."""
 
@@ -103,7 +93,6 @@ def make_load_model_with_constraint_backend(
         close_constraint_backend(self)
         # Validate the deployment before the native loader allocates model weights.
         GRConfig.from_vllm_config(getattr(self, "vllm_config", None))
-        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         result = original(self, *args, **kwargs)
 
         from vllm_gr.v1.worker.lm_head_cache import install_lm_head_cache_reload_hooks
@@ -152,34 +141,11 @@ def make_load_model_with_constraint_backend(
             model_memory_usage = int(getattr(self, "model_memory_usage", 0))
             self.model_memory_usage = model_memory_usage + backend.info.device_memory_bytes
 
-            if getattr(backend.info, "backend", None) is ConstraintBackendKind.CUDA:
-                # Import GPU layers only after selecting the CUDA backend.
-                from vllm.model_executor.layers.logits_processor import LogitsProcessor
-
-                cuda_backend = cast("CUDAConstraintBackend", backend)
-                window = cuda_backend.vocab_slice
-                if getattr(parallel, "tensor_parallel_size", 1) != 1:
-                    # All ranks must retain the original full-logits collective path.
-                    window = None
-                    cuda_backend.disable_vocab_slice()
-                    logger.info(
-                        "vllm-gr: canonical CUDA vocabulary slicing disabled for TP>1; "
-                        "using full-vocabulary projection"
-                    )
-                if window == (0, _runner_vocab_size(self)):
-                    window = None  # No benefit from cloning the entire LM head.
-                processors = tuple(
-                    module for module in self.model.modules() if isinstance(module, LogitsProcessor)
-                )
-                for processor in processors:
-                    # Explicit None also overrides unrelated legacy global settings.
-                    processor._gr_vocab_slice = window
-                self._gr_vocab_slice_processors = processors
             from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
             # Publish only after readiness and runner-specific kernel warmup.
             self.constraint_backend = versioned_constraint_table(
-                self, backend, prepare_backend=prepare_backend
+                self, backend, prepare_backend=prepare_backend, before_publish=before_publish
             )
             return result
         except BaseException:

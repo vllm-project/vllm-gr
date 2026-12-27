@@ -27,6 +27,10 @@ settings and supported combinations, see
 - [CUDA Beam Decode attention](feature/cuda_decode_attention.md) follows the shared prompt pages and per-beam suffix KV through attention and the final merge.
 - [Ascend Beam Decode execution](feature/npu_decode_execution.md) covers xLLM XAttention, parent KV reordering and output ownership.
 
+### KV and memory
+
+- [Ascend Beam KV startup plans](feature/ascend_kv_startup_plan.md) explains how the Ascend Beam worker folds its resolved memory plan into the native vLLM startup-plan fingerprint.
+
 ### Online updates
 
 - [Model and catalog updates](feature/weight_update.md) describes rolling checkpoint reloads, online Trie replacement and recovery after an interrupted update.

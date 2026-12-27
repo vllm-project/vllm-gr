@@ -33,10 +33,10 @@ def _enqueue(
     offset: int = 0,
     include_parents: bool = True,
 ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from vllm_gr.platforms.npu.beam_runner import _logical_output
     from vllm_gr.platforms.npu.beam_state import BeamState
     from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
     from vllm_gr.v1.beam.dispatch import GRDeviceStateRef
+    from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
     width, steps = 128, 3
     tokens = (
@@ -67,7 +67,7 @@ def _enqueue(
         output_options=BeamOutputOptions(width, False, True, include_parents),
     )
     view = SimpleNamespace(request_ids=(name,))
-    output = execution._terminal(metadata, view, _logical_output((name,)))
+    output = execution._terminal(metadata, view, GRModelRunnerOutput.logical((name,)))
     return output, tokens[0, :-1], scores[0, :-1], parents[0, :-1]
 
 
@@ -229,3 +229,17 @@ def test_real_npu_pinned_copy_event_and_slot_reuse() -> None:
     assert not sync
     execution.assert_drained()
     execution.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_logical_output_preserves_request_rows() -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
+
+    output = GRModelRunnerOutput.logical(iter(["a", "b"]))
+    assert output.req_ids == ["a", "b"]
+    assert output.sampled_token_ids == [[0], [0]]
+    rejected = GRModelRunnerOutput.logical(output.req_ids, rejected=True)
+    assert rejected.sampled_token_ids == [[], []]
+    assert GRModelRunnerOutput.logical().sampled_token_ids == []

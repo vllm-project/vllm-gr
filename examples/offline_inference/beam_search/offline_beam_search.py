@@ -209,13 +209,14 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     return args
 
 
-def profiler_engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    if args.profile_dir is None:
-        return {}
-    profile_dir = args.profile_dir.resolve()
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    return {
-        "profiler_config": {
+def onerec_engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if args.constraint_backend == "cuda":
+        kwargs["compilation_config"] = {"ir_enable_torch_wrap": False}
+    if args.profile_dir is not None:
+        profile_dir = args.profile_dir.resolve()
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        kwargs["profiler_config"] = {
             "profiler": "torch",
             "torch_profiler_dir": str(profile_dir),
             "torch_profiler_with_stack": False,
@@ -225,7 +226,7 @@ def profiler_engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
             "torch_profiler_dump_cuda_time_total": False,
             "ignore_frontend": True,
         }
-    }
+    return kwargs
 
 
 def isolate_prompts(prompts: list[Any], suffix: str) -> list[Any]:
@@ -625,7 +626,7 @@ def run_thinking(args: argparse.Namespace) -> None:
         max_num_seqs=max(4, args.batch_size),
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.execution == "eager",
-        **profiler_engine_kwargs(args),
+        **onerec_engine_kwargs(args),
     ) as llm:
 
         def generate() -> list[Any]:
@@ -822,7 +823,7 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         max_logprobs=max_candidates,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=is_npu and args.execution == "eager",
-        **profiler_engine_kwargs(args),
+        **onerec_engine_kwargs(args),
     ) as llm:
         tokenizer = llm.get_tokenizer()
         if getattr(args, "cot", False):

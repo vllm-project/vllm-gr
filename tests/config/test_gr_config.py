@@ -25,7 +25,6 @@ from vllm_gr.config import (
     ConstraintTableSpec,
     GRAttentionBackend,
     GRConfig,
-    NPUDecodeExecution,
     gr_config_from_mapping,
     gr_config_to_mapping,
     load_gr_config,
@@ -53,22 +52,6 @@ def test_npu_xllm_beam_decision_defaults_to_enabled_and_round_trips_opt_out() ->
         GRConfig.from_vllm_config(
             config_host({"vllm_gr": {"gr": {"npu_xllm_beam_decision": "true"}}})
         )
-
-
-def test_npu_decode_execution_defaults_to_unset() -> None:
-    # Unset (None): the runtime resolves per platform (xllm on NPU with the
-    # operator library, cascade otherwise).
-    assert GRConfig().npu_decode_execution is None
-    assert GRConfig.from_vllm_config(config_host()).npu_decode_execution is None
-    # Unset is not an explicit GR configuration; explicit cascade is.
-    assert GRConfig().enabled is False
-    assert GRConfig(npu_decode_execution=NPUDecodeExecution.CASCADE).enabled is True
-
-
-@pytest.mark.parametrize("value", [1, True, [], {}, "flash"])  # type: ignore[misc]
-def test_rejects_invalid_npu_decode_execution(value: object) -> None:
-    with pytest.raises(ValueError, match="npu_decode_execution"):
-        GRConfig.from_vllm_config(config_host({"vllm_gr": {"gr": {"npu_decode_execution": value}}}))
 
 
 @pytest.mark.parametrize("value", [1, True, [], "FLASH_ATTN"])  # type: ignore[misc]
@@ -150,18 +133,12 @@ def test_beam_graph_capture_limit_preserves_default_and_disabled_graphs() -> Non
     assert disabled.beam_graph_widths == tuple(range(1, 129))
 
 
-@pytest.mark.parametrize("execution", list(NPUDecodeExecution))  # type: ignore[misc]
-def test_file_overrides_keep_npu_execution_choice(tmp_path: Path, execution: str | None) -> None:
+def test_file_overrides_keep_graph_batch_size(tmp_path: Path) -> None:
     path = tmp_path / "scenario.yaml"
-    path.write_text(
-        json.dumps(
-            gr_config_to_mapping(GRConfig(npu_decode_execution=execution, beam_graph_batch_size=4))
-        )
-    )
+    path.write_text(json.dumps(gr_config_to_mapping(GRConfig(beam_graph_batch_size=4))))
     result = load_gr_config(
         path, overrides={"beam_width": [32, 32, 32], "candidate_width": [32, 32, 32]}
     )
-    assert result.npu_decode_execution is execution
     assert result.beam_graph_batch_size == 4
     assert result.beam_max_width == 32
 
@@ -326,7 +303,7 @@ def test_canonical_mapping_requires_explicit_max_top_k(tmp_path: Path) -> None:
 def test_constraint_max_top_k_has_no_npu_upper_bound(tmp_path: Path) -> None:
     config = ConstraintTableSpec(
         enabled=True,
-        backend=ConstraintBackendKind.NPU,
+        backend=ConstraintBackendKind.PLATFORM,
         path=str(tmp_path / "table.safetensors"),
         artifact_digest=_ARTIFACT_DIGEST,
         tokenizer_digest=_TOKENIZER_DIGEST,
@@ -455,6 +432,21 @@ def test_common_prefill_grid_and_head_defaults_round_trip() -> None:
         assert custom.deployment.head_slice == overrides["head_slice"]
 
 
+def test_topk_selection_config_round_trip(tmp_path: Path) -> None:
+    assert load_gr_config().deployment.topk_select == "i64"
+    path = tmp_path / "selector.yaml"
+    path.write_text("gr:\n  topk_select: flash_sliced\n")
+    sliced = load_gr_config(path)
+    assert sliced.deployment.topk_select == "flash_sliced"
+    assert gr_config_from_mapping(gr_config_to_mapping(sliced)) == sliced
+    config = load_gr_config(path, overrides={"topk_select": "flash_wide"})
+    assert config.deployment.topk_select == "flash_wide"
+    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    for invalid in ("wide", None):
+        with pytest.raises(ValueError, match="topk_select"):
+            load_gr_config(path, overrides={"topk_select": invalid})
+
+
 def test_driver_rejects_mapping_in_place_of_file() -> None:
     with pytest.raises(TypeError, match="file path"):
         load_gr_config(stepped_table_mapping())
@@ -486,31 +478,17 @@ def test_python_gr_requires_a_mapping(overrides: Any) -> None:
         load_gr_config(overrides=overrides)
 
 
-@pytest.mark.parametrize("mode", ["table", "none"])  # type: ignore[misc]
-@pytest.mark.parametrize("execution", [None, "cascade", "xllm"])  # type: ignore[misc]
-def test_python_decode_execution_round_trips_through_mapping(
-    mode: str, execution: str | None
-) -> None:
-    raw = (
-        stepped_table_mapping()
-        if mode == "table"
-        else {"gr": {"constraint_mode": "none", "constraint_table": None}}
-    )
-    config = replace(gr_config_from_mapping(raw), npu_decode_execution=execution)
-    restored = gr_config_from_mapping(gr_config_to_mapping(config))
-    assert restored.npu_decode_execution == config.npu_decode_execution
-
-
-@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
-def test_auto_backend_remains_unbound_until_driver_selects_device(device: str) -> None:
+@pytest.mark.parametrize("canonical_backend", ["cuda", "platform"])  # type: ignore[misc]
+def test_auto_backend_remains_unbound_until_driver_resolves_backend(canonical_backend: str) -> None:
     from vllm_gr.config.models import resolve_constraint_backend
 
     config = gr_config_from_mapping(stepped_table_mapping())
     assert config.constraint.table.enabled and config.constraint.table.backend.value == "auto"
     worker = gr_config_from_mapping(
-        gr_config_to_mapping(resolve_constraint_backend(config, device))
+        gr_config_to_mapping(resolve_constraint_backend(config, canonical_backend))
     )
-    assert worker.constraint.table.enabled and worker.constraint.table.backend.value == device
+    assert worker.constraint.table.enabled
+    assert worker.constraint.table.backend.value == canonical_backend
 
 
 def test_first_candidate_width_must_match_first_beam_width() -> None:

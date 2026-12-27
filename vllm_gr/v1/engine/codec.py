@@ -21,11 +21,18 @@ class EngineCoreDecoders:
     generic: MsgpackDecoder
 
 
-def build_engine_core_decoders(oob_tensor_provider: Any) -> EngineCoreDecoders:
+def build_engine_core_decoders(
+    oob_tensor_provider: Any, *, enable_prompt_embeds: bool = False, uni_executor: bool = False
+) -> EngineCoreDecoders:
     """Build one decoder set for an EngineCore input socket thread."""
     decoder_kwargs = {"oob_tensor_provider": oob_tensor_provider}
     return EngineCoreDecoders(
-        add_request=MsgpackDecoder(EngineCoreRequest, **decoder_kwargs),
+        # Let the native decoder pin or copy embeddings for the in-process worker.
+        add_request=MsgpackDecoder(
+            EngineCoreRequest,
+            share_mem=not (enable_prompt_embeds and uni_executor),
+            **decoder_kwargs,
+        ),
         submit_gr_session=MsgpackDecoder(BeamBatchRequest, **decoder_kwargs),
         generic=MsgpackDecoder(**decoder_kwargs),
     )

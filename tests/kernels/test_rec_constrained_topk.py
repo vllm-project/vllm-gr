@@ -6,49 +6,9 @@ import torch
 
 from vllm_gr.constraints.scoring import INVALID_LOGIT
 from vllm_gr.ops.rec_constrained_topk import (
-    _candidate_set_logprobs,
     rec_constrained_topk,
+    rec_constrained_topk_torch,
 )
-
-
-def test_rec_constrained_topk_npu_fallback_scales_by_temperature() -> None:
-    """The NPU Torch fallback must apply the effective temperature before
-    normalizing over the legal candidate set; otherwise temperature != {0, 1}
-    returns different logprobs from the fused NPU operator and the pre-PR path.
-    """
-    candidate_logits = torch.tensor(
-        [
-            [10.0, 9.0, 5.0, 1.0, float("-inf"), float("-inf")],
-            [2.0, 8.0, 4.0, 6.0, float("-inf"), float("-inf")],
-        ]
-    )
-    top_indices = torch.tensor([[0, 1, 2, 3], [1, 3, 2, 0]], dtype=torch.long)
-    top_valid = torch.ones(2, 4, dtype=torch.bool)
-
-    for temperatures, temps_view in (
-        (torch.tensor(2.0), torch.tensor(2.0)),
-        (torch.tensor([2.0]), torch.tensor(2.0)),
-        (torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0])),
-    ):
-        probs = _candidate_set_logprobs(candidate_logits, top_indices, top_valid, temperatures)
-        expected = torch.log_softmax(candidate_logits / temps_view.reshape(-1, 1), dim=1).gather(
-            1, top_indices
-        )
-        torch.testing.assert_close(probs, expected)
-
-    # Zero temperature behaves like unity, and invalid slots keep the sentinel.
-    probs_unit = _candidate_set_logprobs(
-        candidate_logits, top_indices, top_valid, torch.tensor(0.0)
-    )
-    expected_unit = torch.log_softmax(candidate_logits, dim=1).gather(1, top_indices)
-    torch.testing.assert_close(probs_unit, expected_unit)
-
-    invalid_indices = torch.tensor([[0, 1, 2, 4], [1, 3, 2, 5]], dtype=torch.long)
-    invalid_mask = torch.tensor([[True, True, True, False], [True, True, True, False]])
-    probs_invalid = _candidate_set_logprobs(
-        candidate_logits, invalid_indices, invalid_mask, torch.tensor(2.0)
-    )
-    torch.testing.assert_close(probs_invalid[:, 3], torch.full((2,), INVALID_LOGIT))
 
 
 def test_rec_constrained_topk_step_zero_filters_and_normalizes() -> None:
@@ -72,10 +32,10 @@ def test_rec_constrained_topk_step_zero_filters_and_normalizes() -> None:
 
 
 def test_rec_constrained_topk_step_one_uses_prefix_csr() -> None:
-    logits = torch.tensor([[0.0, 4.0, 2.0, 3.0]])
-    tokens, _ = rec_constrained_topk(
+    logits = torch.tensor([[0.0, 4.0, 2.0, 3.0]]).expand(3, -1)
+    tokens, scores = rec_constrained_topk(
         logits,
-        torch.tensor([[1, 0]], dtype=torch.int32),
+        torch.tensor([[1], [-1], [4]], dtype=torch.int32),
         torch.empty(0, dtype=torch.int32),
         torch.tensor([0, 0, 2, 3, 3], dtype=torch.int32),
         torch.tensor([1, 3, 0], dtype=torch.int32),
@@ -86,14 +46,16 @@ def test_rec_constrained_topk_step_one_uses_prefix_csr() -> None:
         current_step=1,
         top_k=2,
     )
-    assert tokens.tolist() == [[1, 3]]
+    assert tokens[0].tolist() == [1, 3]
+    assert (scores[1:] == INVALID_LOGIT).all()
 
 
 def test_rec_constrained_topk_step_two_uses_pair_table() -> None:
-    logits = torch.tensor([[0.0, 4.0, 2.0, 3.0]])
-    tokens, _ = rec_constrained_topk(
+    logits = torch.tensor([[0.0, 4.0, 2.0, 3.0]]).expand(3, -1)
+    # All three pairs encode to 6, but only the first is a valid prefix.
+    tokens, scores = rec_constrained_topk(
         logits,
-        torch.tensor([[1, 2, 0]], dtype=torch.int32),
+        torch.tensor([[1, 2], [0, 6], [2, -2]], dtype=torch.int32),
         torch.empty(0, dtype=torch.int32),
         torch.tensor([0, 0, 0, 0, 0], dtype=torch.int32),
         torch.empty(0, dtype=torch.int32),
@@ -104,7 +66,8 @@ def test_rec_constrained_topk_step_two_uses_pair_table() -> None:
         current_step=2,
         top_k=2,
     )
-    assert tokens.tolist() == [[1, 3]]
+    assert tokens[0].tolist() == [1, 3]
+    assert (scores[1:] == INVALID_LOGIT).all()
 
 
 def test_rec_constrained_topk_step_zero_drops_nan_candidates() -> None:
@@ -131,24 +94,60 @@ def test_rec_constrained_topk_step_zero_drops_nan_candidates() -> None:
     assert torch.isnan(logprobs).all()
 
 
-def test_rec_constrained_topk_bucketed_path_accepts_scalar_temperature() -> None:
-    logits = torch.arange(8, dtype=torch.float32).reshape(1, 8)
-    tokens, probs = rec_constrained_topk(
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("step", [1, 2])  # type: ignore[misc]
+def test_rec_constrained_topk_bucketed_degree_bounds(step: int) -> None:
+    # Both compact prefixes [1] and [1, 2] allow tokens 1..4.
+    logits = torch.arange(5, dtype=torch.float32).reshape(1, 5)
+    inputs = (
         logits,
-        torch.tensor([[1, 0]], dtype=torch.int32),
-        torch.empty(0, dtype=torch.int32),
-        torch.tensor([0, 0, 4, 8], dtype=torch.int32),
-        torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int32),
-        torch.empty(0, dtype=torch.int64),
-        torch.tensor([0, 0], dtype=torch.int32),
-        torch.empty(0, dtype=torch.int32),
+        torch.tensor([[1, 2]], dtype=torch.int32)[:, :step],
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([0, 0, 4, 4, 4, 4], dtype=torch.int32),
+        torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+        torch.tensor([6, 7, 8, 9], dtype=torch.int64),
+        torch.tensor([0, 1, 5, 6, 7], dtype=torch.int32),
+        torch.tensor([1, 1, 2, 3, 4, 1, 1], dtype=torch.int32),
         torch.tensor(1.0),
-        current_step=1,
-        top_k=1,
-        max_prefix1_degree=4,
+        step,
+        1,
     )
-    assert tokens.shape == (1, 1)
-    assert probs.shape == (1, 1)
+    name = f"max_prefix{step}_degree"
+    for bound in (2, 3):
+        with pytest.raises(ValueError, match=name):
+            rec_constrained_topk_torch(*inputs, **{name: bound})
+
+    auto = rec_constrained_topk(*inputs)
+    explicit = rec_constrained_topk_torch(*inputs, **{name: 4})
+    assert auto[0].tolist() == [[4]]
+    torch.testing.assert_close(auto[1], logits.log_softmax(dim=1)[:, 4:])
+    torch.testing.assert_close(explicit, auto, rtol=0, atol=0)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("step", [1, 2])  # type: ignore[misc]
+def test_rec_constrained_topk_bucketed_temperatures(step: int) -> None:
+    # Each bucket has two rows, but temperatures belong to the full batch.
+    logits = torch.arange(5, dtype=torch.float32).repeat(4, 1)
+    inputs = (
+        logits,
+        torch.tensor([[1, 1], [2, 1]] * 2, dtype=torch.int32)[:, :step],
+        torch.tensor([1, 2], dtype=torch.int32),
+        torch.tensor([0, 0, 4, 6, 6, 6], dtype=torch.int32),
+        torch.tensor([1, 2, 3, 4, 1, 2], dtype=torch.int32),
+        torch.tensor([6, 7, 8, 9, 11, 12], dtype=torch.int64),
+        torch.tensor([0, 4, 5, 6, 7, 9, 10], dtype=torch.int32),
+        torch.tensor([1, 2, 3, 4, 1, 1, 1, 1, 2, 1], dtype=torch.int32),
+    )
+    temps = torch.tensor([1.0, 2.0, 0.5, 3.0])
+    for invalid in (temps[:2], temps[None, :]):
+        with pytest.raises(ValueError, match="temperatures"):
+            rec_constrained_topk(*inputs, invalid, step, 1)
+
+    tokens, scores = rec_constrained_topk(*inputs, temps, step, 1)
+    assert tokens.tolist() == [[4], [2], [4], [2]]
+    expected = (logits / temps[:, None]).log_softmax(dim=1)
+    torch.testing.assert_close(scores, expected.gather(1, tokens))
 
 
 pytestmark = pytest.mark.cpu_test

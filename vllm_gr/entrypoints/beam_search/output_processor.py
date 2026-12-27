@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, NoReturn, cast
 
 from vllm.inputs import tokens_input
@@ -17,6 +17,7 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OnlineBeamSearchRequest,
 )
 from vllm_gr.entrypoints.common.detokenization import fast_batch_decode, fast_decode
+from vllm_gr.models.tokenizer import can_share_prompt_decode
 from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
@@ -126,24 +127,6 @@ def _output_suffix(sequence: BeamOutputSequence, end_token_id: int | None) -> li
     return suffix
 
 
-def _can_share_prompt_decode(tokenizer: Any, prepared_prompt: Sequence[int]) -> bool:
-    try:
-        from tokenizers.decoders import ByteLevel
-        from transformers import Qwen2TokenizerFast
-
-        if (
-            isinstance(tokenizer, Qwen2TokenizerFast)
-            and isinstance(tokenizer.backend_tokenizer.decoder, ByteLevel)
-            and not tokenizer.clean_up_tokenization_spaces
-            and len(prepared_prompt) > 0
-        ):
-            final_prompt_token = tokenizer.convert_ids_to_tokens(int(prepared_prompt[-1]))
-            return bool(final_prompt_token) and final_prompt_token.isascii()
-    except (AttributeError, ImportError):
-        pass
-    return False
-
-
 class _V1BeamTailMaterializer:
     """Populate one V1 Beam on first public access using PR380's lazy class."""
 
@@ -156,25 +139,23 @@ class _V1BeamTailMaterializer:
         self._shared_prompt: bool | None = None
         self._prompt_text: str | None = None
 
-    def __call__(self, beam: Any) -> None:
+    def __call__(self, beam: Any, suffix: tuple[int, ...]) -> None:
         from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
 
-        suffix = beam.__dict__.pop("_v1_suffix")
         full = self._prepared.copy()
         full.extend(suffix)
         if self._shared_prompt is None:
-            self._shared_prompt = _can_share_prompt_decode(self._tokenizer, self._prepared)
+            self._shared_prompt = can_share_prompt_decode(self._tokenizer, self._prepared)
         if self._shared_prompt:
             if self._prompt_text is None:
                 self._prompt_text = fast_decode(self._tokenizer, self._prepared)
             text = self._prompt_text + fast_decode(self._tokenizer, suffix)
         else:
             text = fast_decode(self._tokenizer, full)
-        beam.__dict__["tokens"] = full
-        beam.__dict__["logprobs"] = []
-        beam.__dict__["text"] = text
-        beam.__dict__["_lazy_materializer"] = None
+        # Promote before writing so the lazy setters cannot re-enter this call.
         beam.__class__ = BeamSearchSequence
+        beam.tokens = full
+        beam.text = text
 
 
 class BeamSearchOutputProcessor:
@@ -232,7 +213,10 @@ class BeamSearchOutputProcessor:
                     for item in output.items
                 ]
 
-            from vllm.entrypoints.generate.beam_search.utils import BeamSearchOutput
+            from vllm.entrypoints.generate.beam_search.utils import (
+                BeamSearchOutput,
+                BeamSearchSequence,
+            )
 
             from vllm_gr.entrypoints.beam_search.lazy_output import (
                 _LazyMaterializedBeamSequence,
@@ -255,26 +239,25 @@ class BeamSearchOutputProcessor:
                 lora_request = request.items[item.item_index].request.lora_request
                 sequences = []
                 for sequence in _materialized_sequences(item):
-                    # Initialize the final lazy type in one pass. Its generated
-                    # __init__ would invoke three Python descriptor setters per
-                    # beam; constructing the base first also needs a class swap.
-                    # Keep every public BeamSearchSequence field initialized.
-                    beam = object.__new__(_LazyMaterializedBeamSequence)
-                    beam.__dict__ = {
-                        "orig_prompt": prompt,
-                        "tokens": [],
-                        "logprobs": [],
-                        "lora_request": lora_request,
-                        "cum_logprob": float(cast(float, sequence.cumulative_logprob)),
-                        "text": None,
-                        "finish_reason": sequence.finish_reason,
-                        "stop_reason": sequence.stop_token_id,
-                        # Stop completions already carry their requested boundary.
-                        "_v1_suffix": sequence.token_ids + end_suffix
-                        if sequence.finish_reason == "length"
-                        else sequence.token_ids,
-                        "_lazy_materializer": materializer,
-                    }
+                    # Stop completions already carry their requested boundary.
+                    suffix = sequence.token_ids
+                    if sequence.finish_reason == "length":
+                        suffix += end_suffix
+                    # Finish native initialization before enabling lazy setters.
+                    beam = BeamSearchSequence(
+                        orig_prompt=prompt,
+                        tokens=[],
+                        logprobs=[],
+                        lora_request=lora_request,
+                        cum_logprob=float(cast(float, sequence.cumulative_logprob)),
+                        text=cast(Any, (materializer, suffix)),
+                        finish_reason=sequence.finish_reason,
+                        stop_reason=sequence.stop_token_id,
+                    )
+                    if _LazyMaterializedBeamSequence is BeamSearchSequence:
+                        materializer(beam, suffix)
+                    else:
+                        beam.__class__ = _LazyMaterializedBeamSequence
                     sequences.append(beam)
                 converted.append(BeamSearchOutput(sequences=sequences))
             return converted
