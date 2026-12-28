@@ -172,7 +172,8 @@ def prepare_slice_cache(runner: Any) -> None:
     cfg = _get_gr_config(runner)
     settings = cfg.deployment
     if (
-        settings.topk_select != "flash_sliced"
+        cfg.beam_sid_stage_vocab
+        or settings.topk_select != "flash_sliced"
         or settings.head_slice != "auto"
         or cfg.beam_max_width is None
         or cfg.beam_max_decode_steps <= 1

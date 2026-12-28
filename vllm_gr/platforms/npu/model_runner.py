@@ -207,7 +207,7 @@ class AscendModelRunner:
             )
             self.constraint_backend = versioned_table
         tokenizer = None
-        if gr.beam_sid_stage_vocab:
+        if gr.beam_sid_stage_vocab and gr.deployment.sid_stage_ranges is None:
             from vllm.tokenizers import get_tokenizer
 
             tokenizer = get_tokenizer(

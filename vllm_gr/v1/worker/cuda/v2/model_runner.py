@@ -3,9 +3,11 @@
 """GR ModelRunner V2, reusing vLLM request state and native graph execution."""
 
 from functools import partialmethod
+from typing import Any
 
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from vllm_gr.config import GRConfig
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     _stage_graph_status,
@@ -15,6 +17,10 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
     make_load_model_with_beam_postprocess_workspace,
+)
+from vllm_gr.v1.worker.cuda.sid_stage_projection import (
+    resolve_sid_stage_ranges,
+    validate_sid_stage_head,
 )
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_patch as gr
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as resources
@@ -26,7 +32,27 @@ from vllm_gr.v1.worker.model_runner_patch import (
 from vllm_gr.v1.worker.runner import load_gr_model, sample_gr_tokens
 
 
+def _load_model_with_sid_stages(runner: "CudaGRModelRunnerV2", *args: Any, **kwargs: Any) -> Any:
+    result = GPUModelRunner.load_model(runner, *args, **kwargs)
+    gr = GRConfig.from_vllm_config(runner.vllm_config)
+    runner._gr_sid_stage_ranges = None
+    if gr.beam_sid_stage_vocab:
+        vocab_size = validate_sid_stage_head(runner)
+        ranges = gr.deployment.sid_stage_ranges
+        tokenizer = None
+        if ranges is None:
+            from vllm.tokenizers import cached_tokenizer_from_config
+
+            tokenizer = cached_tokenizer_from_config(runner.model_config)
+        runner._gr_sid_stage_ranges = resolve_sid_stage_ranges(
+            tokenizer, vocab_size, ranges, masked_token_ids=runner.model_config.masked_token_ids
+        )
+    return result
+
+
 class CudaGRModelRunnerV2(GPUModelRunner):
+    _gr_sid_stage_ranges: tuple[tuple[int, int], ...] | None = None
+
     execute_model = gr.make_patched_execute_model_v2(GPUModelRunner.execute_model)
     sample_tokens = sample_gr_tokens(gr.make_patched_sample_tokens_v2(GPUModelRunner.sample_tokens))
     capture_model = gr.make_patched_capture_model_v2(GPUModelRunner.capture_model)
@@ -36,7 +62,7 @@ class CudaGRModelRunnerV2(GPUModelRunner):
     )
     load_model = load_gr_model(
         make_load_model_with_constraint_backend(
-            make_load_model_with_beam_postprocess_workspace(GPUModelRunner.load_model),
+            make_load_model_with_beam_postprocess_workspace(_load_model_with_sid_stages),
             max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
             prepare_backend=gr._warmup_constraint_backend,
             before_publish=gr.prewarm_replacement,

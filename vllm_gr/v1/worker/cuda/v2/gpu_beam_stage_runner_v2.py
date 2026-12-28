@@ -43,7 +43,9 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
+from vllm_gr.v1.worker.cuda.sid_stage_projection import project_sid_stage
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+from vllm_gr.v1.worker.gr_context import _get_gr_config
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
@@ -115,10 +117,6 @@ class CudaStageHooksV2(CudaStageHooks):
 
     def decode_logits(self, owner: GPUBeamStageRunner) -> torch.Tensor | None:
         assert owner.inputs is not None
-        from vllm_gr.v1.worker.gr_context import (
-            _get_gr_config,
-        )
-
         worker = self.worker
         runtime = get_v2_runtime(worker)
         batch_size = len(owner.bindings)
@@ -269,8 +267,12 @@ class CudaStageHooksV2(CudaStageHooks):
             indices = indices[order]
         # Restore only the sampled rows. Native request/KV order remains intact.
         sample_hidden = state.hidden_states[indices]
-        with gr_vocab_slice():
-            logits = worker.model.compute_logits(sample_hidden)
+        ranges = getattr(worker, "_gr_sid_stage_ranges", None)
+        if ranges is None:
+            with gr_vocab_slice():
+                logits = worker.model.compute_logits(sample_hidden)
+        else:
+            logits = project_sid_stage(sample_hidden, worker.model.lm_head.weight, ranges[0])
         # GR bypasses native sample_tokens/postprocess, which normally advances
         # this GPU counter. update_requests only updates its CPU mirror; without
         # the device update a continuation gathers the previous chunk again.

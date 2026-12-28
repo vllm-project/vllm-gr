@@ -172,10 +172,23 @@ class AscendBeamExecution:
         # belong to their concrete constraint version.
         self.projection = None
         if gr_config.beam_sid_stage_vocab:
-            if tokenizer is None:
-                raise ValueError("SID stage vocabulary requires the model tokenizer")
+            from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+            model_config = runner.vllm_config.model_config
+            model = runner.get_model()
+            processor = getattr(model, "logits_processor", None)
+            full_logits_width = model_config.hf_config.vocab_size
+            if type(processor) is LogitsProcessor and not processor.logits_as_input:
+                # Native projection may keep padded columns after the logical vocabulary.
+                full_logits_width = processor.org_vocab_size
+            vocab_size = model_config.get_vocab_size()
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer,
+                vocab_size,
+                runner.device,
+                gr_config.deployment.sid_stage_ranges,
+                masked_token_ids=model_config.masked_token_ids,
+                full_logits_width=full_logits_width,
             )
         if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
