@@ -42,6 +42,35 @@ def _resolve(shape=_SHAPE, *, capability=(8, 0), version=2, suffix=2, sms=108, l
     ).config
 
 
+def test_sm90_fa2_uses_measured_tile_families_without_sm80_short_tile():
+    assert _resolve(
+        replace(_SHAPE, batch=1, length=128), capability=(9, 0), sms=114
+    ) == _SMALL
+    assert _resolve(
+        replace(_SHAPE, batch=2, length=512), capability=(9, 0), sms=114
+    ) == _SMALL
+    assert _resolve(
+        replace(_SHAPE, batch=4, length=1024), capability=(9, 0), sms=114
+    ) == FUSED_CONFIG
+    assert _resolve(
+        replace(_SHAPE, batch=1, length=128, dtype="torch.float16"),
+        capability=(9, 0),
+        sms=114,
+    ) == FUSED_CONFIG
+    assert _resolve(
+        replace(_SHAPE, batch=1, length=128), capability=(9, 0), suffix=1, sms=114
+    ) == FUSED_CONFIG
+    assert _resolve(
+        replace(_SHAPE, batch=2, length=128),
+        capability=(9, 0),
+        lengths=[128, 64],
+        sms=114,
+    ) == FUSED_CONFIG
+    assert _resolve(
+        replace(_SHAPE, batch=2, length=128), capability=(9, 0), lengths=[], sms=114
+    ) == FUSED_CONFIG
+
+
 @pytest.mark.parametrize(
     "changes,expected",
     [
@@ -81,19 +110,19 @@ def test_sm80_grid_thresholds_include_partial_query_tiles(sms, expected):
 
 
 @pytest.mark.parametrize(
-    "options",
+    "options,expected",
     [
-        {"suffix": 1},
-        {"suffix": 3},
-        {"lengths": []},  # Generic capture has no stable host lengths.
-        {"lengths": [128, 64]},
-        {"lengths": [128]},
-        {"capability": (9, 0)},
-        {"capability": (12, 0)},
+        ({"suffix": 1}, FUSED_CONFIG),
+        ({"suffix": 3}, FUSED_CONFIG),
+        ({"lengths": []}, FUSED_CONFIG),  # Generic capture has no stable host lengths.
+        ({"lengths": [128, 64]}, FUSED_CONFIG),
+        ({"lengths": [128]}, FUSED_CONFIG),
+        ({"capability": (9, 0)}, _SMALL),
+        ({"capability": (12, 0)}, FUSED_CONFIG),
     ],
 )
-def test_general_fa2_tile(options):
-    assert _resolve(**options) == FUSED_CONFIG
+def test_general_fa2_tile(options, expected):
+    assert _resolve(**options) == expected
 
 
 @pytest.mark.parametrize(
@@ -101,7 +130,7 @@ def test_general_fa2_tile(options):
     [
         ((8, 0), 2, _SHORT),
         ((8, 0), 3, None),
-        ((9, 0), 2, FUSED_CONFIG),
+        ((9, 0), 2, _SMALL),
         ((9, 0), 3, _HOPPER),
         ((9, 0), 4, None),
         ((12, 0), 3, None),
@@ -171,7 +200,7 @@ def test_sm80_graph_counts_only_long_prefix_ctas():
     assert startup.for_graph(startup=True, strict=True) is startup
 
 
-def test_sm90_graph_counts_only_long_prefix_ctas():
+def test_sm90_graph_keeps_fused_when_native_is_unprofitable():
     shape = replace(_SHAPE, batch=4, length=513)
     device = {"capability": [9, 0], "sm_count": 114}
     plan = _plan(
@@ -182,12 +211,11 @@ def test_sm90_graph_counts_only_long_prefix_ctas():
         supported_versions=(2, 3),
     )
     assert plan.kind == "fused" and plan.config == _HOPPER
-    assert plan.native_graph == "always"
-    assert plan.for_graph() == BeamDecodePlan()
+    assert plan.native_graph is None
+    assert plan.for_graph() is plan
     assert plan.for_graph(strict=True) is plan
 
-    # A graph capture still warms the native variant at model capacity, while
-    # a short live prefix remains eligible for fused replay.
+    # Startup and live replay both keep the measured fused route.
     short = _plan(
         replace(shape, length=512),
         enable_fused=True,
@@ -195,10 +223,26 @@ def test_sm90_graph_counts_only_long_prefix_ctas():
         fingerprint=device,
         supported_versions=(2, 3),
     )
-    assert short.kind == "fused" and short.native_graph == "startup"
+    assert short.kind == "fused" and short.native_graph is None
     assert short.for_graph() is short
-    assert short.for_graph(startup=True) == BeamDecodePlan()
+    assert short.for_graph(startup=True) is short
     assert short.for_graph(startup=True, strict=True) is short
+
+
+def test_sm90_fa2_graph_keeps_fused_for_long_prefix():
+    device = {"capability": [9, 0], "sm_count": 114}
+    for length in (512, 513, 2048):
+        plan = _plan(
+            replace(_SHAPE, batch=4, length=length),
+            enable_fused=True,
+            fa_version=2,
+            fingerprint=device,
+            supported_versions=(2, 3),
+        )
+        assert plan.kind == "fused" and plan.config == FUSED_CONFIG
+        assert plan.native_graph is None
+        assert plan.for_graph() is plan
+        assert plan.for_graph(startup=True, strict=True) is plan
 
 
 def test_calibrated_fa2_has_priority_only_when_the_split_is_usable():

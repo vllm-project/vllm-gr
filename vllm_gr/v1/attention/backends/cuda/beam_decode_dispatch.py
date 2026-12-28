@@ -137,15 +137,27 @@ _SHORT_PREFIX = BeamDecodeConfig(block_m=16, block_n=64, num_warps=4, num_stages
 _EIGHT_WARPS = BeamDecodeConfig(block_m=32, block_n=128, num_warps=8, num_stages=2)
 _HOPPER_FA3 = BeamDecodeConfig(block_m=64, block_n=128, num_warps=4, num_stages=2, fa_version=3)
 _SHORT_PREFIX_LIMIT = 2 * FUSED_CONFIG.block_n
-# FA3's range scheduler keeps one-pass work for up to four 128-token tiles.
-# Longer prefixes are the point where native FA3 can distribute the prefix
-# across more thread blocks than the single fused CTA per query tile.
-_SM90_LONG_PREFIX_LIMIT = 4 * _HOPPER_FA3.block_n
+# H800 measurements show that the 16x64 and eight-warp variants have no stable
+# SM90 gain.  The 16x128 tile is within noise of the general tile only while
+# the prefix is short and the grid is below two waves.
+_SM90_FA2_TILED_PREFIX_LIMIT = 2 * _SHORT_PREFIX_LIMIT
 
 
 def _sm80_ctas_per_request(shape: PrefixShape) -> int:
     group = shape.heads // shape.kv_heads
     return shape.kv_heads * FUSED_CONFIG.query_tiles(shape.width, group)
+
+
+def _validate_fused_shape(shape: PrefixShape) -> str | None:
+    """Return the common geometry rejection used by every fused backend."""
+    if (
+        shape.dtype not in ("torch.float16", "torch.bfloat16")
+        or shape.dim not in (64, 128)
+        or min(shape.batch, shape.width, shape.heads, shape.kv_heads, shape.block_size) <= 0
+        or shape.heads % shape.kv_heads
+    ):
+        return "unsupported_geometry"
+    return None
 
 
 def _tile_size_sm80(shape: PrefixShape, suffix_length: int, sm_count: int) -> BeamDecodeConfig:
@@ -175,7 +187,31 @@ def _tile_size_sm80(shape: PrefixShape, suffix_length: int, sm_count: int) -> Be
     return FUSED_CONFIG
 
 
-def _tile_size_sm90(shape: PrefixShape) -> BeamDecodeConfig | None:
+def _tile_size_sm90_fa2(
+    shape: PrefixShape, suffix_length: int, sm_count: int
+) -> BeamDecodeConfig:
+    """Choose the measured FA2 tile family for SM90.
+
+    SM90 does not use the SM80 short-prefix tile.  A low-grid, short or medium
+    prefix can use 16x128, while the general tile wins once the prefix is long.
+    """
+    group = shape.heads // shape.kv_heads
+    if (
+        shape.dtype != "torch.bfloat16"
+        or shape.dim != 128
+        or shape.block_size not in (16, 64)
+        or suffix_length != 2
+        or group != 2
+        or sm_count <= 0
+    ):
+        return FUSED_CONFIG
+    ctas = shape.batch * shape.kv_heads * FUSED_CONFIG.query_tiles(shape.width, group)
+    if shape.length <= _SM90_FA2_TILED_PREFIX_LIMIT and ctas < 2 * sm_count:
+        return _SMALL_GRID
+    return FUSED_CONFIG
+
+
+def _tile_size_sm90_fa3(shape: PrefixShape) -> BeamDecodeConfig | None:
     """The Hopper WGMMA layout requires a fixed 64 x 128 tile."""
     if (
         shape.dtype == "torch.bfloat16"
@@ -185,6 +221,10 @@ def _tile_size_sm90(shape: PrefixShape) -> BeamDecodeConfig | None:
     ):
         return _HOPPER_FA3
     return None
+
+
+# Keep the old private name for downstream test helpers that imported it.
+_tile_size_sm90 = _tile_size_sm90_fa3
 
 
 def resolve_fused_plan(
@@ -204,16 +244,12 @@ def resolve_fused_plan(
         return BeamDecodePlan(reason="unsupported_device")
     if fa_version not in _SUPPORTED_FA[capability]:
         return BeamDecodePlan(reason="unsupported_fa_version")
-    if (
-        shape.dtype not in ("torch.float16", "torch.bfloat16")
-        or shape.dim not in (64, 128)
-        or min(shape.batch, shape.width, shape.heads, shape.kv_heads, shape.block_size) <= 0
-        or shape.heads % shape.kv_heads
-    ):
-        return BeamDecodePlan(reason=geometry_error)
+    if (shape_error := _validate_fused_shape(shape)) is not None:
+        reason = geometry_error if geometry_error != "unsupported_geometry" else shape_error
+        return BeamDecodePlan(reason=reason)
 
     if fa_version == 3:
-        config = _tile_size_sm90(shape)
+        config = _tile_size_sm90_fa3(shape)
         if config is None:
             return BeamDecodePlan(reason="unsupported_geometry")
     elif (
@@ -223,6 +259,12 @@ def resolve_fused_plan(
         and all(n == shape.length for n in prefix_lengths)
     ):
         config = _tile_size_sm80(shape, suffix_length, fingerprint["sm_count"])
+    elif (
+        capability == (9, 0)
+        and len(prefix_lengths) == shape.batch
+        and all(n == shape.length for n in prefix_lengths)
+    ):
+        config = _tile_size_sm90_fa2(shape, suffix_length, fingerprint["sm_count"])
     else:
         # Unkeyed graph capture supplies no host lengths, so its tile stays universal.
         config = FUSED_CONFIG
@@ -265,6 +307,30 @@ def _prefer_native_graph(
             return replace(plan, native_graph="always")
     if max_model_len > long_prefix_limit:
         return replace(plan, native_graph="startup")
+    return plan
+
+
+def _prefer_sm90_fa2_graph(
+    plan: BeamDecodePlan,
+    shape: PrefixShape,
+    *,
+    prefix_lengths: Sequence[int],
+    max_model_len: int,
+    fingerprint: dict[str, Any],
+) -> BeamDecodePlan:
+    """Keep fused FA2 on SM90 while native graph has no measured gain."""
+    return plan
+
+
+def _prefer_sm90_fa3_graph(
+    plan: BeamDecodePlan,
+    shape: PrefixShape,
+    *,
+    prefix_lengths: Sequence[int],
+    max_model_len: int,
+    fingerprint: dict[str, Any],
+) -> BeamDecodePlan:
+    """Keep fused FA3 on SM90 while native graph has no measured gain."""
     return plan
 
 
@@ -316,18 +382,25 @@ def resolve_beam_decode_plan(
         fingerprint=fingerprint,
     )
     capability = tuple(fingerprint["capability"])
-    if plan.config is not None and plan.config.fa_version == 3 and capability == (9, 0):
-        # Hopper keeps Eager fused, but native Graph replay can distribute
-        # long prefixes across thread blocks when the fused grid is too large.
-        return _prefer_native_graph(
-            plan,
-            shape,
-            prefix_lengths=prefix_lengths,
-            max_model_len=max_model_len,
-            fingerprint=fingerprint,
-            config=_HOPPER_FA3,
-            long_prefix_limit=_SM90_LONG_PREFIX_LIMIT,
-        )
+    if plan.config is not None and capability == (9, 0):
+        # H800 measurements found no native crossover in the tested grid.
+        # Keep the per-FA policy seam explicit while retaining fused replay.
+        if plan.config.fa_version == 2:
+            return _prefer_sm90_fa2_graph(
+                plan,
+                shape,
+                prefix_lengths=prefix_lengths,
+                max_model_len=max_model_len,
+                fingerprint=fingerprint,
+            )
+        if plan.config.fa_version == 3:
+            return _prefer_sm90_fa3_graph(
+                plan,
+                shape,
+                prefix_lengths=prefix_lengths,
+                max_model_len=max_model_len,
+                fingerprint=fingerprint,
+            )
 
     if plan.config is not FUSED_CONFIG or capability != (8, 0):
         return plan
