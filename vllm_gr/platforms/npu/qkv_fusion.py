@@ -15,6 +15,44 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_gr.models import model_features
+from vllm_gr.platforms.npu.ops.qkv_projection import fuse_projection, projection_key
+from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+
+def _neox_rope(
+    positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor, cache: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch_npu
+
+    # The same FX fragment serves prefill and decode. Pick at ACL capture
+    # time, when the row count is concrete, without guarding a symbolic size.
+    rows = positions.numel()
+    if rows < 4096 or query.shape[0] != rows or key.shape[0] != rows:
+        return torch_npu.npu_mrope(positions, query, key, cache, 128, mrope_section=[0, 0, 0])
+
+    # Gather one cache row per token and broadcast across heads. Cache
+    # columns contain half-width cosine followed by half-width sine.
+    cos, sin = cache.index_select(0, positions).chunk(2, dim=-1)
+    cos = torch.cat((cos, cos), dim=-1).view(1, rows, 1, 128)
+    sin = torch.cat((sin, sin), dim=-1).view(1, rows, 1, 128)
+    q = torch_npu.npu_rotary_mul(query.view(1, rows, 32, 128), cos, sin)
+    k = torch_npu.npu_rotary_mul(key.view(1, rows, 4, 128), cos, sin)
+    return q.view_as(query), k.view_as(key)
+
+
+def _neox_rope_fake(
+    positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor, cache: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(query), torch.empty_like(key)
+
+
+direct_register_custom_op(
+    op_name="gr_ascend_neox_rope",
+    op_func=_neox_rope,
+    fake_impl=_neox_rope_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
 
 
 def _fused_qkv(
@@ -82,7 +120,12 @@ def _trace_qkv_pattern(*args, **kwargs):
     return gm
 
 
-def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
+def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device, *, explicit_heads=False):
+    # Qwen3 MoE can emit the head counts as constants even with symbolic
+    # token counts. Match that graph without changing the original -1 form.
+    q_heads = q_size // 128 if explicit_heads else -1
+    k_heads = kv_size // 128 if explicit_heads else -1
+
     def pattern(qkv, q_weight, k_weight, cos_sin_cache, positions):
         try:
             q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -97,10 +140,8 @@ def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
                 return torch.ops.npu.npu_rms_norm.default(x, weight)[0]
             return torch.ops.npu.npu_rms_norm.default(x, weight, eps)[0]
 
-        # Match Qwen3's view before RMSNorm. Tracing reshape here resolves -1
-        # to a concrete head count, unlike the inferred dimension in the FX graph.
-        q_norm = norm(q.view(tokens, -1, 128), q_weight).reshape(tokens, q_size)
-        k_norm = norm(k.view(tokens, -1, 128), k_weight).reshape(tokens, kv_size)
+        q_norm = norm(q.view(tokens, q_heads, 128), q_weight).reshape(tokens, q_size)
+        k_norm = norm(k.view(tokens, k_heads, 128), k_weight).reshape(tokens, kv_size)
         q_rot, k_rot = torch.ops.npu.npu_mrope.default(
             positions,
             q_norm.reshape(tokens, -1),
@@ -184,8 +225,44 @@ def apply_qkv_patterns(patterns, graph):
     return count
 
 
+def _lower_unfused_rope(graph: torch.fx.Graph) -> None:
+    """Specialize only full-head NeoX nodes left over after QKV fusion."""
+    for node in graph.nodes:
+        if (
+            node.target != torch.ops.npu.npu_mrope.default
+            or len(node.args) != 5
+            or node.args[4] != 128
+            or tuple(node.kwargs.get("mrope_section", ())) != (0, 0, 0)
+            or node.kwargs.get("rotary_mode", "half") != "half"
+            or node.kwargs.get("cache_mode", "default") != "default"
+            or node.kwargs.keys() - {"mrope_section", "rotary_mode", "cache_mode"}
+        ):
+            continue
+        inputs = node.args[:4]
+        if not all(isinstance(x, torch.fx.Node) and "val" in x.meta for x in inputs):
+            continue
+        positions, query, key, cache = (x.meta["val"] for x in inputs)
+        if (
+            positions.ndim == 1
+            and positions.dtype == torch.int64
+            and query.ndim == key.ndim == cache.ndim == 2
+            and query.shape[1] == 4096
+            and key.shape[1] == 512
+            and cache.shape[1] == 128
+            and query.dtype == key.dtype == cache.dtype == torch.bfloat16
+            and query.is_contiguous()
+            and key.is_contiguous()
+        ):
+            node.target = torch.ops.vllm.gr_ascend_neox_rope.default
+            node.args = inputs
+            node.kwargs = {}
+
+
 class QkNormRopeFusionPass(VllmInductorPass):
     """Fuse the supported Qwen3 full-head NeoX attention input preparation."""
+
+    use_neox_rope = False
+    projection_hash = ""
 
     @enable_fake_mode
     def __init__(self, config):
@@ -210,13 +287,38 @@ class QkNormRopeFusionPass(VllmInductorPass):
             )
         )
         self.eps = float(config.model_config.hf_text_config.rms_norm_eps)
+        self.use_neox_rope = (
+            dtype == torch.bfloat16
+            and (4096, 512) in self.geometries
+            and torch.npu.get_soc_version() == ASCEND_950_SOC
+        )
+        if (
+            self.use_neox_rope
+            and model.hf_text_config.model_type == "qwen3_moe"
+            and self.eps == 1e-6
+        ):
+            self.projection_hash = projection_key()
         for q_size, kv_size in self.geometries:
             register_qkv_pattern(
                 self.patterns, q_size, kv_size, self.eps, dtype, config.device_config.device
             )
+            if self.use_neox_rope and (q_size, kv_size) == (4096, 512):
+                register_qkv_pattern(
+                    self.patterns,
+                    q_size,
+                    kv_size,
+                    self.eps,
+                    dtype,
+                    config.device_config.device,
+                    explicit_heads=True,
+                )
 
     def __call__(self, graph):
         self.matched_count = apply_qkv_patterns(self.patterns, graph)
+        if self.matched_count and self.projection_hash:
+            logger.info("Fused %d Ascend 950DT QKV projections", fuse_projection(graph))
+        if self.use_neox_rope:
+            _lower_unfused_rope(graph)
         if self.matched_count:
             # A matched compiled graph must use the actual Ascend kernel.
             # Import its CANN Triton extensions before codegen/cache save.
@@ -239,6 +341,11 @@ class QkNormRopeFusionPass(VllmInductorPass):
             apply_qkv_patterns,
             _fused_qkv,
             _fused_qkv_fake,
+            _lower_unfused_rope,
+            _neox_rope,
+            _neox_rope_fake,
+            repr(self.use_neox_rope),
+            repr(self.projection_hash),
             repr(self.geometries),
             repr(self.eps),
             kernel_sha,

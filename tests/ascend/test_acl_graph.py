@@ -116,6 +116,38 @@ def _prefill_entry(m: Any, layout: str, capacity: int = 8) -> Any:
     return entry
 
 
+def test_final_expert_row_tracks_logit_position_in_padded_bucket(graph_module: Any) -> None:
+    m = graph_module
+    manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
+    manager.buckets = (8,)
+    manager.bsnd_specs = ()
+    manager.replays = {"TND": 0}
+    manager.misses = 0
+    manager.max_batch = 1
+    manager.max_kvlen = 512
+    manager.cols = 4
+    manager.update_stream = Mock()
+    manager.device = torch.device("cpu")
+    manager.runner = SimpleNamespace(kv_cache=SimpleNamespace(num_blocks=10, block_size=128))
+    entry = _prefill_entry(m, "TND")
+    entry.final_row = torch.tensor([7])
+    entry.update = Mock()
+    manager.prefill = {("TND", 8, 0): entry}
+    for total, prefix in ((5, 128), (8, 0), (1, 256)):
+        metadata = m.AscendAttentionMetadata(
+            (0, total),
+            (prefix + total,),
+            torch.tensor([[1, 2, 3]], dtype=torch.int32),
+            torch.arange(total, dtype=torch.int32) + 128,
+        )
+        ids = torch.arange(total)
+        assert manager._replay_prefill(ids, ids, metadata) is None
+        assert manager._replay_prefill(ids, ids, metadata, logits_indices=(0, 1)) is None
+        result = manager._replay_prefill(ids, ids, metadata, logits_indices=(total - 1,))
+        assert result is not None and entry.final_row.item() == total - 1
+    assert manager.replays["TND"] == 3
+
+
 def test_fixed_regions_bsnd_without_prefix(graph_module: Any) -> None:
     m = graph_module
     manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
@@ -190,6 +222,64 @@ def test_prefix_hit_uses_tnd_and_updates_real_kv_lengths(
     assert manager.replays["TND"] == 2
     npu.graph_task_update_begin.assert_called_once()
     update.assert_called_once()
+
+
+def test_last_fia_slices_only_full_prompts(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npu = Mock()
+    npu.stream.side_effect = lambda stream: nullcontext()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    vendor = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    m = graph_module
+    manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
+    manager.buckets = (10240,)
+    manager.bsnd_specs = ()
+    manager.replays = {"TND": 0}
+    manager.misses = 0
+    manager.max_batch = 1
+    manager.max_kvlen = 10368
+    manager.cols = 81
+    manager.update_stream = Mock()
+    manager.device = torch.device("cpu")
+    manager.runner = SimpleNamespace(kv_cache=SimpleNamespace(num_blocks=96, block_size=128))
+    entry = _prefill_entry(m, "TND", 10240)
+    entry.block_table = torch.zeros((1, 81), dtype=torch.int32)
+    entry.final_row = torch.tensor([10239])
+    entry.final_task = 1
+    q = torch.arange(10240)
+    out, lse = torch.zeros_like(q), torch.empty(1)
+    full = dict(query=q, out=[out, lse])
+    entry.tasks = [(object(), full), (object(), full)]
+    manager.prefill = {("TND", 10240, 0): entry}
+    op = vendor.npu_fused_infer_attention_score_v2.out
+    for total, prefix, expected in [
+        (10240, 0, 192),
+        (10239, 0, 10240),
+        (10240, 128, 10240),
+        (10240, 0, 192),
+    ]:
+        pages = (total + prefix + 127) // 128
+        metadata = m.AscendAttentionMetadata(
+            (0, total),
+            (total + prefix,),
+            torch.arange(pages, dtype=torch.int32).view(1, -1),
+            torch.arange(prefix, prefix + total, dtype=torch.int32),
+        )
+        op.reset_mock()
+        result = manager._replay_prefill(
+            q[:total], q[:total] + prefix, metadata, logits_indices=(total - 1,)
+        )
+        assert result is not None and op.call_count == 2
+        first, last = (c.kwargs for c in op.call_args_list)
+        assert first["query"] is q and first["actual_seq_qlen"] == [10240]
+        assert last["query"].data_ptr() == q[-expected:].data_ptr()
+        assert last["out"][0].data_ptr() == out[-expected:].data_ptr()
+        assert last["out"][1] is lse
+        assert last["actual_seq_qlen"] == [expected]
+        assert last["actual_seq_kvlen"] == [10240 + prefix]
+        assert full["query"] is q and full["out"][0] is out
 
 
 def test_tnd_update_reuses_only_the_last_successful_binding(
