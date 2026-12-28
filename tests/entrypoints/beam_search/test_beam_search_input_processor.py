@@ -898,9 +898,16 @@ def test_cuda_unconstrained_requests_vary_budget_with_one_runtime(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("constrained", [None, True])  # type: ignore[misc]
-@pytest.mark.parametrize("table_format", ["constraint_table_v1", "constraint_table_v2"])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend,table_format,depth",
+    [
+        (device, fmt, 3)
+        for device in ("cuda", "npu")
+        for fmt in ("constraint_table_v1", "constraint_table_v2")
+    ]
+    + [("npu", "constraint_trie_v1", d) for d in (4, 5, 6)],
+)
 @pytest.mark.parametrize(  # type: ignore[misc]
     "begin,end", [(None, None), ("<begin>", None), (None, "<end>"), ("<begin>", "<end>")]
 )
@@ -909,11 +916,14 @@ def test_constrained_length_is_checked_before_native_input_processing(
     backend: str,
     constrained: bool | None,
     table_format: str,
+    depth: int,
     begin: str | None,
     end: str | None,
 ) -> None:
     config = _canonical_gr_config(backend=backend)
     config["gr"]["constraint_table"]["format"] = table_format
+    config["gr"]["beam_width"] = [2] * depth
+    config["gr"]["candidate_width"] = [2] * depth
     config["gr"]["max_decode_steps"] = 7
     engine = _make_engine(additional_config={"vllm_gr": config})
     engine.vllm_config.device_config = SimpleNamespace(device=backend)
@@ -935,7 +945,7 @@ def test_constrained_length_is_checked_before_native_input_processing(
             online=online,
         )
 
-    for length in (1, 2, 4, 7):
+    for length in sorted({1, 2, depth - 1, depth + 1, 7}):
         with pytest.raises(
             BeamSearchRequestError,
             match=f"effective generation length {length} must equal {table_format} depth",
@@ -944,22 +954,35 @@ def test_constrained_length_is_checked_before_native_input_processing(
         process_inputs.assert_not_called()
         engine.submit_gr_session.assert_not_called()
     # Rejections must not alter the startup config or poison subsequent requests.
-    request = prepare(3)
-    assert request.beam_params.max_tokens == 3
+    request = prepare(depth)
+    assert request.beam_params.max_tokens == depth
     assert config["gr"]["max_decode_steps"] == 7
     process_inputs.assert_called_once()
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("length", [1, 2, 4, 7])  # type: ignore[misc]
-def test_core_rechecks_constrained_length_without_frontend_validation(length: int) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "backend,table_format,depth,length",
+    [("cuda", "constraint_table_v1", 3, n) for n in (1, 2, 4, 7)]
+    + [("npu", "constraint_trie_v1", 4, n) for n in (3, 5)],
+)
+def test_core_rechecks_constrained_length_without_frontend_validation(
+    backend: str, table_format: str, depth: int, length: int
+) -> None:
     from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
-    config = _canonical_gr_config()
+    config = _canonical_gr_config(backend=backend)
+    config["gr"]["constraint_table"]["format"] = table_format
+    config["gr"]["beam_width"] = [2] * depth
+    config["gr"]["candidate_width"] = [2] * depth
     config["gr"]["max_decode_steps"] = 7
     engine = _make_engine(additional_config={"vllm_gr": config})
+    publish_test_limits(engine.vllm_config, backend)
     request = _prepare_request(
-        engine, [1, 2], BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True), online=True
+        engine,
+        [1, 2],
+        BeamSearchParams(beam_width=2, max_tokens=depth, ignore_eos=True),
+        online=True,
     )
     native_params = request.items[0].request.sampling_params
     assert native_params is not None
@@ -969,7 +992,7 @@ def test_core_rechecks_constrained_length_without_frontend_validation(length: in
     )
     with pytest.raises(
         ValueError,
-        match=f"effective generation length {length} must equal constraint_table_v1 depth",
+        match=f"effective generation length {length} must equal {table_format} depth",
     ):
         validate_gr_request(request, config=engine.vllm_config)
 

@@ -8,11 +8,18 @@ from typing import Any
 import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.models import TRIE_TABLE_FORMAT, runtime_constraint_table
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 OPTIONS_KEY = "ascend_gr"
 NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 MAX_CONSTRAINED_TOP_K = 256
+
+
+def use_xllm_decision(gr: GRConfig) -> bool:
+    """Trie Beam updates use the standard parent and history layout."""
+    table = runtime_constraint_table(gr)
+    return gr.npu_xllm_beam_decision and (table is None or table.format != TRIE_TABLE_FORMAT)
 
 
 def read_execution_options(config):
