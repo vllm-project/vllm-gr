@@ -113,8 +113,8 @@ class StageProjection:
         )
 
     def compute_logits(self, hidden_states: torch.Tensor, stage_index: int) -> torch.Tensor:
-        if stage_index not in (0, 1, 2):
-            raise ValueError("projection stage index must be 0, 1, or 2")
+        if not 0 <= stage_index < len(self.weights):
+            raise ValueError("projection stage index is outside the projection")
         logits = F.linear(
             hidden_states.to(dtype=self.dtype), self.weights[stage_index], self.biases[stage_index]
         )

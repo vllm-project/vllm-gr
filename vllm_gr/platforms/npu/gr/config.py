@@ -49,7 +49,11 @@ def resolve_options(config, *, model=None):
                 f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
             )
     resolved = dict(options)
-    if table is not None and table.format == TRIE_TABLE_FORMAT:
+    if (
+        table is not None
+        and table.format == TRIE_TABLE_FORMAT
+        and not options.get("enable_trie_projection", False)
+    ):
         resolved["stage_lm_head"] = False
     elif canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head

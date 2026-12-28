@@ -69,8 +69,12 @@ The request budget after excluding boundary tokens must equal the depth.
 
 For two prompts in this four-level example, pass `trie_ids=[0, 1]` to `beam_search`. Use
 `max_tokens=4` without boundary tokens, or `max_tokens=6` when requesting
-both a begin and an end token. The runtime uses the full LM head and native
-Beam updates. Stage-specific projections are unsupported.
+both a begin and an end token. By default, the runtime uses the full LM
+head and native Beam updates. To project only the legal vocabulary for each
+stage on a supported model, set `additional_config.ascend_gr.enable_trie_projection`
+to `true` and keep `gr.npu_stage_lm_head` enabled. This choice is independent
+of the [optional SID fast paths](README.md#optional-ascend-sid-fast-paths).
+
 The [layout and state transitions](../design/module/constraint_tables.md#fixed-depth-ascend-tries)
 are separate from the three-token formats described below.
 

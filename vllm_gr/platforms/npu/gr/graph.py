@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from vllm_ascend_native.graph.manager import AscendGraphManager, GraphSettings
 from vllm_gr.config.models import (
     TRIE_TABLE_FORMAT,
@@ -28,7 +30,17 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         if table is not None and table.format == TRIE_TABLE_FORMAT
         else gr.beam_max_decode_steps
     )
+    fast_decode = (
+        options.get("enable_sid_fastpaths")
+        and table is not None
+        and table.enabled
+        and table.format == TRIE_TABLE_FORMAT
+        and not options.get("enable_static_kernel")
+        and not options.get("enable_super_kernel")
+        and config.model_config.dtype in (torch.float16, torch.bfloat16)
+    )
     settings = GraphSettings(
+        sid_widths=(deployment.beam_width or ()) if fast_decode else None,
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
         batch_sizes=deployment.beam_batch_sizes,
         prefill_kv_bound=deployment.prefill_kv_bound,

@@ -64,7 +64,8 @@ even when a valid child has ID zero.
 
 For the fourth selection after `[1, 3, 4]`, only children of that prefix
 can enter Top-K. A stable descending sort keeps token-ID order for ties.
-The scorer uses the same full logit window for all parents. Illegal tokens
+The scorer uses the same logit window for all parents, either the full
+vocabulary or the unpadded stage vocabulary with projection. Illegal tokens in that window
 cannot enter Top-K, but their logits still contribute to the denominator.
 Consequently, a single legal child need not have probability one.
 The [host reference](../../../tests/ascend/sid_reference.py) uses explicit

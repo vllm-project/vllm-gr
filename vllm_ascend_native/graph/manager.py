@@ -17,6 +17,7 @@ from ..beam.state import PackedSuffixKV
 from . import _cleanup_on_graph_error
 from .decode import DecodeGraph, DecodeGraphMixin, PiecewiseDecode
 from .prefill import PrefillGraph, PrefillGraphMixin, parse_bsnd_specs
+from .sid_capture import active_decode
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
@@ -62,6 +63,8 @@ class GraphSettings:
     user_kv_max_blocks: int
     prefix_caching: bool
     piecewise_supported: Callable[[], bool]
+    # None disables bound Decode. Only a fixed schedule also permits short views.
+    sid_widths: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +84,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self.device = runner.device
         self.settings = settings
         self.offline_beam = settings.offline_beam
+        self.sid_widths = settings.sid_widths
         self.options = options
         config = runner.vllm_config
         max_context = config.model_config.max_model_len
@@ -540,6 +544,9 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         with torch.npu.stream(self.capture_stream):
             self._warm_capture(forward)
             self.capture_stream.synchronize()
+            bindings = active_decode()
+            if bindings is not None and bindings.metadata is metadata:
+                bindings.start_capture()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
             if super_kernel and not callable(getattr(entry.graph, "super_kernel_optimize", None)):
@@ -680,6 +687,12 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if self.sid_widths is not None:
+            status["sid_decode"] = {
+                f"{b}:{w}": {"operators": sorted(entry.hits), "shorter": sorted(entry.shorter)}
+                for (b, w), entry in self.decode.items()
+                if entry.ready
+            }
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise import piecewise_capture_count, piecewise_fragment_replays
 
@@ -703,6 +716,10 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             for entry in entries:
                 if entry.graph is not None:
                     cleanup.callback(entry.graph.reset)
+                if isinstance(entry, DecodeGraph):
+                    for short in entry.shorter.values():
+                        if short.graph is not None:
+                            cleanup.callback(short.graph.reset)
             if self.piecewise is not None:
                 from .piecewise import release_piecewise
 

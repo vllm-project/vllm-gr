@@ -24,6 +24,7 @@ from triton.language.extra.cann.extension import (
 from vllm_ascend_native.runtime.soc import (
     ASCEND_950_SOC,
     get_vector_core_count,
+    is_a2_soc,
     needs_qkv_rsqrt_refinement,
 )
 
@@ -69,6 +70,7 @@ def _rotate_store(
             rotated.reshape(TILE, WIDTH),
             mask=valid[:, None] & (out_cols[None, :] < WIDTH),
         )
+        return rotated
 
 
 # Specializing a single token can unroll the wide projection past the UB limit.
@@ -97,12 +99,22 @@ def _split_qkv_norm_rope(
     REFINE_RSQRT: tl.constexpr,
     ONE_TILE: tl.constexpr,
     DIRECT_POSITION: tl.constexpr,
+    suffix_k=None,
+    suffix_v=None,
+    step_ptr=None,
+    STEPS: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
     rows_per_core = ROW_TILE if ONE_TILE else tl.cdiv(num_tokens, CORES)
-    first_row = pid * rows_per_core
-    last_row = num_tokens if ONE_TILE else min(first_row + rows_per_core, num_tokens)
+    if STEPS:
+        # The A2 binding is only enabled for complete tiles.
+        slot = tl.load(step_ptr) - 1
+        first_row = 0
+        last_row = num_tokens
+    else:
+        first_row = pid * rows_per_core
+        last_row = num_tokens if ONE_TILE else min(first_row + rows_per_core, num_tokens)
     row_offsets = first_row + tl.arange(0, ROW_TILE)
     qk_cols = tl.arange(0, Q_SIZE + KV_SIZE)
     kv_cols = tl.arange(0, KV_SIZE)
@@ -110,8 +122,11 @@ def _split_qkv_norm_rope(
     q_weight = tl.load(q_weight_ptr + rotary_cols)
     k_weight = tl.load(k_weight_ptr + rotary_cols)
 
-    iterations = 1 if ONE_TILE else tl.cdiv(rows_per_core, ROW_TILE)
-    for iteration in tl.range(iterations):
+    if STEPS:
+        start, iterations, stride = pid, num_tokens // ROW_TILE, CORES
+    else:
+        start, iterations, stride = 0, 1 if ONE_TILE else tl.cdiv(rows_per_core, ROW_TILE), 1
+    for iteration in tl.range(start, iterations, stride):
         rows = row_offsets + iteration * ROW_TILE
         valid = rows < last_row
         qk = tl.load(
@@ -199,21 +214,36 @@ def _split_qkv_norm_rope(
             strides=(1, 1, 1),
         )
         k = (k * k_weight).to(scalar_dtype)
-        _rotate_store(k_ptr, k, rows, valid, cos, sin, ROW_TILE, KV_HEADS, HEAD_DIM, False)
-
-    # On Ascend 950, each tiled program copies V for exactly its own Q/K rows.
-    v_rows = first_row + tl.arange(0, V_ROW_TILE)
-    v_iterations = 1 if ONE_TILE else tl.cdiv(rows_per_core, V_ROW_TILE)
-    for _ in tl.range(v_iterations):
-        valid = v_rows < last_row
-        mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
-        values = tl.load(
-            input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
-            mask=mask,
-            other=0,
+        rotated = _rotate_store(
+            k_ptr, k, rows, valid, cos, sin, ROW_TILE, KV_HEADS, HEAD_DIM, False
         )
-        tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
-        v_rows += V_ROW_TILE
+        if STEPS:
+            # Keep the ordinary outputs for consumers outside the bound attention.
+            values = tl.load(
+                input_ptr + rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :]
+            )
+            tl.store(v_ptr + rows[:, None] * KV_SIZE + kv_cols[None, :], values)
+            if (slot >= 0) & (slot < STEPS):
+                head_rows = tl.arange(0, ROW_TILE * KV_HEADS)
+                base = iteration * ROW_TILE * KV_SIZE * STEPS + slot * HEAD_DIM
+                offsets = head_rows[:, None] * (STEPS * HEAD_DIM) + rotary_cols[None, :]
+                tl.store(suffix_k + base + offsets, rotated.reshape(ROW_TILE * KV_HEADS, HEAD_DIM))
+                tl.store(suffix_v + base + offsets, values.reshape(ROW_TILE * KV_HEADS, HEAD_DIM))
+
+    if not STEPS:
+        # On Ascend 950, each tiled program copies V for exactly its own Q/K rows.
+        v_rows = first_row + tl.arange(0, V_ROW_TILE)
+        v_iterations = 1 if ONE_TILE else tl.cdiv(rows_per_core, V_ROW_TILE)
+        for _ in tl.range(v_iterations):
+            valid = v_rows < last_row
+            mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
+            values = tl.load(
+                input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
+                mask=mask,
+                other=0,
+            )
+            tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
+            v_rows += V_ROW_TILE
 
 
 @lru_cache(maxsize=None)
@@ -313,6 +343,16 @@ def fused_qkv_rmsnorm_rope(
     v_row_tile = max(1, ub_size // qkv.element_size() // (kv_size + 1))
     tile = _tile_rows(soc, tokens, cores, q_size, kv_size, row_tile)
     grid = triton.cdiv(tokens, tile) if tile else cores
+    from ...graph.sid_capture import active_decode
+
+    binding = active_decode()
+    dest = None
+    if binding is not None and is_a2_soc(soc) and not tile and tokens % row_tile == 0:
+        dest = binding.destination(q_weight, k_weight, qkv, kv_size)
+    extra = {}
+    if dest is not None:
+        name, sk, sv, step = dest
+        extra = dict(suffix_k=sk, suffix_v=sv, step_ptr=step, STEPS=sk.shape[3])
     _split_qkv_norm_rope[(grid, 1, 1)](
         qkv,
         q,
@@ -337,5 +377,8 @@ def fused_qkv_rmsnorm_rope(
         needs_qkv_rsqrt_refinement(soc),
         bool(tile),
         soc == ASCEND_950_SOC and not tile and row_tile == 1,
+        **extra,
     )
+    if binding is not None and dest is not None:
+        binding.record(name, q, k, v)
     return q, k, v

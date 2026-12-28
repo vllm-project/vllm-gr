@@ -25,6 +25,7 @@ HUB_APIS = {
 TRITON_KERNELS = {
     "vllm_gr/platforms/npu/gr/beam/catalog_mask.py",
     "vllm_gr/platforms/npu/gr/beam/catalog_scoring.py",
+    "vllm_gr/platforms/npu/gr/beam/narrow_trie.py",
     "vllm_gr/platforms/npu/ops/repeat_delta_kernel.py",
     "vllm_gr/v1/attention/backends/beam_prefix_kernels.py",
     "vllm_gr/v1/attention/backends/beam_short_suffix.py",
@@ -34,6 +35,7 @@ TRITON_KERNELS = {
     "vllm_ascend_native/ops/triton/beam_kernel.py",
     "vllm_ascend_native/ops/triton/candidate_topk.py",
     "vllm_ascend_native/ops/triton/qkv_kernel.py",
+    "vllm_ascend_native/ops/triton/suffix_history.py",
 }
 
 

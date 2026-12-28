@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
 
 from ..attention.metadata import BeamDecodeMetadata
 from ..beam.state import PackedSuffixKV
+from .sid_capture import DecodeBindings, bind_decode
 
 if TYPE_CHECKING:
     from torch_npu.npu import NPUGraph
@@ -27,6 +28,8 @@ class DecodeGraph:
     suffix_bank: PackedSuffixKV
     graph: NPUGraph | None = None
     output: torch.Tensor | None = None
+    shorter: dict[int, DecodeGraph] = field(default_factory=dict)
+    hits: set[str] = field(default_factory=set)
 
     @property
     def ready(self) -> bool:
@@ -45,6 +48,7 @@ class DecodeGraphMixin:
     """Decode operations on the graph manager and its shared pool."""
 
     offline_beam = False
+    sid_widths: tuple[int, ...] | None = None
 
     if TYPE_CHECKING:
         runner: AscendModelRunner
@@ -85,7 +89,29 @@ class DecodeGraphMixin:
             bank,
         )
         self.decode[(batch, width)] = entry
-        self._capture(entry, metadata)
+        if self.sid_widths is None:
+            self._capture(entry, metadata)
+            return
+
+        # The compiler owns A2 QKV eligibility. XAttention can bind its output
+        # independently, including when the bank cannot use shorter views.
+        bindings = DecodeBindings.from_model(self.runner.get_model(), metadata)
+        self._capture_bound_decode(entry, bindings)
+        history = bank.prepare_compact_history(self.sid_widths)
+        if history is None:
+            return
+        for live, caches in history.views.items():
+            # Shorter graphs share the staging tensors and bind a view of the same bank.
+            compact = replace(metadata, suffix_caches=caches)
+            short = DecodeGraph(entry.ids, entry.positions, compact, bank)
+            entry.shorter[live] = short
+            # Only the layer index is shared. Each graph owns its pending writes and hits.
+            self._capture_bound_decode(short, replace(bindings, metadata=compact))
+
+    def _capture_bound_decode(self, entry: DecodeGraph, bindings: DecodeBindings) -> None:
+        with bind_decode(bindings):
+            self._capture(entry, entry.metadata)
+        entry.hits.update(bindings.hits)
 
     def decode_bank(self, batch, width, steps):
         entry = self.decode.get((batch, width))
@@ -97,11 +123,13 @@ class DecodeGraphMixin:
         batch = metadata.prefix_lens.shape[0]
         width = ids.numel() // batch
         entry = self.decode.get((batch, width))
+        if entry is not None and metadata.suffix_caches is not entry.suffix_bank.caches:
+            entry = entry.shorter.get(metadata.decode_step + 1)
         if (
             entry is None
             or entry.graph is None
             or entry.output is None
-            or metadata.suffix_caches is not entry.suffix_bank.caches
+            or metadata.suffix_caches is not entry.metadata.suffix_caches
             or metadata.block_table.shape[1] > self.cols
             or not 0 <= metadata.decode_step < self.steps
         ):
