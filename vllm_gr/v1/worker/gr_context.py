@@ -11,6 +11,18 @@ def _get_gr_config(runner: Any) -> GRConfig:
     return GRConfig.from_vllm_config(getattr(runner, "vllm_config", None))
 
 
+def runner_logits_dtype(runner: Any) -> Any:
+    """Use the CUDA LM head output dtype for selection, independent of the KV dtype."""
+    import torch
+
+    model = getattr(runner, "model_config", None)
+    dtype = getattr(model, "dtype", None)
+    device = getattr(runner, "device", None)
+    if device is not None and torch.device(device).type == "cuda":
+        return getattr(model, "head_dtype", None) or dtype
+    return dtype
+
+
 def _beam_full_graph_ready(runner: Any, num_tokens: int) -> bool:
     """Query the GPU Beam component; retain the device-neutral NPU key contract."""
     graph = getattr(runner, "_beam_decode_graph", None)

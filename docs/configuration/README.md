@@ -233,11 +233,22 @@ with GRLLM(
     print([(s.tokens[-params.max_tokens :], s.cum_logprob) for s in result.sequences])
 ```
 
+For a [three-level SID table](#constraint-table), set `constraint_mode="table"`,
+configure `constraint_table` with the tokenizer and artifact digests, and use
+`beam_width=[width] * 3`, `candidate_width=[width] * 3` and `max_decode_steps=3`.
+Each request must generate three tokens. Only legal children can be selected.
+Scores normalize over the full projected vocabulary window, including tokens
+outside the legal set.
+
+Pass `hf_overrides={"head_dtype": "float32"}` to `GRLLM` to request FP32
+projection output with BF16 model weights. The CUDA selector consumes the
+FP32 logits directly. This can change rankings near a tie.
+
 Use `language_model_only=True` for the multimodal wrappers and leave
 `enable_mm_embeds=False`. Precomputed embeddings keep the multimodal input
 path active even when the vision encoder is disabled. Multimodal input,
-multi-rank execution, quantization, User KV, constraint tables and graph
-replay are unsupported. The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
+multi-rank execution, quantization, User KV and graph replay are unsupported.
+The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
 reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
 and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
 be tested independently. A separate native vLLM process supplies the

@@ -429,6 +429,7 @@ def test_shared_flash_workspace_skips_a_different_head_dtype(
     monkeypatch.setattr(workspace_support.BeamPostprocessWorkspace, "allocate", allocate)
     workspace_support.initialize_beam_postprocess_workspaces(_flash_runner(head_dtype=head_dtype))
     assert allocate.call_args.kwargs["flash_logits_rows"] == rows
+    assert allocate.call_args.kwargs["logits_dtype"] == (head_dtype or torch.bfloat16)
 
 
 def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
@@ -621,6 +622,49 @@ def test_slice_cache_cleanup_without_orders(tmp_path: Path) -> None:
     assert head._gr_slice_cache is None
     assert cache._writer is None
     assert SliceOrderCache(tmp_path).lookup(key) == 0
+
+
+def test_kernel_reload_refreshes_nested_tied_head_slice() -> None:
+    from vllm_gr.ops.sliced_logits import compute_sliced_logits
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+
+    runner = cast(Any, CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2))
+    runner.vllm_config = _flash_runner(constrained=True).vllm_config
+    runner.vllm_config.model_config = SimpleNamespace(quantization=None)
+    runner.vllm_config.load_config = SimpleNamespace()
+    runner.vllm_config.speculative_config = None
+    runner.vllm_config.lora_config = None
+    runner.speculator = None
+    runner.reset_encoder_cache = Mock()
+    runner.reset_mm_cache = Mock()
+    runner._beam_postprocess_workspaces = object()
+    runner.model = torch.nn.Module()
+    # Qwen3.5's language-only wrapper still owns a nested language model.
+    language: Any = torch.nn.Module()
+    runner.model.language_model = language
+    language.embed_tokens = torch.nn.Embedding(8, 2)
+    head = language.lm_head = torch.nn.Linear(2, 8, bias=False)
+    head.weight = language.embed_tokens.weight
+    hidden = torch.ones(1, 2)
+
+    def project() -> torch.Tensor:
+        logits = compute_sliced_logits(hidden, head, offset=3, slice_size=2, quant_group_size=4)
+        assert logits is not None
+        return logits
+
+    with torch.inference_mode():
+        head.weight.zero_()
+        head.weight[3, 0] = 1
+        assert project().argmax().item() == 0
+        cached, proxy = head._sliced_weight, head._sliced_proxy
+        replacement = torch.zeros_like(head.weight)
+        replacement[4, 0] = 2
+        runner.reload_weights(
+            weights_iterator=iter([("language_model.embed_tokens.weight", replacement)]),
+            is_checkpoint_format=False,
+        )
+        torch.testing.assert_close(project(), torch.nn.functional.linear(hidden, replacement[3:5]))
+        assert head._sliced_weight is cached and head._sliced_proxy is proxy
 
 
 def test_slice_cache_tracks_backbone_reload_and_failure(

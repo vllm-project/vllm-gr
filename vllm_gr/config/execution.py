@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     ConstraintMode,
     GRConfig,
     configured_constraint_mode,
@@ -64,15 +65,23 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
     if gr.beam_sid_stage_vocab:
         raise ValueError("Hybrid Beam does not support sid_stage_vocab")
     deployment = gr.deployment
+    mode = configured_constraint_mode(gr)
+    if mode is ConstraintMode.TABLE:
+        if gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
+            raise ValueError("Hybrid Beam constraint tables require max_decode_steps=3")
+        widths = (gr.beam_max_width,) * CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    elif mode is ConstraintMode.NONE:
+        widths = (gr.beam_max_width,)
+    else:
+        raise ValueError("Hybrid Beam requires constraint_mode='none' or 'table'")
     if (
         deployment.beam_batch_sizes != (1,)
-        or deployment.beam_width != (gr.beam_max_width,)
+        or deployment.beam_width != widths
         or deployment.candidate_width != deployment.beam_width
-        or configured_constraint_mode(gr) is not ConstraintMode.NONE
     ):
         raise ValueError(
-            "Hybrid Beam requires beam_batch_sizes=[1], "
-            "fixed candidate_width=beam_width and constraint_mode='none'"
+            "Hybrid Beam requires beam_batch_sizes=[1] and fixed candidate_width=beam_width "
+            "with three entries for a constraint table or one for unconstrained search"
         )
     if (
         config.cache_config.enable_prefix_caching

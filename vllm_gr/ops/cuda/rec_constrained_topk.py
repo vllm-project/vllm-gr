@@ -513,8 +513,8 @@ def _validate_inputs(
 ) -> tuple[int, int, torch.Tensor, int]:
     if logits.device.type != "cuda":
         raise ValueError(f"CUDA constrained Top-K requires CUDA logits, got {logits.device}")
-    if logits.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(f"logits must use fp16/bf16 on CUDA, got {logits.dtype}")
+    if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"logits must use fp16/bf16/fp32 on CUDA, got {logits.dtype}")
     if logits.ndim != 2:
         raise ValueError(f"logits must be 2-D, got shape {tuple(logits.shape)}")
     rows, logits_vocab_size = logits.shape

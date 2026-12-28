@@ -134,7 +134,7 @@ def _stage_tries(prefix1_degree=5, trie_count=2):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("trie_count,prefix1_degree,max_top_k", [(1, 5, 129), (2, 9, 256)])
 def test_stage_warmup_covers_request_variants(
     monkeypatch, dtype, trie_count, prefix1_degree, max_top_k

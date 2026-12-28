@@ -360,7 +360,7 @@ def test_cuda_supported_row_boundaries(rows: int) -> None:
     _assert_cuda_supported_shape(torch.float16, step=1, rows=rows, top_k=8)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("step", [0, 1, 2])
 @pytest.mark.parametrize("top_k", [1, 2, 4])
 def test_cuda_matches_torch_reference(dtype: torch.dtype, step: int, top_k: int) -> None:
@@ -400,7 +400,7 @@ def test_cuda_matches_torch_reference(dtype: torch.dtype, step: int, top_k: int)
     assert actual_logprobs.dtype == torch.float32
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_cuda_sliced_logits_keep_global_table_token_ids(dtype: torch.dtype) -> None:
     table = make_table()
     inputs = list(_inputs(dtype))
@@ -787,9 +787,9 @@ def test_cuda_degree_less_equal_greater_than_top_k(step: int, degree: int) -> No
 
 def test_cuda_fail_fast_dtype_and_buffer_contiguity() -> None:
     inputs = list(_inputs(torch.float16))
-    with pytest.raises(TypeError, match="fp16/bf16"):
+    with pytest.raises(TypeError, match="fp16/bf16/fp32"):
         rec_constrained_topk_cuda(
-            inputs[0].float(),
+            inputs[0].double(),
             *inputs[1:],
             current_step=1,
             top_k=2,

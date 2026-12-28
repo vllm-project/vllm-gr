@@ -12,7 +12,7 @@ from msgspec.structs import replace
 
 from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.cuda_platform import CudaGRPlatform
-from tests.helpers.gr_config import SchedulerConfigStub
+from tests.helpers.gr_config import SchedulerConfigStub, fixed_beam_mapping
 from tests.helpers.qwen35_kv import qwen35_model_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
@@ -238,6 +238,30 @@ def test_reject_hybrid_decode_candidate_schedule(monkeypatch: pytest.MonkeyPatch
     )
     with pytest.raises(ValueError, match="candidate_width"):
         validate_gr_execution_config(config)
+
+
+def test_hybrid_table_requires_fixed_three_step_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    table = fixed_beam_mapping("/tmp/table.safetensors")["gr"]["constraint_table"]
+    deployment = dict(
+        max_decode_steps=3,
+        beam_width=[4] * 3,
+        candidate_width=[4] * 3,
+        constraint_mode="table",
+        constraint_table={**table, "backend": "cuda"},
+    )
+    config = _config(monkeypatch, deployment=deployment)
+    validate_gr_execution_config(config)
+    validate_gr_request(make_batch_request(3), config=config)
+    with pytest.raises(ValueError, match="depth"):
+        validate_gr_request(make_batch_request(2), config=config)
+    with pytest.raises(ValueError, match="max_decode_steps=3"):
+        validate_gr_execution_config(
+            _config(monkeypatch, deployment={**deployment, "max_decode_steps": 8})
+        )
+    with pytest.raises(ValueError, match="candidate_width"):
+        validate_gr_execution_config(
+            _config(monkeypatch, deployment={**deployment, "beam_width": [4, 8, 4]})
+        )
 
 
 def test_reject_mismatched_moe_architecture(monkeypatch: pytest.MonkeyPatch) -> None:

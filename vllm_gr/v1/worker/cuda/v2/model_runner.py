@@ -66,11 +66,15 @@ class CudaGRModelRunnerV2(GPUModelRunner):
             from vllm_gr.v1.worker.cuda.slice_order_cache import prepare_slice_cache
             from vllm_gr.v1.worker.lm_head_cache import _refresh_head_cache
 
-            # Kernel-format updates can bypass the quant method's post-load
-            # hook. Existing adapters keep the original projection storage.
-            head = getattr(self.get_model(), "lm_head", None)
-            if head is not None:
-                _refresh_head_cache(head, head)
+            # Kernel-format updates bypass the quant method's post-load hook.
+            # The top-level head owns slice ordering and transposed weights,
+            # but a wrapper such as Qwen3.5 can cache the vocabulary slice on
+            # a nested head. modules() visits each shared module only once.
+            model = self.get_model()
+            root_head = getattr(model, "lm_head", None)
+            for head in model.modules():
+                if head is root_head or "_sliced_weight" in vars(head):
+                    _refresh_head_cache(head, head)
             prepare_slice_cache(self)
 
     def sample_gr_stage(self, grammar_output=None):

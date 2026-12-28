@@ -85,14 +85,14 @@ def _validate_gdn_ssm_layout(state: torch.Tensor, prefill_backend: str | None, n
 
 def _hybrid_workspace(runner: Any) -> BeamPostprocessWorkspace:
     from vllm_gr.config import resolve_candidate_width
-    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.gr_context import _get_gr_config, runner_logits_dtype
 
     cfg = _get_gr_config(runner)
     pool = getattr(runner, "_beam_postprocess_workspaces", None)
     if pool is None or cfg.beam_max_width is None:
         raise ValueError("Hybrid Beam requires a prewarmed postprocess workspace")
     key = BeamPostprocessWorkspaceKey(
-        cfg.beam_max_width, resolve_candidate_width(cfg), runner.model_config.dtype
+        cfg.beam_max_width, resolve_candidate_width(cfg), runner_logits_dtype(runner)
     )
     workspace: BeamPostprocessWorkspace = pool.require(key)
     if workspace.max_decode_steps != cfg.beam_max_decode_steps or workspace.device != runner.device:
