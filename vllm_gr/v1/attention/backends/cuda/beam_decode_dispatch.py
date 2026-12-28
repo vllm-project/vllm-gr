@@ -137,6 +137,10 @@ _SHORT_PREFIX = BeamDecodeConfig(block_m=16, block_n=64, num_warps=4, num_stages
 _EIGHT_WARPS = BeamDecodeConfig(block_m=32, block_n=128, num_warps=8, num_stages=2)
 _HOPPER_FA3 = BeamDecodeConfig(block_m=64, block_n=128, num_warps=4, num_stages=2, fa_version=3)
 _SHORT_PREFIX_LIMIT = 2 * FUSED_CONFIG.block_n
+# FA3's range scheduler keeps one-pass work for up to four 128-token tiles.
+# Longer prefixes are the point where native FA3 can distribute the prefix
+# across more thread blocks than the single fused CTA per query tile.
+_SM90_LONG_PREFIX_LIMIT = 4 * _HOPPER_FA3.block_n
 
 
 def _sm80_ctas_per_request(shape: PrefixShape) -> int:
@@ -232,6 +236,38 @@ def segmented_prefix_fits(shape: PrefixShape, segments: int, columns: int) -> bo
     return chunk * segments <= columns
 
 
+def _prefer_native_graph(
+    plan: BeamDecodePlan,
+    shape: PrefixShape,
+    *,
+    prefix_lengths: Sequence[int],
+    max_model_len: int,
+    fingerprint: dict[str, Any],
+    config: BeamDecodeConfig,
+    long_prefix_limit: int,
+) -> BeamDecodePlan:
+    """Prefer native Graph replay when fused prefix work exceeds one wave.
+
+    Eager dispatch never consults this host-side graph preference. Strict mode
+    applies later through :meth:`BeamDecodePlan.for_graph`, so eligible fused
+    plans remain fused there as well.
+    """
+    if len(prefix_lengths) != shape.batch:
+        return plan
+    group = shape.heads // shape.kv_heads
+    ctas = shape.kv_heads * config.query_tiles(shape.width, group)
+    sms = fingerprint.get("sm_count", 0)
+    if not 0 < sms < shape.batch * ctas:
+        return plan
+    if shape.length > long_prefix_limit:
+        long_requests = sum(n > long_prefix_limit for n in prefix_lengths)
+        if long_requests * ctas > sms:
+            return replace(plan, native_graph="always")
+    if max_model_len > long_prefix_limit:
+        return replace(plan, native_graph="startup")
+    return plan
+
+
 def resolve_beam_decode_plan(
     shape: PrefixShape,
     *,
@@ -279,24 +315,31 @@ def resolve_beam_decode_plan(
         fa_version=fa_version,
         fingerprint=fingerprint,
     )
-    if (
-        plan.config is not FUSED_CONFIG
-        or tuple(fingerprint["capability"]) != (8, 0)
-        or len(prefix_lengths) != shape.batch
-    ):
+    capability = tuple(fingerprint["capability"])
+    if plan.config is not None and plan.config.fa_version == 3 and capability == (9, 0):
+        # Hopper keeps Eager fused, but native Graph replay can distribute
+        # long prefixes across thread blocks when the fused grid is too large.
+        return _prefer_native_graph(
+            plan,
+            shape,
+            prefix_lengths=prefix_lengths,
+            max_model_len=max_model_len,
+            fingerprint=fingerprint,
+            config=_HOPPER_FA3,
+            long_prefix_limit=_SM90_LONG_PREFIX_LIMIT,
+        )
+
+    if plan.config is not FUSED_CONFIG or capability != (8, 0):
         return plan
 
-    # Graph replay removes the eager launch savings. Count only CTAs
-    # that keep scanning after the short prefix window, even for ragged KV.
-    ctas = _sm80_ctas_per_request(shape)
-    sms = fingerprint.get("sm_count", 0)
-    if not 0 < sms < shape.batch * ctas:
-        return plan
-    if shape.length > _SHORT_PREFIX_LIMIT:
-        long_requests = sum(n > _SHORT_PREFIX_LIMIT for n in prefix_lengths)
-        if long_requests * ctas > sms:
-            return replace(plan, native_graph="always")
-    # Startup binds a dummy one-token prefix. Warm the capacity case.
-    if max_model_len > _SHORT_PREFIX_LIMIT:
-        return replace(plan, native_graph="startup")
-    return plan
+    # SM80 keeps the existing CTA-count preference, including its startup
+    # warmup behavior and the distinction between Eager and Graph replay.
+    return _prefer_native_graph(
+        plan,
+        shape,
+        prefix_lengths=prefix_lengths,
+        max_model_len=max_model_len,
+        fingerprint=fingerprint,
+        config=FUSED_CONFIG,
+        long_prefix_limit=_SHORT_PREFIX_LIMIT,
+    )

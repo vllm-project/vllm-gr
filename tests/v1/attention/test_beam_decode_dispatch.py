@@ -171,6 +171,36 @@ def test_sm80_graph_counts_only_long_prefix_ctas():
     assert startup.for_graph(startup=True, strict=True) is startup
 
 
+def test_sm90_graph_counts_only_long_prefix_ctas():
+    shape = replace(_SHAPE, batch=4, length=513)
+    device = {"capability": [9, 0], "sm_count": 114}
+    plan = _plan(
+        shape,
+        enable_fused=True,
+        fa_version=3,
+        fingerprint=device,
+        supported_versions=(2, 3),
+    )
+    assert plan.kind == "fused" and plan.config == _HOPPER
+    assert plan.native_graph == "always"
+    assert plan.for_graph() == BeamDecodePlan()
+    assert plan.for_graph(strict=True) is plan
+
+    # A graph capture still warms the native variant at model capacity, while
+    # a short live prefix remains eligible for fused replay.
+    short = _plan(
+        replace(shape, length=512),
+        enable_fused=True,
+        fa_version=3,
+        fingerprint=device,
+        supported_versions=(2, 3),
+    )
+    assert short.kind == "fused" and short.native_graph == "startup"
+    assert short.for_graph() is short
+    assert short.for_graph(startup=True) == BeamDecodePlan()
+    assert short.for_graph(startup=True, strict=True) is short
+
+
 def test_calibrated_fa2_has_priority_only_when_the_split_is_usable():
     fingerprint = {"capability": [8, 0], "sm_count": 92}
     geometry = {"heads": 16, "kv_heads": 8, "dim": 128, "dtype": "torch.bfloat16", "block_size": 16}
