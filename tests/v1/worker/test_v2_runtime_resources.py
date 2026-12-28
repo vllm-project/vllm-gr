@@ -42,7 +42,7 @@ def _owner(**changes: Any) -> SimpleNamespace:
 
 
 def _worker() -> SimpleNamespace:
-    graph = SimpleNamespace(uninstall=Mock(), clear=Mock())
+    graph = SimpleNamespace(clear=Mock())
     worker = SimpleNamespace(
         _beam_decode_graph=graph,
         _gr_gpu_stage_runner=_owner(),
@@ -103,7 +103,6 @@ def test_live_borrower_prevents_all_teardown(borrower: str, operation: str) -> N
     assert worker._gr_v2_runtime is runtime
     assert worker._beam_decode_graph is graph
     assert worker.constraint_backend is backend
-    graph.uninstall.assert_not_called()
     graph.clear.assert_not_called()
     backend.close.assert_not_called()
     worker.model.modules.assert_not_called()
@@ -210,7 +209,6 @@ def test_cleanup_releases_generation_and_receipt_without_releasing_model_resourc
     close_v2_runtime(worker)
     close_v2_runtime(worker)
     assert owner_ref() is None and runtime_ref() is None
-    graph.uninstall.assert_called_once()
     graph.clear.assert_called_once()
     assert worker.model.lm_head._gr_unconstrained_head_layout is head_cache
     slice_workspace.release.assert_called_once()
@@ -259,6 +257,7 @@ def test_new_shape_capture_cannot_rebind_a_stale_generation(
     runtime.inputs = cast(Any, object())
     graph = object.__new__(V2BeamDecodeGraph)
     graph.worker = worker
+    graph.capturing = False
     graph.runtime = runtime
     graph.input_buffers = runtime.inputs
     graph.original_model = worker.model
@@ -273,6 +272,6 @@ def test_new_shape_capture_cannot_rebind_a_stale_generation(
     native_capture = Mock()
     monkeypatch.setattr(BeamDecodeGraph, "capture", native_capture)
     with pytest.raises(RuntimeError, match="changed after capture"):
-        graph.capture(Mock(), persistent_install=False)
+        graph.capture(Mock())
     assert graph.runtime is runtime
     native_capture.assert_not_called()

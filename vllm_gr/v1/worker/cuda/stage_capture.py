@@ -116,8 +116,7 @@ def _capture_batch(
     owner.previous = m
     # The null block is a safe capture prefix. Real requests replace its
     # contents and actual length while the device table address stays fixed.
-    # Both runner surfaces consume the same published KV metadata, without
-    # creating a fake entry in native request state.
+    # Publish KV metadata directly without creating a fake native request.
     graph = None
     fallback_error = None
     try:
@@ -136,13 +135,21 @@ def _capture_batch(
             owner._bind_attention(decode)
             # Keep the startup fallback graph at model capacity. Measured
             # length buckets are captured lazily against real request buffers.
-            if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):
-                assert owner.inputs is not None
-                owner.metadata.prefix_length_bucket = 0
-                owner.metadata.prefix_max_seq_len = (
+            metadata = getattr(owner, "metadata", None)
+            plan = getattr(metadata, "beam_decode_plan", None)
+            if getattr(metadata, "prefix_length_bucket", 0):
+                if plan is not None:
+                    metadata.beam_decode_plan = plan.as_native()
+                else:
+                    metadata.prefix_length_bucket = 0
+                metadata.prefix_max_seq_len = (
                     (owner.inputs.max_model_len + owner.inputs.block_size - 1)
                     // owner.inputs.block_size
                     * owner.inputs.block_size
+                )
+            elif plan is not None:
+                metadata.beam_decode_plan = plan.for_graph(
+                    strict=cfg.beam_decode_strict, startup=True
                 )
             owner.input_ids.zero_()
             owner.positions.zero_()
@@ -195,5 +202,6 @@ def _capture_batch(
         raise RuntimeError("Decode capture completed without a graph candidate")
     # Publishing is the final step: no serving path can see this graph before
     # the startup owner has been released and its GPU work has completed.
+    graph.mark_startup_ready()
     owner.graph = graph
     return None

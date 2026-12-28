@@ -529,7 +529,12 @@ import torch
 import vllm.logger
 class BlockCUDA(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'triton' or fullname.startswith('triton.') or fullname.startswith('vllm_gr.ops.cuda') or fullname == 'vllm_gr.constraints.cuda_backend':
+        if (
+            fullname == 'triton'
+            or fullname.startswith('triton.')
+            or fullname.startswith('vllm_gr.ops.cuda')
+            or fullname == 'vllm_gr.constraints.cuda_backend'
+        ):
             raise ImportError('blocked CUDA/Triton dependency: ' + fullname)
 sys.meta_path.insert(0, BlockCUDA())
 import vllm_gr.plugin
@@ -555,7 +560,7 @@ def test_runtime_cleanup_is_opt_in_even_when_native_operation_fails(
 
     runner = _runner()
     backend = runner.constraint_backend = _Backend()
-    graph = runner._beam_decode_graph = SimpleNamespace(uninstall=Mock(), clear=Mock())
+    graph = runner._beam_decode_graph = SimpleNamespace(clear=Mock())
     runtime = {
         "_gr_v2_runtime": V2RuntimeState(
             inputs=object(),
@@ -590,11 +595,9 @@ def test_runtime_cleanup_is_opt_in_even_when_native_operation_fails(
     with pytest.raises(RuntimeError, match="native failure"):
         wrapped(runner)
     if v2:
-        graph.uninstall.assert_called_once()
         graph.clear.assert_called_once()
         assert all(not hasattr(runner, name) for name in runtime)
     else:
-        graph.uninstall.assert_not_called()
         graph.clear.assert_not_called()
         assert all(getattr(runner, name) is value for name, value in runtime.items())
 

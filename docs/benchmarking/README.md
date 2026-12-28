@@ -156,3 +156,20 @@ original messages. See [prompt templates](../serving/completions.md#model-prompt
 **Match the served model name.** Use the same model identifier in the client
 and server. Choose either the model ID or a local snapshot path that both sides
 can resolve.
+
+### Paired CUDA Beam decode runs
+
+Run the [five-task Recall gate](../contributing/ci/benchmark_acceptance.md#gpu-five-task-recall)
+and [Beam latency gate](../contributing/ci/benchmark_acceptance.md#beam-latency)
+with `gr.prefix_policy` set to `off` in both runs. Toggle
+`gr.enable_fused_beam_decode` from `false` to `true` in the
+[startup configuration](../../vllm_gr/config/default_config.yaml).
+Use separate output directories and keep the model, samples, generation settings
+and FlashAttention version fixed. Compare the per-worker
+[Decode counter deltas](../design/feature/cuda_decode_attention.md#inspect-actual-dispatch).
+The Recall report records these under `graph_runtime.beam_decode` for full
+batches only, in worker order. Older runners may omit this field. A `null`
+entry means the worker lacks comparable snapshots or a counter decreased.
+These diagnostics leave the Prefill replay gate unchanged. Report mixed or
+fallback execution separately and verify launch counts with a GPU trace
+outside the timed run.

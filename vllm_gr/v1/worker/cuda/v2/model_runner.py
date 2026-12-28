@@ -7,6 +7,7 @@ from functools import partialmethod
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.v1.worker.cuda.beam_decode_stats import DecodeStats
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     _stage_graph_status,
     cancel_finished_stage,
@@ -50,6 +51,12 @@ class CudaGRModelRunnerV2(GPUModelRunner):
     retire_gr_stage = execute_gr_retirement
     cancel_finished_gr = cancel_finished_stage
     gr_graph_status = _stage_graph_status
+
+    def gr_graph_runtime_stats(self) -> dict[str, dict[str, dict[str, int]]]:
+        """Report host dispatch counters without creating a runtime generation."""
+        runtime = getattr(self, "_gr_v2_runtime", None)
+        stats = runtime.decode_stats if runtime is not None else DecodeStats()
+        return {"beam_decode": stats.snapshot()}
 
     def reload_weights(self, *args, **kwargs):
         # A backbone-only update can change the distribution even when the
