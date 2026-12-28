@@ -201,3 +201,70 @@ def test_segmented_merge_covers_every_query_tile(lengths, width, segments):
     native, split = run(PrefixPlan(2)), run(PrefixPlan(2, 1, segments))
     torch.testing.assert_close(split.out.float(), native.out.float(), atol=2e-3, rtol=1e-2)
     torch.testing.assert_close(split.lse, native.lse, atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@torch.inference_mode()
+def test_segmented_empty_tail_does_not_clobber_other_request_lse():
+    """Empty virtual segments must not trigger FA2's batch-major +inf LSE write.
+
+    With a multi-wave batch containing both full and shorter requests, FA2
+    varlen paged KV writes +inf to batch-major LSE offsets for seqused_k == 0
+    and races with unrelated non-empty requests' head-major LSE writes.
+    Poisoning unused page 0 with NaN also verifies _merge ignores clamped
+    dummy segments.
+    """
+    from vllm.vllm_flash_attn.flash_attn_interface import is_fa_version_supported
+
+    if not is_fa_version_supported(2):
+        pytest.skip("backend unavailable")
+    torch.manual_seed(544)
+    lengths = (2048, 1500, 777) * 4
+    width, segments = 64, 4
+    heads, kv_heads, dim, page, max_len = 16, 8, 128, 16, 2048
+    batch, pages = len(lengths), max_len // page
+    q = torch.randn(batch * width, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch * pages + 1, page, kv_heads, dim, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    k[0] = float("nan")
+    v[0] = float("nan")
+    meta = SimpleNamespace(
+        prefix_cu_seqlens_q_device=torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+        * width,
+        prefix_seqlens_kv_device=torch.tensor(lengths, device="cuda", dtype=torch.int32),
+        prefix_max_q_len=width,
+        prefix_max_seq_len=max_len,
+        prefix_block_table=(torch.randperm(batch * pages, device="cuda") + 1)
+        .to(torch.int32)
+        .view(batch, pages),
+        prefix_scheduler_metadata=None,
+        max_num_splits=0,
+    )
+    native = prefix_attention(
+        q,
+        k,
+        v,
+        meta,
+        scale=dim**-0.5,
+        fa_version=2,
+        sliding_window_size=(-1, -1),
+        logits_soft_cap=0,
+        plan=PrefixPlan(2, 1, 1),
+    )
+    for _ in range(10):
+        split = prefix_attention(
+            q,
+            k,
+            v,
+            meta,
+            scale=dim**-0.5,
+            fa_version=2,
+            sliding_window_size=(-1, -1),
+            logits_soft_cap=0,
+            plan=PrefixPlan(2, 1, segments),
+        )
+        assert torch.isfinite(split.lse).all()
+        assert torch.isfinite(split.out).all()
+        torch.testing.assert_close(split.out.float(), native.out.float(), atol=2e-3, rtol=1e-2)
+        torch.testing.assert_close(split.lse, native.lse, atol=1e-4, rtol=1e-5)
