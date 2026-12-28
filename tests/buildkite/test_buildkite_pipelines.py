@@ -17,6 +17,18 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_h100_calibration_is_opt_in_and_non_blocking() -> None:
+    pipeline = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())
+    (job,) = [s for s in pipeline["steps"] if s.get("key") == "beam-h100-calibration"]
+    assert job["if"] == 'build.env("VLLM_GR_CALIBRATE_H100") == "1"'
+    assert job["depends_on"] == "cuda-image-build"
+    assert job["soft_fail"] is True
+    assert job["mirror_hardwares"] == "h100_1"
+    assert job["command"].endswith("::test_beam_h100_calibration")
+    output = job["env"]["V1_PERF_H100_OUTPUT_DIR"]
+    assert job["artifact_paths"] == [f"{output}/beam_v1_performance.json"]
+
+
 def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     ready = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-ready.yml").read_text())
     jobs = {step["key"]: step for step in ready["steps"] if "key" in step}
@@ -25,6 +37,11 @@ def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     assert "decode-benchmark" in jobs
     beam = jobs["beam-v1-performance"]
     assert "test_beam_v1_performance_gpu.py" in beam["command"]
+    assert beam["command"].endswith("::test_beam_v1_performance")
+    assert beam["mirror_hardwares"] == "l4_1"
+    assert not beam.get("soft_fail")
+    assert "V1_PERF_BASELINE_FILE" not in beam["env"]
+    assert jobs["decode-benchmark"]["mirror_hardwares"] == "l4_1"
     output = beam["env"]["V1_PERF_OUTPUT_DIR"]
     assert f"{output}/result_*.json" in beam["artifact_paths"]
     assert f"{output}/beam_v1_performance.json" in beam["artifact_paths"]

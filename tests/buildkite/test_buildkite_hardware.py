@@ -40,8 +40,24 @@ def _pod(preset: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], preset["plugins"][0]["kubernetes"]["podSpec"])
 
 
-def test_hardware_presets_cover_l4_and_ascend_only(uploader: dict[str, Any]) -> None:
-    assert set(_presets(uploader)) == {"l4_1", "a2b3_npu_1"}
+def test_hardware_presets_cover_cuda_and_ascend(uploader: dict[str, Any]) -> None:
+    assert set(_presets(uploader)) == {"l4_1", "h100_1", "a2b3_npu_1"}
+
+
+def test_h100_preset_uses_isolated_pool_and_gr_image(
+    uploader: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VLLM_GR_CUDA_CI_LAYERED", "1")
+    step: dict[str, Any] = {"mirror_hardwares": "h100_1", "command": "pytest"}
+    uploader["expand_steps"]([step], _presets(uploader))
+    pod = _pod(step)
+    assert step["agents"] == {"queue": "mithril-h100-pool"}
+    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    container = pod["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
+    assert container["image"].endswith(":vllm-gr-${BUILDKITE_COMMIT?}-layered")
+    assert step["command"].startswith(uploader["HF_TOKEN_EXPORT"])
 
 
 def test_l4_preset_uses_isolated_pool_and_scoped_token(uploader: dict[str, Any]) -> None:
@@ -134,7 +150,7 @@ def test_l4_upload_restores_hf_token_after_buildkite_env_merge(
 
 def test_unknown_hardware_preset_is_rejected(uploader: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Unknown mirror_hardwares preset"):
-        uploader["expand_steps"]([{"mirror_hardwares": "h100_1"}], _presets(uploader))
+        uploader["expand_steps"]([{"mirror_hardwares": "unknown_gpu"}], _presets(uploader))
 
 
 def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
@@ -149,7 +165,7 @@ def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
         uploader["expand_steps"](steps, presets)
 
 
-@pytest.mark.parametrize("preset", ["l4_1", "a2b3_npu_1"])  # type: ignore[misc]
+@pytest.mark.parametrize("preset", ["l4_1", "h100_1", "a2b3_npu_1"])  # type: ignore[misc]
 def test_diagnostics_preserve_cpu_monitor_and_artifacts(
     uploader: dict[str, Any], preset: str
 ) -> None:

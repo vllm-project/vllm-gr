@@ -92,6 +92,8 @@ def test_bootstrap_upload(
     assert run.call_args.args[0] == ["buildkite-agent", "pipeline", "upload"]
     steps = yaml.safe_load(run.call_args.kwargs["input"])["steps"]
     baseline = yaml.safe_load(path.read_text())["steps"]
+    presets = yaml.safe_load(uploader["HARDWARE_PATH"].read_text())["mirror_hardwares"]
+    uploader["expand_steps"](baseline, presets)
     assert [s for s in steps if s.get("key") not in expected] == baseline
     jobs = {s["key"]: s for s in steps if "key" in s}
     assert len(steps) == len(baseline) + len(expected)

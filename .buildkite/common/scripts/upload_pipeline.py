@@ -548,7 +548,7 @@ def expand_steps(steps: list[Any], presets: dict[str, dict[str, Any]]) -> None:
         if conflicts:
             raise ValueError(f"Preset {name!r} conflicts with step fields: {sorted(conflicts)}")
         step.update(preset)
-        if name == "l4_1":
+        if name in {"l4_1", "h100_1"}:
             _select_cuda_image(step)
         _monitor_cpu(step)
         _diagnose_command(step)

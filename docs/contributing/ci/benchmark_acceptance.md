@@ -79,12 +79,23 @@ and is recorded as a calibration failure, which does not change a passing
 latency verdict. The result file must retain the completed comparison: a run
 fails when neither result update could save it.
 
-After reviewing the four runs, download the candidate and copy it to
-`tests/baseline/beam_v1_performance.json` in a separate change. Before
-editing the downloaded file, record the Buildkite artifact ID, URL and
-SHA256 for the candidate, fill them and the review comment URL under
-`source.calibration_runs`, and update the reference table below in the same
-change. The job never changes the accepted file. Each entry in
+To collect H100 data, set `VLLM_GR_CALIBRATE_H100=1` on a separate Buildkite
+build of the target commit. The optional `beam-h100-calibration` job runs
+four passes on one H100 and uploads `beam_h100_calibration/beam_v1_performance.json`.
+It skips comparison and can soft-fail. Check the job and artifact directly.
+The required Ready job stays on L4 until a reviewed H100 profile is available.
+
+After reviewing the four runs, update the matching device profile in
+`tests/baseline/beam_v1_performance.json` in a separate change. For the first
+H100 profile, put the existing L4 profile and the candidate under
+`hardware_baselines`, keyed by their exact `reference.runtime.device` values.
+Keep the top-level `schema_version` and the L4 profile used by NPU workload
+preparation. Verify all nine latency rows for each profile before switching Ready.
+
+Before editing the candidate, record its Buildkite artifact ID, URL and
+SHA256 under `source.calibration_runs`. Set `source.comment_url` to the
+review comment URL and update the reference table below in the same change.
+The job never changes the accepted file. Each entry in
 `source.calibration_runs` points to the same job and candidate artifact, in
 measurement order. The artifact ID, URL, checksum and review comment URL are
 null because they are unavailable when the file is written. A local run with

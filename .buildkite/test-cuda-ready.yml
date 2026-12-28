@@ -10,7 +10,8 @@ steps:
     env:
       V1_PERF_OUTPUT_DIR: v1_performance_results
     command: >-
-      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance_gpu.py
+      pytest --run-slow --strict-test-levels -sv
+      tests/e2e/test_beam_v1_performance_gpu.py::test_beam_v1_performance
     artifact_paths:
       - "v1_performance_results/result_*.json"
       - "v1_performance_results/beam_v1_performance.json"
