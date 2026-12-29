@@ -473,27 +473,85 @@ def test_default_output_is_compact_without_prompt_materialization() -> None:
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.mark.l1  # type: ignore[misc]
-def test_shared_decode_requires_verified_tokenizer_and_ascii_boundary(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import transformers
+def _bytelevel_tokenizer(boundary: str) -> Any:
+    from tokenizers import Tokenizer
     from tokenizers.decoders import ByteLevel
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
 
-    from vllm_gr.models.tokenizer import can_share_prompt_decode
+    vocab = {"<unk>": 0, "A": 1, boundary: 2, "\u00b8": 3, "\u00ae": 4, "<eos>": 5}
+    backend = Tokenizer(WordLevel(vocab))
+    backend.decoder = ByteLevel()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend, eos_token="<eos>", clean_up_tokenization_spaces=False
+    )
 
-    class Verified(_Tokenizer):
-        backend_tokenizer = SimpleNamespace(decoder=ByteLevel())
-        clean_up_tokenization_spaces = False
 
-        def convert_ids_to_tokens(self, token: int) -> str:
-            return "end" if token == 1 else chr(233)
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("pooled", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("boundary", "prefix"),
+    [
+        ("\u0120word", "A word"),
+        ("\u010a", "A\n"),
+        ("\u00e4\u00b8\u00ae", "A\u4e2e"),
+        ("\u00e4", None),
+    ],
+)
+def test_bytelevel_beams_share_only_complete_utf8_prefixes(
+    boundary: str, prefix: str | None, pooled: bool
+) -> None:
+    from vllm.tokenizers.hf import maybe_make_thread_pool
 
-    monkeypatch.setattr(transformers, "Qwen2TokenizerFast", Verified, raising=False)
-    tokenizer = Verified()
-    assert can_share_prompt_decode(tokenizer, [1])
-    assert not can_share_prompt_decode(tokenizer, [1, 2])
-    assert not can_share_prompt_decode(tokenizer, [])
-    assert not can_share_prompt_decode(_Tokenizer(), [1])
+    from vllm_gr.entrypoints.beam_search.output_processor import _V1BeamTailMaterializer
+
+    tokenizer = _bytelevel_tokenizer(boundary)
+    if pooled:
+        tokenizer = maybe_make_thread_pool(tokenizer)
+    materialize = _V1BeamTailMaterializer(tokenizer, [1, 2])
+    first, second = [
+        BeamSearchSequence(orig_prompt=tokens_input([1, 2]), tokens=[], logprobs=[])
+        for _ in range(2)
+    ]
+    materialize(first, (3, 4))
+    materialize(second, (5,))
+    assert materialize._prompt_text == prefix
+    assert first.text == tokenizer.decode([1, 2, 3, 4], skip_special_tokens=False)
+    assert second.text == tokenizer.decode([1, 2, 5], skip_special_tokens=False)
+    assert second.text.endswith("<eos>")
+    if prefix is None:
+        # The last prompt byte (E4) and the suffix (B8 AE) form one character.
+        assert first.text == "A\u4e2e"
+    first.tokens[0] = 0
+    assert second.tokens == [1, 2, 5]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("replace_backend", [False, True])  # type: ignore[misc]
+def test_bytelevel_beams_recheck_decoder_between_reads(
+    monkeypatch: pytest.MonkeyPatch, replace_backend: bool
+) -> None:
+    from tokenizers.decoders import WordPiece
+
+    from vllm_gr.models.tokenizer import get_bytelevel_decoder
+
+    tokenizer = _bytelevel_tokenizer("\u0120word")
+    assert get_bytelevel_decoder(tokenizer) is tokenizer.backend_tokenizer
+    with monkeypatch.context() as patch:
+        patch.setattr(tokenizer, "decode", lambda ids: "custom")
+        assert get_bytelevel_decoder(tokenizer) is None
     tokenizer.clean_up_tokenization_spaces = True
-    assert not can_share_prompt_decode(tokenizer, [1])
+    assert get_bytelevel_decoder(tokenizer) is None
+    tokenizer.clean_up_tokenization_spaces = False
+
+    processor, call, request, result, _ = _case(begin=None, end=None, include_stop=False)
+    processor.tokenizer = tokenizer
+    first, second = processor.process_outputs(call, request, result)[0].sequences
+    assert first.text == tokenizer.decode([1, 2, 3, 4], skip_special_tokens=False)
+    if replace_backend:
+        tokenizer._tokenizer = _bytelevel_tokenizer("new").backend_tokenizer
+        assert get_bytelevel_decoder(tokenizer) is tokenizer.backend_tokenizer
+    else:
+        tokenizer.backend_tokenizer.decoder = WordPiece()
+        assert get_bytelevel_decoder(tokenizer) is None
+    assert second.text == tokenizer.decode([1, 2, 5], skip_special_tokens=False)
