@@ -286,14 +286,16 @@ class BaseLoader(ABC):
 
         full_size = self.task_config.get("size")
 
-        # Try to load cached sample dataframe
-        df = None
-        if (
+        # The managed snapshot includes benchmark_data/ and a manifest of
+        # every file. Keep deterministic samples in memory for these inputs.
+        data_dir = Path(self.data_dir or DEFAULT_DATASET_PATH).resolve()
+        cache_samples = (
             effective_sample_size is not None
             and full_size is not None
             and effective_sample_size < full_size
-        ):
-            df = self._load_sample_dataframe(split, effective_sample_size)
+            and not (data_dir.parent / ".gr-artifact.json").is_file()
+        )
+        df = self._load_sample_dataframe(split, effective_sample_size) if cache_samples else None
 
         # If no cache, load and sample original data
         if df is None:
@@ -304,7 +306,7 @@ class BaseLoader(ABC):
                 df = self._sample_data(df, effective_sample_size)
 
                 # Save sampled data
-                if full_size is not None and effective_sample_size < full_size:
+                if cache_samples:
                     self._save_sample_data(df, split, effective_sample_size)
 
         if "messages" not in df.columns:
