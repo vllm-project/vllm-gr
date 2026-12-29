@@ -130,16 +130,19 @@ def _output_suffix(sequence: BeamOutputSequence, end_token_id: int | None) -> li
 class _V1BeamTailMaterializer:
     """Populate one V1 Beam on first public access using PR380's lazy class."""
 
-    __slots__ = ("_tokenizer", "_prepared", "_prompt_backend", "_prompt_text")
+    __slots__ = ("_tokenizer", "_prepared", "_prompt_backend", "_prompt_text", "_sequence_type")
 
     def __init__(self, tokenizer: Any, prepared_prompt: list[int]) -> None:
+        from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
+
+        self._sequence_type = BeamSearchSequence
         self._tokenizer = tokenizer
         # Materialized once per request; Beams only copy the reference list.
         self._prepared = prepared_prompt
         self._prompt_backend: object | None = None
         self._prompt_text: str | None = None
 
-    def _decode(self, full: list[int], suffix: tuple[int, ...]) -> str:
+    def _decode(self, full: list[int], suffix: list[int]) -> str:
         # Decoder overrides and cleanup can change between two lazy reads.
         backend = get_bytelevel_decoder(self._tokenizer)
         if backend is None or not self._prepared:
@@ -154,16 +157,14 @@ class _V1BeamTailMaterializer:
             self._prompt_backend = backend
         if self._prompt_text is None:
             return backend.decode(full, skip_special_tokens=False)
-        return self._prompt_text + backend.decode(list(suffix), skip_special_tokens=False)
+        return self._prompt_text + backend.decode(suffix, skip_special_tokens=False)
 
     def __call__(self, beam: Any, suffix: tuple[int, ...]) -> None:
-        from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
-
-        full = self._prepared.copy()
-        full.extend(suffix)
-        text = self._decode(full, suffix)
+        tail = list(suffix)
+        full = self._prepared + tail
+        text = self._decode(full, tail)
         # Promote before writing so the lazy setters cannot re-enter this call.
-        beam.__class__ = BeamSearchSequence
+        beam.__class__ = self._sequence_type
         beam.tokens = full
         beam.text = text
 
