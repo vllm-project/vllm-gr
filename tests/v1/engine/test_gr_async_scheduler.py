@@ -32,6 +32,7 @@ from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
+    PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
     BeamBatchRequest,
     BeamBatchResult,
@@ -1460,6 +1461,15 @@ def test_user_kv_idle_eviction_retries_native_allocation_without_owner() -> None
         pytest.param("no-cold-graph", "exact TND Prefill capture for Q=4", id="no-cold-graph"),
         pytest.param("borrowed-source", "cannot safely reclaim", id="borrowed-source"),
         pytest.param("cold-no-capacity", "capacity on the cold Prefill retry", id="no-capacity"),
+        pytest.param("missing-warm-fits", None, id="missing-warm-fits"),
+        pytest.param(
+            "missing-warm-and-cold",
+            "exact TND Prefill capture for Q=4",
+            id="missing-warm-and-cold",
+        ),
+        pytest.param("missing-warm-no-capacity", "while retaining user history"),
+        pytest.param("missing-warm-native-failure", "while retaining user history"),
+        pytest.param("missing-warm-token-budget", "with a scheduling budget of 3"),
     ],
 )
 def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
@@ -1468,7 +1478,12 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     batch = make_batch_request(max_tokens=3, prompt_token_ids=[1, 2, 3, 4])
     following_batch = make_batch_request(max_tokens=1, request_id="session-1", prompt_token_ids=[5])
     request = batch.items[0].request
-    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=2)
+    graph_fallback = scenario.startswith("missing-warm")
+    native_failure = scenario == "missing-warm-native-failure"
+    budget_failure = scenario == "missing-warm-token-budget"
+    cold_fits = scenario in ("cold-fits", "missing-warm-fits")
+    num_blocks = 6 if graph_fallback and scenario != "missing-warm-no-capacity" else 4
+    pool = BlockPool(num_gpu_blocks=num_blocks, enable_caching=True, hash_block_size=2)
     history = pool.get_new_blocks(2)
     empty = KVCacheBlocks(([],))
     tables = {request.request_id: history}
@@ -1483,7 +1498,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         needed = (extent + 1) // 2 - len(adopted)
         free = pool.get_num_free_blocks()
         attempts.append((native.request_id, num_new_computed_tokens, needed, free))
-        if needed > free:
+        if needed > free or (native_failure and native.request_id == request.request_id):
             return None
         pool.touch(adopted)
         blocks = pool.get_new_blocks(needed)
@@ -1514,7 +1529,9 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     pool.free_blocks(tables.pop(request.request_id))
     assert cache.publish(published)
 
-    if scenario == "no-cold-graph":
+    if graph_fallback:
+        del bounds[2]
+    if scenario in ("no-cold-graph", "missing-warm-and-cold"):
         del bounds[4]
     elif scenario == "borrowed-source":
         pool.touch(history[-1:])
@@ -1529,7 +1546,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     scheduler.max_num_active_reqs = 1
     scheduler.kv_cache_manager = manager
     scheduler._gr_user_kv_cache = cache
-    scheduler.max_num_scheduled_tokens = 8
+    scheduler.max_num_scheduled_tokens = 3 if budget_failure else 8
     native = scheduler.requests[request.request_id]
     native.num_prompt_tokens = 4
     native.num_computed_tokens = 0
@@ -1588,11 +1605,14 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     migrated_attributes.update(vars(scheduler))
     scheduler = migrated
     failed = schedule_once()
-    assert not attempts
-    assert not failed.num_scheduled_tokens
-    assert not owner.worker_resources_allocated
     assert scheduler._gr_owner == owner.session_id
     assert waiting.resource_status is GRResourceStatus.WAITING
+
+    if scenario != "missing-warm-fits":
+        assert not failed.num_scheduled_tokens
+        assert not owner.worker_resources_allocated
+    if scenario not in ("missing-warm-fits", "missing-warm-native-failure"):
+        assert not attempts
 
     if scenario in ("cold-fits", "cold-no-capacity"):
         assert state.retry_cold_prefill and not owner.terminal_result_pending
@@ -1607,6 +1627,9 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         assert failed.num_scheduled_tokens == {owner.session_id: 4}
         stage = getattr(failed, GR_STAGE_OUTPUT_ATTR)[owner.session_id]
         assert stage.user_kv_plan is not None and stage.user_kv_plan.cached_tokens == 0
+        if graph_fallback:
+            assert stage.kv_blocks is not None
+            assert set(stage.kv_blocks[0]).isdisjoint(block.block_id for block in history)
         receipt = GRWorkerResult(
             session_id=owner.session_id,
             dispatch_id=stage.dispatch_id,
@@ -1646,7 +1669,15 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         )
         (output,) = result[0].outputs
         failure = output.kv_transfer_params["gr_batch_result"].failure
-        assert failure.code == "user_kv_admission" and failure_message in failure.message
+        expected_code = PREFILL_BUDGET_EXCEEDED_CODE if budget_failure else "user_kv_admission"
+        assert failure.code == expected_code and failure_message in failure.message
+        if scenario == "missing-warm-and-cold":
+            warm, separator, cold = failure.message.partition(
+                ". Cold Prefill fallback unavailable: "
+            )
+            assert separator and warm.startswith("Warm Prefill unavailable: ")
+            assert "Q=2, KV=4" in warm
+            assert "Q=4, KV=4" in cold
         assert (
             GRNativeUpdate.update_from_output(
                 cast(NativeUpdate, scheduler), failed, SimpleNamespace()
@@ -1657,14 +1688,115 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     assert owner.session_id not in scheduler.requests
     assert owner.session_id not in scheduler._gr_v1_sessions
     assert scheduler._gr_owner is None and state.pending is None
+    if graph_fallback:
+        assert [block.ref_cnt for block in history] == [1, 1]
+        warm_request = make_batch_request(prompt_token_ids=[1, 2, 3, 4, 5]).items[0].request
+        bounds[1] = 5
+        warm = cache.admit(warm_request, reuse.to_wire(), 4)
+        cache.plan_prefill(warm, 5)
+        blocks, cached, _ = cache.computed_blocks(warm)
+        assert cached == 4 and blocks.blocks == (history,)
     following = schedule_once()
     assert following.num_scheduled_tokens == {waiting.session_id: 1}
     assert tables[waiting.session_id]
     assert waiting.owner_generation > owner.owner_generation
     assert scheduler._gr_owner == waiting.session_id
     assert len([attempt for attempt in attempts if attempt[0] == owner.session_id]) == (
-        1 if scenario == "cold-fits" else 0
+        1 if cold_fits or native_failure else 0
     )
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("pool_blocks", "fail_first_allocation", "expected_free"),
+    [
+        pytest.param(6, False, (3,), id="admission-pressure"),
+        pytest.param(8, True, (3, 5), id="allocation-retry"),
+    ],
+)
+def test_user_kv_cold_fallback_evicts_only_the_other_idle_history(
+    pool_blocks: int, fail_first_allocation: bool, expected_free: tuple[int, ...]
+) -> None:
+    pool = BlockPool(num_gpu_blocks=pool_blocks, enable_caching=True, hash_block_size=2)
+    empty = KVCacheBlocks(([],))
+    attempts = []
+
+    def allocate_slots(_request, query, *, num_lookahead_tokens, **_):
+        attempts.append(pool.get_num_free_blocks())
+        if fail_first_allocation and len(attempts) == 1:
+            return None
+        needed = (query + num_lookahead_tokens + 1) // 2
+        return KVCacheBlocks((pool.get_new_blocks(needed),))
+
+    manager = SimpleNamespace(
+        block_pool=pool,
+        empty_kv_cache_blocks=empty,
+        create_kv_cache_blocks=KVCacheBlocks,
+        get_computed_blocks=lambda _request, _limit=None: (empty, 0, 0),
+        allocate_slots=allocate_slots,
+        max_model_len=32,
+        enable_caching=True,
+        num_kv_cache_groups=1,
+        watermark_blocks=0,
+    )
+    manager.get_blocks = lambda _: manager.live_blocks
+    policy = AscendUserKVGraphPolicy({4: 4, 5: 5, 1: 5}, frozenset({4}))
+    cache = UserKVCache(manager, UserKVConfig(True, "test", 2, 4), 2, policy)
+    batch = make_batch_request(prompt_token_ids=[1, 2, 3, 4])
+    request = batch.items[0].request
+    digest = history_token_digest([1, 2, 3, 4])
+    histories = {}
+    # Publish A first so it is the first idle history the eviction scan visits.
+    for uid in ("a", "b"):
+        history = histories[uid] = pool.get_new_blocks(2)
+        manager.live_blocks = KVCacheBlocks((history,))
+        populate = UserKVRef(uid, "v1", 4, digest, "populate")
+        state = cache.admit(request, populate.to_wire(), 4)
+        cache.plan_prefill(state, 4)
+        cache.stage(state, request.request_id, tuple(block.block_id for block in history))
+        pool.free_blocks(history)
+        assert cache.publish(state)
+
+    reuse_a = UserKVRef("a", "v1", 4, digest, "reuse").to_wire()
+    request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: reuse_a}
+    scheduler = _scheduler()
+    scheduler.block_size = scheduler.cache_config.block_size = 2
+    scheduler.max_num_active_reqs = 1
+    scheduler.max_num_scheduled_tokens = 8
+    scheduler.kv_cache_manager = manager
+    scheduler._gr_user_kv_cache = cache
+    native = scheduler.requests[request.request_id]
+    native.num_prompt_tokens = 4
+    native.num_computed_tokens = 0
+    scheduler.waiting = FCFSRequestQueue([native])
+    owner = add_gr_session(scheduler, batch)
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens == 8
+        assert manager.get_computed_blocks(native) == (empty, 0, 0)
+        allocated = manager.allocate_slots(native, 4)
+    assert allocated is not None
+    assert tuple(attempts) == expected_free
+    cold_blocks = allocated.blocks[0]
+    original_ids = [block.block_id for block in histories["a"]]
+    assert len(cold_blocks) == 3 and set(original_ids).isdisjoint(b.block_id for b in cold_blocks)
+    pool.free_blocks(cold_blocks)
+    _release_owner(scheduler, owner)
+
+    following = make_batch_request(prompt_token_ids=[1, 2, 3, 4, 5])
+    following_request = following.items[0].request
+    reuse_b = UserKVRef("b", "v1", 4, digest, "reuse")
+    evicted = cache.admit(following_request, reuse_b.to_wire(), 4)
+    cache.plan_prefill(evicted, 5)
+    assert cache.computed_blocks(evicted) == (empty, 0, 0)
+    assert evicted.protected_history is None
+
+    following_request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: reuse_a}
+    native.num_prompt_tokens = 5
+    add_gr_session(scheduler, following)
+    with gr_admission(scheduler):
+        warm_blocks, cached_tokens, _ = manager.get_computed_blocks(native)
+        assert cached_tokens == 4
+        assert [block.block_id for block in warm_blocks.blocks[0]] == original_ids
 
 
 @pytest.mark.l1
