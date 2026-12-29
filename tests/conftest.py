@@ -3,7 +3,7 @@
 # mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
 import pytest
 
-pytest_plugins = ("tests.level_plugin",)
+pytest_plugins = ("tests.level_plugin", "tests.hardware_plugin")
 
 # The independent NPU suite has its own runtime, fixtures and pytest entry.
 collect_ignore = ["ascend"]
@@ -14,10 +14,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--run-slow", action="store_true", default=False, help="run slow tests")
 
 
-# Marker registration lives in pyproject.toml so IDE test runners and
-# `pytest --markers` see the same list. Only `slow`/`slow_test` skip themselves,
-# matching the upstream convention that hardware markers are descriptive and
-# selected with `-m` by the runner.
+# The hardware plugin checks explicit model and card requirements at setup.
 _SLOW_MARKERS = ("slow", "slow_test")
 # Every test declares where it runs; see docs/contributing/ci/test_levels.md#platform-markers.
 _TIER_MARKERS = ("cpu_test", "gpu_test", "npu_test", "mlu_test")
@@ -31,7 +28,7 @@ def _require_tier_markers(items: list[pytest.Item]) -> None:
         {
             item.nodeid.split("::")[0]
             for item in items
-            if not any(marker in item.keywords for marker in _TIER_MARKERS)
+            if not any(item.get_closest_marker(marker) for marker in _TIER_MARKERS)
         }
     )
     if missing:

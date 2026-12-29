@@ -30,6 +30,7 @@ if [[ "$phase" == ready ]]; then
         tests/engine/test_native_engine_args_example.py \
         tests/v1/worker/test_ascend_v2_terminal_npu.py
     exec python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+        -p tests.hardware_plugin \
         --strict-test-levels --durations=10 -sv -m 'l1 or (l2 and not model_test)' tests/ascend
 fi
 
@@ -51,6 +52,7 @@ if [[ "$phase" == nightly ]]; then
 fi
 
 python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+    -p tests.hardware_plugin \
     --strict-test-levels --durations=10 -sv -m "$levels" tests/ascend \
     --ignore=tests/ascend/test_installed_gr_runtime.py
 

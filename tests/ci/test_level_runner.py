@@ -35,7 +35,7 @@ class TestLevelRunner(unittest.TestCase):
         fake_python = self.directory / "python3"
         fake_python.write_text(
             "#!/usr/bin/env bash\n"
-            'printf \'cwd=%s\\nmodel=%s\\npath=%s\\n\' "$PWD" "${ONEREC_MODEL-}" "${PYTHONPATH%%:*}" >> "$CALL_LOG"\n'
+            'printf \'cwd=%s\\nmodel=%s\\npath=%s\\n\' "$PWD" "${ONEREC_MODEL-}" "${PYTHONPATH-}" >> "$CALL_LOG"\n'
             'printf \'multiproc=%s\\n\' "${VLLM_ENABLE_V1_MULTIPROCESSING-unset}" >> "$CALL_LOG"\n'
             'printf \'selection=%s\\n\' "${VLLM_GR_INPROC_TEST_SELECTION-unset}" >> "$CALL_LOG"\n'
             'printf \'arg=%s\\n\' "$@" >> "$CALL_LOG"\n'
@@ -56,6 +56,7 @@ class TestLevelRunner(unittest.TestCase):
         device: str | None = None,
         exclude_migrated_gpu: bool = False,
         checkpoint: str | None = None,
+        args: tuple[str, ...] = (),
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         bash = os.environ.get("TEST_BASH") or shutil.which("bash")
         self.assertIsNotNone(bash)
@@ -84,7 +85,7 @@ class TestLevelRunner(unittest.TestCase):
         else:
             env.pop("VLLM_GR_RUN_MODEL_SMOKE", None)
         result = subprocess.run(
-            [bash, str(RUNNER), level, "-k", "chosen"],
+            [bash, str(RUNNER), level, "-k", "chosen", *args],
             cwd=ROOT,
             env=env,
             capture_output=True,
@@ -115,6 +116,23 @@ class TestLevelRunner(unittest.TestCase):
         self.assertIn("multiproc=unset", calls[0])
         self.assertIn("arg=l1 or l2", calls[0])
 
+    def test_conflicting_hardware_stops_before_launching_pytest(self) -> None:
+        for device, target in (("cuda", "npu:A2"), ("npu", "cuda:H100")):
+            for args in ((f"--test-hardware={target}",), ("--test-hardware", target)):
+                with self.subTest(device=device, args=args):
+                    result, calls = self.run_level("l2", smoke=False, device=device, args=args)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(f"VLLM_GR_TARGET_DEVICE={device}", result.stderr)
+                    self.assertIn(target, result.stderr)
+                    self.assertEqual(calls, [])
+
+    def test_hardware_alone_selects_ascend_suite(self) -> None:
+        result, calls = self.run_level("l2", smoke=False, args=("--test-hardware", "npu:A2"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = calls
+        self.assertIn("arg=tests/ascend/pytest.ini", call)
+        self.assertIn("arg=--test-hardware\narg=npu:A2", call)
+
     def test_npu_l4_uses_root_system_tests(self) -> None:
         result, calls = self.run_level("l4", smoke=False, device="npu")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -131,7 +149,11 @@ class TestLevelRunner(unittest.TestCase):
             self.assertIn(f"arg=tests/e2e/{name}.py", call)
 
     def test_npu_l3_isolates_installed_tests_and_preserves_checkpoint(self) -> None:
-        result, calls = self.run_level("l3", smoke=False, device="npu", checkpoint="./tests/ascend")
+        with patch.dict(os.environ):
+            os.environ.pop("PYTHONPATH", None)
+            result, calls = self.run_level(
+                "l3", smoke=False, device="npu", checkpoint="./tests/ascend"
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
         source, build, install, wheel = calls
         self.assertIn("arg=--ignore=tests/ascend/test_installed_gr_runtime.py", source)
@@ -142,8 +164,30 @@ class TestLevelRunner(unittest.TestCase):
         self.assertIn(f"model={ROOT / 'tests/ascend'}\n", wheel)
         self.assertIn(f"path={workdir / 'site'}\n", wheel)
         self.assertIn("arg=-o\narg=pythonpath=\n", wheel)
-        self.assertIn(f"arg={ROOT / 'tests/ascend/test_installed_gr_runtime.py'}", wheel)
+        self.assertIn(f"arg={workdir / 'pytest.ini'}", wheel)
+        self.assertIn(f"arg={workdir / 'test_installed_gr_runtime.py'}", wheel)
         self.assertIn("arg=-k\narg=chosen", wheel)
+
+    def test_npu_wheel_preserves_only_external_paths_with_bsd_realpath(self) -> None:
+        realpath = self.directory / "realpath"
+        realpath.write_text(
+            '#!/usr/bin/env bash\nif [[ "$1" == -m ]]; then exit 1; fi\ncommand -p realpath "$@"\n',
+            encoding="utf-8",
+        )
+        realpath.chmod(0o755)
+        external = self.directory / "runtime deps"
+        external.mkdir()
+        inherited = os.pathsep.join(map(str, (ROOT, ROOT / "tests", external)))
+        with patch.dict(os.environ, PYTHONPATH=inherited):
+            result, calls = self.run_level(
+                "l3", smoke=False, device="npu", checkpoint="./tests/ascend"
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 4)
+        wheel = calls[-1]
+        workdir = Path(wheel.splitlines()[0].removeprefix("cwd="))
+        self.assertIn(f"path={workdir / 'site'}:{external.resolve()}\n", wheel)
+        self.assertIn(f"arg={workdir / 'test_installed_gr_runtime.py'}", wheel)
 
     def test_platform_selection_combines_levels_and_device_markers(self) -> None:
         sample = self.directory / "test_matrix.py"

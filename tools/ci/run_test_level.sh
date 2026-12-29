@@ -16,6 +16,34 @@ case "$level" in
   *) usage; exit 2 ;;
 esac
 
+# Choose the suite and marker filter from the same backend pytest will use.
+# Leave SKU validation to the plugin and forward the original arguments.
+resolve_hardware_backend() {
+  local target="" backend
+  while (( $# )); do
+    case "$1" in
+      --) break ;;
+      --test-hardware=*) target=${1#*=} ;;
+      --test-hardware)
+        if (( $# < 2 )); then usage; return 2; fi
+        shift
+        target=$1
+        ;;
+    esac
+    shift
+  done
+  case "$target" in
+    cuda:*|npu:*) backend=${target%%:*} ;;
+    *) return 0 ;;
+  esac
+  if [[ -n "${VLLM_GR_TARGET_DEVICE:-}" && "$VLLM_GR_TARGET_DEVICE" != "$backend" ]]; then
+    echo "Conflicting VLLM_GR_TARGET_DEVICE=$VLLM_GR_TARGET_DEVICE and --test-hardware=$target" >&2
+    return 2
+  fi
+  export VLLM_GR_TARGET_DEVICE="$backend"
+}
+resolve_hardware_backend "$@" || exit 2
+
 # Hardware tiers describe eligibility, while levels describe CI cost. Run
 # CPU tests alongside tests for the selected accelerator. A function-level
 # accelerator marker overrides a module-level cpu_test marker.
@@ -38,7 +66,10 @@ if [[ "${VLLM_GR_EXCLUDE_CPU_TESTS:-}" == 1 ]]; then
   expression="($expression) and not ($cpu_expression)"
 fi
 
-pytest_args=(-x --run-slow --strict-test-levels --durations=10 -s -m "$expression")
+# Pytest expands PYTEST_ADDOPTS and @files itself. Give it the selected
+# backend so it can check the final target without reparsing those inputs here.
+runner_backend="--gr-runner-backend=${VLLM_GR_TARGET_DEVICE:-unfiltered}"
+pytest_args=("$runner_backend" -x --run-slow --strict-test-levels --durations=10 -s -m "$expression")
 
 # The opt-in tiny-model tests inspect the in-process vLLM engine directly.
 # Isolate them from tests that exercise the multiprocess engine, preserving
@@ -52,6 +83,7 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
       tests/e2e/test_onerec_public_api_npu.py tests/e2e/test_dynamic_beam_npu.py "$@"
   else
     python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
+      -p tests.hardware_plugin "$runner_backend" \
       -x --strict-test-levels --durations=10 -s -m "$expression" tests/ascend \
       --ignore=tests/ascend/test_installed_gr_runtime.py "$@"
   fi
@@ -59,7 +91,7 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
   if [[ "$level" == l3 && -n "${ONEREC_MODEL:-}" ]]; then
     # A filter can select only the installed tests or only the source tests.
     if [[ $status -ne 0 && $status -ne 5 ]]; then exit "$status"; fi
-    bash tools/ci/run_npu_wheel_tests.sh -x -m "$expression" "$@"
+    bash tools/ci/run_npu_wheel_tests.sh "$runner_backend" -x -m "$expression" "$@"
     wheel_status=$?
     if [[ $wheel_status -ne 5 ]]; then status=$wheel_status; fi
   fi
