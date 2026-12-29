@@ -124,7 +124,7 @@ def test_batch_switch_reuses_graphs_and_updates_inputs(
         update_worker_config(worker, beam_worker_decision=True)
         assert capture_multibatch_forward(worker, allow_eager_fallback=False)
         assert [signature.batch_size for signature in captures] == list(
-            startup_decode_batches(worker)
+            reversed(startup_decode_batches(worker))
         )
     owners: dict[int, Any] = {}
     for iteration, batch in enumerate((1, 2, 3, 4, 1, 4, 2, 3, 1, 2, 4, 3)):

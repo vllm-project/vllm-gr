@@ -35,7 +35,10 @@ the output. Retirement removes all native request IDs in the batch.
 ### Decode storage
 
 ModelRunner V2 uses views of fixed worker-owned Decode
-storage and prepares configured batch shapes at startup. Changing the logical
+storage and prepares configured batch shapes at startup. Capture starts with
+the largest admitted batch. At fixed Beam width this warms up the most rows
+before smaller graphs bind native scratch, avoiding stale pointers when a
+larger shape would otherwise grow that scratch. Changing the logical
 batch size selects a compatible graph or eager execution. An unsupported
 capture can fall back per shape after cleanup and a device-health check. Losing
 a graph recorded as successfully captured is an error. Profiled prefix-length

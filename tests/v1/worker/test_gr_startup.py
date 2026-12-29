@@ -310,7 +310,7 @@ def test_startup_summarizes_radix_capture_across_batches(
     monkeypatch.setattr(stages, "get_stage_runner", prepare_stage)
 
     # Row 0 is reused. Row 1 succeeds on retry, and only row 2 uses eager Radix.
-    capture_results = iter((object(), None, object(), None, object()))
+    capture_results = iter((object(), None, None, object(), object()))
 
     def capture_selection(*_args: Any) -> object | None:
         assert owner.capture_forward.call_count == owner.release.call_count + 1
@@ -323,7 +323,7 @@ def test_startup_summarizes_radix_capture_across_batches(
 
     assert capture_multibatch_forward(worker, profile_only=profile_only)
     assert [call.args[1].data_ptr() for call in capture.call_args_list] == [
-        workspace.topk_scores[row].data_ptr() for row in (0, 1, 1, 2, 3)
+        workspace.topk_scores[row].data_ptr() for row in (0, 1, 2, 3, 1)
     ]
     assert owner.graph is graph
     if profile_only:
@@ -575,7 +575,7 @@ def test_startup_batch_plan_is_shared(
     capture = Mock(return_value=None)
     monkeypatch.setattr(startup, "_capture_batch", capture)
     assert capture_multibatch_forward(worker)
-    assert [call.args[1] for call in capture.call_args_list] == [2, 4]
+    assert [call.args[1] for call in capture.call_args_list] == [4, 2]
     assert getattr(getattr(worker, "_gr_v2_runtime", None), "startup_failures", None) is not None
 
 
@@ -745,7 +745,7 @@ def test_v2_decode_captures_only_configured_batches(
     capture = Mock(return_value=None)
     monkeypatch.setattr(startup, "_capture_batch", capture)
     assert capture_multibatch_forward(worker)
-    assert [call.args[1] for call in capture.call_args_list] == list(sizes)
+    assert [call.args[1] for call in capture.call_args_list] == list(reversed(sizes))
     for batch in range(1, 9):
         if batch in sizes:
             with pytest.raises(RuntimeError, match="successful startup capture"):
@@ -754,6 +754,22 @@ def test_v2_decode_captures_only_configured_batches(
             assert not should_replay_decode_graph_v2(worker, None, batch_size=batch)
             with pytest.raises(RuntimeError, match="Unconfigured Decode shape"):
                 should_replay_decode_graph_v2(worker, object(), batch_size=batch)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_startup_failures_keep_deployment_order(
+    capture_runtime: CaptureRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = capture_runtime[0]
+    worker.vllm_config.scheduler_config.max_num_seqs = 4
+
+    def refuse(worker: SimpleNamespace, batch: int, **kwargs: Any) -> str:
+        return f"unsupported B={batch}"
+
+    monkeypatch.setattr(startup, "_capture_batch", refuse)
+    assert not capture_multibatch_forward(worker)
+    assert list(get_v2_runtime(worker).startup_failures or {}) == [1, 2, 4]
+    assert _capture_error(worker) == "unsupported B=1"
 
 
 def test_startup_failure_is_local_to_batch(
@@ -773,7 +789,7 @@ def test_startup_failure_is_local_to_batch(
 
     monkeypatch.setattr(startup, "_capture_batch", capture)
     assert capture_multibatch_forward(worker)
-    assert captured == [1, 2, 4]
+    assert captured == [4, 2, 1]
     assert get_v2_runtime(worker).startup_failures == {2: "capture unsupported"}
     assert not _capture_failed(worker)
     assert not should_replay_decode_graph(worker, None, batch_size=2)

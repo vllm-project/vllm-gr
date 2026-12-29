@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.worker.workspace import WorkspaceManager
 
 from tests.constraints.test_table import make_table
 from tests.helpers.gr_config import update_worker_config
@@ -180,11 +181,11 @@ def test_model_reload_retries_a_refused_decode_shape(monkeypatch: pytest.MonkeyP
     assert replay.call_count == 1
 
 
-@pytest.mark.parametrize("fail_shape", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("refused_index", [None, 0, 1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("sizes", [(1, 2, 4), (1, 3, 7), (1, 6, 8)])  # type: ignore[misc]
 @torch.inference_mode()  # type: ignore[misc]
 def test_all_batches_capture_at_startup_and_reuse_storage(
-    monkeypatch: pytest.MonkeyPatch, fail_shape: bool, sizes: tuple[int, ...]
+    monkeypatch: pytest.MonkeyPatch, refused_index: int | None, sizes: tuple[int, ...]
 ) -> None:
     # Reclaim cycles from the previous parametrized worker before capture.
     # CUDAGraph destruction during another graph's capture invalidates CUDA.
@@ -197,7 +198,23 @@ def test_all_batches_capture_at_startup_and_reuse_storage(
     update_worker_config(worker, beam_worker_decision=True)
 
     worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=8)
-    install_decode_model(worker, lambda ids, pos: (ids + pos)[:, None].to(torch.float16))
+
+    # Like a Triton MoE layer, request native scratch proportional to the
+    # live row count. A later resize would invalidate earlier captures.
+    workspace = WorkspaceManager(worker.device)
+    # Retain the captured views until the check so the allocator cannot
+    # recycle a freed address and hide a workspace replacement.
+    captured_scratch: list[torch.Tensor] = []
+
+    def model(ids: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        (scratch,) = workspace.get_simultaneous(((ids.numel(), 128), torch.float16))
+        if torch.cuda.is_current_stream_capturing():
+            captured_scratch.append(scratch)
+        scratch[:, 0].copy_(ids + pos)
+        return scratch[:, :1].clone()
+
+    refused = sizes[refused_index] if refused_index is not None else None
+    install_decode_model(worker, model)
     original = CudaStageHooksV2.forward_hidden
 
     def forward(
@@ -208,16 +225,20 @@ def test_all_batches_capture_at_startup_and_reuse_storage(
         slots: Any,
         capture: bool,
     ) -> Any:
-        if fail_shape and capture and ids.numel() == sizes[1] * 4:
+        if capture and refused is not None and ids.numel() == refused * 4:
             raise RuntimeError("operation not supported when stream is capturing")
         return original(self, ids, positions, attention, slots, capture)
 
     monkeypatch.setattr(CudaStageHooksV2, "forward_hidden", forward)
     assert capture_multibatch_forward(worker)
     graph = worker._beam_decode_graph
-    assert {s.batch_size for s in graph._bindings} == (
-        set(sizes) - {sizes[1]} if fail_shape else set(sizes)
-    )
+    assert {s.batch_size for s in graph._bindings} == {b for b in sizes if b != refused}
+    # Check the addresses before replaying any potentially stale graph.
+    (live,) = workspace.get_simultaneous(((sizes[-1] * 4, 128), torch.float16))
+    assert len(captured_scratch) == len(graph._bindings)
+    assert {view.data_ptr() for view in captured_scratch} == {live.data_ptr()}
+    captured_scratch.clear()
+    del live
     buffers = get_v2_runtime(worker).inputs
     addresses = (
         buffers.device.data_ptr(),
@@ -258,7 +279,7 @@ def test_all_batches_capture_at_startup_and_reuse_storage(
         owner.positions.fill_(iteration + 10)
         before = replay.call_count
         result = owner.hooks.decode_logits(owner)
-        assert replay.call_count - before == int(b in sizes and not (fail_shape and b == sizes[1]))
+        assert replay.call_count - before == int(b in sizes and b != refused)
         torch.testing.assert_close(
             result[:, 0], (owner.input_ids + owner.positions).to(torch.float16)
         )

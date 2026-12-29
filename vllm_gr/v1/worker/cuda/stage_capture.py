@@ -46,7 +46,9 @@ def _capture_batches(
     ensure_prefix_calibration(worker)
     failures = {}
     radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
-    for batch in batches:
+    # At fixed Beam width, warm up the most rows first. Growing native
+    # scratch later can free storage already referenced by a smaller graph.
+    for batch in reversed(batches):
         error = _capture_batch(
             worker,
             batch,
@@ -63,7 +65,8 @@ def _capture_batches(
             captured,
             len(radix_capture_rows) - captured,
         )
-    return failures
+    # Keep diagnostics, including the first failure, in deployment order.
+    return {batch: failures[batch] for batch in batches if batch in failures}
 
 
 def _capture_batch(
@@ -166,7 +169,7 @@ def _capture_batch(
                         runner.capture_radix_selection()
                     if radix_capture_rows is not None:
                         row = runner.workspace_index
-                        # Batch sizes reuse workspace rows, and a larger batch
+                        # Batch sizes reuse workspace rows, and a later batch
                         # can successfully retry a previously refused capture.
                         radix_capture_rows[id(workspace), row] = row in workspace.radix_graphs
         finally:
