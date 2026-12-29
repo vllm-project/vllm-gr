@@ -16,6 +16,7 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.model_executor.offloader import get_offloader
 
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 
@@ -226,6 +227,9 @@ class BeamDecodeGraph:
             raise RuntimeError("Beam graph replay requires successful startup capture")
         entry = self.wrapper.concrete_cudagraph_entries[self.descriptor]
         assert entry.cudagraph is not None
+        # Direct replay bypasses CUDAGraphWrapper's wait for weight copies
+        # started outside the graph, for example by eager Prefill.
+        get_offloader().sync_prev_onload()
         entry.cudagraph.replay()
         return cast(torch.Tensor, entry.output)
 

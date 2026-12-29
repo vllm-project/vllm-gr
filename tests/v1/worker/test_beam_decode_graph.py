@@ -4,10 +4,11 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.offloader import get_offloader
 
 from vllm_gr.v1.worker.cuda import beam_decode_graph as shared
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
@@ -162,6 +163,29 @@ def capture_graph(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Mock]:
     monkeypatch.setattr(shared.torch.cuda, "stream", lambda _: nullcontext())
     monkeypatch.setattr(shared.torch.cuda, "graph_pool_handle", lambda: (0, 123))
     return graph, stream
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_replay_waits_for_pending_weight_prefetch_before_each_launch(
+    monkeypatch: pytest.MonkeyPatch, capture_graph: tuple[Any, Mock]
+) -> None:
+    graph, _stream = capture_graph
+    calls = Mock()
+    monkeypatch.setattr(get_offloader(), "sync_prev_onload", calls.sync_prev_onload)
+    graph._bindings[graph.signature] = (graph.worker._beam_context, None, None)
+    graph.wrapper.concrete_cudagraph_entries[graph.descriptor] = SimpleNamespace(
+        cudagraph=calls.graph, output="hidden"
+    )
+
+    for _ in range(2):
+        assert graph.replay() == "hidden"
+    assert calls.mock_calls == [call.sync_prev_onload(), call.graph.replay()] * 2
+
+    calls.reset_mock()
+    calls.sync_prev_onload.side_effect = RuntimeError("prefetch failed")
+    with pytest.raises(RuntimeError, match="prefetch failed"):
+        graph.replay()
+    assert calls.mock_calls == [call.sync_prev_onload()]
 
 
 @pytest.mark.l1  # type: ignore[misc]
