@@ -1261,6 +1261,28 @@ def test_onerec_completion_batch_online(
 @pytest.mark.slow
 @pytest.mark.model_test
 @pytest.mark.timeout(660)
+@pytest.mark.parametrize("timing", ["normal", "delayed"])
+def test_onerec_beam_decode_prefetch(timing: str) -> None:
+    """Compare eager Decode with two real graph replays after eager Prefill."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("OneRec weight prefetch requires CUDA")
+    # Keep the worker with the observers and isolate the global offloader from other tests.
+    env = dict(os.environ, USE_TF="0", VLLM_ENABLE_V1_MULTIPROCESSING="0")
+    env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+    command = [sys.executable, "-m", "tests.e2e.onerec_beam_prefetch", timing]
+    with subprocess.Popen(command, cwd=REPO_ROOT, env=env, start_new_session=True) as process:
+        try:
+            assert process.wait(timeout=600) == 0, f"OneRec {timing} prefetch failed"
+        finally:
+            stop_process_group(process)
+
+
+@pytest.mark.l3
+@pytest.mark.slow
+@pytest.mark.model_test
+@pytest.mark.timeout(660)
 @pytest.mark.parametrize("online", [False, True])
 def test_onerec_async_scheduling(tmp_path: Path, online: bool) -> None:
     import torch
