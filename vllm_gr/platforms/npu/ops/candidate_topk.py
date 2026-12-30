@@ -30,10 +30,60 @@ def _mask_raw(
         tile = task % TILES
         col = tile * BLOCK + cols
         val = tl.load(
-            logits + row * STRIDE_R + col * STRIDE_V, mask=col < VOCAB, other=-float("inf")
+            logits + row.to(tl.int64) * STRIDE_R + col * STRIDE_V,
+            mask=col < VOCAB,
+            other=-float("inf"),
         ).to(tl.float32)
         val = tl.where((val == val) & (tl.abs(val) < float("inf")), val, -float("inf"))
-        tl.store(scores + task * BLOCK + cols, val)
+        tl.store(scores + task.to(tl.int64) * BLOCK + cols, val)
+
+
+@triton.jit
+def _pack_bf16_keys(
+    logits,
+    keys,
+    ROWS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    STRIDE_R: tl.constexpr,
+    STRIDE_V: tl.constexpr,
+    TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CORES: tl.constexpr,
+):
+    slots = tl.arange(0, BLOCK)
+    for task in tl.range(tl.program_id(0), ROWS * TILES, CORES):
+        row = task // TILES
+        col = (task % TILES) * BLOCK + slots
+        raw = tl.load(
+            logits + row.to(tl.int64) * STRIDE_R + col * STRIDE_V,
+            mask=col < VOCAB,
+            other=-float("inf"),
+        )
+        bits = raw.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+        val = raw.to(tl.float32)
+        bits = tl.where(val == 0.0, 0, bits)
+        bits = tl.where((val == val) & (tl.abs(val) < float("inf")), bits, 0xFF80)
+        ordered = tl.where((bits & 0x8000) != 0, bits ^ 0xFFFF, bits ^ 0x8000)
+        key = ordered * BLOCK + BLOCK - 1 - slots
+        # Positive normal FP32 bit patterns preserve the ordering of all key
+        # bits, including the reversed local ID used to break score ties.
+        packed = (key + 0x3F800000).to(tl.float32, bitcast=True)
+        tl.store(keys + task.to(tl.int64) * BLOCK + slots, packed)
+
+
+@triton.jit
+def _unpack_bf16_scores(
+    keys,
+    scores,
+    N: tl.constexpr,
+    TILE_BITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    packed = tl.load(keys + offset, mask=offset < N, other=0)
+    ordered = (packed.to(tl.int32, bitcast=True) - 0x3F800000) >> TILE_BITS
+    bits = tl.where((ordered & 0x8000) != 0, ordered ^ 0x8000, ordered ^ 0xFFFF)
+    tl.store(scores + offset, (bits << 16).to(tl.float32, bitcast=True), mask=offset < N)
 
 
 @triton.jit
@@ -116,6 +166,7 @@ def _finalize(
     OUT_BLOCK: tl.constexpr,
     KEEP: tl.constexpr,
     BLOCK: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
 ):
     row = tl.program_id(0)
     t = tl.arange(0, SUM_BLOCK)
@@ -133,8 +184,13 @@ def _finalize(
     local_rank = pos % KEEP
     # Avoid a separate compact-ID copy/offset tensor. The merge index points
     # directly into the retained prefix of the corresponding local tile.
+    index_row = row
+    if ROWS * TILES * INDEX_STRIDE > 2**31:
+        index_row = row.to(tl.int64)
     ids = tl.load(
-        local_indices + (row * TILES + tile) * BLOCK + local_rank, mask=k < COUNT, other=0
+        local_indices + index_row * (TILES * INDEX_STRIDE) + tile * INDEX_STRIDE + local_rank,
+        mask=k < COUNT,
+        other=0,
     ).to(tl.int32)
     ids = ids + tile * BLOCK
     scored = _restore_finite_scores(_scale(raw, max_raw, temp), raw, max_raw, temp)
@@ -155,10 +211,21 @@ class CandidateWorkspace:
 
     tile = 4096
 
-    def __init__(self, max_rows: int, max_vocab_size: int, max_top_k: int, device: torch.device):
+    def __init__(
+        self,
+        max_rows: int,
+        max_vocab_size: int,
+        max_top_k: int,
+        device: torch.device,
+        *,
+        compact_topk: bool = False,
+        prefill_rows: int = 1,
+    ):
         self.max_rows = max_rows
         self.max_vocab_size = max_vocab_size
         self.max_top_k = max_top_k
+        self.compact_topk = compact_topk
+        self.prefill_rows = max(1, prefill_rows)
         self.tile = min(self.tile, max(1024, triton.next_power_of_2(max_vocab_size)))
         tiles = triton.cdiv(max_vocab_size, self.tile)
         keep = triton.next_power_of_2(min(max_top_k, self.tile))
@@ -166,8 +233,15 @@ class CandidateWorkspace:
         compact = max_rows * tiles * keep
         outputs = max_rows * max_top_k
         self.padded = torch.empty(local, dtype=torch.float32, device=device)
-        self.local_values = torch.empty_like(self.padded)
-        self.local_indices = torch.empty(local, dtype=torch.int64, device=device)
+        # The compact buffers also host whole-tile sorts for small Prefill
+        # batches. Uncommon fallback shapes can reuse them in row chunks.
+        local_outputs = (
+            max(compact, min(max_rows, self.prefill_rows) * tiles * self.tile)
+            if compact_topk
+            else local
+        )
+        self.local_values = torch.empty(local_outputs, dtype=torch.float32, device=device)
+        self.local_indices = torch.empty(local_outputs, dtype=torch.int64, device=device)
         self.compact_values = torch.empty(compact, dtype=torch.float32, device=device)
         self.merge_values = torch.empty_like(self.compact_values)
         self.merge_indices = torch.empty(compact, dtype=torch.int64, device=device)
@@ -215,6 +289,37 @@ def select_npu_candidates(
     if rows > workspace.max_rows or vocab > workspace.max_vocab_size or top_k > workspace.max_top_k:
         raise ValueError("candidate workspace capacity exceeded")
     tile = workspace.tile
+    tiles = triton.cdiv(vocab, tile)
+    packed_topk = (
+        workspace.compact_topk
+        and logits.dtype == torch.bfloat16
+        and (rows > workspace.prefill_rows)
+    )
+    ids = workspace.view(workspace.ids, rows, top_k)
+    probs = workspace.view(workspace.probs, rows, top_k)
+    valid = workspace.view(workspace.valid, rows, top_k)
+    sort_rows = workspace.local_values.numel() // (tiles * tile)
+    if packed_topk or rows <= sort_rows:
+        _select_rows(logits, temperatures, top_k, workspace, packed_topk, ids, probs, valid)
+    else:
+        for start in range(0, rows, sort_rows):
+            end = min(start + sort_rows, rows)
+            _select_rows(
+                logits[start:end],
+                temperatures if temperatures.numel() == 1 else temperatures[start:end],
+                top_k,
+                workspace,
+                False,
+                ids[start:end],
+                probs[start:end],
+                valid[start:end],
+            )
+    return ids, probs, valid
+
+
+def _select_rows(logits, temperatures, top_k, workspace, packed_topk, ids, probs, valid):
+    rows, vocab = logits.shape
+    tile = workspace.tile
     count = min(top_k, vocab)
     tiles = triton.cdiv(vocab, tile)
     keep = triton.next_power_of_2(min(count, tile))
@@ -227,14 +332,22 @@ def select_npu_candidates(
     )
     si, sv = logits.stride()
     padded = workspace.view(workspace.padded, rows, tiles, tile)
-    local_values = workspace.view(workspace.local_values, rows, tiles, tile)
-    local_indices = workspace.view(workspace.local_indices, rows, tiles, tile)
-    _mask_raw[(cores,)](logits, padded, rows, vocab, si, sv, tiles, tile, cores)
-    torch.sort(padded, dim=-1, descending=True, stable=True, out=(local_values, local_indices))
-    # Stable local order followed by tile-ID order gives the exact global
-    # lower-token-ID tie break. Compact only scores for the global merge.
+    index_stride = keep if packed_topk else tile
+    local_values = workspace.view(workspace.local_values, rows, tiles, index_stride)
+    local_indices = workspace.view(workspace.local_indices, rows, tiles, index_stride)
     compact = workspace.view(workspace.compact_values, rows, tiles, keep)
-    compact.copy_(local_values[:, :, :keep])
+    if packed_topk:
+        _pack_bf16_keys[(cores,)](logits, padded, rows, vocab, si, sv, tiles, tile, cores)
+        torch.topk(padded, keep, dim=-1, sorted=True, out=(local_values, local_indices))
+        n = rows * tiles * keep
+        _unpack_bf16_scores[(triton.cdiv(n, 1024),)](
+            local_values, compact, n, tile.bit_length() - 1, 1024
+        )
+    else:
+        _mask_raw[(cores,)](logits, padded, rows, vocab, si, sv, tiles, tile, cores)
+        torch.sort(padded, dim=-1, descending=True, stable=True, out=(local_values, local_indices))
+        compact.copy_(local_values[:, :, :keep])
+    # The local tie order followed by tile order gives the global-ID tie break.
     cand = tiles * keep
     values = workspace.view(workspace.merge_values, rows, cand)
     order = workspace.view(workspace.merge_indices, rows, cand)
@@ -256,9 +369,6 @@ def select_npu_candidates(
         tile,
         cores,
     )
-    ids = workspace.view(workspace.ids, rows, top_k)
-    probs = workspace.view(workspace.probs, rows, top_k)
-    valid = workspace.view(workspace.valid, rows, top_k)
     _finalize[(rows,)](
         values,
         order,
@@ -278,5 +388,5 @@ def select_npu_candidates(
         triton.next_power_of_2(top_k),
         keep,
         tile,
+        index_stride,
     )
-    return ids, probs, valid

@@ -264,6 +264,7 @@ class AscendModelRunner:
         from .admission import candidate_capacity
         from .ops.beam_kernel import BeamAdvanceWorkspace
         from .ops.candidate_topk import CandidateWorkspace
+        from .soc import is_a2_soc
 
         width = gr.beam_max_width
         candidates = candidate_capacity(gr)
@@ -274,8 +275,22 @@ class AscendModelRunner:
             # A single-step engine selects from one Prefill row per request.
             # Only a later Decode would feed the expanded beams back as inputs.
             candidate_rows = min(batch, rows) if gr.beam_max_decode_steps == 1 else rows
+            model = self.model_config
+            head_dtype = getattr(model, "head_dtype", None) or model.dtype
+            compact_topk = (
+                candidate_rows > batch
+                and candidates == 128
+                and not gr.beam_sid_stage_vocab
+                and head_dtype == torch.bfloat16
+                and is_a2_soc(torch.npu.get_soc_version())
+            )
             self.candidate_workspace = CandidateWorkspace(
-                candidate_rows, candidate_vocab_size, candidates, self.device
+                candidate_rows,
+                candidate_vocab_size,
+                candidates,
+                self.device,
+                compact_topk=compact_topk,
+                prefill_rows=batch,
             )
 
     def postprocessing_memory_bytes(self) -> int:

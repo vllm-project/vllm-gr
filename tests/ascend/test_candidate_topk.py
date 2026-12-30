@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
 
@@ -209,6 +212,56 @@ def test_candidate_workspace_reuses_bounded_storage_across_beam_shapes() -> None
 
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
+def test_compact_candidate_workspace_preserves_exact_selection() -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU required")
+    from vllm_gr.platforms.npu.ops.candidate_topk import CandidateWorkspace
+
+    device = torch.device("npu")
+    workspace = CandidateWorkspace(128, 4353, 128, device, compact_topk=True, prefill_rows=1)
+    reference = CandidateWorkspace(128, 4353, 128, device)
+    assert workspace.local_indices.numel() == 128 * 2 * 128
+    assert workspace.memory_bytes < reference.memory_bytes
+
+    # BF16 Decode exercises the packed key and the partial vocabulary tile.
+    # The FP32 case exceeds the compact workspace's four full-sort rows and
+    # checks that sliced per-row temperatures and outputs keep their order.
+    for rows, dtype, top_k, packed in (
+        (1, torch.bfloat16, 128, False),
+        (128, torch.bfloat16, 128, True),
+        (17, torch.bfloat16, 33, True),
+        (7, torch.float32, 128, False),
+    ):
+        logits = (
+            torch.randn((rows, 4353), generator=torch.Generator().manual_seed(23))
+            .to(dtype)
+            .to(device)
+        )
+        logits[0, 3970:4230] = 8
+        logits[0, -100:] = 8
+        if rows > 1:
+            logits[1] = float("nan")
+            logits[1, :31] = 8
+        if packed:
+            logits[2].fill_(-1)
+            logits[2, 4097] = -0.5
+        temperatures = torch.linspace(0, 1.5, rows, dtype=torch.float32, device=device)
+        expected = select_unconstrained_candidates(logits, temperatures, top_k, workspace=reference)
+        with patch.object(torch, "topk", wraps=torch.topk) as topk:
+            actual = select_unconstrained_candidates(
+                logits, temperatures, top_k, workspace=workspace
+            )
+        assert topk.call_count == int(packed)
+        if packed:
+            assert actual.token_ids[2, :3].tolist() == [4097, 0, 1]
+        torch.testing.assert_close(actual.token_ids, expected.token_ids, atol=0, rtol=0)
+        torch.testing.assert_close(actual.valid_mask, expected.valid_mask, atol=0, rtol=0)
+        torch.testing.assert_close(actual.logprobs, expected.logprobs, atol=0, rtol=0)
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("steps", "active", "expected_rows"),
     [(1, 8, 8), (1, 2, 2), (2, 8, 24), (3, 8, 24), (3, 2, 8)],
@@ -217,7 +270,6 @@ def test_candidate_workspace_follows_engine_decode_capacity(
     steps: int, active: int, expected_rows: int
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import Mock
 
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
@@ -244,3 +296,52 @@ def test_candidate_workspace_follows_engine_decode_capacity(
     assert beam.max_batch_size == active
     assert beam.max_beam_width == 4
     assert runner.postprocessing_memory_bytes() == beam.memory_bytes + candidates.memory_bytes
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("fp16_head", [False, True])  # type: ignore[misc]
+def test_runner_selects_candidate_workspace_for_resolved_head_dtype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fp16_head: bool
+) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU required")
+    from transformers import Qwen3Config
+    from vllm.config import ModelConfig
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.ops import candidate_topk
+
+    batch, width, vocab = 4, 128, 4353
+    rows = batch * width
+    Qwen3Config(
+        architectures=["Qwen3ForCausalLM"], vocab_size=vocab, max_position_embeddings=64
+    ).save_pretrained(tmp_path)
+    model = ModelConfig(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        max_model_len=64,
+        skip_tokenizer_init=True,
+        hf_overrides={"head_dtype": "float16"} if fp16_head else {},
+    )
+    assert model.dtype == torch.bfloat16
+    logits_dtype = model.head_dtype or model.dtype
+    assert logits_dtype == (torch.float16 if fp16_head else torch.bfloat16)
+
+    # Exercise the A2 workspace policy on any device running this test.
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: 220)
+    device = torch.device("npu")
+    runner = AscendModelRunner(Mock(model_config=model), device)
+    gr = GRConfig(beam_max_width=width, beam_max_decode_steps=3)
+    runner.initialize_postprocessing_workspace(gr, vocab, batch=batch, rows=rows)
+    workspace = runner.candidate_workspace
+    assert workspace is not None
+    assert workspace.compact_topk is (not fp16_head)
+    logits = torch.zeros(rows, vocab, dtype=logits_dtype, device=device)
+    temperatures = torch.zeros(1, dtype=torch.float32, device=device)
+    with patch.object(candidate_topk, "_select_rows", wraps=candidate_topk._select_rows) as select:
+        select_unconstrained_candidates(logits, temperatures, width, workspace=workspace)
+    select.assert_called_once()
+    assert select.call_args.args[0].shape[0] == rows

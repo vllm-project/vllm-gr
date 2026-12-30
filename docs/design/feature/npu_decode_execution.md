@@ -91,12 +91,14 @@ of zero uses unscaled logits. Positive temperatures scale the logits before
 normalization. A token's log probability stays the same when only the
 requested candidate count changes.
 
-On Ascend, a stable `torch.sort` keeps the exact local Top-K of each
-vocabulary tile and merges the tiles by score and token ID into a
-runner-owned workspace, while Triton kernels mask NaN and infinite logits,
-accumulate the normalization sums and finalize the outputs. The PyTorch host
-reference sorts the complete vocabulary instead. Large vocabularies and wide
-Beam batches can make this selection step substantial.
+On Ascend, the runner selects an exact local Top-K from each vocabulary
+tile and merges the results by score and token ID. Eligible BF16 Decode
+batches on Ascend A2 pass score and reversed local ID keys to `torch.topk`
+and store only the retained candidates. Prefill and fallback shapes use
+a stable `torch.sort`, with row chunks when the compact workspace has room
+for only part of a batch. Triton kernels mask non-finite logits, accumulate
+the full-vocabulary normalization sums and finalize the outputs. The host
+reference sorts the complete vocabulary.
 
 NaN and infinite logits are excluded. When fewer than K finite tokens are
 available, remaining slots have `valid_mask=False` and a score of negative
