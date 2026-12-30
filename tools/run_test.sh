@@ -139,6 +139,10 @@ else
 fi
 
 echo "running on device $idle_gpu"
+if [ "${rocm_state:-false}" == "true" ]; then
+    # HIP indices follow the KFD order that resource.sh selected from.
+    export HIP_VISIBLE_DEVICES=$idle_gpu
+fi
 NODEENV_SSL_NO_VERIFY=1 \
 CUDA_VISIBLE_DEVICES=$idle_gpu \
 pre-commit run --all-files
