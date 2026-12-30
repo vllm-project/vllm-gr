@@ -21,7 +21,11 @@ from vllm_gr.config.models import GRConfig, runtime_constraint_table
 from vllm_gr.logger import init_logger
 from vllm_gr.platforms.attention import collect_legacy_attention_by_kind
 from vllm_gr.platforms.errors import GRDeviceRequestError
-from vllm_gr.platforms.interface import GRPlatform, _building_gr_attention_engine
+from vllm_gr.platforms.interface import (
+    GRPlatform,
+    _building_gr_attention_engine,
+    validate_fused_beam_decode_platform,
+)
 from vllm_gr.platforms.mlu.profile import MLU_BEAM_STEPS, MLU_BEAM_WIDTH
 
 if TYPE_CHECKING:
@@ -100,6 +104,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
 
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         gr = GRConfig.from_vllm_config(config)
+        validate_fused_beam_decode_platform(config, "MLU")
         table = runtime_constraint_table(gr)
         if (
             gr.beam_max_width is None

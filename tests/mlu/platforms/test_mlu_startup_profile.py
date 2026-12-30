@@ -126,6 +126,17 @@ def test_accepts_mlu_beam_profile(platform_and_scheduler: tuple[Any, Mock]) -> N
     resolve_scheduler.assert_called_once_with(sentinel.native_scheduler_cls)
 
 
+def test_rejects_cuda_fused_beam_decode_on_mlu(
+    platform_and_scheduler: tuple[Any, Mock],
+) -> None:
+    platform, resolve_scheduler = platform_and_scheduler
+    config = _config(enable_fused_beam_decode=True, beam_decode_strict=True)
+
+    with pytest.raises(ValueError, match="Fused Beam decode requires CUDA"):
+        platform.check_and_update_gr_config(config)
+    resolve_scheduler.assert_not_called()
+
+
 def test_mlu_beam_limits_identify_vendor_runner_v2(
     platform_and_scheduler: tuple[Any, Mock],
 ) -> None:
