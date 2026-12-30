@@ -71,16 +71,22 @@ def _cuda_hybrid_execution_mode(
     model_config = vllm_config.model_config
     if str(model_config.dtype) != "torch.bfloat16":
         raise ValueError("CUDA hybrid Beam requires BF16")
-    # V2 decides whether to capture Beam Decode. Hybrid Prefill and
-    # the per-forward GDN bindings still require native eager execution.
+    if model_config.enforce_eager and gr.deployment.prefill_graph_enabled:
+        raise ValueError("CUDA hybrid Prefill graphs require enforce_eager=False")
+    # V2 decides whether to capture Beam Decode. Native torch.compile stays off;
+    # native FULL graphs are allowed only when GR Prefill graphs are enabled.
     if not model_config.enforce_eager:
         from vllm.config import CompilationMode, CUDAGraphMode
 
         compilation = vllm_config.compilation_config
-        if (
-            compilation.mode != CompilationMode.NONE
-            or compilation.cudagraph_mode != CUDAGraphMode.NONE
-        ):
+        if compilation.mode != CompilationMode.NONE:
+            raise ValueError("Hybrid Beam requires native compilation disabled")
+        if gr.deployment.prefill_graph_enabled:
+            if not compilation.cudagraph_mode.has_full_cudagraphs():
+                raise ValueError(
+                    "CUDA hybrid Prefill graphs require a FULL native cudagraph mode"
+                )
+        elif compilation.cudagraph_mode != CUDAGraphMode.NONE:
             raise ValueError("Hybrid Beam requires native compilation and graphs disabled")
     cache_config = vllm_config.cache_config
     if any(
@@ -92,8 +98,8 @@ def _cuda_hybrid_execution_mode(
         cache_config, "use_replayssm", False
     ):
         raise ValueError("CUDA hybrid Beam requires FP32 SSM state without ReplaySSM")
-    if gr.deployment.prefill_graph_enabled or gr.deployment.dense_prefill != "off":
-        raise ValueError("CUDA hybrid Beam does not support Prefill graphs or dense prefill")
+    if gr.deployment.dense_prefill != "off":
+        raise ValueError("CUDA hybrid Beam does not support dense prefill")
     if gr.beam_max_decode_steps == 1:
         return "prefill_only"
     if any(

@@ -12,7 +12,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 
 from vllm_gr.config.models import deployment_for
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
-from vllm_gr.v1.forward_context import fresh_prefill_capture
+from vllm_gr.v1.forward_context import fresh_prefill_capture, in_fresh_prefill_capture
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 from vllm_gr.v1.worker.prefill_graph_common import (
     get_default_buckets,
@@ -338,6 +338,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
 
 def uninstall_prefill_graph_manager_v2(runner: Any) -> None:
     """Drop GR Prefill bindings and restore an uncaptured native manager."""
+    _uninstall_gdn_prefill_graph_staging(runner)
     manager = getattr(runner, "cudagraph_manager", None)
     if not isinstance(manager, GRPrefillCudaGraphManager):
         return
@@ -345,6 +346,133 @@ def uninstall_prefill_graph_manager_v2(runner: Any) -> None:
     # Keep native capture usable if the next model does not enable GR Prefill.
     # Otherwise installation will build a fresh plan from the reloaded runner.
     runner.cudagraph_manager = manager._native_manager
+
+
+def _wrap_gdn_builder_for_prefill_graph(
+    builder: Any, device: torch.device, max_reqs: int, max_tokens: int
+) -> None:
+    """Attach per-builder fixed-address staging buffers for FULL Prefill graphs."""
+    q_buf = torch.zeros(max_reqs + 1, dtype=torch.int32, device=device)
+    s_buf = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+    h_buf = torch.zeros(max_reqs, dtype=torch.bool, device=device)
+    max_programs = max(1024, (max_tokens // 8 + max_reqs) * 2) * 2
+    bp_buf = torch.full((max_programs,), -1, dtype=torch.int32, device=device)
+    tco_buf = torch.full((max_programs,), -1, dtype=torch.int32, device=device)
+    prev_conv_len = [0]
+
+    orig_build = builder.build
+    orig_capture = builder.build_for_cudagraph_capture
+    orig_update = builder.update_block_table
+
+    def _stage_prefill(meta: Any) -> Any:
+        n = meta.num_prefills
+        if (
+            n <= 0
+            or n > max_reqs
+            or meta.num_decodes != 0
+            or meta.num_spec_decodes != 0
+            or meta.prefill_query_start_loc is None
+            or meta.prefill_state_indices is None
+            or meta.prefill_has_initial_state is None
+        ):
+            return meta
+        q_buf[: n + 1].copy_(meta.prefill_query_start_loc[: n + 1], non_blocking=True)
+        s_buf[:n].copy_(meta.prefill_state_indices[:n], non_blocking=True)
+        h_buf[:n].copy_(meta.prefill_has_initial_state[:n], non_blocking=True)
+        updates: dict[str, Any] = {
+            "prefill_query_start_loc": q_buf[: n + 1],
+            "non_spec_query_start_loc": q_buf[: n + 1],
+            "prefill_state_indices": s_buf[:n],
+            "non_spec_state_indices_tensor": s_buf[:n],
+            "prefill_has_initial_state": h_buf[:n],
+            "has_initial_state": h_buf[:n],
+        }
+        nums_dict = meta.nums_dict
+        if nums_dict is not None and 8 in nums_dict:
+            entry = nums_dict[8]
+            mlist_len = int(entry["mlist_len"])
+            if mlist_len <= max_programs:
+                if mlist_len > 0:
+                    bp_buf[:mlist_len].copy_(entry["batch_ptr"][:mlist_len], non_blocking=True)
+                    tco_buf[:mlist_len].copy_(
+                        entry["token_chunk_offset_ptr"][:mlist_len], non_blocking=True
+                    )
+                if prev_conv_len[0] > mlist_len:
+                    bp_buf[mlist_len : prev_conv_len[0]].fill_(-1)
+                    tco_buf[mlist_len : prev_conv_len[0]].fill_(-1)
+                prev_conv_len[0] = mlist_len
+                entry["batch_ptr"] = bp_buf
+                entry["token_chunk_offset_ptr"] = tco_buf
+                updates["batch_ptr"] = bp_buf
+                updates["token_chunk_offset_ptr"] = tco_buf
+        return replace(meta, **updates)
+
+    def wrapped_build(*args: Any, **kwargs: Any) -> Any:
+        return _stage_prefill(orig_build(*args, **kwargs))
+
+    def wrapped_capture(common_attn_metadata: Any) -> Any:
+        if in_fresh_prefill_capture() and common_attn_metadata.num_reqs <= max_reqs:
+            m = common_attn_metadata
+            if m.is_prefilling is None:
+                m = m.replace(is_prefilling=torch.ones(m.num_reqs, dtype=torch.bool))
+            return _stage_prefill(orig_build(0, m, None, None))
+        return orig_capture(common_attn_metadata)
+
+    def wrapped_update(metadata: Any, blk_table: torch.Tensor, slot_mapping: torch.Tensor) -> Any:
+        meta = orig_update(metadata, blk_table, slot_mapping)
+        n = meta.num_prefills
+        if (
+            n > 0
+            and n <= max_reqs
+            and meta.num_decodes == 0
+            and meta.num_spec_decodes == 0
+            and meta.prefill_state_indices is not None
+        ):
+            s_buf[:n].copy_(meta.prefill_state_indices[:n], non_blocking=True)
+            return replace(
+                meta,
+                prefill_state_indices=s_buf[:n],
+                non_spec_state_indices_tensor=s_buf[:n],
+            )
+        return meta
+
+    builder.build = wrapped_build
+    builder.build_for_cudagraph_capture = wrapped_capture
+    builder.update_block_table = wrapped_update
+    builder._gr_prefill_gdn_originals = (orig_build, orig_capture, orig_update)
+    builder._gr_prefill_gdn_staged = True
+
+
+def _uninstall_gdn_prefill_graph_staging(runner: Any) -> None:
+    """Restore original GDN metadata builder methods on uninstall or reload."""
+    for group in getattr(runner, "attn_groups", ()):
+        for attention in group:
+            builder = attention.get_metadata_builder()
+            originals = getattr(builder, "_gr_prefill_gdn_originals", None)
+            if originals is None:
+                continue
+            builder.build, builder.build_for_cudagraph_capture, builder.update_block_table = (
+                originals
+            )
+            del builder._gr_prefill_gdn_originals
+            builder._gr_prefill_gdn_staged = False
+
+
+def _install_gdn_prefill_graph_staging(runner: Any, max_reqs: int, max_tokens: int) -> None:
+    """Stage GDN Prefill metadata into fixed-address buffers for FULL Prefill graphs."""
+    if not getattr(runner.model_config, "is_hybrid", False):
+        return
+    try:
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+    except ImportError:
+        return
+    for group in getattr(runner, "attn_groups", ()):
+        for attention in group:
+            builder = attention.get_metadata_builder()
+            if isinstance(builder, GDNAttentionMetadataBuilder) and not getattr(
+                builder, "_gr_prefill_gdn_staged", False
+            ):
+                _wrap_gdn_builder_for_prefill_graph(builder, runner.device, max_reqs, max_tokens)
 
 
 def install_prefill_graph_manager_v2(runner: Any) -> None:
@@ -374,6 +502,10 @@ def install_prefill_graph_manager_v2(runner: Any) -> None:
         return
     if native._graphs_captured or native.graphs or native.hidden_states is not None:
         raise RuntimeError("Cannot replace a V2 graph manager after output storage is bound")
-    runner.cudagraph_manager = GRPrefillCudaGraphManager(
-        runner, PrefillCapturePlan.for_runner(runner)
+    plan = PrefillCapturePlan.for_runner(runner)
+    max_tokens = max(
+        max(plan.buckets, default=1024),
+        int(getattr(runner.scheduler_config, "max_num_batched_tokens", 1024) or 1024),
     )
+    _install_gdn_prefill_graph_staging(runner, max(plan.batch_sizes, default=1), max_tokens)
+    runner.cudagraph_manager = GRPrefillCudaGraphManager(runner, plan)

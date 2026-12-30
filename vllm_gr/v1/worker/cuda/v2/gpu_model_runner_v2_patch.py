@@ -258,7 +258,9 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
             # Destroy temporary calibration graphs before Prefill captures a
             # cuBLAS workspace on a stream they may reuse. Decode startup
             # consumes the same worker-local result, even without profiling.
-            if v2_resources.startup_decode_batches(self):
+            if v2_resources.startup_decode_batches(self) and not getattr(
+                self.model_config, "is_hybrid", False
+            ):
                 with torch.inference_mode():
                     ensure_prefix_calibration(self)
             manager = self.cudagraph_manager

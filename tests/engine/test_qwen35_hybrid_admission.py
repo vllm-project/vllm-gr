@@ -228,6 +228,18 @@ def test_reject_unsupported_deployment(
         validate_gr_execution_config(config)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_admit_hybrid_prefill_graph_with_eager_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    config = _config(monkeypatch, deployment={"prefill_graph_enabled": True})
+    config.model_config.enforce_eager = False
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL
+    )
+    validate_gr_execution_config(config)
+
+
 def test_reject_hybrid_decode_candidate_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config(
         monkeypatch,
