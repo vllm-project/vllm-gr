@@ -29,6 +29,7 @@ def _runner(events: list[str], beam: bool = True) -> SimpleNamespace:
         model=object(),
         requests={},
         beam_execution=beam_execution,
+        _beam_handoff_slot=None,
         graph_manager=None,
         capture_startup_graphs=lambda: False,
         synchronize=lambda: events.append("sync"),
@@ -204,7 +205,10 @@ def test_projection_refresh_failure_leaves_runner_invalid(monkeypatch: pytest.Mo
     assert not runner._weights_valid
 
 
-def test_active_beam_rejected_before_weight_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("handoff_pending", [False, True])  # type: ignore[misc]
+def test_active_beam_rejected_before_weight_invalidation(
+    monkeypatch: pytest.MonkeyPatch, handoff_pending: bool
+) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
     from vllm_gr.platforms.npu.model_runner import AscendModelRunner
@@ -213,14 +217,17 @@ def test_active_beam_rejected_before_weight_invalidation(monkeypatch: pytest.Mon
     runner = _runner(events)
 
     def fail() -> None:
-        events.append("drain")
+        events.append("reject")
         raise RuntimeError("active Beam session")
 
-    runner.beam_execution.assert_drained = fail
+    if handoff_pending:
+        runner._beam_handoff_slot = SimpleNamespace(assert_drained=fail)
+    else:
+        runner.beam_execution.assert_drained = fail
     monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
     with pytest.raises(RuntimeError, match="active Beam session"):
         AscendModelRunner.reload_weights(runner, weights_path="checkpoint-b")
-    assert events == ["drain"]
+    assert events == (["drain", "reject"] if handoff_pending else ["reject"])
     assert runner._weights_valid
 
 

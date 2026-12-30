@@ -194,6 +194,28 @@ def test_batch_waits_until_all_kv_blocks_and_watermark_fit(core):
     }
 
 
+@pytest.mark.l3
+@pytest.mark.parametrize("scheduler", [{"prefill_handoff": True}], indirect=True)
+def test_prefill_handoff_keeps_multi_request_successor_on_serial_path(core):
+    scheduler = core.scheduler
+    assert scheduler._gr_prefill_handoff_supported
+    enqueue_gr_batch(core, batch("A", n=2))
+    successor = make_multi_batch_request()
+    enqueue_gr_batch(core, successor)
+    core._process_input_queue()
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, worker_receipt(scheduler, prefill))
+    last = scheduler.schedule()
+
+    assert last.num_scheduled_tokens == {"A": 1}
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    assert scheduler._gr_owner == "A" and scheduler._gr_handoff_predecessor is None
+    scheduler.update_from_output(last, worker_receipt(scheduler, last))
+    assert set(scheduler.schedule().num_scheduled_tokens) == {
+        item.request.request_id for item in successor.items
+    }
+
+
 @pytest.mark.l1
 def test_batch_rejects_watermark_shortage_in_empty_pool(core):
     scheduler = core.scheduler
@@ -210,7 +232,9 @@ def test_batch_rejects_watermark_shortage_in_empty_pool(core):
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("scheduler", [False, True], indirect=True)
+@pytest.mark.parametrize(
+    "scheduler", [{"prefix_caching": False}, {"prefix_caching": True}], indirect=True
+)
 def test_batch_rejects_cold_prefill_over_native_input_budget(core, scheduler):
     scheduler.max_num_scheduled_tokens = 96
     scheduler.scheduler_config.max_num_batched_tokens = 64
@@ -240,7 +264,7 @@ def test_batch_rejects_cold_prefill_over_native_input_budget(core, scheduler):
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize("scheduler", [{"prefix_caching": True}], indirect=True)
 @pytest.mark.parametrize("evict", [False, True])
 def test_warm_batch_rechecks_prefill_budget_before_first_stage(core, evict):
     scheduler = core.scheduler

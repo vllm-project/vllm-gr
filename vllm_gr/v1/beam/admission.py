@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class BeamLimits:
-    """Hardware placement and the native runner's Decode row budget."""
+    """Hardware placement, Beam capabilities and the native Decode row budget."""
 
     device_type: str | None
     max_decode_rows: int | None
@@ -38,6 +38,7 @@ class BeamLimits:
     supports_unconstrained: bool = False
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
+    supports_prefill_handoff: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -58,6 +59,7 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.supports_prefill_handoff) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.runner_generation not in ("v1", "v2"):
@@ -67,11 +69,17 @@ class BeamLimits:
             raise ValueError("Invalid Beam admission max_decode_rows")
 
 
+def published_beam_limits(config: Any) -> BeamLimits | None:
+    """Read the engine's platform snapshot without probing local hardware."""
+    additional = getattr(config, "additional_config", None)
+    fields = additional.get("vllm_gr_limits") if isinstance(additional, Mapping) else None
+    return BeamLimits(**fields) if fields is not None else None
+
+
 def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
-    additional = getattr(config, "additional_config", None) or {}
-    fields = additional.get("vllm_gr_limits")
-    if fields is not None:
-        return BeamLimits(**fields)
+    limits = published_beam_limits(config)
+    if limits is not None:
+        return limits
     # Local pre-admission callers use the selected integration. Remote frontends
     # carry the published snapshot above and do not need a hardware plugin.
     from vllm_gr.platforms import get_current_gr_platform

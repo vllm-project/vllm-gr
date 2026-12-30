@@ -13,6 +13,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.v1.beam.admission import published_beam_limits
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
@@ -310,6 +311,9 @@ class GRSchedulerMixin(_SchedulerBase):
         self._gr_v1_sessions: dict[str, gr_sessions.GRSessionState] = {}
         self._gr_progress = 0
         self._gr_trie_count: int | None = None
+        self._gr_handoff_predecessor: str | None = None
+        limits = published_beam_limits(config)
+        self._gr_prefill_handoff_supported = limits is not None and limits.supports_prefill_handoff
 
     def is_gr_session_retired(self, session_id: str) -> bool:
         return session_id not in self._gr_v1_sessions
@@ -527,7 +531,7 @@ class GRSchedulerMixin(_SchedulerBase):
             self._gr_cache_blocks_patch = cached_patch
         self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
-            with gr_sessions.gr_admission(self):
+            with gr_sessions.gr_admission(self, throttle_prefills=throttle_prefills):
                 if getattr(self, "_gr_owner", None) is not None:
                     self._gr_pending_enqueues = []
                 output = super().schedule(throttle_prefills=throttle_prefills)

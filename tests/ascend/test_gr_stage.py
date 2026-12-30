@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -174,9 +175,71 @@ def test_native_gr_worker_platform_uses_upstream_attention_seam(
     assert not platforms.install_gr_platform_on_worker(config)
 
 
+def test_prefill_handoff_automatically_selects_single_rank_uniproc(native: SimpleNamespace) -> None:
+    from vllm_gr.config import GRConfig
+
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128)
+        ),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni", world_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+    )
+    GRConfig(beam_max_width=4).write_to_vllm_config(config)
+    platform = native.AscendGRPlatform()
+    assert platform.get_beam_limits(config).supports_prefill_handoff
+    config.parallel_config.world_size = 2
+    assert not platform.get_beam_limits(config).supports_prefill_handoff
+    config.parallel_config.world_size = 1
+    config.parallel_config.distributed_executor_backend = "mp"
+    assert not platform.get_beam_limits(config).supports_prefill_handoff
+
+
+def test_prefill_handoff_packet_uses_current_inputs_and_session_metadata(
+    native: SimpleNamespace,
+) -> None:
+    execution = native.AscendBeamExecution(
+        SimpleNamespace(device=torch.device("cpu")), SimpleNamespace(beam_sid_stage_vocab=False), {}
+    )
+    # Supply storage directly to verify views on a host without a pin-memory allocator.
+    execution._handoff_input_host = torch.empty(48, dtype=torch.int64)
+    params = SimpleNamespace(
+        beam_width=2, max_tokens=3, temperature=0.7, dynamic_beam_widths=(2, 3, 4)
+    )
+    for length in (3, 6):
+        ids = tuple(range(30, 30 + length))
+        positions = tuple(range(length))
+        slots = tuple(range(70, 70 + length))
+        batch = SimpleNamespace(
+            token_ids=ids, positions=positions, slot_mapping=slots, block_tables=((2, 5),)
+        )
+        logits_indices = (length - 1,)
+        uploaded = execution._upload_handoff_inputs(batch, params, (length,), logits_indices)
+        expected = (
+            torch.tensor(ids, dtype=torch.int64),
+            torch.tensor(positions, dtype=torch.int64),
+            torch.tensor(logits_indices, dtype=torch.int64),
+            torch.tensor(slots, dtype=torch.int32),
+            torch.tensor([[2, 5]], dtype=torch.int32),
+        )
+        for actual, wanted in zip(uploaded, expected, strict=True):
+            torch.testing.assert_close(actual, wanted)
+        torch.testing.assert_close(execution._temperatures, torch.tensor([0.7]))
+        assert execution._prefix_lens.tolist() == [length]
+        assert [p.tolist() for p in execution._decode_positions] == [
+            [length] * 2,
+            [length + 1] * 3,
+        ]
+
+
 @pytest.mark.parametrize("reverse_prefill", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("publish_handoff", [False, True])  # type: ignore[misc]
 def test_platform_limits_and_eager_stage_receipts(
-    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reverse_prefill: bool
+    native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_prefill: bool,
+    publish_handoff: bool,
 ) -> None:
     v = native
     from vllm_gr.config import GRConfig
@@ -190,6 +253,7 @@ def test_platform_limits_and_eager_stage_receipts(
             max_model_len=512,
             get_vocab_size=lambda: 8,
         ),
+        parallel_config=SimpleNamespace(distributed_executor_backend="uni", world_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
     )
     GRConfig(
@@ -202,6 +266,11 @@ def test_platform_limits_and_eager_stage_receipts(
     platform.check_and_update_gr_config(config)
     limits = platform.get_beam_limits(config)
     assert limits.runner_generation == "v2" and limits.max_decode_rows == 32
+    assert limits.supports_prefill_handoff
+    snapshot = asdict(limits)
+    if not publish_handoff:
+        del snapshot["supports_prefill_handoff"]
+    config.additional_config["vllm_gr_limits"] = snapshot
     assert platform.get_gr_worker_cls() == "vllm_gr.platforms.npu.worker.AscendWorker"
     assert platform.default_use_v2_model_runner is True
     assert platform.beam_attention_backend_cls == (
@@ -251,6 +320,7 @@ def test_platform_limits_and_eager_stage_receipts(
     runner.model = torch.nn.Identity()
     monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
     runner._initialize_gr()
+    assert (runner._beam_handoff_slot is not None) is publish_handoff
     assert runner.graph_manager is None
     assert runner.graph_reserved_bytes() == 0
     assert not runner.capture_startup_graphs()
@@ -492,6 +562,57 @@ def _prepare_cpu_runner(runner: Any) -> None:
         apply_scheduler_updates=lambda frame: None,
     )
     runner._mask = lambda: None
+
+
+def test_prefill_handoff_keeps_terminal_output_bound_to_predecessor(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = native.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    _prepare_cpu_runner(runner)
+    config = SimpleNamespace(beam_sid_stage_vocab=False)
+    predecessor = native.AscendBeamExecution(runner, config, {})
+    successor = native.AscendBeamExecution(runner, config, {})
+    runner.beam_execution = predecessor
+    runner._beam_handoff_slot = successor
+
+    def forward(tokens, positions, indices, metadata, **kwargs):
+        return torch.arange(8, dtype=torch.float32).repeat(len(indices), 1)
+
+    def decode(frame, metadata, view):
+        return torch.arange(8, dtype=torch.float32).repeat(view.num_execution_rows, 1), False
+
+    runner._forward = forward
+    monkeypatch.setattr(predecessor, "_decode", decode)
+    monkeypatch.setattr(predecessor, "_reorder_suffix", lambda *args: None)
+    waits = []
+    monkeypatch.setattr(
+        predecessor,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: waits.append(True))),
+    )
+
+    for frame in _stage_frames(native, ("A", "A-member"), 1):
+        runner.execute_model(frame)
+        terminal = runner.sample_tokens(None)
+    assert predecessor.terminal_pending and not waits
+
+    first, *_ = _stage_frames(native, ("B", "B-member"), 2)
+    runner.execute_model(first)
+    assert runner.beam_execution is successor
+    assert successor.owner_generation == 2
+    assert predecessor.terminal_pending and not waits
+    assert runner.sample_tokens(None).req_ids == ["B", "B-member"]
+
+    # An explicit cleanup must reach the old slot and leave the new owner intact.
+    retired = runner.execute_model(_retirement(native, "A", 1, 1))
+    assert retired.gr_retire_result.released
+    assert terminal.get_output().req_ids == ["A", "A-member"]
+    assert waits == [True]
+    predecessor.assert_drained()
+    assert set(runner.requests) == {"B", "B-member"}
+    assert successor.owner_generation == 2
+    assert runner.execute_model(_retirement(native, "B", 2, 2)).gr_retire_result.released
+    successor.assert_drained()
 
 
 def _lease_test_runner(v: Any, wrapper: Any) -> Any:

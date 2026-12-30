@@ -134,27 +134,94 @@ def _admit_owner(scheduler: Any) -> GRSessionState | None:
         or _owner_holds_native_kv(scheduler, owner)
     ):
         return owner
-    waiting = (
-        session
-        for session in sessions.values()
-        if session is owner or session.resource_status is GRResourceStatus.WAITING
-    )
-    config = getattr(scheduler, "scheduler_config", None)
-    if getattr(config, "policy", "fcfs") == "priority":
-        session = min(waiting, key=_session_priority_key, default=None)
-    else:
-        session = next(waiting, None)
+    session = _select_waiting_session(scheduler, owner)
     if session is None or session is owner:
         return session
     if owner is not None:
         owner.resource_status = GRResourceStatus.WAITING
         owner.owner_generation = 0
+    _set_owner(scheduler, session)
+    return session
+
+
+def _select_waiting_session(
+    scheduler: Any, owner: GRSessionState | None = None
+) -> GRSessionState | None:
+    waiting = (
+        session
+        for session in _sessions(scheduler).values()
+        if session is owner or session.resource_status is GRResourceStatus.WAITING
+    )
+    config = getattr(scheduler, "scheduler_config", None)
+    if getattr(config, "policy", "fcfs") == "priority":
+        return min(waiting, key=_session_priority_key, default=None)
+    return next(waiting, None)
+
+
+def _set_owner(scheduler: Any, session: GRSessionState) -> None:
     generation = getattr(scheduler, "_gr_owner_generation", 0) + 1
     scheduler._gr_owner_generation = generation
     scheduler._gr_owner = session.session_id
     session.owner_generation = generation
     session.resource_status = GRResourceStatus.RUNNING
-    return session
+
+
+def _handoff_successor(
+    scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
+) -> GRSessionState | None:
+    """Find a full cold Prefill that fits while the last stage retains its KV."""
+    if (
+        cache is not None
+        or owner.user_kv is not None
+        or owner.status is not GRSessionStatus.RUNNING
+        or owner.resource_status is not GRResourceStatus.RUNNING
+        or owner.issued_stages != owner.total_stages
+        or len(owner._in_flight_dispatches) != 1
+        or len(owner.request_ids) != 1
+        or len(scheduler.running) != 1
+        or scheduler.running[0].request_id != owner.request_ids[0]
+        or scheduler.connector is not None
+        or scheduler.ec_connector is not None
+    ):
+        return None
+    dispatch_id = next(iter(owner._in_flight_dispatches))
+    if not owner._dispatch_records[dispatch_id].is_last_stage:
+        return None
+    successor = _select_waiting_session(scheduler)
+    if successor is None or successor.user_kv is not None or len(successor.request_ids) != 1:
+        return None
+    request = scheduler.requests.get(successor.request_ids[0])
+    if request is None or request.num_computed_tokens or request.is_finished():
+        return None
+    try:
+        pins = _first_prefill_cache_pins(scheduler, successor, None)
+    except GRAdmissionError:
+        # Leave normal admission to report failures after the current batch.
+        return None
+    # None means capacity is unavailable. Nonempty means native prefix hits.
+    return successor if pins == () else None
+
+
+@contextmanager
+def _isolate_handoff_predecessor(
+    scheduler: Any, predecessor: GRSessionState | None
+) -> Iterator[None]:
+    if predecessor is None:
+        yield
+        return
+    # The native request and all of its KV references remain live. Remove it
+    # from this scheduling pass only, so native selection cannot issue or
+    # preempt it while allocating the successor's Prefill.
+    member = scheduler.requests.get(predecessor.request_ids[0])
+    if member is None or member not in scheduler.running:
+        yield
+        return
+    scheduler.running.remove(member)
+    try:
+        yield
+    finally:
+        if scheduler.requests.get(member.request_id) is member and not member.is_finished():
+            scheduler.running.insert(0, member)
 
 
 @contextmanager
@@ -387,23 +454,41 @@ def _user_kv_allocation(
 
 
 @contextmanager
-def gr_admission(scheduler: Any) -> Iterator[None]:
+def gr_admission(scheduler: Any, *, throttle_prefills: bool = False) -> Iterator[None]:
     """Gate native selection and reserve the full logical KV extent on first allocation."""
     # A paused step can drain an owner, but only an unpaused step admits one.
-    if scheduler.pause_state == PauseState.UNPAUSED:
+    unpaused = scheduler.pause_state == PauseState.UNPAUSED
+    if unpaused:
         owner = _admit_owner(scheduler)
     else:
         owner_id = getattr(scheduler, "_gr_owner", None)
         owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
+    predecessor = _sessions(scheduler).get(getattr(scheduler, "_gr_handoff_predecessor", None))
+    owner = owner or predecessor
     cache = get_user_kv_cache(scheduler)
     if owner is None:
         with _user_kv_allocation(scheduler, None, cache):
             yield
         return
+    handoff = False
+    if (
+        predecessor is None
+        and getattr(scheduler, "_gr_prefill_handoff_supported", False)
+        and unpaused
+        and not throttle_prefills
+    ):
+        successor = _handoff_successor(scheduler, owner, cache)
+        if successor is not None:
+            predecessor, owner = owner, successor
+            scheduler._gr_handoff_predecessor = predecessor.session_id
+            _set_owner(scheduler, owner)
+            handoff = True
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     pins: tuple[KVCacheBlock, ...] = ()
-    issue = can_issue_gr_stage(scheduler, owner)
+    # Only the successor's Prefill may overlap. In particular, its Decode
+    # waits for retirement before it allocates another Beam suffix bank.
+    issue = (predecessor is None or handoff) and can_issue_gr_stage(scheduler, owner)
     first_prefill = issue and not owner.issued_stages
     holds_native_kv = first_prefill and _owner_holds_native_kv(scheduler, owner)
     planned_user_kv = False
@@ -412,7 +497,7 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         or (scheduler.pause_state == PauseState.PAUSED_NEW and not holds_native_kv)
     ):
         issue = False
-    elif first_prefill:
+    elif first_prefill and not handoff:
         try:
             if owner.user_kv is not None and not holds_native_kv:
                 assert cache is not None
@@ -450,7 +535,10 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
 
     owner_ids = owner.request_ids
     owner_id_set = frozenset(owner_ids)
-    with _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv):
+    with (
+        _isolate_handoff_predecessor(scheduler, predecessor),
+        _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv),
+    ):
         allocate = manager.allocate_slots
 
         def reserve(request, num_new_tokens, *args, **kwargs):
@@ -555,11 +643,15 @@ def _release_owner(scheduler: Any, session: GRSessionState) -> None:
             request_sessions.pop(request_id, None)
     if getattr(scheduler, "_gr_owner", None) == session.session_id:
         scheduler._gr_owner = None
+    if getattr(scheduler, "_gr_handoff_predecessor", None) == session.session_id:
+        scheduler._gr_handoff_predecessor = None
     _progress(scheduler)
 
 
 def attach_gr_retirement(scheduler: Any, output: Any) -> None:
-    owner_id = getattr(scheduler, "_gr_owner", None)
+    owner_id = getattr(scheduler, "_gr_handoff_predecessor", None) or getattr(
+        scheduler, "_gr_owner", None
+    )
     owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
     if (
         owner is None
