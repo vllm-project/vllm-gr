@@ -120,6 +120,22 @@ class GPUBeamAttentionBatch:
             )
             self.pools.append(pool)
 
+    def matches(self, sessions: tuple[Any, ...], width: int) -> bool:
+        """Only reuse pool views within the same, still aligned session batch."""
+        if width != self.request_width or len(sessions) != self.batch_size:
+            return False
+        first = sessions[0]
+        if first.session_id != self.session_id:
+            return False
+        return all(
+            session is self.sessions[i]
+            and session.slot == i
+            and session.context is self.context
+            and session.beam_width == width
+            and session.decode_step == first.decode_step
+            for i, session in enumerate(sessions)
+        )
+
     @property
     def is_active(self) -> bool:
         return all(session.is_active for session in self.sessions)

@@ -922,6 +922,30 @@ def test_workspace_bounds_and_exclusive_shared_scratch():
         second.initialize_from_prefill(*values)
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_admitted_decode_view_survives_through_sampling():
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+
+    owner = runtime()
+    owner.worker.parallel_config = SimpleNamespace()
+    owner.worker.model_config = SimpleNamespace(
+        max_model_len=64, get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1
+    )
+    owner.admit(dispatch(metadata()))
+    owner.logits = torch.zeros((1, 6), device="cuda", dtype=torch.float16)
+    owner.sample().get_output()
+    stage = replace(metadata(1), kv_blocks=((1,),))
+    entry = owner.admit(dispatch(stage)).entries[0]
+    with patch.object(BeamBatchExecutionView, "from_stage_metadata", side_effect=AssertionError):
+        owner.prepared = owner.prepare_cpu(entry, 0)
+        assert owner.prepared.batch_view is entry.view
+        owner._bind_attention(stage)
+        owner.prepare_decode(entry)
+        owner.logits = torch.zeros((4, 6), device="cuda", dtype=torch.float16)
+        owner.sample().get_output()
+
+
 def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner = runtime()
     owner.metadata = None
@@ -943,6 +967,8 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner.prepared = owner.prepare_cpu(changed, 1)
     owner._bind_attention(changed)
     assert owner.metadata is not old
+    assert owner.metadata.beam_session is old.beam_session
+    assert owner.metadata.beam_session.pools is old.beam_session.pools
     assert owner.graph is graph
     assert owner.metadata.prefix_block_table.data_ptr() == old.prefix_block_table.data_ptr()
     assert owner.metadata.prefix_seqlens_kv_device.tolist() == [8]

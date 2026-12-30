@@ -137,6 +137,7 @@ class BeamDispatchEntry:
     metadata: GRStageMetadata
     row_offset: int
     row_count: int
+    view: BeamBatchExecutionView
 
 
 @dataclass(frozen=True)
@@ -403,6 +404,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.attention.backends.beam_attn_gpu import GPUBeamAttentionBatch
     from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
@@ -529,6 +531,7 @@ class GPUBeamStageRunner:
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
         self.inputs: GRInputBuffers | None = None
         self.prepared: PreparedGRInputs | None = None
+        self._attention_batch: GPUBeamAttentionBatch | None = None
         self.final_output: GPUBeamFinalOutput
         self.metadata: Any = None
         self.graph: Any = None
@@ -648,7 +651,10 @@ class GPUBeamStageRunner:
         self._validated_dispatch = None
         if validated is not None and validated[0] is scheduler_output:
             stages, self._dispatch_session = validated[1], validated[2]
+            # get_stage_runner built this exact Prefill view for the session.
+            admitted_view = self.batch_view
         else:
+            admitted_view = None
             stages = validate_dispatch(
                 scheduler_output,
                 previous=self.previous,
@@ -681,9 +687,9 @@ class GPUBeamStageRunner:
                 )
         entries, offset = [], 0
         for m in stages:
-            view = BeamBatchExecutionView.from_stage_metadata(m)
+            view = admitted_view or BeamBatchExecutionView.from_stage_metadata(m)
             count = view.num_execution_rows if m.kind is GRStageKind.DECODE else view.batch_size
-            entries.append(BeamDispatchEntry(self.binding, m, offset, count))
+            entries.append(BeamDispatchEntry(self.binding, m, offset, count, view))
             offset += count
         with self.control_lock:
             slot = next((i for i, busy in enumerate(self.control_busy) if not busy), None)
@@ -714,7 +720,14 @@ class GPUBeamStageRunner:
         else:
             self.onela = OneLABatch.from_prefill(self.worker, scheduler_output, m)
 
-    def prepare_cpu(self, m: GRStageMetadata, slot: int) -> PreparedGRInputs:
+    def prepare_cpu(
+        self, stage: GRStageMetadata | BeamDispatchEntry, slot: int
+    ) -> PreparedGRInputs:
+        if isinstance(stage, BeamDispatchEntry):
+            m, view = stage.metadata, stage.view
+        else:
+            # Startup capture has no admitted dispatch.
+            m, view = stage, BeamBatchExecutionView.from_stage_metadata(stage)
         worker = self.worker
         if getattr(worker, "_gr_beam_kv_cache_mapping", None) is not None and (
             self.onela is None or m.kv_blocks is None
@@ -722,7 +735,7 @@ class GPUBeamStageRunner:
             raise RuntimeError("Hybrid Decode requires Prefill state and full-attention blocks")
         if self.dynamic is not None:
             self.dynamic.activate(
-                BeamBatchExecutionView.from_stage_metadata(m).input_width,
+                view.input_width,
                 _uniform_kv_group(worker).block_size,
             )
         if self.inputs is None:
@@ -741,7 +754,7 @@ class GPUBeamStageRunner:
             )
         )
         return self.inputs.prepare_cpu_batch(
-            m, self.bindings, block_ids_by_request=block_ids, slot=slot
+            m, self.bindings, view=view, block_ids_by_request=block_ids, slot=slot
         )
 
     def _bind_attention(self, m: GRStageMetadata) -> None:
@@ -757,6 +770,14 @@ class GPUBeamStageRunner:
         worker = self.worker
         views = self.inputs.upload(self.prepared)
         self.device_positions = views["positions"]
+        width = self.prepared.batch_view.input_width
+        sessions = self.beam.sessions
+        batch = self._attention_batch
+        if batch is None or not batch.matches(sessions, width):
+            batch = GPUBeamAttentionBatch(sessions, width=width)
+            if self.dynamic is None:
+                self._attention_batch = batch
+        # Keep dispatch-specific lengths, block tables and CPU mirrors fresh.
         self.metadata = build_async(
             prefix_policy=self.gr_settings.prefix_policy,
             prefix_min_chain_us=self.gr_settings.prefix_min_chain_us,
@@ -764,10 +785,7 @@ class GPUBeamStageRunner:
             prefix_calibrations=getattr(self.worker, "_gr_prefix_calibrations", None),
             layout=self.prepared.layout,
             views=views,
-            session=GPUBeamAttentionBatch(
-                self.beam.sessions,
-                width=BeamBatchExecutionView.from_stage_metadata(m).input_width,
-            ),
+            session=batch,
             mask=self.execution_mask,
             slots=self.slots,
             block_size=self.inputs.block_size,
@@ -961,7 +979,7 @@ class GPUBeamStageRunner:
             else:
                 # Pure CPU work can run before the native Prefill staging fence.
                 assert self.pending is not None
-                self.prepared = self.prepare_cpu(m, self.pending[1])
+                self.prepared = self.prepare_cpu(entry, self.pending[1])
                 if previous_kind is GRStageKind.PREFILL:
                     # Native Prefill may asynchronously read reused CPU input
                     # buffers that the native state update mutates.  The
@@ -992,7 +1010,7 @@ class GPUBeamStageRunner:
                 model_output = self.hidden if self.hidden is not None else self.logits
                 if model_output is None:
                     raise RuntimeError("GR output stage has no native model logits")
-                layout = BeamBatchExecutionView.from_stage_metadata(m)
+                layout = entry.view
                 rows = layout.batch_size if m.kind is GRStageKind.PREFILL else entry.row_count
                 candidate_width = layout.candidate_top_k
                 device = model_output.device
@@ -1240,6 +1258,7 @@ class GPUBeamStageRunner:
         torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
         self.onela = None
+        self._attention_batch = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1653,6 +1672,7 @@ def get_stage_runner(
         adapter.terminal_cleanup_pending = False
         adapter.execution_error = None
         adapter.prepared = None
+        adapter._attention_batch = None
         adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]
         adapter.configure_trie_ids(trie_ids)
         context._gr_execution_owner = adapter

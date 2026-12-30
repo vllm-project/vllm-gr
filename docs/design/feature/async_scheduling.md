@@ -186,6 +186,13 @@ These views hold no request IDs, native cache bindings or execution
 progress. Only the current stage owner can use the workspace. Retirement
 drops the prompt bindings after the Worker and output consumers drain.
 
+For each admitted Decode dispatch the CUDA runner shares one immutable
+execution view across input preparation, device binding and sampling.
+Fixed-width steps in a session also reuse the attention batch and its
+reshaped KV pool views. Each step still uploads its own block IDs and
+lengths and receives a fresh metadata object. Release and rebinding drop
+the batch reference.
+
 ### Hybrid Decode CUDA graphs
 
 With [Decode graphs enabled](../../configuration/README.md#qwen35-text-beam-search-on-cuda),

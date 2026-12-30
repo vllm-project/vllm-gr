@@ -24,7 +24,7 @@ class PreparedGRInputs:
     binding: Any
     staging_slot: int
     layout: dict[str, list[int]]
-    batch_view: BeamBatchExecutionView | None = None
+    batch_view: BeamBatchExecutionView
 
     @property
     def identity(self) -> tuple[str, int, int]:
@@ -84,6 +84,7 @@ class GRInputBuffers:
         return self.prepare_cpu_batch(
             metadata,
             (binding,),
+            view=BeamBatchExecutionView.from_stage_metadata(metadata),
             block_ids_by_request=(block_ids,),
             slot=slot,
         )
@@ -93,10 +94,10 @@ class GRInputBuffers:
         metadata: GRStageMetadata,
         bindings: tuple[Any, ...],
         *,
+        view: BeamBatchExecutionView,
         block_ids_by_request: tuple[list[list[int]], ...],
         slot: int,
     ) -> PreparedGRInputs:
-        view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if view.kind != "decode" or view.input_width != self.width:
             raise ValueError(
                 "Asynchronous scheduling input preparation requires fixed-width Decode metadata"
@@ -181,7 +182,7 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
     step = m.decode_step
     if step is None:
         raise ValueError("Asynchronous scheduling device binding requires Decode metadata")
-    width = BeamBatchExecutionView.from_stage_metadata(m).input_width
+    width = prepared.batch_view.input_width
     prefix = owner.prefixes
     if (
         len(bindings) == 1
