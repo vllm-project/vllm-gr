@@ -4,6 +4,15 @@
 steps:
   - label: "Build CUDA CI image"
     key: cuda-image-build
+    if: >-
+      build.env("VLLM_GR_CALIBRATE_H100") == "1" ||
+      (build.branch == "main" && build.pull_request.id == null) ||
+      (build.pull_request.id != null &&
+       build.pull_request.base_branch == "main" &&
+       build.pull_request.draft == false &&
+       (build.pull_request.labels includes "ready" ||
+        build.pull_request.labels includes "merge-test" ||
+        build.pull_request.labels includes "nightly-test"))
     agents:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
@@ -15,8 +24,8 @@ steps:
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
-       (build.pull_request.labels includes "ready" ||
-        build.pull_request.labels includes "merge-test" ||
+       (build.pull_request.labels includes "ready-npu" ||
+        build.pull_request.labels includes "merge-test-npu" ||
         build.pull_request.labels includes "nightly-test"))
     agents:
       # Build the ARM64 xLLM operators and Python binding on a native host.
@@ -53,7 +62,7 @@ steps:
 
   - label: "Upload CUDA ready pipeline"
     key: upload-ready-pipeline
-    if: &ready_condition >-
+    if: >-
       build.pull_request.id != null &&
       build.pull_request.base_branch == "main" &&
       build.pull_request.draft == false &&
@@ -65,7 +74,7 @@ steps:
 
   - label: "Upload CUDA merge pipeline"
     key: upload-merge-pipeline
-    if: &merge_condition >-
+    if: >-
       build.env("NIGHTLY") != "1" &&
       ((build.branch == "main" && build.pull_request.id == null) ||
        (build.pull_request.id != null &&
@@ -79,7 +88,11 @@ steps:
 
   - label: "Upload NPU ready pipeline"
     key: upload-npu-ready-pipeline
-    if: *ready_condition
+    if: >-
+      build.pull_request.id != null &&
+      build.pull_request.base_branch == "main" &&
+      build.pull_request.draft == false &&
+      build.pull_request.labels includes "ready-npu"
     depends_on: npu-image-build
     agents:
       queue: medium_cpu_queue_premerge
@@ -87,7 +100,13 @@ steps:
 
   - label: "Upload NPU merge pipeline"
     key: upload-npu-merge-pipeline
-    if: *merge_condition
+    if: >-
+      build.env("NIGHTLY") != "1" &&
+      ((build.branch == "main" && build.pull_request.id == null) ||
+       (build.pull_request.id != null &&
+        build.pull_request.base_branch == "main" &&
+        build.pull_request.draft == false &&
+        build.pull_request.labels includes "merge-test-npu"))
     depends_on: npu-image-build
     agents:
       queue: medium_cpu_queue_premerge

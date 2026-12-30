@@ -182,6 +182,26 @@ class TestReadyLabelCI(unittest.TestCase):
                         self.assertEqual(set(running), set(workflow["jobs"]))
 
     @pytest.mark.l1  # type: ignore[misc]
+    def test_npu_wheel_when_ready_labels_change(self) -> None:
+        workflow = self.workflows["build_wheel.yml"]
+        matrix = workflow["jobs"]["build"]["strategy"]["matrix"]
+        self.assertIn("npu", matrix["target-device"])
+        self.assertEqual(matrix["python-version"], ["3.11", "3.12", "3.13"])
+        group = workflow["concurrency"]["group"]
+        for action, label, remaining in (
+            ("labeled", "ready-npu", ["ready-npu"]),
+            ("synchronize", "", ["ready-npu"]),
+            ("unlabeled", "ready", ["ready-npu"]),
+            ("unlabeled", "ready-npu", ["ready"]),
+            ("unlabeled", "ready-npu", []),
+        ):
+            with self.subTest(action=action, label=label, remaining=remaining):
+                github = context(action, label=label)
+                github.event.pull_request.labels = [{"name": name} for name in remaining]
+                self.assertEqual(render(group, github), render(group, context()))
+                self.assertEqual(self.scheduled(workflow, github), ["build"] if remaining else [])
+
+    @pytest.mark.l1  # type: ignore[misc]
     def test_reviews_do_not_trigger_validation(self) -> None:
         for filename, workflow in self.workflows.items():
             with self.subTest(workflow=filename):

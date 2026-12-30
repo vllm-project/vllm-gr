@@ -32,7 +32,8 @@ concurrency:
       github.event.pull_request.number || github.ref
     }}-${{
       (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-      github.event.label.name != 'ready' && format('ignored-{0}', github.run_id) || 'ci'
+      github.event.label.name != 'ready' && github.event.label.name != 'ready-npu' &&
+      format('ignored-{0}', github.run_id) || 'ci'
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -41,9 +42,10 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.draft == false &&
-       contains(github.event.pull_request.labels.*.name, 'ready') &&
+       (contains(github.event.pull_request.labels.*.name, 'ready') ||
+        contains(github.event.pull_request.labels.*.name, 'ready-npu')) &&
        ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-        github.event.label.name == 'ready'))
+        github.event.label.name == 'ready' || github.event.label.name == 'ready-npu'))
     runs-on: ubuntu-latest
     strategy:
       matrix:

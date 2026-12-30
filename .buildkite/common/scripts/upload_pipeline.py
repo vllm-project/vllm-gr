@@ -211,12 +211,13 @@ def _ready_shadow_report(paths: list[bytes], extra: set[str]) -> str:
 
 def _annotate_ready_shadow(paths: list[bytes], extra: set[str]) -> None:
     env = os.environ
+    labels = {label.strip() for label in env.get("BUILDKITE_PULL_REQUEST_LABELS", "").split(",")}
     if (
         env.get("VLLM_GR_READY_SHADOW") != "1"
         or env.get("BUILDKITE_STEP_KEY") != "select-ci-steps"
         or env.get("BUILDKITE_SOURCE") != "webhook"
         or env.get("BUILDKITE_PULL_REQUEST_DRAFT") == "true"
-        or env.get("BUILDKITE_PULL_REQUEST_LABELS") != "ready"
+        or labels != {"ready", "ready-npu"}
         or env.get("BUILDKITE_REBUILT_FROM_BUILD_ID")
         or env.get("BUILDKITE_RETRY_COUNT", "") not in ("", "0")
         or env.get("NIGHTLY") == "1"
