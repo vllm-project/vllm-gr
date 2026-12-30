@@ -57,8 +57,9 @@ See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
 Set `VLLM_GR_CUDA_CI_LAYERED=1` at the Buildkite build level to try
 [the layered CUDA recipe](../../../docker/Dockerfile.ci.candidate).
-The image builder, L4 jobs and CPU parity job use `vllm-gr-<commit>-layered`
-for the trial. Leave the flag unset for the original `vllm-gr-<commit>` image.
+The image builder, L4 jobs, CPU parity job and opt-in H100 calibration job
+(`h100_1`) use `vllm-gr-<commit>-layered` for the trial. Leave the flag unset
+for the original `vllm-gr-<commit>` image.
 Both builds can use the same image repository, including on retries. NPU
 builds ignore the flag.
 
