@@ -497,7 +497,7 @@ def test_sdist_wheel_metadata(
     assert not any(Requirement(req).name == "black" for req in requirements)
 
 
-@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("device", "unexpected_vllm"), [("mlu", False), ("mlu", True), ("npu", False)]
 )
@@ -558,7 +558,7 @@ def test_wheel_smoke_for_implicit_sdist(
         assert all(path.with_suffix(".ran").exists() for path in metadata_files)
 
 
-@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("env_target", [None, "CPU"])  # type: ignore[misc]
 def test_wheel_smoke_runs_without_resolvable_target(
     monkeypatch: pytest.MonkeyPatch, package_source: Path, env_target: str | None
@@ -606,7 +606,7 @@ def test_wheel_smoke_runs_without_resolvable_target(
     assert all(path.with_suffix(".ran").exists() for path in metadata_files)
 
 
-@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 def test_wheel_smoke_rejects_stale_numpy_pin(
     monkeypatch: pytest.MonkeyPatch, package_source: Path
 ) -> None:
