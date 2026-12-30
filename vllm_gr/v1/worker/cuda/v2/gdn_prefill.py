@@ -195,7 +195,7 @@ class _PrefillGroup:
 
 
 class GDNCaptureState:
-    """A capture-only view of the native model state. Live execution stays native."""
+    """Capture state and the attention groups needed by fresh FULL replays."""
 
     def __init__(self, manager: GRPrefillCudaGraphManager) -> None:
         runner = manager.runner
@@ -211,6 +211,24 @@ class GDNCaptureState:
             [_PrefillGroup(group, self.fresh) for group in groups] if i in self.groups else groups
             for i, groups in enumerate(runner.attn_groups)
         ]
+
+        # A fresh FULL graph reads the real query boundaries, state block
+        # tables and the persistent all-false history mask directly. Live GDN
+        # metadata only feeds eager/PIECEWISE or auxiliary consumers. Keep
+        # native full-attention builders, including their staging side effects.
+        self.native_groups = runner.attn_groups
+        self.replay_groups = [
+            [] if i in self.groups else groups for i, groups in enumerate(self.native_groups)
+        ]
+        config = runner.vllm_config
+        self.can_skip_gdn = (
+            config.parallel_config.data_parallel_size == 1
+            and config.parallel_config.pipeline_parallel_size == 1
+            and getattr(config, "kv_transfer_config", None) is None
+            and getattr(config, "speculative_config", None) is None
+            and not getattr(self.state, "prefix_caching", False)
+            and not getattr(self.state, "_use_replayssm_trackers", False)
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.state, name)

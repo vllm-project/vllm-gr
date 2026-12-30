@@ -668,6 +668,49 @@ def test_session_init_binding_rejected_before_writes(fault):
     torch.testing.assert_close(owner.beam.state.sequence, before)
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("fault", ["none", "uninitialized", "finished", "error", "step", "count"])
+@pytest.mark.parametrize("step", [0, 1])
+def test_single_decode_matches_batched_binding(step, fault):
+    from vllm_gr.v1.worker.cuda import gr_inputs
+
+    owner = runtime()
+    state = owner.beam.state
+    state.is_initialized[0] = fault != "uninitialized"
+    state.is_finished[0] = fault == "finished"
+    state.error_code[0] = 3 if fault == "error" else 0
+    state.num_generated_tokens[0] = step + 1 + int(fault == "count")
+    state.num_decode_steps[0] = step + int(fault == "step")
+    state.active_mask[0] = torch.tensor([True, False, True, False], device="cuda")
+    state.input_ids[0] = torch.arange(4, device="cuda") + 10
+    state.sequence[0].copy_(
+        torch.arange(state.sequence[0].numel(), device="cuda").view_as(state.sequence[0])
+    )
+    buffers = GRInputBuffers(4, 64, 16, "cuda")
+    prepared = buffers.prepare_cpu(metadata(step + 1), owner.binding, block_ids=[[1]], slot=0)
+    owner.device_positions = buffers.upload(prepared)["positions"]
+    outputs = (
+        owner.input_ids,
+        owner.positions,
+        owner.execution_mask,
+        owner.prefixes,
+        owner.beam.session.context.decode_step_buf,
+        owner.metadata.suffix_seqlens_kv_device,
+        owner.metadata.suffix_cu_seqlens_k_device,
+    )
+    initial = state.error_code.clone()
+    gr_inputs._bind_device_inputs_torch(owner, 4, step)
+    expected = [x.clone() for x in (*outputs, state.error_code)]
+    state.error_code.copy_(initial)
+    for x in outputs:
+        x.fill_(1)
+    with patch.object(gr_inputs, "_bind_device_inputs_torch", side_effect=AssertionError):
+        bind_device_inputs(prepared, owner)
+    for actual, reference in zip((*outputs, state.error_code), expected):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 def test_device_binding_preserves_surrounding_storage_and_strided_prefix():
     owner = runtime()
     s = owner.beam.state

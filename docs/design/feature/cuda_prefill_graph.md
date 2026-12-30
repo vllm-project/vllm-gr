@@ -61,7 +61,11 @@ During capture, the [GDN adapter](../../../vllm_gr/v1/worker/cuda/v2/gdn_prefill
 marks every synthetic row as a fresh prompt, including one-token rows.
 For FULL, GDN groups build Prefill metadata and share a persistent zero
 history mask. Full attention keeps its native capture builder. Each replay
-reads live GPU query boundaries and block tables. Convolution and recurrent
+reads live GPU query boundaries and block tables. Fresh FULL replays can
+therefore omit the GDN metadata builders inside the Prefill scope. Native
+full-attention staging still runs. Prefix caching, state tracking, speculative
+decoding, KV transfer and multi-rank DP or PP keep the native builder list.
+Convolution and recurrent
 state land in the request's own slots for [OneLA Decode](async_scheduling.md#hybrid-beam-prefill-and-decode).
 
 FULL requires fused GDN convolution and FlashInfer on every GDN layer.

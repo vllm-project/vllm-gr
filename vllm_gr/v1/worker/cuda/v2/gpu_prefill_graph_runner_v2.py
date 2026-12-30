@@ -260,10 +260,13 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
     @contextmanager
     def prefill_scope(self, scheduler_output: Any) -> Iterator[None]:
         previous = self._prefill_scope
+        groups = getattr(self.runner, "attn_groups", None)
         self._prefill_scope = scheduler_output
         try:
             yield
         finally:
+            if groups is not None:
+                self.runner.attn_groups = groups
             self._prefill_scope = previous
 
     def capture(self, *args: Any, **kwargs: Any) -> None:
@@ -391,6 +394,18 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                     result = piecewise
         if in_prefill:
             self.dispatch_counts[result.cg_mode.name] += 1
+            # In single-rank serving this is the final graph decision. Only
+            # change the builder list for this native execute_model call.
+            # Block-table writes and model_state.preprocess_state still run.
+            gdn = self._gdn_state
+            if gdn is not None and gdn.can_skip_gdn:
+                if self.runner.attn_groups is gdn.replay_groups:
+                    self.runner.attn_groups = gdn.native_groups
+                if (
+                    result.cg_mode == CUDAGraphMode.FULL
+                    and self.runner.attn_groups is gdn.native_groups
+                ):
+                    self.runner.attn_groups = gdn.replay_groups
         return result
 
 

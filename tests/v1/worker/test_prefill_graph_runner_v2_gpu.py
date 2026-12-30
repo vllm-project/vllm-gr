@@ -647,6 +647,7 @@ def test_gdn_prefill_uses_the_shared_grid(
     assert captured is not None
     manager.prepare_capture(profile_only=False)
     assert manager._gdn_state is captured
+    original_groups = runner.attn_groups
     assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 2) in manager.graphs
     assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 1) not in manager.graphs
     assert manager.dispatch(1, 1, 1).cg_mode == Mode.PIECEWISE
@@ -661,6 +662,19 @@ def test_gdn_prefill_uses_the_shared_grid(
         assert manager.dispatch(1, threshold - 1, None).cg_mode == Mode.FULL
         assert manager.dispatch(1, threshold, None).cg_mode == Mode.PIECEWISE
         assert manager.dispatch(1, threshold + 1, None).cg_mode == Mode.NONE
+    assert runner.attn_groups is original_groups
+    with pytest.raises(RuntimeError, match="interrupt"), manager.prefill_scope(scheduled()):
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
+        assert runner.attn_groups == [[], original_groups[1], []]
+        assert manager.dispatch(1, threshold, None).cg_mode == Mode.PIECEWISE
+        assert runner.attn_groups is original_groups
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
+        raise RuntimeError("interrupt")
+    assert runner.attn_groups is original_groups
+    captured.can_skip_gdn = False
+    with manager.prefill_scope(scheduled()):
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
+        assert runner.attn_groups is original_groups
     manager.clear()
     assert manager._gdn_state is None
 
