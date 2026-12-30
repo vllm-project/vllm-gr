@@ -587,6 +587,58 @@ def test_reload_checks_eager_decode_before_publishing(
     tables.close()
 
 
+def test_eager_decode_shares_xattention_inputs_across_layers(
+    native_attention: SimpleNamespace,
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    native = native_attention
+    native.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
+    write = Mock()
+    native.module("custom_ops_lib", cache_unshared_kv=write, x_attention=lambda q, *_: q)
+    runner = native.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    runner._weights_valid = True
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    impl = native.attn.AscendAttentionImpl(1, 128, 128**-0.5)
+    paged = torch.empty(2, 2, 128, 1, 128)
+    qkv = torch.zeros(4, 1, 128)
+    shape = (2, 2, 1, 2, 128)  # Two requests, two beams each, two Decode steps.
+    suffix = {name: (torch.empty(shape), torch.empty(shape)) for name in ("a", "b")}
+
+    def miss(ids: torch.Tensor, positions: torch.Tensor, metadata: Any, **kwargs: Any) -> None:
+        # FULL replay owns static inputs. Eager tensors should only appear after a miss.
+        assert metadata.step_tensor is None and metadata.beam_slots is None
+
+    def forward(ids: torch.Tensor, positions: torch.Tensor, metadata: Any) -> torch.Tensor:
+        for name in suffix:
+            layer = SimpleNamespace(layer_name=name)
+            impl.forward(layer, qkv, qkv, qkv, paged, metadata, torch.empty_like(qkv))
+        return qkv
+
+    runner._forward_hidden = forward
+    for step in range(2):
+        # Exercise both eager-only execution and fallback after a graph miss.
+        if step == 1:
+            runner.beam_execution = SimpleNamespace(session=object())
+            runner.graph_manager = SimpleNamespace(replay=Mock(side_effect=miss))
+        metadata = native.attn.BeamDecodeMetadata(
+            torch.tensor([[0], [1]], dtype=torch.int32),
+            torch.tensor([4, 6], dtype=torch.int32),
+            suffix,
+            step,
+        )
+        positions = (4 + step, 4 + step, 6 + step, 6 + step)
+        runner._forward((1, 2, 3, 4), positions, (0, 1, 2, 3), metadata)
+        first, second = write.call_args_list
+        slots, device_step = first.args[-2:]
+        assert second.args[-2] is slots and second.args[-1] is device_step
+        torch.testing.assert_close(slots, torch.tensor([0, 1], dtype=torch.int32))
+        torch.testing.assert_close(device_step, torch.tensor([step + 1], dtype=torch.int32))
+        write.reset_mock()
+    runner.graph_manager.replay.assert_called_once()
+
+
 def test_runner_collects_only_owned_layer_configs(native_attention: SimpleNamespace) -> None:
     native = native_attention
     config = SimpleNamespace()

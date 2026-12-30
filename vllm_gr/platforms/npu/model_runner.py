@@ -592,6 +592,8 @@ class AscendModelRunner:
 
         from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
+        from .attention import BeamDecodeMetadata
+
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         input_ids = (
@@ -633,6 +635,18 @@ class AscendModelRunner:
                 if require_full_decode:
                     raise UserKVGraphReplayRejected(
                         "user_kv requires a live xllm Beam Decode FULL graph"
+                    )
+                if isinstance(metadata, BeamDecodeMetadata) and metadata.step_tensor is None:
+                    # All eager layers share xLLM's one-based step and request slots.
+                    # FULL replay already owns static tensors for both inputs.
+                    metadata = replace(
+                        metadata,
+                        step_tensor=torch.full(
+                            (1,), metadata.decode_step + 1, dtype=torch.int32, device=self.device
+                        ),
+                        beam_slots=torch.arange(
+                            metadata.prefix_lens.numel(), dtype=torch.int32, device=self.device
+                        ),
                     )
                 hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
