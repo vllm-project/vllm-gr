@@ -155,8 +155,9 @@ def test_width_switch_keeps_batch_and_counts_same_schedule_outputs(
     captures = 0
 
     class Engine:
-        def collective_rpc(self, method: Any) -> list[dict[str, int]]:
-            assert method is benchmark._cuda_snapshot
+        def collective_rpc(self, method: str) -> list[dict[str, int]]:
+            assert isinstance(method, str)
+            assert getattr(benchmark.WidthSwitchWorkerExtension, method) is benchmark._cuda_snapshot
             return [{"captures": captures, "allocated_bytes": 20, "reserved_bytes": 32}]
 
         def beam_search(

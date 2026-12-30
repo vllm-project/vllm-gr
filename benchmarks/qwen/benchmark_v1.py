@@ -460,6 +460,12 @@ def _cuda_snapshot(worker: Any) -> dict[str, int]:
     }
 
 
+class WidthSwitchWorkerExtension:
+    """Expose the snapshot by name so worker RPC needs no callable serialization."""
+
+    qwen_beam_snapshot = _cuda_snapshot
+
+
 def _run_width_switch(
     llm: Any, workload: list[dict[str, Any]], params: dict[str, Any], args: argparse.Namespace
 ) -> dict[str, Any]:
@@ -486,7 +492,7 @@ def _run_width_switch(
         if phase != "switching":
             for _ in range(args.warmup_runs):
                 run_batch(schedules[0])
-        (before,) = llm.collective_rpc(_cuda_snapshot)
+        (before,) = llm.collective_rpc("qwen_beam_snapshot")
         batches = []
         for schedule in schedules:
             started = time.perf_counter()
@@ -515,7 +521,7 @@ def _run_width_switch(
                     "outputs_compared": 0 if expected is None else batch_size,
                 }
             )
-        (after,) = llm.collective_rpc(_cuda_snapshot)
+        (after,) = llm.collective_rpc("qwen_beam_snapshot")
         latencies = [batch["batch_latency_ms"] for batch in batches]
         phases[phase] = {
             "batch_latency_ms_p50": _percentile(latencies, 0.50),
@@ -708,6 +714,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "dtype": args.dtype,
         "seed": args.seed,
     }
+    if switching:
+        engine_kwargs["worker_extension_cls"] = (
+            "benchmarks.qwen.benchmark_v1.WidthSwitchWorkerExtension"
+        )
     if timeline_trace_dir is not None:
         engine_kwargs["profiler_config"] = _profiler_config(args, timeline_trace_dir)
 
