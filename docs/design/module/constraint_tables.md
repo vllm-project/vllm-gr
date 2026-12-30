@@ -94,8 +94,13 @@ the Tries.
 Stage vocabulary is optional. `_build_constraint_stage_vocab` returns `None` when it
 cannot shrink the vocabulary, and the backend falls back to full-vocabulary
 selection when the active logits width does not match the stage vocabulary.
-The [NPU backend](../../../vllm_gr/platforms/npu/candidates.py) receives one
-host Trie ID per physical row in `select_for_rows`, avoiding a device readback.
+
+For a single-Trie table, the [Ascend runner](../../../vllm_gr/platforms/npu/beam_runner.py)
+checks that every request selects root zero during Prefill. It calls
+`select` directly for all stages without expanding Trie IDs across beams.
+For a multi-Trie table, the [NPU backend](../../../vllm_gr/platforms/npu/candidates.py)
+receives one host Trie ID per physical row in `select_for_rows`, avoiding a
+device readback.
 With compact logits, it groups separated runs of the same Trie into one
 `rec_constrained_topk` batch and restores the original row order in the result.
 Already grouped rows and full-vocabulary logits use contiguous slices.

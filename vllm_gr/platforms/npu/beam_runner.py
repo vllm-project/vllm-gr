@@ -219,7 +219,7 @@ class AscendBeamExecution:
         self._decode_positions: tuple[torch.Tensor, ...] = ()
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
-        self.trie_ids: tuple[int, ...] = ()
+        self.trie_ids: tuple[int, ...] | None = None
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement = None
         self._failed = False
@@ -424,8 +424,15 @@ class AscendBeamExecution:
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
                 if self.constraint_backend is not None:
-                    self._active_version, self._active_backend = self.constraint_backend.acquire()
-                self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
+                    self._active_version, backend = self.constraint_backend.acquire()
+                    self._active_backend = backend
+                    items = metadata.session_init.items
+                    if backend.info.table_metadata.trie_count == 1:
+                        # Root zero is implicit for every beam in this session.
+                        if any(item.trie_id != 0 for item in items):
+                            raise ValueError("trie_id is outside the constraint table")
+                    else:
+                        self.trie_ids = tuple(item.trie_id for item in items)
                 self._prepare_session_inputs(metadata, view)
                 plan = metadata.user_kv_plan
                 result = self.runner.execute_step(
@@ -646,13 +653,15 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                view.expand_per_request(self.trie_ids),
+            selection = ConstraintMetadata(
+                prefixes, temperatures, metadata.stage_index, view.candidate_top_k
             )
+            if self.trie_ids is None:
+                candidates = self._active_backend.select(logits.contiguous(), selection)
+            else:
+                candidates = self._active_backend.select_for_rows(
+                    logits.contiguous(), selection, view.expand_per_request(self.trie_ids)
+                )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -796,7 +805,7 @@ class AscendBeamExecution:
         self._decode_positions = ()
         self._prompt_block_rows = ()
         self._decode_block_table = None
-        self.trie_ids = ()
+        self.trie_ids = None
         version, self._active_version = self._active_version, None
         self._active_backend = None
         if version is not None:

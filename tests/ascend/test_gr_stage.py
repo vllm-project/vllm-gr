@@ -354,9 +354,11 @@ def test_platform_limits_and_eager_stage_receipts(
 class _LeaseTestBackend:
     """A version-specific table and projection for lifecycle-only testing."""
 
-    def __init__(self, digest: str) -> None:
+    def __init__(self, digest: str, *, trie_count: int = 2) -> None:
         self.info = SimpleNamespace(
-            table_metadata=SimpleNamespace(trie_count=2, artifact_digest=digest, vocab_size=8),
+            table_metadata=SimpleNamespace(
+                trie_count=trie_count, artifact_digest=digest, vocab_size=8
+            ),
             max_top_k=4,
             max_rows=16,
             backend="platform",
@@ -364,7 +366,7 @@ class _LeaseTestBackend:
         self.vocab_slice = None
         self.stage_projection = SimpleNamespace(compute_logits=self.project)
         self.projected: list[int] = []
-        self.selected: list[tuple[int, tuple[int, ...]]] = []
+        self.selected: list[tuple[int, tuple[int, ...] | None]] = []
         self.closed = False
         self.fail_sample = False
 
@@ -373,8 +375,18 @@ class _LeaseTestBackend:
         self.projected.append(stage_index)
         return torch.arange(8, dtype=torch.float32).repeat(hidden_states.shape[0], 1)
 
+    def select(self, logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
+        assert self.info.table_metadata.trie_count == 1
+        assert metadata.trie_ids is None
+        return self._select(logits, metadata, None)
+
     def select_for_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
+    ) -> ConstraintOutput:
+        return self._select(logits, metadata, trie_ids)
+
+    def _select(
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...] | None
     ) -> ConstraintOutput:
         from vllm_gr.platforms.npu.candidates import select_unconstrained_candidates
 
@@ -519,22 +531,35 @@ def _lease_test_runner(v: Any, wrapper: Any) -> Any:
     return runner
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "trie_count,roots,prefill,decode",
+    [
+        (1, (0, 0), None, None),
+        (2, (0, 0), (0, 0), (0, 0, 0, 0)),
+        (2, (0, 1), (0, 1), (0, 0, 1, 1)),
+    ],
+)
 def test_online_constraint_reload_keeps_active_table_and_projection_until_retirement(
     native: SimpleNamespace,
+    trie_count: int,
+    roots: tuple[int, int],
+    prefill: tuple[int, ...] | None,
+    decode: tuple[int, ...] | None,
 ) -> None:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 
-    old, new = _LeaseTestBackend("old"), _LeaseTestBackend("new")
+    old = _LeaseTestBackend("old", trie_count=trie_count)
+    new = _LeaseTestBackend("new", trie_count=trie_count)
     wrapper = VersionedConstraintTable(old, loader=lambda _: new, retention_seconds=0)
     runner = _lease_test_runner(native, wrapper)
     execution = runner.beam_execution
-    frames = _stage_frames(native, ("old-batch", "old-member"), 1)
+    frames = _stage_frames(native, ("old-batch", "old-member"), 1, trie_ids=roots)
     try:
         runner.execute_model(frames[0])
         runner.sample_tokens(None)
         old_version = execution._active_version
         assert execution._active_backend is old
-        assert old.projected == [0] and old.selected == [(0, (0, 1))]
+        assert old.projected == [0] and old.selected == [(0, prefill)]
 
         wrapper.reload("new", "v2")
         assert wrapper.get() is new and wrapper.get(old_version) is old
@@ -542,7 +567,7 @@ def test_online_constraint_reload_keeps_active_table_and_projection_until_retire
         runner.sample_tokens(None)
         assert execution._active_backend is old
         assert old.projected == [0, 1]
-        assert old.selected == [(0, (0, 1)), (1, (0, 0, 1, 1))]
+        assert old.selected == [(0, prefill), (1, decode)]
         assert cast(object, new.projected) == new.selected == []
         assert not old.closed
 
@@ -553,11 +578,11 @@ def test_online_constraint_reload_keeps_active_table_and_projection_until_retire
         assert old.closed and execution._active_backend is None
         execution.assert_drained()
 
-        next_frames = _stage_frames(native, ("new-batch", "new-member"), 2)
+        next_frames = _stage_frames(native, ("new-batch", "new-member"), 2, trie_ids=roots)
         runner.execute_model(next_frames[0])
         runner.sample_tokens(None)
         assert execution._active_backend is new
-        assert new.projected == [0] and new.selected == [(0, (0, 1))]
+        assert new.projected == [0] and new.selected == [(0, prefill)]
 
         # A repeated retirement receipt can never release a newer owner.
         runner.execute_model(retire)
@@ -569,6 +594,24 @@ def test_online_constraint_reload_keeps_active_table_and_projection_until_retire
         execution.assert_drained()
     finally:
         execution.close()
+        wrapper.close()
+
+
+def test_single_trie_rejects_nonzero_root_before_forward(native: SimpleNamespace) -> None:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+
+    backend = _LeaseTestBackend("single", trie_count=1)
+    wrapper = VersionedConstraintTable(backend, loader=lambda _: backend)
+    runner = _lease_test_runner(native, wrapper)
+    frames = _stage_frames(native, ("batch", "member"), 1, trie_ids=(0, 1))
+    try:
+        with pytest.raises(ValueError, match="trie_id is outside"):
+            runner.execute_model(frames[0])
+        assert not backend.projected and not backend.selected
+        assert runner.execute_model(_retirement(native, "batch", 1, 5)).gr_retire_result.released
+        runner.beam_execution.assert_drained()
+    finally:
+        runner.beam_execution.close()
         wrapper.close()
 
 
