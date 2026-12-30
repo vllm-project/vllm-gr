@@ -28,6 +28,20 @@ def stage_candidate_width(
     return output_width if candidate_width is None else candidate_width
 
 
+def matches_default_candidate_widths(
+    beam_width: int,
+    dynamic_beam_widths: tuple[int, ...] | None,
+    candidate_width: int | None,
+    per_parent: tuple[int, ...],
+) -> bool:
+    """Check whether omitting an explicit schedule would preserve the requested widths."""
+    retained = dynamic_beam_widths or (beam_width,) * len(per_parent)
+    # A scalar K stays fixed even when the request retains fewer beams.
+    return per_parent == retained and (
+        candidate_width is None or all(w == candidate_width for w in retained)
+    )
+
+
 def per_parent_width_error(
     beam_width: int,
     dynamic_beam_widths: Sequence[int] | None,

@@ -67,6 +67,14 @@ class BeamLimits:
             raise ValueError("Invalid Beam admission max_decode_rows")
 
 
+def candidate_table_limit_error(widths: Sequence[int], max_top_k: int) -> str | None:
+    """Check requested K before clamping it to the number of survivors."""
+    required = max(widths)
+    if required > max_top_k:
+        return f"candidate_width={required} exceeds constraint_table.max_top_k={max_top_k}"
+    return None
+
+
 def beam_limits(config: Any, *, platform: Any = None) -> BeamLimits:
     additional = getattr(config, "additional_config", None) or {}
     fields = additional.get("vllm_gr_limits")

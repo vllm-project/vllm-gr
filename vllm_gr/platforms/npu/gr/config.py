@@ -10,6 +10,7 @@ from vllm_gr.platforms.npu.gr.options import (
     read_execution_options,
     validate_unconstrained_steps,
 )
+from vllm_gr.v1.beam.admission import candidate_table_limit_error
 
 
 def needs_stage_adapter(config) -> bool:
@@ -39,11 +40,9 @@ def resolve_options(config, *, model=None):
         if table.backend not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.PLATFORM):
             raise ValueError("Native Ascend constraints require backend: auto or platform")
         assert table.max_top_k is not None
-        candidate_width = resolve_candidate_width(gr)
-        if candidate_width > table.max_top_k:
-            raise ValueError(
-                f"candidate_width={candidate_width} exceeds constraint_table.max_top_k={table.max_top_k}"
-            )
+        error = candidate_table_limit_error((resolve_candidate_width(gr),), table.max_top_k)
+        if error:
+            raise ValueError(error)
     resolved = dict(options)
     if canonical or gr.beam_sid_stage_vocab:
         enabled = gr.deployment.npu_stage_lm_head

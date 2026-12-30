@@ -27,7 +27,7 @@ from tests.v1.engine.test_gr_admission_queue import core as _admission_core_fixt
 from tests.v1.engine.test_gr_admission_queue import (
     scheduler as _admission_scheduler_fixture,
 )
-from vllm_gr.config import GRConfig
+from vllm_gr.config import GRConfig, gr_config_from_mapping
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2 as pb
 from vllm_gr.entrypoints.grpc.generated import vllm_engine_pb2_grpc as rpc
 from vllm_gr.entrypoints.grpc.serving import BeamVllmEngineServicer
@@ -285,6 +285,144 @@ def test_grpc_beam_deployment_defaults(override_schedule: bool, override_result:
     assert batch.beam_params.dynamic_beam_widths == ((4, 3, 3) if override_schedule else (4, 2, 2))
     assert batch.beam_params.per_parent_beam_widths == (4, 2, 1)
     assert batch.output_options.num_return_sequences == (2 if override_result else 1)
+
+
+def _npu_servicer(monkeypatch: pytest.MonkeyPatch, **widths: list[int]) -> BeamVllmEngineServicer:
+    import vllm_gr.platforms
+    from tests.entrypoints.beam_search.test_beam_search_input_processor import (
+        _canonical_gr_config,
+    )
+    from tests.helpers.gr_config import test_platform
+
+    platform = test_platform("npu")
+    monkeypatch.setattr(vllm_gr.platforms, "get_current_gr_platform", lambda **kw: platform)
+    config = _canonical_gr_config(backend="npu")
+    config["gr"].update(widths)
+    runtime = engine()
+    runtime.vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": config}, device_config=SimpleNamespace(device="npu")
+    )
+    publish_test_limits(runtime.vllm_config, "npu")
+    return BeamVllmEngineServicer(runtime, 0.0)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_per_parent_widths_use_resolved_retained_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.exceptions import VLLMValidationError
+
+    servicer = _npu_servicer(monkeypatch, beam_width=[2, 4, 4], candidate_width=[2, 4, 4])
+    inherited, explicit = message(0), message(1)
+    for request in (inherited, explicit):
+        request.sampling_params.n = request.beam_search.beam_width = 4
+        request.beam_search.per_parent_beam_widths.extend([2, 2, 1])
+    explicit.beam_search.dynamic_beam_widths.extend([2, 4, 4])
+
+    batch, _ = servicer.build_batch([inherited, explicit])
+    assert batch.beam_params.dynamic_beam_widths == (2, 4, 4)
+    assert batch.beam_params.per_parent_beam_widths == (2, 2, 1)
+
+    inherited.beam_search.per_parent_beam_widths[0] = 4
+    with pytest.raises(VLLMValidationError, match="first retained width"):
+        servicer.build_batch([inherited])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_mixed_uniform_per_parent_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    servicer = _npu_servicer(monkeypatch)
+    omitted, explicit = message(0), message(1)
+    default_batch, _ = servicer.build_batch([omitted])
+    assert default_batch.beam_params.per_parent_beam_widths is None
+    explicit.beam_search.per_parent_beam_widths.extend([2, 2, 2])
+    for requests in ([omitted, explicit], [explicit, omitted]):
+        batch, _ = servicer.build_batch(requests)
+        assert batch.beam_params.per_parent_beam_widths == (2, 2, 2)
+
+    explicit.beam_search.per_parent_beam_widths[2] = 1
+    with pytest.raises(ValueError, match="identical beam/output options"):
+        servicer.build_batch([omitted, explicit])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_scalar_candidates_stay_fixed_when_retained_width_shrinks() -> None:
+    from tests.entrypoints.beam_search.test_beam_search_input_processor import (
+        _canonical_gr_config,
+    )
+
+    runtime = engine()
+    runtime.vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": _canonical_gr_config()},
+        device_config=SimpleNamespace(device="cuda"),
+    )
+    publish_test_limits(runtime.vllm_config, "cuda")
+    servicer = BeamVllmEngineServicer(runtime, 0.0)
+    omitted, explicit = message(0), message(1)
+    for request in (omitted, explicit):
+        request.beam_search.dynamic_beam_widths.extend([2, 1, 1])
+    default_batch, _ = servicer.build_batch([omitted])
+    assert default_batch.beam_params.candidate_width == 2
+    explicit.beam_search.per_parent_beam_widths.extend([2, 1, 1])
+    with pytest.raises(ValueError, match="identical beam/output options"):
+        servicer.build_batch([omitted, explicit])
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("method", ["Generate", "GenerateBatch"])  # type: ignore[misc]
+def test_grpc_cuda_per_parent_table_limit_before_submission(method: str) -> None:
+    from tests.entrypoints.beam_search.test_beam_search_input_processor import (
+        _canonical_gr_config,
+    )
+
+    async def run() -> None:
+        async with connection() as (stub, backend, submitted, servicer):
+            config = _canonical_gr_config(backend="cuda")
+            config["gr"].update(beam_width=[2, 8, 8], candidate_width=[2, 4, 1])
+            config["gr"]["constraint_table"]["max_top_k"] = 4
+            gr_config_from_mapping(config).write_to_vllm_config(backend.vllm_config)
+            request = message()
+            request.sampling_params.n = request.beam_search.beam_width = 8
+            request.beam_search.per_parent_beam_widths.extend([2, 5, 1])
+
+            async def invoke() -> None:
+                if method == "Generate":
+                    _ = [reply async for reply in stub.Generate(request, timeout=5)]
+                else:
+                    await stub.GenerateBatch(pb.BatchGenerateRequest(requests=[request]), timeout=5)
+
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await invoke()
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "constraint_table.max_top_k=4" in caught.value.details()
+            assert not submitted and not servicer._beam_tasks
+
+            request.beam_search.per_parent_beam_widths[1] = 4
+            await invoke()
+            assert len(submitted) == 1
+            assert submitted[0].beam_params.per_parent_beam_widths == (2, 4, 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_npu_per_parent_widths(monkeypatch: pytest.MonkeyPatch) -> None:
+    servicer = _npu_servicer(monkeypatch, candidate_width=[2, 2, 1])
+    first, second = message(0), message(1)
+    for request in (first, second):
+        request.beam_search.per_parent_beam_widths.extend([2, 1, 1])
+    decoded = pb.GenerateRequest.FromString(first.SerializeToString())
+    batch, _ = servicer.build_batch([decoded, second])
+    assert batch.beam_params.per_parent_beam_widths == (2, 1, 1)
+
+    default_batch, _ = servicer.build_batch([message(2)])
+    assert default_batch.beam_params.per_parent_beam_widths == (2, 2, 1)
+
+    second.beam_search.per_parent_beam_widths[1] = 2
+    with pytest.raises(ValueError, match="identical beam/output options"):
+        servicer.build_batch([decoded, second])
+    second.beam_search.per_parent_beam_widths[1] = 5
+    with pytest.raises(ValueError, match="max_top_k|workspace capacity"):
+        servicer.build_batch([second])
 
 
 @pytest.mark.parametrize("result_width", [None, 1, 2])  # type: ignore[misc]
