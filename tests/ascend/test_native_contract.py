@@ -549,6 +549,30 @@ def test_load_model_rejects_non_worker_device(native: SimpleNamespace, device: s
     assert worker.device is None
 
 
+@pytest.mark.parametrize("enable_mxfp8", [False, True])  # type: ignore[misc]
+def test_a2_moe_load_checks_mxfp8_support_before_allocating_weights(
+    native: SimpleNamespace, enable_mxfp8: bool
+) -> None:
+    native.config.model_config.hf_config.model_type = "qwen3_moe"
+    native.config.additional_config["ascend_gr"] = {"enable_moe_mxfp8": enable_mxfp8}
+    worker = make_worker(native)
+    worker.init_device()
+    try:
+        if enable_mxfp8:
+            with pytest.raises(ValueError, match="MXFP8 MoE requires Ascend 950"):
+                worker.load_model()
+            native.loader.get_model_loader.assert_not_called()
+            native.native_loader.create_model.assert_not_called()
+            native.native_loader.load_weights.assert_not_called()
+        else:
+            worker.load_model()
+            native.native_loader.create_model.assert_called_once()
+            native.native_loader.load_weights.assert_called_once()
+            assert worker.get_model() is native.model
+    finally:
+        worker.shutdown()
+
+
 def test_worker_memory_cleanup_and_device_sync(native: SimpleNamespace) -> None:
     worker = make_worker(native)
     worker.synchronize_device()

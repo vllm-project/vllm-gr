@@ -154,6 +154,25 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
 
+## Ascend MXFP8 routed experts
+
+For single-rank Qwen3 MoE Beam inference on Ascend 950, pass the Ascend
+backend option when constructing the engine:
+
+```python
+llm = GRLLM(
+    model="Qwen/Qwen3-30B-A3B",
+    dtype="bfloat16",
+    gr={},
+    additional_config={"ascend_gr": {"enable_moe_mxfp8": True}},
+)
+```
+
+The option is off by default. It loads an unquantized BF16 checkpoint and
+packs the routed expert weights as MXFP8 during model loading. The expert
+matmuls use MXFP8 weights and activations and return BF16 results to the
+model. To change this option or load new weights, start a fresh engine.
+
 ## Model compilation
 
 To disable automatic model compilation without setting `enforce_eager`, use

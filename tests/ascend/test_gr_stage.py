@@ -731,6 +731,7 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
     for options, message in (
         ({"sid_stage_vocab": True}, "Unknown Ascend"),
         ({"enable_static_kernel": 1}, "must be a boolean"),
+        ({"enable_moe_mxfp8": "true"}, "must be a boolean"),
         ({"stage_lm_head": False}, r"ascend_gr\.stage_lm_head has moved to gr\.npu_stage_lm_head"),
         ({"decode_graph_widths": [2, 4]}, "Unknown Ascend"),
         ({"bsnd_capture_specs": "128,1"}, "Unknown Ascend"),
@@ -739,6 +740,54 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
         config.additional_config["ascend_gr"] = options
         with pytest.raises(ValueError, match=message):
             native.resolve_options(config)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "model_type,dtype,quantization,world_size,supported",
+    [
+        ("qwen3_moe", torch.bfloat16, None, 1, True),
+        ("qwen3", torch.bfloat16, None, 1, False),
+        ("qwen3_moe", torch.float16, None, 1, False),
+        ("qwen3_moe", torch.bfloat16, "fp8", 1, False),
+        ("qwen3_moe", torch.bfloat16, None, 2, False),
+    ],
+)
+def test_ascend_mxfp8_moe_option_requires_eligible_model(
+    native: SimpleNamespace,
+    model_type: str,
+    dtype: torch.dtype,
+    quantization: str | None,
+    world_size: int,
+    supported: bool,
+) -> None:
+    from vllm_gr.config import GRConfig
+
+    options = {"enable_moe_mxfp8": True}
+    config = SimpleNamespace(
+        additional_config={"ascend_gr": options},
+        parallel_config=SimpleNamespace(world_size=world_size),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type),
+            dtype=dtype,
+            quantization=quantization,
+        ),
+    )
+    GRConfig(beam_max_width=4, beam_max_decode_steps=3).write_to_vllm_config(config)
+    if supported:
+        assert native.resolve_options(config) == options
+    else:
+        with pytest.raises(ValueError, match="unquantized BF16 Qwen3 MoE"):
+            native.resolve_options(config)
+
+
+def test_ascend_mxfp8_moe_weight_reload_requires_fresh_engine(
+    native: SimpleNamespace,
+) -> None:
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={"ascend_gr": {"enable_moe_mxfp8": True}}),
+    )
+    with pytest.raises(NotImplementedError, match="requires a fresh engine"):
+        native.AscendModelRunner.reload_weights(runner)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

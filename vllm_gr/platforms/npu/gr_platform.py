@@ -32,13 +32,23 @@ def resolve_options(config, *, model=None):
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
     if not isinstance(options, Mapping) or options.keys() - {
+        "enable_moe_mxfp8",
         "enable_static_kernel",
         "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in ("enable_static_kernel", "enable_super_kernel", "enable_moe_mxfp8"):
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
+    if options.get("enable_moe_mxfp8"):
+        model_config = config.model_config
+        if (
+            config.parallel_config.world_size != 1
+            or model_config.hf_text_config.model_type != "qwen3_moe"
+            or model_config.dtype != torch.bfloat16
+            or model_config.quantization is not None
+        ):
+            raise ValueError("Ascend MXFP8 MoE requires single-rank unquantized BF16 Qwen3 MoE")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
     if (
         gr.deployment.beam_width is None
