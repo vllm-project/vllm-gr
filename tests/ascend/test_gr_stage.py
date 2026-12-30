@@ -1207,3 +1207,22 @@ def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)
     assert xllm.custom_ops() is None
     assert xllm.has_op("rec_constrained_topk") is False
+
+
+def test_ascend_rejects_cuda_fused_beam_decode(native: SimpleNamespace) -> None:
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+
+    config = SimpleNamespace(
+        additional_config={},
+        use_v2_model_runner=True,
+        attention_config=SimpleNamespace(backend=None, backend_per_kind={}),
+    )
+    GRConfig(
+        attention_backend=GRAttentionBackend.CUSTOM,
+        beam_max_width=4,
+        enable_fused_beam_decode=True,
+        beam_decode_strict=True,
+    ).write_to_vllm_config(config)
+
+    with pytest.raises(ValueError, match="Fused Beam decode requires CUDA"):
+        native.AscendGRPlatform().check_and_update_gr_config(config)

@@ -220,3 +220,11 @@ class UnspecifiedGRPlatform(GRPlatform):
     """Import and CLI support without an available GR execution platform."""
 
     device_type = "cpu"
+
+
+def validate_fused_beam_decode_platform(config: VllmConfig, platform_name: str) -> None:
+    """Reject the CUDA-only fused Beam Decode option on other platforms."""
+    from vllm_gr.config import GRConfig
+
+    if GRConfig.from_vllm_config(config).enable_fused_beam_decode and platform_name != "CUDA":
+        raise ValueError("Fused Beam decode requires CUDA")

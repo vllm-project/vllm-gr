@@ -16,7 +16,7 @@ from vllm_gr.config import GRConfig, resolve_candidate_width
 from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
 from vllm_gr.platforms.errors import GRDeviceRequestError
-from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.platforms.interface import GRPlatform, validate_fused_beam_decode_platform
 
 from .admission import candidate_capacity, validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
@@ -90,6 +90,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
+        validate_fused_beam_decode_platform(config, "Ascend")
         resolve_options(config)
 
     def validate_user_kv_startup(self, config) -> None:
