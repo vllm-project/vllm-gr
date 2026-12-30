@@ -1,0 +1,8 @@
+The Ascend C kernel and host registration in op_kernel/ and op_host/ are
+adapted from xLLM-AI/xllm-ops, commit 85fa665ada73a8a800c5c49f7faa2210bc5c9260.
+The operator registration and kernel entry have vLLM-GR-specific names and
+the host tiling diagnostics use standard error.
+
+Huawei source files citing the CANN Open Software License Agreement, version
+2.0, are covered by the accompanying LICENSE. The TileLang helper retains
+its license and notice under op_kernel/third_party/tilelang/.
