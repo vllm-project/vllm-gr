@@ -112,6 +112,13 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
+    quantization = getattr(native_args, "quantization", None)
+    if effective_gr_config.beam_max_width is not None:
+        quantization_config = getattr(native_args, "quantization_config", None)
+        if quantization_config is not None:
+            from vllm_gr.config.execution import validate_beam_quantization_config
+
+            validate_beam_quantization_config(quantization, quantization_config)
     service = get_current_gr_platform()
     # Publish the worker's actual capability to the shared admission path.
     if service.requires_beam_only and not effective_gr_config.deployment.beam_only:

@@ -15,7 +15,7 @@
       "graph_replay_verified": false
     },
     "settings": {
-      "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+      "benchmark_driver_sha256": "9bfc8148b5dcb29aa635f9afec44904819acd181ed901d54b9e93787cd8a09d5",
       "model": "OpenOneRec/OneRec-1.7B",
       "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
       "input_tokens_including_sid_begin": 1024,
@@ -61,7 +61,8 @@
         "p90": 335.9104466,
         "cv_percent": 0.6462994068722827
       }
-    }
+    },
+    "timing_protocol": "beam-compact-decode-sync-v1"
   },
   "calibration": {
     "aggregation": "arithmetic_mean_of_run_statistics",
@@ -81,7 +82,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "9bfc8148b5dcb29aa635f9afec44904819acd181ed901d54b9e93787cd8a09d5",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -193,7 +194,8 @@
             "p90": 333.69792739999997,
             "cv_percent": 0.6493718796344901
           }
-        }
+        },
+        "timing_protocol": "beam-compact-decode-sync-v1"
       },
       {
         "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
@@ -210,7 +212,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "9bfc8148b5dcb29aa635f9afec44904819acd181ed901d54b9e93787cd8a09d5",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -322,7 +324,8 @@
             "p90": 328.68715940000004,
             "cv_percent": 0.5399923444389452
           }
-        }
+        },
+        "timing_protocol": "beam-compact-decode-sync-v1"
       },
       {
         "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
@@ -339,7 +342,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "9bfc8148b5dcb29aa635f9afec44904819acd181ed901d54b9e93787cd8a09d5",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -451,7 +454,8 @@
             "p90": 339.54697,
             "cv_percent": 0.906921778333287
           }
-        }
+        },
+        "timing_protocol": "beam-compact-decode-sync-v1"
       },
       {
         "commit": "618c7df2085139d50a5b11a0fb76def9596b17fd",
@@ -468,7 +472,7 @@
           "graph_replay_verified": false
         },
         "settings": {
-          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "benchmark_driver_sha256": "9bfc8148b5dcb29aa635f9afec44904819acd181ed901d54b9e93787cd8a09d5",
           "model": "OpenOneRec/OneRec-1.7B",
           "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
           "input_tokens_including_sid_begin": 1024,
@@ -580,7 +584,8 @@
             "p90": 341.7097296,
             "cv_percent": 0.48891162508240843
           }
-        }
+        },
+        "timing_protocol": "beam-compact-decode-sync-v1"
       }
     ]
   },

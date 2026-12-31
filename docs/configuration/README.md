@@ -271,6 +271,33 @@ in Python or `--data-parallel-backend mp` on the CLI). GR Beam and
 `CUSTOM` attention reject the Ray data parallel backend even at DP=1.
 The native Ray actor bypasses GR worker readiness checks, engine controls
 and session dispatch. This also affects `CUSTOM` engines with Beam disabled.
+### Quantization
+
+Asynchronous scheduling accepts two native vLLM online FP8 W8A8 methods on CUDA
+and supported ROCm MI3xx GPUs.
+`quantization: fp8` uses per-tensor weight scales and
+`quantization: fp8_per_channel` uses per-output-channel weight scales. Both
+require an FP16 or BF16 checkpoint and quantize activations at runtime. The LM
+head and KV cache stay in the model dtype, so leave `kv-cache-dtype` at `auto`.
+NVIDIA CUDA devices must have compute capability 8.9 or newer. The `marlin`
+linear backend is rejected because it can select a weight-only W8A16 kernel.
+Ascend Beam requires an unquantized model.
+
+Omit `quantization_config` with `fp8`. With `fp8_per_channel`, use the
+`quantization_config.ignore` list to keep selected layers unquantized. Fused
+projections such as `qkv_proj` and `gate_up_proj` must match as a whole.
+
+```python
+GRLLM(
+    model=...,
+    quantization="fp8_per_channel",
+    quantization_config={"ignore": ["model.layers.0.*", "model.layers.27.*"]},
+)
+```
+
+Post-training FP8 changes Beam scores. Run the
+[OneRec accuracy benchmark](../benchmarking/accuracy.md) before serving a
+quantized model.
 
 ### Beam graph execution
 
