@@ -260,8 +260,16 @@ The adapter scopes each hook to the caller that needs it.
   User KV bypasses native publication, including `cache_blocks_on_free` on
   each group. Ordinary requests retain native behavior.
 
-The adapter supplies computed blocks and retries allocation after the
-directory reclaims idle history. If an idle hit pins unused pages and blocks
+The [Prefill planner](../../vllm_gr/v1/core/prefill_planner.py) uses the native
+hybrid estimate for startup, admission and cold retries. Startup releases the
+probe request from every group on exit. Each attempt keeps its hit layout,
+Decode extent and detached checkpoint reservation together. The batch counts
+shared pins once, separately from new blocks and native copy-on-write costs.
+The adapter checks the directory epoch and source identity before allocation.
+A stale attempt yields to a new plan on the next pass.
+
+The adapter retries allocation after the directory reclaims idle history.
+If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one
 cold Prefill on the next schedule. A hybrid hit also pins the blocks that it
 copies. If it exceeds the whole pool but a full Prefill fits, the scheduler

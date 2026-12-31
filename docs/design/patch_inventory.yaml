@@ -190,10 +190,13 @@ patches:
   backend_id: null
   owner: vllm_gr/v1/core/native_kv_adapter.py, vllm_gr/v1/core/sched/gr_scheduler.py,
     vllm_gr/v1/core/sched/beam_async_scheduler.py
-  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
+  shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py,
+    vllm_gr/v1/core/user_kv_cache.py, vllm_gr/v1/core/prefill_planner.py
   installer: guard_coordinator_cache, NativeKVAdapter.allocation and install_prompt_cache_guard
   activation: GRSchedulerMixin.schedule scopes the coordinator guard to the scheduling pass.
-    During gr_admission the adapter supplies computed blocks and retries allocation after idle eviction.
+    Startup probes use the same Prefill planner and release their per-group request tables on exit.
+    During gr_admission the adapter consumes the planned hit and reservation, revalidates the source
+    and epoch before allocation, and retries allocation after idle eviction.
     The manager and group guards installed at Beam session registration persist through async output and free.
     If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
@@ -216,6 +219,9 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_reset_waits_for_managed_session_retirement
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_counts_each_state_checkpoint_once
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_startup_leaves_no_native_requests
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_replans_after_stale_lookup
   process_roles:
   - engine_core
   target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks,

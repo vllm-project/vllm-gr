@@ -306,6 +306,8 @@ def test_native_kv_adapter_contracts() -> None:
         assert _parameter_names(cls.cache_blocks) == ["self", "request", "num_computed_tokens"]
     for cls in (SingleTypeKVCacheManager, MambaManager):
         assert _parameter_names(cls.cache_blocks_on_free) == ["self", "request"]
+        # Startup drops only the synthetic request from each native group.
+        inspect.signature(cls.free).bind(None, "probe")
 
     # Check the arguments Beam supplies while allowing unrelated optional parameters.
     inspect.signature(KVCacheManager.allocate_slots).bind(

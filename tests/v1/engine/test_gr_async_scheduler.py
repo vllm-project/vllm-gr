@@ -57,10 +57,11 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRWorkerResult,
 )
+from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlan
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
-    _first_prefill_cache_pins,
     _gr_session_ready_to_finalize,
+    _plan_first_prefill,
     _release_owner,
     abort_gr_session,
     add_gr_session,
@@ -299,14 +300,16 @@ def test_hybrid_prefill_leases_all_groups_and_publishes_only_full_attention(
     native.num_computed_tokens = 0
     session = _add_scheduled_session(scheduler, make_batch_request(1))
     busy = pool.get_new_blocks(1)
-    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    assert _plan_first_prefill(scheduler, session, None) is None
     pool.free_blocks(busy)
-    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    batch = _plan_first_prefill(scheduler, session, None)
+    assert batch is not None and not batch.pins
 
     groups = manager.coordinator.allocate_new_blocks(native.request_id, 3, 3)
     blocks = [group[0] for group in groups]
     scheduler.running = [native]
-    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    batch = _plan_first_prefill(scheduler, session, None)
+    assert batch is not None and not batch.pins
     native.num_computed_tokens = 3
     scheduled = _scheduler_output()
     metadata = attach_gr_stage_metadata(scheduler, scheduled, session)
@@ -340,9 +343,10 @@ def test_hybrid_batch_pins_distinct_native_groups_until_aborted_prefill_drains()
         )
     session = _add_scheduled_session(scheduler, request)
     busy = pool.get_new_blocks(1)
-    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    assert _plan_first_prefill(scheduler, session, None) is None
     pool.free_blocks(busy)
-    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    batch = _plan_first_prefill(scheduler, session, None)
+    assert batch is not None and not batch.pins
 
     blocks = []
     expected = []
@@ -388,9 +392,10 @@ def test_hybrid_decode_reserves_lookahead_and_holds_all_groups_until_abort_drain
         scheduler, make_batch_request(3, prompt_token_ids=list(range(15)))
     )
     busy = manager.block_pool.get_new_blocks(1)
-    assert _first_prefill_cache_pins(scheduler, session, None) is None
+    assert _plan_first_prefill(scheduler, session, None) is None
     manager.block_pool.free_blocks(busy)
-    assert _first_prefill_cache_pins(scheduler, session, None) == ()
+    batch = _plan_first_prefill(scheduler, session, None)
+    assert batch is not None and not batch.pins
     with gr_admission(scheduler):
         allocated = manager.allocate_slots(native, num_new_tokens=15, has_scheduled_reqs=False)
     assert [len(group) for group in allocated.blocks] == [1, 2, 1]
@@ -622,6 +627,54 @@ def test_hybrid_user_kv_startup_requires_room_for_one_history() -> None:
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("num_blocks", [10, 11], ids=["one-block-short", "fits"])
+def test_hybrid_user_kv_startup_leaves_no_native_requests(num_blocks: int) -> None:
+    # At 80 tokens the history pins five full pages and two states. Reuse
+    # needs one more page and two final states. Populate also needs ten blocks.
+    scheduler = _hybrid_scheduler(
+        moe=False, user_kv=True, num_blocks=num_blocks, checkpoint_alignment=80
+    )
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    with (
+        pytest.raises(ValueError, match="needs 10 native KV blocks")
+        if num_blocks == 10
+        else nullcontext()
+    ):
+        init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+    manager = scheduler.kv_cache_manager
+    assert all(not group.req_to_blocks for group in manager.coordinator.single_type_managers)
+    assert manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_startup_cleans_up_after_estimator_failure() -> None:
+    scheduler = _hybrid_scheduler(moe=False, user_kv=True, num_blocks=20)
+    manager = scheduler.kv_cache_manager
+    coordinator = manager.coordinator
+    estimate = coordinator.get_num_blocks_to_allocate
+
+    def fail_on_reuse(**kwargs):
+        count = estimate(**kwargs)
+        if kwargs["total_computed_tokens"]:
+            raise RuntimeError("reuse probe failed")
+        return count
+
+    coordinator.get_num_blocks_to_allocate = fail_on_reuse
+    engine = SimpleNamespace(
+        scheduler=scheduler,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
+    )
+    with pytest.raises(RuntimeError, match="reuse probe failed"):
+        init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+    assert all(not group.req_to_blocks for group in coordinator.single_type_managers)
+    assert manager.block_pool.get_num_free_blocks() == 19
+    assert not hasattr(scheduler, "_gr_user_kv_cache")
+
+
+@pytest.mark.l1
 @pytest.mark.parametrize("num_blocks", [7, 20])
 def test_hybrid_user_kv_smallest_limits_save_and_reuse_a_history(num_blocks: int) -> None:
     scheduler, cache = _hybrid_user_kv(num_blocks, max_blocks=3, max_model_len=11)
@@ -763,6 +816,92 @@ def test_hybrid_user_kv_runs_cold_when_only_the_hit_exceeds_capacity(
 
 
 @pytest.mark.l1
+def test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit() -> None:
+    scheduler, cache = _hybrid_user_kv(14)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    history = list(range(24))
+    _save_hybrid_history(scheduler, [*history, 1, 2], history)
+    (saved,) = cache._entries.values()
+    session, native = _submit_hybrid_prefill(scheduler, "reuse", list(range(80)), history)
+
+    # Four pins, three partial-block copies, four new pages including
+    # Decode lookahead and two final states exactly fill the 13 usable blocks.
+    busy = pool.get_new_blocks(1)
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens == 0
+    assert not session.terminal_result_pending and not session.user_kv.retry_cold_prefill
+    assert all(block.ref_cnt == 1 for block in saved.blocks)
+    pool.free_blocks(busy)
+
+    coordinator = manager.coordinator
+    estimate = Mock(wraps=coordinator.get_num_blocks_to_allocate)
+    coordinator.get_num_blocks_to_allocate = estimate
+    assert _allocate_submitted_prefill(scheduler, session, native) == 24
+    admission, allocation = estimate.call_args_list
+    assert admission.kwargs["new_computed_blocks"] is allocation.kwargs["new_computed_blocks"]
+    for attempt in (admission, allocation):
+        assert attempt.kwargs["num_tokens"] == 82
+        assert attempt.kwargs["num_tokens_main_model"] == 80
+    assert pool.get_num_free_blocks() == 0
+    copies, retained = manager.take_kv_cache_block_copies()
+    assert {copy.src_block_id for copy in copies} == {
+        block.block_id for block in (saved.pages[-1], *saved.states)
+    }
+    pool.free_blocks(retained)
+    _finish_hybrid_request(scheduler, session, native)
+    assert all(block.ref_cnt == 1 for block in saved.blocks)
+    assert cache.evict_idle() and pool.get_num_free_blocks() == 13
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("invalidate", ["replace", "reset"])
+def test_hybrid_user_kv_replans_after_stale_lookup(invalidate: str) -> None:
+    scheduler, cache = _hybrid_user_kv(20)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    history = list(range(24))
+    prompt = [*history, 1, 2]
+    if invalidate == "replace":
+        _save_hybrid_history(scheduler, prompt, history)
+    operation = "reuse" if invalidate == "replace" else "populate"
+    session, native = _submit_hybrid_prefill(scheduler, operation, prompt, history)
+    state = session.user_kv
+    allocate = Mock(wraps=manager.allocate_slots)
+    manager.allocate_slots = allocate
+    with gr_admission(scheduler):
+        blocks, computed, _ = manager.get_computed_blocks(native)
+        if invalidate == "replace":
+            # Equal contents and the same pins, but a different published snapshot.
+            assert computed == 24
+            cache._entries[state.key] = replace(state.source)
+        else:
+            assert computed == 0
+            assert cache.reset(manager.reset_prefix_cache)
+        assert (
+            manager.allocate_slots(
+                native,
+                len(prompt) - computed,
+                new_computed_blocks=blocks,
+                num_new_computed_tokens=computed,
+            )
+            is None
+        )
+    allocate.assert_not_called()
+    assert not state.checkpoints and not state.retry_cold_prefill
+    assert not session.terminal_result_pending
+    assert pool.get_num_free_blocks() == 19 - cache._resident_blocks
+    assert _allocate_submitted_prefill(scheduler, session, native) == computed
+    if invalidate == "replace":
+        pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    else:
+        pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert cache.reset(manager.reset_prefix_cache)
+    assert pool.get_num_free_blocks() == 19
+
+
+@pytest.mark.l1
 @pytest.mark.parametrize("reason", ["kv-capacity", "token-budget", "borrowed-history"])
 def test_hybrid_user_kv_keeps_history_when_cold_prefill_cannot_run(reason: str) -> None:
     scheduler, cache = _hybrid_user_kv(13)
@@ -783,6 +922,24 @@ def test_hybrid_user_kv_keeps_history_when_cold_prefill_cannot_run(reason: str) 
 
 
 @pytest.mark.l1
+def test_prefill_batch_counts_shared_and_held_pages_once() -> None:
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    shared, held = pool.get_new_blocks(2)
+    hit = KVCacheBlocks(([shared, held],))
+    first = PrefillPlan("first", 33, 2, 32, native_blocks=1, hit=hit)
+    second = replace(first, request_id="second")
+    running = PrefillPlan("running", 17, 2, 16, native_blocks=1, held_ids=(held.block_id,))
+    batch = PrefillBatch([first, second, running])
+    assert batch.query_tokens == 3 and batch.new_blocks == 3
+    assert batch.pins == (shared, held) and batch.total_blocks == 5
+    assert batch.required_free_blocks == 3
+    pool.free_blocks([shared])
+    # Pinning the shared free page now consumes one free slot for the whole batch.
+    assert batch.required_free_blocks == 4 and batch.total_blocks == 5
+    pool.free_blocks([held])
+
+
+@pytest.mark.l1
 def test_single_request_waits_for_transient_watermark_capacity() -> None:
     scheduler = _scheduler()
     owner = _add_scheduled_session(scheduler, make_batch_request())
@@ -795,9 +952,10 @@ def test_single_request_waits_for_transient_watermark_capacity() -> None:
         watermark_blocks=1,
         prefix_cache_lookup_enabled=lambda _: False,
     )
-    assert _first_prefill_cache_pins(scheduler, owner, None) is None
+    assert _plan_first_prefill(scheduler, owner, None) is None
     scheduler.running.clear()
-    assert _first_prefill_cache_pins(scheduler, owner, None) == ()
+    batch = _plan_first_prefill(scheduler, owner, None)
+    assert batch is not None and not batch.pins
 
 
 @pytest.mark.l1

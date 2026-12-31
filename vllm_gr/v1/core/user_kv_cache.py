@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreRequest
 
     from vllm_gr.config.models import UserKVConfig
+    from vllm_gr.v1.core.prefill_planner import PrefillPlan
 
 _UserKey = tuple[str, str | None, str]
 
@@ -167,15 +168,14 @@ class UserKVCache:
         )
         return blocks, state.computed_tokens, 0
 
-    def num_checkpoint_blocks(self, state: UserKVSessionState) -> int:
-        """Blocks that Prefill needs in addition to the request's own native blocks."""
-        return len(self.layout.state_group_ids) if state.ref.operation == "populate" else 0
-
-    def reserve_checkpoints(self, state: UserKVSessionState, request_id: str) -> None:
-        """Ask native Prefill to export the recurrent states at the end of the history."""
-        assert state.source is None and not state.checkpoints
-        state.checkpoints = native_kv_adapter.reserve_checkpoints(
-            self.manager, request_id, self.layout.state_group_ids, state.saved_tokens
+    def is_current(self, state: UserKVSessionState, plan: PrefillPlan) -> bool:
+        """A fresh epoch or a replaced history invalidates an outstanding attempt."""
+        return (
+            plan.epoch == self.epoch == state.epoch
+            and plan.source is state.source
+            and (plan.source is None or self._entries.get(state.key) is plan.source)
+            and plan.computed_tokens == state.computed_tokens
+            and plan.checkpoint_tokens == state.saved_tokens
         )
 
     def record_hit(self, state: UserKVSessionState) -> None:

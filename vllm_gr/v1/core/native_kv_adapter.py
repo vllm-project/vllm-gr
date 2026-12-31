@@ -9,19 +9,21 @@ pass. Lookup, allocation and coordinator overrides belong to one pass.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
 
+    from vllm_gr.v1.core.prefill_planner import PrefillPlan
     from vllm_gr.v1.core.sched.beam_session import GRSessionState
-    from vllm_gr.v1.core.user_kv_cache import UserKVCache
+    from vllm_gr.v1.core.user_kv_cache import HistoryLayout, UserKVCache
 
 
 @contextmanager
@@ -70,6 +72,27 @@ def get_num_hybrid_blocks_to_allocate(
             prefill_end=num_prompt_tokens,
             num_prompt_tokens=num_prompt_tokens,
         )
+
+
+@contextmanager
+def startup_probe(manager: KVCacheManager) -> Iterator[str]:
+    """Native Mamba estimates materialize an empty request table even on a miss."""
+    request_id = f"user-kv-startup-{uuid4().hex}"
+    try:
+        yield request_id
+    finally:
+        for native in manager.coordinator.single_type_managers:
+            native.free(request_id)
+
+
+def probe_history_blocks(
+    manager: KVCacheManager, layout: HistoryLayout, pages: int
+) -> KVCacheBlocks:
+    """Model pinned pages and final states without borrowing from the live pool."""
+    blocks = [
+        KVCacheBlock(block_id=i + 1, ref_cnt=1) for i in range(pages + len(layout.state_group_ids))
+    ]
+    return history_blocks(manager, layout.attention_group_id, blocks[:pages], tuple(blocks[pages:]))
 
 
 def history_blocks(
@@ -166,7 +189,7 @@ class NativeKVAdapter:
         cache: UserKVCache | None,
         *,
         hybrid: bool,
-        planned_prefill: bool = False,
+        plans: Mapping[str, PrefillPlan] | None = None,
     ) -> None:
         self.manager = manager
         self.owner = owner
@@ -177,7 +200,10 @@ class NativeKVAdapter:
         assert self.user_kv is None or cache is not None
         self.managed_id = request_ids[0] if self.user_kv is not None else None
         self.hybrid_caching = hybrid and cache is not None and owner is not None
-        self.planned_prefill = planned_prefill
+        self.plans = plans
+        # A fresh managed miss has an explicit empty hit. Held requests use native tables.
+        plan = plans[self.managed_id] if plans is not None and self.managed_id is not None else None
+        self.user_plan = plan if plan is not None and plan.hit is not None else None
         self.failed_prefill = False
 
     @contextmanager
@@ -186,7 +212,9 @@ class NativeKVAdapter:
         manager = self.manager
         self._allocate = manager.allocate_slots
         self._lookup = (
-            manager.get_computed_blocks if self.planned_prefill or self.hybrid_caching else None
+            manager.get_computed_blocks
+            if self.user_plan is not None or self.hybrid_caching
+            else None
         )
         try:
             if self._lookup is not None:
@@ -201,9 +229,12 @@ class NativeKVAdapter:
     def _computed_blocks(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int]:
-        if self.planned_prefill and request.request_id == self.managed_id:
-            assert self.cache is not None and self.user_kv is not None
-            return self.cache.computed_blocks(self.user_kv)
+        plan = self.user_plan
+        if plan is not None and request.request_id == self.managed_id:
+            assert self.cache is not None and self.user_kv is not None and plan.hit is not None
+            if not self.cache.is_current(self.user_kv, plan):
+                return self.manager.empty_kv_cache_blocks, 0, 0
+            return plan.hit, plan.computed_tokens, 0
         if self.hybrid_caching and request.request_id in self.owner_ids:
             return self.manager.empty_kv_cache_blocks, 0, 0
         assert self._lookup is not None
@@ -220,7 +251,12 @@ class NativeKVAdapter:
                 # Prefill reserved every page. Native growth would retire OneLA's prompt states.
                 return self.manager.empty_kv_cache_blocks
             computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
-            extent = request.num_prompt_tokens + owner.max_decode_steps
+            plan = self.plans[request.request_id] if self.plans is not None else None
+            extent = (
+                plan.extent
+                if plan is not None
+                else request.num_prompt_tokens + owner.max_decode_steps
+            )
             kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
 
         if self.cache is None:
@@ -240,23 +276,31 @@ class NativeKVAdapter:
         assert cache is not None
         user_kv = self.user_kv
         managed = user_kv is not None and request.request_id == self.managed_id
-        planned = user_kv if managed and self.planned_prefill else None
+        plan = self.user_plan if managed else None
         if managed or self.hybrid_caching:
             # Do not publish APC entries before successful sampling.
             kwargs["delay_cache_blocks"] = True
-        checkpoints = 0
-        if planned is not None:
-            checkpoints = cache.num_checkpoint_blocks(planned)
-            if checkpoints:
-                kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + checkpoints
+        if plan is not None and plan.checkpoint_groups:
+            kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + len(
+                plan.checkpoint_groups
+            )
 
         source = user_kv.source if user_kv is not None else None
         with _without_native_checkpoints(self.manager) if self.hybrid_caching else nullcontext():
-            result = self._allocate(request, num_new_tokens, *args, **kwargs)
-            while result is None and cache.evict_idle(source):
+            while True:
+                if plan is not None:
+                    assert user_kv is not None
+                    if not cache.is_current(user_kv, plan):
+                        # A stale attempt must replan, never reclaim a replacement history.
+                        return None
                 result = self._allocate(request, num_new_tokens, *args, **kwargs)
-        if planned is not None:
+                if result is not None or not cache.evict_idle(source):
+                    break
+        if plan is not None:
             self.failed_prefill = result is None
-            if checkpoints and result is not None:
-                cache.reserve_checkpoints(planned, request.request_id)
+            if plan.checkpoint_groups and result is not None:
+                assert user_kv is not None and user_kv.source is None and not user_kv.checkpoints
+                user_kv.checkpoints = reserve_checkpoints(
+                    self.manager, request.request_id, plan.checkpoint_groups, plan.checkpoint_tokens
+                )
         return result

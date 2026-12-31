@@ -178,7 +178,7 @@ def test_unissued_owner_allows_pause_with_cache_clear(core, monkeypatch, mode, b
     with monkeypatch.context() as patch:
         if blocked_by == "kv":
             patch.setattr(
-                "vllm_gr.v1.core.sched.beam_async_scheduler._first_prefill_cache_pins",
+                "vllm_gr.v1.core.sched.beam_async_scheduler._plan_first_prefill",
                 lambda *_: None,
             )
         elif blocked_by == "slots":
@@ -217,7 +217,7 @@ def test_keep_resumes_waiting_beams_in_priority_order(core, monkeypatch, queued_
     if queued_at == "blocked_attempt":
         with monkeypatch.context() as patch:
             patch.setattr(
-                "vllm_gr.v1.core.sched.beam_async_scheduler._first_prefill_cache_pins",
+                "vllm_gr.v1.core.sched.beam_async_scheduler._plan_first_prefill",
                 lambda *_: None,
             )
             assert not core.scheduler.schedule().num_scheduled_tokens

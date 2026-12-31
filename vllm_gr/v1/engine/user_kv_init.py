@@ -7,11 +7,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_gr.v1.core.native_kv_adapter import get_num_hybrid_blocks_to_allocate
+from vllm_gr.v1.core.prefill_planner import PrefillPlanner
 from vllm_gr.v1.core.user_kv_cache import (
     EagerUserKVPolicy,
     HistoryLayout,
@@ -73,26 +72,11 @@ def _validate_smallest_history(
             f"max_model_len >= {min_model_len}, got {max_model_len}. "
             "Increase max_model_len or set a smaller prefix_match_unit"
         )
-    # The history and the request that saves or reuses it hold blocks together.
-    # Take the shortest prompts and one output token, which needs no lookahead.
-    request_id = "user-kv-startup"
-    populate = states + get_num_hybrid_blocks_to_allocate(
-        manager, request_id, layout.alignment + 1, 0, lookahead=0
-    )
-    # Only the hit's length matters here. A pinned block is never evictable.
-    pinned = [KVCacheBlock(block_id=1, ref_cnt=1)] * pages
-    reuse = min_blocks + get_num_hybrid_blocks_to_allocate(
-        manager,
-        request_id,
-        layout.alignment + 2,
-        layout.alignment,
-        lookahead=0,
-        computed_blocks=(pinned,) * (states + 1),
-    )
+    required = PrefillPlanner(manager, block_size, hybrid=True).smallest_history_blocks(layout)
     usable = manager.block_pool.num_gpu_blocks - 1
-    if max(populate, reuse) > usable:
+    if required > usable:
         raise ValueError(
-            f"gr.user_kv needs {max(populate, reuse)} native KV blocks to save and reuse the "
+            f"gr.user_kv needs {required} native KV blocks to save and reuse the "
             f"smallest history, but only {usable} are available. Increase the KV cache memory"
         )
 

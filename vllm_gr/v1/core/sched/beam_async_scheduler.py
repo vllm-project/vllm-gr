@@ -9,8 +9,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import (
     FCFSRequestQueue,
@@ -47,9 +45,9 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.core.native_kv_adapter import (
     NativeKVAdapter,
-    get_num_hybrid_blocks_to_allocate,
     install_prompt_cache_guard,
 )
+from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlanner
 from vllm_gr.v1.core.sched.beam_session import (
     GRResourceStatus,
     GRSessionState,
@@ -247,83 +245,36 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def _first_prefill_cache_pins(
+def _plan_first_prefill(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
-) -> tuple[KVCacheBlock, ...] | None:
+) -> PrefillBatch | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
     mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
     if mapping is None and manager.num_kv_cache_groups != 1:
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
-    block_size = scheduler.block_size
+    planner = PrefillPlanner(manager, scheduler.block_size, hybrid=mapping is not None)
     running_ids = {request.request_id for request in scheduler.running}
     holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
-    pin_blocks: dict[int, KVCacheBlock] = {}
-    held_block_ids: set[int] = set()
-    new_blocks = 0
-    prefill_tokens = 0
-    for request_id in owner.request_ids:
-        request = scheduler.requests[request_id]
-        if mapping is not None:
-            computed = request.num_computed_tokens
-            hybrid_hit: tuple[Sequence[KVCacheBlock], ...] | None = None
-            if request_id in holding_ids:
-                for group in manager.get_blocks(request_id).blocks:
-                    held_block_ids.update(block.block_id for block in group if not block.is_null)
-            elif owner.user_kv is not None:
-                assert cache is not None
-                kv, computed, _ = cache.computed_blocks(owner.user_kv)
-                hybrid_hit = kv.blocks
-                for group in kv.blocks:
-                    pin_blocks.update(
-                        (block.block_id, block) for block in group if not block.is_null
-                    )
-                new_blocks += cache.num_checkpoint_blocks(owner.user_kv)
-            new_blocks += get_num_hybrid_blocks_to_allocate(
-                manager,
-                request_id,
-                request.num_prompt_tokens,
-                computed,
-                lookahead=owner.max_decode_steps,
-                computed_blocks=hybrid_hit,
-            )
-            prefill_tokens += max(0, request.num_prompt_tokens - computed)
-            continue
-        extent = cdiv(request.num_prompt_tokens + owner.max_decode_steps, block_size)
-        if request_id in holding_ids:
-            blocks = manager.get_blocks(request_id).blocks[0]
-            held = [block.block_id for block in blocks[:extent] if not block.is_null]
-            held_block_ids.update(held)
-            new_blocks += extent - len(held)
-            prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
-            continue
-        hit_tokens = 0
-        hit_blocks: Sequence[KVCacheBlock] = ()
-        if owner.user_kv is not None:
-            assert cache is not None
-            blocks, hit_tokens, _ = cache.computed_blocks(owner.user_kv)
-            hit_blocks = blocks.blocks[0]
-        elif manager.prefix_cache_lookup_enabled(request):
-            # The native scheduling pass owns cache-hit statistics and events.
-            cached, hit_tokens, _ = manager.coordinator.find_longest_cache_hit(
-                request.block_hashes, request.get_max_cache_hit_length()
-            )
-            hit_blocks = cached[0]
-        for block in hit_blocks:
-            pin_blocks[block.block_id] = block
-        new_blocks += extent - hit_tokens // block_size
-        prefill_tokens += request.num_prompt_tokens - hit_tokens
-
+    batch = PrefillBatch(
+        planner.for_request(
+            scheduler.requests[request_id],
+            owner.max_decode_steps,
+            held=request_id in holding_ids,
+            cache=cache,
+            history=owner.user_kv,
+        )
+        for request_id in owner.request_ids
+    )
+    prefill_tokens = batch.query_tokens
     budget = _prefill_token_budget(scheduler)
     if prefill_tokens > budget:
         raise _PrefillBudgetExceeded(
             f"Beam batch Prefill needs {prefill_tokens} tokens with a scheduling budget of {budget}"
         )
     static_watermark = manager.watermark_blocks if len(owner.request_ids) > 1 else 0
-    if new_blocks + len(held_block_ids | pin_blocks.keys()) + static_watermark > (
-        pool.num_gpu_blocks - 1
-    ):
+    if batch.total_blocks + static_watermark > pool.num_gpu_blocks - 1:
         raise GRAdmissionError("Asynchronous scheduling batch exceeds the total native KV capacity")
     waiting_count = sum(request_id not in running_ids for request_id in owner.request_ids)
     if waiting_count + len(running_ids) > scheduler.max_num_active_reqs:
@@ -332,13 +283,10 @@ def _first_prefill_cache_pins(
     if waiting_count:
         watermark = manager.watermark_blocks if running_ids else static_watermark
     source = owner.user_kv.source if owner.user_kv is not None else None
-    while (
-        new_blocks + watermark + sum(block.ref_cnt == 0 for block in pin_blocks.values())
-        > pool.get_num_free_blocks()
-    ):
+    while batch.required_free_blocks + watermark > pool.get_num_free_blocks():
         if cache is None or not cache.evict_idle(source):
             return None
-    return tuple(pin_blocks.values())
+    return batch
 
 
 def _only_cold_prefill_fits(scheduler: Any, owner: GRSessionState, cache: UserKVCache) -> bool:
@@ -350,16 +298,12 @@ def _only_cold_prefill_fits(scheduler: Any, owner: GRSessionState, cache: UserKV
         return False
     request = scheduler.requests[owner.request_ids[0]]
     manager = scheduler.kv_cache_manager
-    blocks = get_num_hybrid_blocks_to_allocate(
-        manager,
-        request.request_id,
-        request.num_prompt_tokens,
-        0,
-        lookahead=owner.max_decode_steps,
+    cold = PrefillPlanner(manager, scheduler.block_size, hybrid=True).plan(
+        request.request_id, request.num_prompt_tokens, owner.max_decode_steps
     )
     return (
-        request.num_prompt_tokens <= _prefill_token_budget(scheduler)
-        and blocks <= manager.block_pool.num_gpu_blocks - 1
+        cold.query_tokens <= _prefill_token_budget(scheduler)
+        and cold.new_blocks <= manager.block_pool.num_gpu_blocks - 1
     )
 
 
@@ -410,24 +354,19 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         return
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
-    pins: tuple[KVCacheBlock, ...] = ()
+    batch: PrefillBatch | None = None
     issue = can_issue_gr_stage(scheduler, owner)
     first_prefill = issue and not owner.issued_stages
     holds_native_kv = first_prefill and _owner_holds_native_kv(scheduler, owner)
-    planned_user_kv = False
     if first_prefill and (
         scheduler.pause_state == PauseState.PAUSED_ALL
         or (scheduler.pause_state == PauseState.PAUSED_NEW and not holds_native_kv)
     ):
         issue = False
     elif first_prefill:
+        planned_user_kv = owner.user_kv is not None and not holds_native_kv
         try:
-            if owner.user_kv is not None and not holds_native_kv:
-                assert cache is not None
-                prompt_length = scheduler.requests[owner.request_ids[0]].num_prompt_tokens
-                cache.plan_prefill(owner.user_kv, prompt_length)
-                planned_user_kv = True
-            planned_pins = _first_prefill_cache_pins(scheduler, owner, cache)
+            batch = _plan_first_prefill(scheduler, owner, cache)
         except GRAdmissionError as error:
             over_budget = isinstance(error, _PrefillBudgetExceeded)
             if (
@@ -453,10 +392,9 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             )
             issue = False
         else:
-            issue = planned_pins is not None
-            pins = planned_pins or ()
+            issue = batch is not None
             if (
-                planned_pins is None
+                batch is None
                 and cache is not None
                 and planned_user_kv
                 and len(owner.request_ids) + len(scheduler.running) <= scheduler.max_num_active_reqs
@@ -468,11 +406,12 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         owner,
         cache,
         hybrid=getattr(scheduler, "beam_kv_cache_mapping", None) is not None,
-        planned_prefill=issue and planned_user_kv,
+        plans=batch.plans if batch is not None else None,
     )
     owner_id_set = adapter.owner_ids
     with adapter.allocation():
         pool = manager.block_pool
+        pins = batch.pins if batch is not None else ()
         pool.touch(pins)
         try:
             if not issue:
@@ -688,7 +627,9 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         if mapping is not None and manager.enable_caching and get_user_kv_cache(scheduler) is None:
             raise GRAdmissionError("Hybrid Beam Prefill requires prefix caching disabled")
         pool = manager.block_pool
-        block_size = scheduler.cache_config.block_size
+        planner = PrefillPlanner(
+            manager, scheduler.cache_config.block_size, hybrid=mapping is not None
+        )
         required_blocks = 0
         for engine_request in engine_requests:
             num_prompt_tokens = len(engine_request.prompt_token_ids)
@@ -700,12 +641,9 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
             if manager.enable_caching:
                 # Cached or evictable history can change the need, so first Prefill checks it.
                 continue
-            if mapping is not None:
-                required_blocks += get_num_hybrid_blocks_to_allocate(
-                    manager, engine_request.request_id, num_prompt_tokens, 0, lookahead=decode_steps
-                )
-            else:
-                required_blocks += (extent + block_size - 1) // block_size
+            required_blocks += planner.plan(
+                engine_request.request_id, num_prompt_tokens, decode_steps
+            ).new_blocks
         watermark = manager.watermark_blocks if len(engine_requests) > 1 else 0
         if required_blocks + watermark > pool.num_gpu_blocks - 1:
             raise GRAdmissionError(
