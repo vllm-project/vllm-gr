@@ -2148,10 +2148,7 @@ __aicore__ inline void SegmentAttentionStreamSmall(
     const int originalKend =
         overlap && qend < interaction.end ? interaction.end : qend;
     const int gapPrefix =
-        max_segs < 3 || qstart < interaction.end ? qstart
-        : qstart >= suffixStart
-            ? suffixStart
-            : SegmentGapPrefix(OFF, RULE, request, max_segs, qstart, qend);
+        SegmentGapPrefix(OFF, RULE, request, max_segs, qstart, qend);
     const int gap0 = (gapPrefix + 127) / 128, gap1 = qstart / 128;
     const int gap = gapPrefix <= qstart && gap0 < gap1 ? gap1 - gap0 : 0;
 

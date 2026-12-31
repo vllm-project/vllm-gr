@@ -45,9 +45,10 @@ def _load_segment_attention():
 class SegmentPrefillMetadata:
     """Host metadata in request order, with logical offsets including cached tokens.
 
-    Each request has the same rule sequence. A rule-2 row sees earlier segments
-    and itself. Put independent single-token candidates in the same rule-2
-    segment to prevent visibility between candidates.
+    Each request has the same rule sequence. In a multi-segment request,
+    rule 1 (bidirectional visibility) is supported only in the second segment.
+    A rule-2 row sees earlier segments and itself. Put independent single-token
+    candidates in the same rule-2 segment to prevent visibility between candidates.
     """
 
     query_start_loc: tuple[int, ...]
@@ -71,6 +72,12 @@ class SegmentPrefillMetadata:
         ):
             raise ValueError(
                 f"Segment rules must contain 1 to {_MAX_SEGMENTS} entries from {{0, 1, 2}}"
+            )
+        if len(self.segment_rules) > 1 and any(
+            rule == 1 and index != 1 for index, rule in enumerate(self.segment_rules)
+        ):
+            raise ValueError(
+                "Segment rule 1 is only supported in the second segment of a multi-segment request"
             )
         if self.prefix_pages and len(self.prefix_pages) != batch:
             raise ValueError("Prefix page table must have one row per request")

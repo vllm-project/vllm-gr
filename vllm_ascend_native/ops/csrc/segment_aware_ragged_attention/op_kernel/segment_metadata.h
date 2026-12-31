@@ -35,11 +35,13 @@ __aicore__ inline int32_t SegmentGapPrefix(
     const AscendC::GlobalTensor<int>& offsets,
     const AscendC::GlobalTensor<int>& rules, int32_t batch_id, int32_t max_segs,
     int32_t q_start, int32_t q_end) {
-  if (max_segs < 3) return q_start;
+  // A bound past the query start disables both the gap and private diagonal.
+  if (max_segs < 3) return q_end;
   const int64_t base = (int64_t)batch_id * (max_segs + 1);
   const int32_t suffix_start = offsets.GetValue(base + max_segs - 1);
-  if (q_start >= suffix_start) return suffix_start;
-  if (q_start < offsets.GetValue(base + 2)) return q_start;
+  if (q_start >= suffix_start)
+    return rules.GetValue(max_segs - 1) == 2 ? suffix_start : q_end;
+  if (q_start < offsets.GetValue(base + 2)) return q_end;
   int32_t lo = 0, hi = max_segs;
   while (lo < hi) {
     const int32_t mid = (lo + hi) / 2;
@@ -48,7 +50,7 @@ __aicore__ inline int32_t SegmentGapPrefix(
     else
       hi = mid;
   }
-  return rules.GetValue(lo) == 2 ? offsets.GetValue(base + lo) : q_start;
+  return rules.GetValue(lo) == 2 ? offsets.GetValue(base + lo) : q_end;
 }
 
 #endif

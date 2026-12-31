@@ -128,6 +128,8 @@ def test_prefill_rejects_invalid_segments_and_cache_pages(requests: list[_Reques
     inputs, metadata, kc, vc = _pack(requests, cached=True)
     for invalid, message in (
         (replace(metadata, segment_rules=(0, 1, 3)), "Segment rules"),
+        (replace(metadata, segment_rules=(1, 0, 2)), "Segment rule 1"),
+        (replace(metadata, segment_rules=(0, 1, 1)), "Segment rule 1"),
         (
             replace(metadata, segment_offsets=((0, 128, 131, 136), metadata.segment_offsets[1])),
             "Invalid logical segment offsets",
@@ -193,16 +195,19 @@ def test_loader_selects_own_opp_vendor(tmp_path: Path, monkeypatch: pytest.Monke
         segmented._load_segment_attention.cache_clear()
 
 
-@pytest.mark.l2
-@pytest.mark.npu_test
-@pytest.mark.parametrize("cached", [False, True], ids=["cold", "paged"])
-def test_prefill_matches_dense_scoring_reference(requests: list[_Request], cached: bool) -> None:
+def _require_ascend950_operator() -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or torch.npu.get_soc_version() != segmented.ASCEND_950_SOC:
         pytest.skip("Requires Ascend 950")
     if segmented._BINDING_ENV not in os.environ:
         pytest.skip("Requires the built vLLM-GR segment attention binding")
 
+
+@pytest.mark.l2
+@pytest.mark.npu_test
+@pytest.mark.parametrize("cached", [False, True], ids=["cold", "paged"])
+def test_prefill_matches_dense_scoring_reference(requests: list[_Request], cached: bool) -> None:
+    _require_ascend950_operator()
     inputs, metadata, kc, vc = _pack(requests, cached)
     reference = torch.cat(
         [
@@ -245,3 +250,34 @@ def test_prefill_matches_dense_scoring_reference(requests: list[_Request], cache
     if kc is not None and vc is not None and device_kc is not None and device_vc is not None:
         torch.testing.assert_close(device_kc.cpu(), kc, rtol=0, atol=0)
         torch.testing.assert_close(device_vc.cpu(), vc, rtol=0, atol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.npu_test
+@pytest.mark.parametrize("batch_size", [1, 2], ids=["single", "paired"])
+@pytest.mark.parametrize("final_rule", [0, 2], ids=["causal", "private"])
+def test_final_segment_visibility_across_tiles(batch_size: int, final_rule: int) -> None:
+    _require_ascend950_operator()
+    length = 512
+    metadata = segmented.SegmentPrefillMetadata(
+        tuple(i * length for i in range(batch_size + 1)),
+        ((0, 128, 256, length),) * batch_size,
+        (0, 1, final_rule),
+    )
+    query = torch.zeros(batch_size * length, 8, 64, dtype=torch.bfloat16)
+    key = torch.zeros(batch_size * length, 2, 64, dtype=torch.bfloat16)
+    value = torch.zeros_like(key)
+    value.view(batch_size, length, 2, 64)[:, 256:384].fill_(1)
+
+    actual = segmented.segment_aware_ragged_prefill(
+        query.npu(), key.npu(), value.npu(), metadata, scale=0.125
+    ).cpu()
+    # With zero logits, each row averages its visible V. The causal row at
+    # position 384 sees 128 ones among 385 keys. A rule-2 row sees none of them.
+    last_tile = actual.view(batch_size, length, 8, 64)[:, 384:].float()
+    if final_rule == 0:
+        visible = torch.arange(385, length + 1, dtype=torch.float32)
+        expected = (128 / visible).view(1, -1, 1, 1).expand_as(last_tile)
+        torch.testing.assert_close(last_tile, expected, rtol=0, atol=0.002)
+    else:
+        torch.testing.assert_close(last_tile, torch.zeros_like(last_tile), rtol=0, atol=0)
