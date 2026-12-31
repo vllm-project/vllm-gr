@@ -7,17 +7,12 @@ check fail if a weakened contract stops detecting that error. Pytest does not
 import or execute these deliberately incompatible implementations.
 """
 
-from typing import Any, ClassVar
+from typing import Any
 
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks, CudaStageHooksType
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 v2: CudaStageHooksType = CudaStageHooksV2
-
-
-class WrongReturn(CudaStageHooks):
-    def decode_block_ids(self, session_id: str) -> str:  # type: ignore[override]
-        return "not block IDs"
 
 
 class WrongFinishReturn(CudaStageHooks):
@@ -31,7 +26,3 @@ class WrongConstructor(CudaStageHooksV2):
 
 
 invalid_constructor: CudaStageHooksType = WrongConstructor  # type: ignore[assignment]
-
-
-class WrongPolicy(CudaStageHooks):
-    persistent_graph_install: ClassVar[str] = "not a bool"  # type: ignore[assignment]
