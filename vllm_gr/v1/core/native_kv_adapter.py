@@ -19,11 +19,16 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
     from vllm_gr.v1.core.prefill_planner import PrefillPlan
     from vllm_gr.v1.core.sched.beam_session import GRSessionState
-    from vllm_gr.v1.core.user_kv_cache import HistoryLayout, UserKVCache
+    from vllm_gr.v1.core.user_kv_cache import (
+        HistoryLayout,
+        UserKVCache,
+        UserKVSessionState,
+    )
 
 
 @contextmanager
@@ -121,6 +126,61 @@ def reserve_checkpoints(
         assert isinstance(native, MambaManager)
         native._pending_prefill_checkpoints[request_id] = (saved_tokens, block)
     return blocks
+
+
+def _checkpoint_dispatch_error(
+    exports: object,
+    request_id: str,
+    state_group_ids: tuple[int, ...],
+    state: UserKVSessionState,
+) -> str | None:
+    # A managed Prefill owns the whole step. Even an extra export could
+    # overwrite a block that belongs to another history.
+    if state.ref.operation == "reuse":
+        if exports is None or (isinstance(exports, dict) and not exports):
+            return None
+        return "Unexpected GDN checkpoint export on user_kv reuse"
+    if len(state.checkpoints) != len(state_group_ids):
+        return "Missing GDN checkpoint reservations"
+    if (
+        not isinstance(exports, dict)
+        or exports.keys() != set(state_group_ids)
+        or any(type(group_id) is not int for group_id in exports)
+    ):
+        return "GDN checkpoint groups do not match the history layout"
+    for group_id, block in zip(state_group_ids, state.checkpoints, strict=True):
+        group = exports[group_id]
+        if not isinstance(group, dict) or len(group) != 1 or request_id not in group:
+            return f"GDN checkpoint request mismatch in group {group_id}"
+        target = group[request_id]
+        if (
+            not isinstance(target, tuple)
+            or len(target) != 2
+            or type(target[0]) is not int
+            or type(target[1]) is not int
+        ):
+            return f"Malformed GDN checkpoint target in group {group_id}"
+        offset, destination = target
+        if offset != state.saved_tokens:
+            return f"GDN checkpoint offset mismatch in group {group_id}"
+        if destination != block.block_id:
+            return f"GDN checkpoint destination mismatch in group {group_id}"
+    return None
+
+
+def guard_checkpoint_dispatch(
+    output: SchedulerOutput,
+    request_id: str,
+    state_group_ids: tuple[int, ...],
+    state: UserKVSessionState,
+) -> str | None:
+    """Suppress mismatched checkpoint writes without changing block ownership."""
+    error = _checkpoint_dispatch_error(
+        getattr(output, "mamba_prefill_checkpoints", None), request_id, state_group_ids, state
+    )
+    if error is not None:
+        output.mamba_prefill_checkpoints = None
+    return error
 
 
 def _prompt_only(

@@ -255,6 +255,11 @@ The adapter scopes each hook to the caller that needs it.
   clears `MambaManager.has_prefill_checkpoint_blocks` to avoid counting the
   same checkpoint twice. It registers detached destinations in
   `MambaManager._pending_prefill_checkpoints` after successful allocation.
+- Before dispatching a managed hybrid Prefill, `guard_checkpoint_dispatch`
+  checks `SchedulerOutput.mamba_prefill_checkpoints` against the reserved
+  groups, request ID, token offset and block IDs. A mismatch suppresses all
+  exports for the isolated step. The session drains without publishing and
+  releases its own pins through normal cleanup.
 - Beam session registration installs a manager guard that persists through
   async output. Dense Beam can publish only prompt tokens. Hybrid Beam with
   User KV bypasses native publication, including `cache_blocks_on_free` on

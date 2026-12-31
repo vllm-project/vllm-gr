@@ -45,6 +45,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.core.native_kv_adapter import (
     NativeKVAdapter,
+    guard_checkpoint_dispatch,
     install_prompt_cache_guard,
 )
 from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlanner
@@ -791,6 +792,7 @@ def attach_gr_stage_metadata(
         )
     kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
     user_kv = session.user_kv
+    checkpoint_error = None
     if user_kv is not None and kind is GRStageKind.PREFILL:
         if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
             native_requests[0].num_prompt_tokens - user_kv.computed_tokens
@@ -798,7 +800,12 @@ def attach_gr_stage_metadata(
             raise RuntimeError("native Scheduler changed the user_kv Prefill token count")
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
-        cache.record_hit(user_kv)
+        if cache.layout.state_group_ids:
+            checkpoint_error = guard_checkpoint_dispatch(
+                scheduler_output, request_ids[0], cache.layout.state_group_ids, user_kv
+            )
+        if checkpoint_error is None:
+            cache.record_hit(user_kv)
     output_state = GRDeviceStateRef(session.session_id, stage_index)
     prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
     manager = getattr(scheduler, "kv_cache_manager", None)
@@ -866,7 +873,14 @@ def attach_gr_stage_metadata(
     session._in_flight_dispatches.add(dispatch_id)
     session.worker_resources_allocated = True
     _progress(scheduler)
-    session.status = GRSessionStatus.RUNNING
+    if checkpoint_error is None:
+        session.status = GRSessionStatus.RUNNING
+    else:
+        # Native scheduling already advanced the request. Drain this Prefill
+        # without exports so its receipt releases leases but cannot stage history.
+        _begin_terminal_drain(
+            session, _make_failure_result(session, "user_kv_checkpoint", checkpoint_error)
+        )
     return metadata
 
 

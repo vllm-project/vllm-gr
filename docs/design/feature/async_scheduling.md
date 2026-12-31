@@ -149,10 +149,19 @@ two axes. No prompt state is copied or read back to the Host.
 
 With [user-history reuse](../../configuration/README.md#user-history-reuse-for-qwen35-on-cuda),
 native prefix caching is on and the last block of each GDN group holds the
-final prompt state. A `populate` Prefill also exports the state at the end of
-the history into one extra block per GDN group, without splitting Prefill.
-[UserKVCache](../../../vllm_gr/v1/core/user_kv_cache.py) publishes these blocks
-together with the attention pages after the session succeeds. A `reuse` Prefill
+final prompt state. A `populate` Prefill also exports the state at the aligned
+history boundary into one extra block per GDN group, without splitting Prefill.
+Before dispatch, the adapter checks every group, request ID, token offset and
+destination block against the reservation. A `reuse` Prefill expects no exports.
+On a mismatch, the Scheduler removes all checkpoint writes from this
+single-request step and fails the session with `user_kv_checkpoint`. The
+already scheduled Prefill runs without exports so native token accounting
+and Worker retirement can complete. Its receipt cannot stage history or
+trigger Decode. Normal session cleanup releases the reserved blocks.
+
+After a successful `populate` session,
+[UserKVCache](../../../vllm_gr/v1/core/user_kv_cache.py) publishes the
+checkpoints together with the attention pages. A `reuse` Prefill
 gets both through native block lookup, and native copy-on-write protects a
 partly filled last page. Decode skips native allocation, because growth would
 retire the prompt states that OneLA reads. Beam requests never publish native

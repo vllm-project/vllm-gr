@@ -96,6 +96,30 @@ def qwen35_layer_configs(model: SimpleNamespace) -> dict[str, KVCacheLayerConfig
     return layers
 
 
+def checkpointed_groups(groups: list[KVCacheGroup], alignment: int) -> list[KVCacheGroup]:
+    """Give GDN groups the native layout for prefix caching."""
+    from dataclasses import replace
+
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    result = []
+    for group in groups:
+        if group.manager_cls is MambaManager:
+            layers = {
+                name: MambaManager.layer_config(
+                    replace(spec, block_size=16),
+                    enable_prefix_caching=True,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=alignment,
+                )
+                for name, spec in group.kv_cache_specs.items()
+            }
+            group = KVCacheGroup.from_layers(layers)
+        result.append(group)
+    return result
+
+
 def qwen35_groups(model_config: SimpleNamespace | None = None) -> list[KVCacheGroup]:
     """Use a deterministic three-group fixture to exercise order and capacity limits."""
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup

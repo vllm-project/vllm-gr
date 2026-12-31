@@ -15,11 +15,15 @@ import numpy as np
 import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import (
-    MambaManager,
     SingleTypeKVCacheManager,
 )
 from vllm.v1.engine import (
@@ -28,12 +32,16 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from tests.helpers.gr_config import publish_test_limits, test_platform, worker_config
-from tests.helpers.qwen35_kv import qwen35_groups, qwen35_model_config
+from tests.helpers.qwen35_kv import (
+    checkpointed_groups,
+    qwen35_groups,
+    qwen35_model_config,
+)
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.config.parser import resolve_startup_config
@@ -57,6 +65,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRWorkerResult,
 )
+from vllm_gr.v1.core.native_kv_adapter import guard_checkpoint_dispatch
 from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlan
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
@@ -85,7 +94,7 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
     _finalize_ready_gr_session,
     _sync_gr_sessions_after_native_finish,
 )
-from vllm_gr.v1.core.user_kv_cache import UserKVCache
+from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVSessionState
 from vllm_gr.v1.engine.beam_session_client import (
     SyncGRSessionHandle,
     _terminal_result,
@@ -156,25 +165,6 @@ def _acknowledge_retirement(scheduler, session):
     )
 
 
-def _checkpointed_groups(groups, alignment):
-    """Give GDN groups the native layout for prefix caching."""
-    result = []
-    for group in groups:
-        if group.manager_cls is MambaManager:
-            layers = {
-                name: MambaManager.layer_config(
-                    replace(spec, block_size=16),
-                    enable_prefix_caching=True,
-                    num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=alignment,
-                )
-                for name, spec in group.kv_cache_specs.items()
-            }
-            group = KVCacheGroup.from_layers(layers)
-        result.append(group)
-    return result
-
-
 def _hybrid_scheduler(
     *,
     moe: bool,
@@ -229,7 +219,7 @@ def _hybrid_scheduler(
     )
     groups = qwen35_groups(config.model_config)
     if user_kv:
-        groups = _checkpointed_groups(groups, checkpoint_alignment)
+        groups = checkpointed_groups(groups, checkpoint_alignment)
     groups.insert(full_attention_group_id, groups.pop(1))
 
     class NativeScheduler(SimpleNamespace):
@@ -610,6 +600,33 @@ def _save_hybrid_history(scheduler, prompt, history, **options):
     cache.stage(session.user_kv, native.request_id, tuple(attention))
     assert cache.publish(session.user_kv)
     _finish_hybrid_request(scheduler, session, native)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "exports",
+    [
+        pytest.param(None, id="absent"),
+        pytest.param({0: {"r": (24, 5)}}, id="missing-group"),
+        pytest.param({0: {"r": (24, 5)}, 1: {"r": (24, 6)}}, id="wrong-group"),
+        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24, 6)}, 3: {}}, id="extra-group"),
+        pytest.param({0: {"x": (24, 5)}, 2: {"r": (24, 6)}}, id="wrong-request"),
+        pytest.param({0: {"r": (24, 5), "x": (24, 7)}, 2: {"r": (24, 6)}}, id="extra-request"),
+        pytest.param({0: {"r": (24, 6)}, 2: {"r": (24, 5)}}, id="swapped-destinations"),
+        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24,)}}, id="malformed-target"),
+        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24.0, 6)}}, id="float-offset"),
+        pytest.param({False: {"r": (24, 5)}, 2: {"r": (24, 6)}}, id="bool-group"),
+    ],
+)
+def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -> None:
+    ref = UserKVRef("a", "v1", 30, history_token_digest(range(30)), "populate")
+    blocks = (KVCacheBlock(5, ref_cnt=1), KVCacheBlock(6, ref_cnt=1))
+    state = UserKVSessionState(ref, ("test", None, "a"), saved_tokens=24, checkpoints=blocks)
+    output = SchedulerOutput.make_empty()
+    output.mamba_prefill_checkpoints = exports
+    assert guard_checkpoint_dispatch(output, "r", (0, 2), state) is not None
+    assert output.mamba_prefill_checkpoints is None
+    assert state.checkpoints == blocks and all(block.ref_cnt == 1 for block in blocks)
 
 
 @pytest.mark.l1

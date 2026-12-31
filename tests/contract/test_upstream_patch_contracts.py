@@ -293,10 +293,15 @@ def test_scheduler_contracts() -> None:
 def test_native_kv_adapter_contracts() -> None:
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.core.single_type_kv_cache_manager import (
         MambaManager,
         SingleTypeKVCacheManager,
     )
+
+    # The adapter suppresses invalid exports using the native no-export value.
+    assert SchedulerOutput.make_empty().mamba_prefill_checkpoints is None
+    assert _parameter_names(KVCacheManager.take_mamba_prefill_checkpoints) == ["self"]
 
     # These instance replacements must accept the native caller's arguments.
     lookup = inspect.signature(KVCacheManager.get_computed_blocks)
