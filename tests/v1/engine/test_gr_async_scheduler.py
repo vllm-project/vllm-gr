@@ -31,6 +31,7 @@ from vllm_gr.config.models import UserKVConfig
 from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
+    ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
@@ -71,7 +72,7 @@ from vllm_gr.v1.core.sched.beam_session import (
 from vllm_gr.v1.core.sched.gr_scheduler import (
     _GR_FINALIZING_IDS_ATTR,
     GRSchedulerMixin,
-    _expand_gr_abort_request_ids,
+    _expand_gr_finish_request_ids,
     _finalize_ready_gr_session,
     _sync_gr_sessions_after_native_finish,
 )
@@ -972,7 +973,7 @@ def test_native_abort_all_result_cleans_unscheduled_gr_session() -> None:
 def test_native_shutdown_preserves_none_abort_selector() -> None:
     scheduler = _scheduler()
 
-    request_ids = _expand_gr_abort_request_ids(
+    request_ids = _expand_gr_finish_request_ids(
         scheduler,
         None,
         SimpleNamespace(name="FINISHED_ABORTED"),
@@ -1337,8 +1338,8 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         watermark_blocks=0,
         prefix_cache_lookup_enabled=Mock(return_value=False),
     )
-    prefill_bounds = {1: 3, 3: 3}
-    policy = AscendUserKVGraphPolicy(prefill_bounds, frozenset({4}))
+    prefill_bounds = {(1, 1): 3, (3, 1): 3}
+    policy = AscendUserKVGraphPolicy(prefill_bounds, frozenset({(1, 4)}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 1), 2, policy)
     digest = history_token_digest([1, 2, 3])
     populate = UserKVRef("a", "v1", 3, digest, "populate")
@@ -1393,7 +1394,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
             is blocks
         )
         assert allocations[-1]["delay_cache_blocks"] is True
-        assert not cache.evict_idle(session.user_kv.source)
+        assert not cache.evict_idle(session.user_kv_by_request.values())
         raise RuntimeError("native schedule failed")
     assert manager.allocate_slots is allocate_slots
     assert manager.get_computed_blocks is lookup
@@ -1405,7 +1406,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         assert restored is original
     assert scheduler.max_num_scheduled_tokens == budget
     assert manager.get_computed_blocks(native) == (empty, 0, 0)
-    cache.release(session.user_kv)
+    cache.release(session.user_kv_by_request[session.session_id])
     assert cache.reset(pool.reset_prefix_cache)
     prefill_bounds.clear()
     with gr_admission(scheduler):
@@ -1429,7 +1430,8 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         cast(NativeUpdate, scheduler), SimpleNamespace(), SimpleNamespace()
     )
     terminal = result[0].outputs[0].kv_transfer_params["gr_batch_result"]
-    assert terminal.failure.code == "user_kv_admission"
+    assert terminal.failure.code == ADMISSION_REJECTED_CODE
+    assert "exact TND Prefill capture" in terminal.failure.message
     assert not scheduler._gr_v1_sessions
 
 
@@ -1518,8 +1520,8 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         watermark_blocks=0,
         prefix_cache_lookup_enabled=lambda _: False,
     )
-    bounds = {2: 4, 4: 4}
-    policy = AscendUserKVGraphPolicy(bounds, frozenset({4}))
+    bounds = {(2, 1): 4, (4, 1): 4}
+    policy = AscendUserKVGraphPolicy(bounds, frozenset({(1, 4)}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 2), 2, policy)
     digest = history_token_digest([1, 2, 3, 4])
     populate = UserKVRef("a", "v1", 4, digest, "populate")
@@ -1530,9 +1532,9 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     assert cache.publish(published)
 
     if graph_fallback:
-        del bounds[2]
+        del bounds[2, 1]
     if scenario in ("no-cold-graph", "missing-warm-and-cold"):
-        del bounds[4]
+        del bounds[4, 1]
     elif scenario == "borrowed-source":
         pool.touch(history[-1:])
     elif scenario == "cold-no-capacity":
@@ -1559,7 +1561,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     scheduler.waiting = FCFSRequestQueue([native, successor])
     owner = add_gr_session(scheduler, batch)
     waiting = add_gr_session(scheduler, following_batch)
-    state = owner.user_kv
+    state = owner.user_kv_by_request[owner.session_id]
     assert state is not None
 
     def finish_requests(request_ids: str | list[str], _status: object) -> None:
@@ -1669,15 +1671,18 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
         )
         (output,) = result[0].outputs
         failure = output.kv_transfer_params["gr_batch_result"].failure
-        expected_code = PREFILL_BUDGET_EXCEEDED_CODE if budget_failure else "user_kv_admission"
+        expected_code = {
+            "missing-warm-token-budget": PREFILL_BUDGET_EXCEEDED_CODE,
+            "no-cold-graph": ADMISSION_REJECTED_CODE,
+        }.get(scenario, "user_kv_admission")
         assert failure.code == expected_code and failure_message in failure.message
         if scenario == "missing-warm-and-cold":
             warm, separator, cold = failure.message.partition(
                 ". Cold Prefill fallback unavailable: "
             )
             assert separator and warm.startswith("Warm Prefill unavailable: ")
-            assert "Q=2, KV=4" in warm
-            assert "Q=4, KV=4" in cold
+            assert "Q=2, B=1, KV=4" in warm
+            assert "Q=4, B=1, KV=4" in cold
         assert (
             GRNativeUpdate.update_from_output(
                 cast(NativeUpdate, scheduler), failed, SimpleNamespace()
@@ -1691,7 +1696,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     if graph_fallback:
         assert [block.ref_cnt for block in history] == [1, 1]
         warm_request = make_batch_request(prompt_token_ids=[1, 2, 3, 4, 5]).items[0].request
-        bounds[1] = 5
+        bounds[1, 1] = 5
         warm = cache.admit(warm_request, reuse.to_wire(), 4)
         cache.plan_prefill(warm, 5)
         blocks, cached, _ = cache.computed_blocks(warm)
@@ -1740,7 +1745,7 @@ def test_user_kv_cold_fallback_evicts_only_the_other_idle_history(
         watermark_blocks=0,
     )
     manager.get_blocks = lambda _: manager.live_blocks
-    policy = AscendUserKVGraphPolicy({4: 4, 5: 5, 1: 5}, frozenset({4}))
+    policy = AscendUserKVGraphPolicy({(4, 1): 4, (5, 1): 5, (1, 1): 5}, frozenset({(1, 4)}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 2, 4), 2, policy)
     batch = make_batch_request(prompt_token_ids=[1, 2, 3, 4])
     request = batch.items[0].request
@@ -1817,7 +1822,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
         watermark_blocks=0,
         prefix_cache_lookup_enabled=lambda _: False,
     )
-    policy = AscendUserKVGraphPolicy({1: 3, 3: 3}, frozenset({4}))
+    policy = AscendUserKVGraphPolicy({(1, 1): 3, (3, 1): 3}, frozenset({(1, 4)}))
     cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 2), 2, policy)
     batch = make_batch_request()
     request = batch.items[0].request
@@ -1839,7 +1844,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     new_ref = UserKVRef("a", "v2", 2, digest, "populate")
     request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: new_ref.to_wire()}
     session = add_gr_session(scheduler, batch)
-    state = session.user_kv
+    state = session.user_kv_by_request[session.session_id]
     assert state is not None
     native = scheduler.requests[session.session_id]
 
@@ -1941,7 +1946,9 @@ def test_user_kv_reset_waits_for_managed_session_retirement() -> None:
         def __init__(self) -> None:
             self._gr_user_kv_cache = SimpleNamespace(reset=reset_history)
             self._gr_v1_sessions = {
-                "managed": SimpleNamespace(user_kv=object(), issued_stages=(0,)),
+                "managed": SimpleNamespace(
+                    user_kv_by_request={"managed": object()}, issued_stages=(0,)
+                ),
             }
 
         def reset_prefix_cache(

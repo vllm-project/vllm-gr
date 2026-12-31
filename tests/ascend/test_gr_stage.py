@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
@@ -1032,7 +1033,9 @@ def test_invalid_sid_vocab(extra: dict[str, int], error: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["auto", "platform", "cpu", "cuda"])  # type: ignore[misc]
-def test_native_constraint_backend_admission(native: SimpleNamespace, backend: str) -> None:
+def test_native_constraint_backend_admission(
+    native: SimpleNamespace, backend: str, tmp_path: Path
+) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
         ConstraintBackendKind,
@@ -1043,7 +1046,7 @@ def test_native_constraint_backend_admission(native: SimpleNamespace, backend: s
 
     config = SimpleNamespace(additional_config={})
     table = ConstraintTableSpec(
-        path="/tmp/table.safetensors",
+        path=str(tmp_path / "table.safetensors"),
         enabled=True,
         backend=ConstraintBackendKind(backend),
         max_top_k=4,
@@ -1129,7 +1132,9 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
     assert budget == (320 if capture else 128) * mib + 4 * 8
     if capture:
         bank = PackedSuffixKV.from_cache(caches, 4, 128, graph.steps, runner.device)
-        graph.decode[4, 128] = SimpleNamespace(ready=False, suffix_bank=bank)
+        graph.decode[4, 128] = SimpleNamespace(
+            ready=False, suffix_bank=bank, metadata=SimpleNamespace(suffix_caches=bank.caches)
+        )
         assert execution.suffix_memory_budget().missing_bytes == budget
         graph.decode[4, 128].ready = True
 
@@ -1137,7 +1142,7 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
     reload_budget = execution.suffix_memory_budget().missing_bytes
     params = SimpleNamespace(max_tokens=3, dynamic_beam_widths=widths, temperature=1.0)
     metadata = SimpleNamespace(
-        beam_params=params, decode_step=0, stage_index=1, is_last_stage=False, user_kv_plan=None
+        beam_params=params, decode_step=0, stage_index=1, is_last_stage=False, user_kv_managed=False
     )
     view = SimpleNamespace(
         batch_size=4,
@@ -1157,7 +1162,7 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
     assert reload_budget == (used if capture else budget)
 
 
-def test_native_constraint_candidate_capacity(native: SimpleNamespace) -> None:
+def test_native_constraint_candidate_capacity(native: SimpleNamespace, tmp_path: Path) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
         ConstraintConfig,
@@ -1171,7 +1176,7 @@ def test_native_constraint_candidate_capacity(native: SimpleNamespace) -> None:
     constraint = ConstraintConfig(
         ConstraintMode.TABLE,
         ConstraintTableSpec(
-            path="/tmp/table.safetensors",
+            path=str(tmp_path / "table.safetensors"),
             enabled=True,
             max_top_k=64,
             artifact_digest="sha256:" + "a" * 64,
@@ -1440,3 +1445,177 @@ def test_xllm_custom_ops_isolated_missing_binding(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(xllm, "load_xllm_ops", lambda: None)
     assert xllm.custom_ops() is None
     assert xllm.has_op("rec_constrained_topk") is False
+
+
+@pytest.mark.parametrize(("batch_size", "swapped"), [(1, False), (2, False), (2, True)])  # type: ignore[misc]
+def test_ascend_user_kv_rejection_drains_already_issued_stages(
+    native: SimpleNamespace, batch_size: int, swapped: bool
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.dispatch import (
+        GR_RETIRE_OUTPUT_ATTR,
+        GR_RETIRE_RESULT_ATTR,
+        GR_STAGE_OUTPUT_ATTR,
+        GR_WORKER_RESULT_ATTR,
+        GRDeviceStateRef,
+        GRRetireMetadata,
+        GRStageKind,
+        GRStageMetadata,
+    )
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        requests={},
+        synchronize=Mock(),
+        execute_step=Mock(side_effect=UserKVGraphReplayRejected("capture unavailable")),
+    )
+    execution = native.AscendBeamExecution(runner, GRConfig(), {})
+    request = (
+        make_batch_request(max_tokens=2)
+        if batch_size == 1
+        else make_multi_batch_request(max_tokens=2)
+    )
+    session = request.batch_id
+    ids = tuple(item.request.request_id for item in request.items)
+    lengths = (24, 32)[:batch_size]
+    hits = (16, 0)[:batch_size]
+    for item, length in zip(request.items, lengths, strict=True):
+        item.request.prompt_token_ids = np.arange(length, dtype=np.int64)
+    for stage, kind in enumerate((GRStageKind.PREFILL, GRStageKind.DECODE)):
+        metadata = GRStageMetadata(
+            session_id=session,
+            dispatch_id=stage,
+            stage_index=stage,
+            kind=kind,
+            decode_step=0 if stage else None,
+            is_last_stage=bool(stage),
+            input_device_state=GRDeviceStateRef(session, 0) if stage else None,
+            output_device_state=GRDeviceStateRef(session, stage),
+            beam_params=request.beam_params,
+            output_options=request.output_options,
+            num_prompt_tokens=sum(lengths),
+            session_init=None if stage else request,
+            owner_generation=1,
+            request_ids=ids,
+            num_prompt_tokens_by_request=lengths,
+            kv_blocks=((1, 2), (3, 4))[:batch_size],
+            user_kv_cached_tokens=(0, 16) if swapped and not stage else hits,
+            user_kv_managed=True,
+        )
+        # Only the Prefill metadata is corrupted. Already-issued Decode
+        # retains the true hits and still has to prove identity and order.
+        frame = native.SchedulerOutput.make_empty()
+        if stage:
+            frame.num_scheduled_tokens = dict.fromkeys(ids, 1)
+            frame.scheduled_cached_reqs = native.CachedRequestData(
+                req_ids=list(ids),
+                new_token_ids=[],
+                new_block_ids=[None] * batch_size,
+                num_computed_tokens=list(lengths),
+                num_output_tokens=[1] * batch_size,
+            )
+            for bad in (
+                replace(metadata, owner_generation=2),
+                replace(metadata, dispatch_id=3),
+                replace(metadata, request_ids=("other", *ids[1:])),
+            ):
+                setattr(frame, GR_STAGE_OUTPUT_ATTR, {session: bad})
+                frame.total_num_scheduled_tokens = batch_size
+                with pytest.raises(ValueError):
+                    execution.execute(frame)
+        else:
+            frame.scheduled_new_reqs = [
+                SimpleNamespace(req_id=rid, prompt_token_ids=range(length), num_computed_tokens=hit)
+                for rid, length, hit in zip(ids, lengths, hits, strict=True)
+            ]
+            frame.num_scheduled_tokens = {
+                rid: length - hit for rid, length, hit in zip(ids, lengths, hits, strict=True)
+            }
+        frame.total_num_scheduled_tokens = sum(frame.num_scheduled_tokens.values())
+        setattr(frame, GR_STAGE_OUTPUT_ATTR, {session: metadata})
+        assert execution.execute(frame) is None
+        output = execution.sample()
+        receipt = getattr(output, GR_WORKER_RESULT_ATTR)[session]
+        assert output.sampled_token_ids == [[] for _ in ids]
+        assert receipt.dispatch_id == stage and receipt.finished
+        assert receipt.produced_token_count == 0 and not receipt.resources_released
+        if stage:
+            assert receipt.terminal_result is None
+        else:
+            assert receipt.terminal_result.failure.code == "user_kv_replay_rejected"
+    assert runner.execute_step.call_count == int(not swapped)
+    runner.synchronize.assert_not_called()
+
+    retirement = SimpleNamespace(
+        total_num_scheduled_tokens=0, num_scheduled_tokens={}, finished_req_ids=set(ids)
+    )
+    setattr(retirement, GR_RETIRE_OUTPUT_ATTR, GRRetireMetadata(session, 1, 0))
+    output = execution.retire(retirement)
+    assert getattr(output, GR_RETIRE_RESULT_ATTR).released
+    runner.synchronize.assert_called_once()
+    execution.assert_drained()
+
+
+@pytest.mark.parametrize("fault", ["missing-bank", "changed-bank", "short-table", "ok"])  # type: ignore[misc]
+def test_native_managed_decode_requires_persistent_bank(
+    native: SimpleNamespace, fault: str
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    rows = ((1, 2), (3,))
+    states = {
+        rid: SimpleNamespace(block_ids=row) for rid, row in zip(("z", "a"), rows, strict=True)
+    }
+    bank = SimpleNamespace(steps=2, caches={}, reset=Mock(), new_scratch=Mock())
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        graph_manager=SimpleNamespace(steps=2, decode=True, decode_bank=Mock(return_value=bank)),
+        kv_cache=SimpleNamespace(block_size=128, apply_scheduler_updates=Mock()),
+        prepare_inputs=Mock(return_value=(states, None)),
+        _forward=Mock(),
+    )
+    execution = native.AscendBeamExecution(runner, GRConfig(), {})
+    view = SimpleNamespace(
+        batch_size=2,
+        input_width=4,
+        output_width=4,
+        request_ids=("z", "a"),
+        num_prompt_tokens_by_request=(130, 3),
+    )
+    execution.beams = SimpleNamespace(width=4, latest_token_ids=torch.arange(8))
+    execution._prefix_lens = torch.tensor([130, 3])
+    execution._decode_positions = (torch.arange(8), torch.arange(8))
+    stage = SimpleNamespace(
+        user_kv_managed=True,
+        kv_blocks=rows,
+        beam_params=SimpleNamespace(max_tokens=3),
+        stage_index=1,
+        decode_step=0,
+        is_last_stage=False,
+    )
+    execution._decode(None, stage, view)
+    bank.reset.assert_called_once()
+    assert execution.suffix is bank
+    stage.stage_index, stage.decode_step, stage.is_last_stage = 2, 1, True
+    if fault == "missing-bank":
+        execution.suffix = None
+    elif fault == "changed-bank":
+        runner.graph_manager.decode_bank.return_value = SimpleNamespace(steps=2)
+    elif fault == "short-table":
+        execution._decode_block_table = execution._decode_block_table[:, :1]
+    if fault == "ok":
+        execution._decode(None, stage, view)
+        assert runner._forward.call_count == 2
+    else:
+        with pytest.raises(UserKVGraphReplayRejected):
+            execution._decode(None, stage, view)
+        runner._forward.assert_called_once()
+    bank.reset.assert_called_once()

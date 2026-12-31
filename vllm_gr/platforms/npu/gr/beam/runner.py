@@ -12,7 +12,10 @@ import torch
 
 from vllm_ascend_native.attention.metadata import BeamDecodeMetadata
 from vllm_ascend_native.beam.state import PackedSuffixKV, advance_beams
-from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
+from vllm_ascend_native.graph.user_kv import (
+    AscendUserKVPrefill,
+    AscendUserKVPrefillBatch,
+)
 from vllm_ascend_native.ops.xllm.beam import (
     BeamDecision,
     reorder_xllm_suffix,
@@ -33,6 +36,7 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
     GRStageKind,
+    UserKVPrefillMismatch,
     validate_dispatch_session,
     validate_dispatch_step,
 )
@@ -387,7 +391,16 @@ class AscendBeamExecution:
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
         session = self.session or validate_dispatch_session(frame)
-        (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
+        mismatch = None
+        try:
+            (metadata,) = validate_dispatch_step(
+                frame,
+                session,
+                previous=self.previous,
+                draining_rejected=self._rejected_stage is not None,
+            )
+        except UserKVPrefillMismatch as error:
+            metadata, mismatch = error.metadata, str(error)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
@@ -399,6 +412,8 @@ class AscendBeamExecution:
             if self._rejected_stage is not None:
                 self.pending = metadata, view, None, False
                 return None
+            if mismatch is not None:
+                raise UserKVGraphReplayRejected(mismatch)
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
@@ -407,6 +422,21 @@ class AscendBeamExecution:
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 plan = metadata.user_kv_plan
+                prefill = None
+                if metadata.user_kv_managed:
+                    hits = metadata.user_kv_cached_tokens
+                    if hits is None or metadata.kv_blocks is None:
+                        raise UserKVGraphReplayRejected("user_kv Prefill rows are incomplete")
+                    prefill = AscendUserKVPrefillBatch(
+                        view.request_ids,
+                        tuple(
+                            AscendUserKVPrefill(hit, prompt, repeat=bool(plan and plan.repeat))
+                            for hit, prompt in zip(
+                                hits, view.num_prompt_tokens_by_request, strict=True
+                            )
+                        ),
+                        metadata.kv_blocks,
+                    )
                 result = self.runner.execute_step(
                     frame,
                     decode_token_ids={},
@@ -415,13 +445,7 @@ class AscendBeamExecution:
                     prepare_prefix_table=(
                         self._prepare_prefix_table if self._prefix_lens is not None else None
                     ),
-                    user_kv_prefill=(
-                        AscendUserKVPrefill(
-                            plan.cached_tokens, metadata.num_prompt_tokens, plan.repeat
-                        )
-                        if plan is not None
-                        else None
-                    ),
+                    user_kv_prefill=prefill,
                 )
                 logits, use_xllm = result.logits, False
             else:
@@ -530,20 +554,51 @@ class AscendBeamExecution:
             raise RuntimeError("GR Decode has no matching previous device state")
         # Only logical progress is sent to vLLM. Placeholders never enter
         # model inputs or the paged prompt cache.
-        states, _ = runner.prepare_inputs(
-            frame, decode_token_ids=dict.fromkeys(view.request_ids, 0)
-        )
-        cache.apply_scheduler_updates(frame)
+        try:
+            states, _ = runner.prepare_inputs(
+                frame, decode_token_ids=dict.fromkeys(view.request_ids, 0)
+            )
+        except ValueError as error:
+            if not metadata.user_kv_managed:
+                raise
+            raise UserKVGraphReplayRejected(str(error)) from error
         step = metadata.decode_step
         batch, width = view.batch_size, view.input_width
+        rows = tuple(
+            states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
+            for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
+        )
+        graph = runner.graph_manager
+        bank = None
+        if metadata.user_kv_managed:
+            if (
+                metadata.kv_blocks is None
+                or len(metadata.kv_blocks) != batch
+                or any(
+                    len(row) != (prompt + cache.block_size - 1) // cache.block_size
+                    or row != reserved[: len(row)]
+                    for row, reserved, prompt in zip(
+                        rows, metadata.kv_blocks, view.num_prompt_tokens_by_request, strict=True
+                    )
+                )
+            ):
+                raise UserKVGraphReplayRejected("user_kv Decode prompt blocks changed")
+            bank = graph.decode_bank(batch, width, graph.steps) if graph is not None else None
+            if (
+                bank is None
+                or bank.steps < metadata.beam_params.max_tokens - 1
+                or (step == 0 and self.suffix is not None)
+                or (step > 0 and self.suffix is not bank)
+            ):
+                raise UserKVGraphReplayRejected("user_kv Decode graph bank is unavailable")
+        cache.apply_scheduler_updates(frame)
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
-            graph = runner.graph_manager
             # All banks in a session need the same history capacity so a
             # width transition may enter or leave a captured shape.
             if graph is not None and graph.decode and steps <= graph.steps:
                 steps = graph.steps
-            self.suffix = self._suffix_bank(batch, width, steps)
+            self.suffix = bank if bank is not None else self._suffix_bank(batch, width, steps)
             self.suffix.reset()
         params = metadata.beam_params
         use_xllm = runner.device.type == "npu" and supports_xllm_beam(
@@ -564,11 +619,11 @@ class AscendBeamExecution:
             and self._suffix_scratch is None
         ):
             self._suffix_scratch = self.suffix.new_scratch()
-        rows = tuple(
-            states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
-            for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
-        )
         table = self._refresh_prompt_table(rows)
+        if metadata.user_kv_managed and (
+            table.ndim != 2 or table.shape[0] != batch or table.shape[1] < max(map(len, rows))
+        ):
+            raise UserKVGraphReplayRejected("user_kv Decode prompt table is incomplete")
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
@@ -583,7 +638,7 @@ class AscendBeamExecution:
             tuple(range(batch * width)),
             attn,
             logits_projection=self._projection(metadata.stage_index),
-            require_full_decode=metadata.user_kv_plan is not None,
+            require_full_decode=metadata.user_kv_managed,
         )
         runner.requests = states
         return logits, use_xllm

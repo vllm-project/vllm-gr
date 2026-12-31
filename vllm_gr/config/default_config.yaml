@@ -50,7 +50,7 @@ gr:
 
   # Common: scheduling and graph capture
   user_kv:
-    enabled: false                        # Offline single-prompt Ascend history residency.
+    enabled: false                        # Offline Ascend history residency for one or two prompts.
     namespace: null
     max_users: null
     max_blocks: null
