@@ -8,11 +8,19 @@ from typing import Any
 import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
+from vllm_gr.config.models import TRIE_TABLE_FORMAT, runtime_constraint_table
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 OPTIONS_KEY = "ascend_gr"
 NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 MAX_CONSTRAINED_TOP_K = 256
+
+
+def use_xllm_decision(gr: GRConfig) -> bool:
+    """Trie Beam updates use the standard parent and history layout."""
+    table = runtime_constraint_table(gr)
+    return gr.npu_xllm_beam_decision and (table is None or table.format != TRIE_TABLE_FORMAT)
 
 
 def read_execution_options(config):
@@ -45,15 +53,26 @@ def validate_unconstrained_steps(gr: GRConfig, max_tokens: int = 0) -> None:
         )
 
 
+def prefill_token_budget(scheduler: Any) -> int:
+    budget = scheduler.max_num_batched_tokens
+    return min(budget, getattr(scheduler, "max_num_scheduled_tokens", None) or budget)
+
+
 def beam_capacity(gr: GRConfig, scheduler: Any) -> tuple[int, int]:
     """Size logical Beam state separately from the physical Decode input rows."""
     budget = scheduler.max_num_batched_tokens
-    limit = min(beam_execution_batch_limit(scheduler), budget)
+    limit = min(beam_execution_batch_limit(scheduler), prefill_token_budget(scheduler))
+    assert gr.beam_max_width is not None
     sizes = gr.deployment.beam_batch_sizes
+    if gr.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS:
+        # Deeper Tries cannot shrink the Decode input width at request time.
+        limit = min(limit, budget // gr.beam_max_width)
     batch = max((size for size in sizes if size <= limit), default=0)
     if not batch:
-        raise ValueError(f"No gr.beam_batch_sizes={list(sizes)} fit the scheduler limit {limit}")
-    assert gr.beam_max_width is not None
+        raise ValueError(
+            f"No gr.beam_batch_sizes={list(sizes)} fit the scheduler limit {limit} "
+            f"(width={gr.beam_max_width}, max_num_batched_tokens={budget})"
+        )
     return batch, min(batch * gr.beam_max_width, budget)
 
 

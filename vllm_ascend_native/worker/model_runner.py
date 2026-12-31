@@ -20,6 +20,7 @@ from ..models import is_qwen2_causal_lm
 from .input_batch import (
     HostVector,
     RequestState,
+    prefill_input_words,
     prepare_input_batch,
 )
 
@@ -74,7 +75,8 @@ class ConstraintProvider(Protocol):
     replay_error: type[Exception]
 
     def initialize_beam(self, runner, settings, options, *, output_handler, sid_token_ids): ...
-    def profile_constraint_prefill(self, runner, backend): ...
+    def profile_startup(self, runner) -> int | None: ...
+    def profile_constraint_prefill(self, runner, backend, budget): ...
     def profile_constraint_decode(self, runner, budget): ...
     def warmup(self, runner): ...
     def close_attention(self, runner): ...
@@ -491,7 +493,7 @@ class AscendModelRunner:
         # Token IDs, positions and last-token indices are int64. Store the
         # int32 slots and zero-padded page table in the remaining whole words.
         split = 2 * n + rows
-        host = np.zeros(split + (n + rows * cols + 1) // 2, dtype=np.int64)
+        host = np.zeros(prefill_input_words(n, rows, cols), dtype=np.int64)
         host[:n] = batch.token_ids
         host[n : 2 * n] = batch.positions
         host[2 * n : split] = logits_indices
@@ -666,9 +668,16 @@ class AscendModelRunner:
         for size in sizes:
             if type(size) is not int or not 1 <= size <= total:
                 raise ValueError(f"Unsupported Ascend compile size: {size}")
-        self._profile_tokens(total)
+        profiled = None
+        if self.beam_execution is not None:
+            assert self.beam_provider is not None
+            profiled = self.beam_provider.profile_startup(self)
+        if profiled is None:
+            self._profile_tokens(total)
+            profiled = total
+        # Explicit compiler shapes remain mandatory even outside admission.
         for size in sorted(set(sizes)):
-            if size != total:
+            if size != profiled:
                 self._profile_tokens(size)
         if self.beam_execution is not None:
             assert self.beam_provider is not None
@@ -687,20 +696,39 @@ class AscendModelRunner:
             raise RuntimeError("Single-rank Ascend model did not produce logits")
         return logits
 
-    def profile_constraint_prefill(self, backend) -> None:
+    def profile_constraint_prefill(self, backend, budget) -> None:
         assert self.beam_provider is not None
-        self.beam_provider.profile_constraint_prefill(self, backend)
+        self.beam_provider.profile_constraint_prefill(self, backend, budget)
 
     def profile_constraint_decode(self, budget) -> None:
         assert self.beam_provider is not None
         self.beam_provider.profile_constraint_decode(self, budget)
 
-    def _profile_decode_shape(self, batch, width, history, step, prefix, blocks) -> None:
+    def _private_pages(self, count):
+        hf = self.model_config.hf_config
+        block = (
+            self.vllm_config.cache_config.block_size
+            if self.kv_cache is None
+            else self.kv_cache.block_size
+        )
+        return torch.zeros(
+            (2, count, block, hf.num_key_value_heads, self.model_config.get_head_size()),
+            dtype=self.model_config.dtype,
+            device=self.device,
+        )
+
+    def _profile_decode_shape(
+        self, batch, width, history, step, prefix, blocks, *, input_bytes=None
+    ) -> None:
         from ..attention.metadata import BeamDecodeMetadata
 
         cache = self.kv_cache
-        assert cache is not None
-        paged = next(iter(cache.caches.values()))
+        if cache is None:
+            paged = self._private_pages(1)
+            names = self.get_kv_cache_layer_configs()
+        else:
+            paged = next(iter(cache.caches.values()))
+            names = cache.caches
         heads, dim = paged.shape[-2:]
         # Each layer overwrites the same isolated scratch. Its contents are
         # irrelevant to profiling, and no active or graph-owned KV is mutated.
@@ -713,30 +741,45 @@ class AscendModelRunner:
         scratch = storage[:size].view(paged.dtype).view(2, batch, width, heads, history, dim)
         scratch.zero_()
         # Page zero is read-only, as in FULL Decode graph capture.
-        cols = (prefix + cache.block_size - 1) // cache.block_size
+        cols = (prefix + paged.shape[2] - 1) // paged.shape[2]
         metadata = BeamDecodeMetadata(
             torch.zeros((batch, cols), dtype=torch.int32, device=self.device),
             torch.full((batch,), prefix, dtype=torch.int32, device=self.device),
-            dict.fromkeys(cache.caches, (scratch[0], scratch[1])),
+            dict.fromkeys(names, (scratch[0], scratch[1])),
             step,
+            profile_kv=paged if cache is None else None,
         )
+        if input_bytes is not None and input_bytes > 0:
+            reserved.append(torch.empty(input_bytes, dtype=torch.uint8, device=self.device))
         rows = batch * width
         self._forward(
             torch.zeros(rows, dtype=torch.int32, device=self.device),
             torch.full((rows,), prefix + step, dtype=torch.long, device=self.device),
             tuple(range(rows)),
             metadata,
-            logits_projection=lambda hidden: hidden,
+            logits_projection=(lambda hidden: hidden) if input_bytes is None else None,
             profiling=True,
         )
 
-    def _profile_tokens(self, total: int, *, batch=None, logits_projection=None) -> None:
+    def _profile_tokens(
+        self, total: int, *, batch=None, logits_projection=None, input_bytes=None, prompt_limit=None
+    ) -> None:
         from ..attention.metadata import AscendMetadataBuilder
 
         config = self.vllm_config
         num_reqs = min(config.scheduler_config.max_num_seqs, total) if batch is None else batch
-        uniform, extra = divmod(total, num_reqs)
-        lengths = [uniform + (i < extra) for i in range(num_reqs)]
+        if prompt_limit is None:
+            uniform, extra = divmod(total, num_reqs)
+            lengths = [uniform + (i < extra) for i in range(num_reqs)]
+        else:
+            # Paged BNSD materializes a contiguous query and output per
+            # request. Fill the longest prompts first, leaving one token each.
+            extra = total - num_reqs
+            lengths = []
+            for _ in range(num_reqs):
+                take = min(extra, prompt_limit - 1)
+                lengths.append(1 + take)
+                extra -= take
         starts = [0]
         positions: list[int] = []
         for length in lengths:
@@ -745,12 +788,38 @@ class AscendModelRunner:
         metadata = AscendMetadataBuilder.build_native(
             tuple(starts), tuple(lengths), None, None, self._mask()
         )
-        # No page table or slot mapping: this cannot write live KV. Never replay
-        # a leased session's graphs with synthetic inputs during a reload.
+        indices = tuple(end - 1 for end in starts[1:])
+        if input_bytes is not None:
+            # Reverse the result order to exercise the gather even at one token
+            # per request. Give every prompt disjoint slots in a private layer.
+            indices = indices[::-1]
+            block = (
+                config.cache_config.block_size
+                if self.kv_cache is None
+                else self.kv_cache.block_size
+            )
+            cols = (max(lengths) + block - 1) // block
+            pages = 0
+            table: list[list[int]] = []
+            slots: list[int] = []
+            for length in lengths:
+                count = (length + block - 1) // block
+                table.append([*range(pages, pages + count), *([0] * (cols - count))])
+                slots.extend(range(pages * block, pages * block + length))
+                pages += count
+            metadata.profile_kv = self._private_pages(pages)
+            metadata.block_table = torch.tensor(table, dtype=torch.int32, device=self.device)
+            metadata.slot_mapping = torch.tensor(slots, dtype=torch.int32, device=self.device)
+            # _forward uploads int64 IDs, positions and (unless all rows) indices.
+            present = 16 * total + (8 * num_reqs if total > 1 else 0)
+            present += metadata.block_table.nbytes + metadata.slot_mapping.nbytes
+            _packed = torch.empty(
+                max(0, input_bytes - present), dtype=torch.uint8, device=self.device
+            )
         self._forward(
             (0,) * starts[-1],
             tuple(positions),
-            tuple(end - 1 for end in starts[1:]),
+            indices,
             metadata,
             logits_projection=logits_projection,
             profiling=True,

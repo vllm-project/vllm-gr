@@ -1117,8 +1117,8 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
         graph_manager=None,
         profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
         synchronize=Mock(),
-        profile_constraint_prefill=Mock(),
-        # A Mock would retain the credited buffers in its call history.
+        # Mocks would retain the credited buffers in their call history.
+        profile_constraint_prefill=lambda backend, budget: None,
         profile_constraint_decode=lambda budget: None,
         vllm_config=SimpleNamespace(
             model_config=model,

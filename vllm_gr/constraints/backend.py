@@ -123,9 +123,9 @@ class ConstraintMetadata:
     Worker admission validates IDs once; unchecked sampling skips this check.
     """
 
-    prefix_token_ids: torch.Tensor  # int32 [rows, 3]
+    prefix_token_ids: torch.Tensor  # int32 [rows, depth]
     temperatures: torch.Tensor  # float32 [1] or [rows]
-    current_step: int  # 0 / 1 / 2
+    current_step: int  # zero-based index within the loaded layout
     top_k: int
     trie_ids: torch.Tensor | None = None  # int32 [rows], validated at admission
 
@@ -265,9 +265,10 @@ def validate_select_inputs(
         )
 
     prefixes = metadata.prefix_token_ids
-    if tuple(prefixes.shape) != (rows, 3):
+    depth = info.table_metadata.depth
+    if tuple(prefixes.shape) != (rows, depth):
         raise ValueError(
-            f"prefix_token_ids must have shape [{rows}, 3], got {tuple(prefixes.shape)}"
+            f"prefix_token_ids must have shape [{rows}, {depth}], got {tuple(prefixes.shape)}"
         )
     if prefixes.dtype != torch.int32:
         raise ValueError(f"prefix_token_ids must be int32, got {prefixes.dtype}")
@@ -292,8 +293,9 @@ def validate_select_inputs(
     current_step = metadata.current_step
     if isinstance(current_step, bool) or not isinstance(current_step, int):
         raise ValueError(f"current_step must be an integer, got {current_step!r}")
-    if current_step not in (0, 1, 2):
-        raise ValueError(f"current_step must be 0, 1, or 2, got {current_step}")
+    if not 0 <= current_step < depth:
+        expected = "0, 1, or 2" if depth == 3 else f"in [0, {depth - 1}]"
+        raise ValueError(f"current_step must be {expected}, got {current_step}")
 
     top_k = metadata.top_k
     if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= info.max_top_k:

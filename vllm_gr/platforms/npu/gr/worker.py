@@ -115,8 +115,18 @@ class AscendGRWorker(AscendWorker):
             "graph": graph.startup_plan_factors() if graph is not None else None,
         }
         if runner.constraint_backend is not None:
-            # Include terminal output packing in the constrained activation peak.
-            factors["constraint_scorer_memory_policy"] = "shared_window_packing_v13"
+            from vllm_gr.config import GRConfig
+            from vllm_gr.config.models import (
+                TRIE_TABLE_FORMAT,
+                runtime_constraint_table,
+            )
+
+            table = runtime_constraint_table(GRConfig.from_vllm_config(self.vllm_config))
+            factors["constraint_scorer_memory_policy"] = (
+                "trie_forward_inputs_v14"
+                if table is not None and table.format == TRIE_TABLE_FORMAT
+                else "shared_window_packing_v13"
+            )
         self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = factors
         maybe_apply_startup_plan(self)
         self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None

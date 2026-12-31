@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
@@ -14,7 +15,7 @@ import pytest
 import torch
 
 if TYPE_CHECKING:
-    from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+    from vllm_gr.constraints.backend import SelectionRequest, SelectionResult
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -191,6 +192,105 @@ def test_unsupported_qwen2_variants(
     runner = native.AscendModelRunner(SimpleNamespace(model_config=model), torch.device("cpu"))
     with pytest.raises(NotImplementedError, match="unquantized Qwen2ForCausalLM"):
         runner._validate_model()
+
+
+@pytest.mark.parametrize("length", [7, 129])  # type: ignore[misc]
+def test_packed_session_input_budget(
+    native: SimpleNamespace, length: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import weakref
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.gr.beam.warmup import _profile_constraint_selection
+
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=128),
+        model_config=SimpleNamespace(
+            max_model_len=length + 3,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1),
+            get_head_size=lambda: 128,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=512),
+    )
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    execution = runner.beam_execution = native.AscendBeamExecution(
+        runner, GRConfig(beam_max_width=4), {}
+    )
+    # Startup has no KV bank and must not borrow a reload's suffix budget.
+    live: list[weakref.ReferenceType[torch.Tensor]] = []
+    snapshots = []
+    empty = torch.empty
+
+    def allocate(*args: Any, **kwargs: Any) -> torch.Tensor:
+        buf = empty(*args, **kwargs)
+        if buf.dtype == torch.uint8:
+            live.append(weakref.ref(buf))
+        return buf
+
+    def select(logits: torch.Tensor, meta: Any, roots: Any) -> None:
+        if logits.shape[0] == 8:
+            snapshots.append(tuple(t.nbytes for ref in live if (t := ref()) is not None))
+
+    runner.profile_full_logits = lambda rows: torch.zeros(rows, 16)
+    backend = SimpleNamespace(
+        info=SimpleNamespace(max_top_k=4, max_rows=8, table_metadata=SimpleNamespace(trie_count=1)),
+        profile_roots=(0, 0, 0),
+        stage_projection=None,
+        trie_profile_routes=lambda step, rows, batches: [(0,) * rows],
+        select_for_rows=select,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", allocate)
+        _profile_constraint_selection(runner, backend)
+    _prepare_cpu_runner(runner)
+    config.cache_config.block_size = 1  # The initialized cache takes precedence.
+    idle = execution.suffix_memory_budget()
+    params = SimpleNamespace(max_tokens=3, beam_width=4, dynamic_beam_widths=None, temperature=1.0)
+    execution._prepare_session_inputs(
+        SimpleNamespace(beam_params=params),
+        SimpleNamespace(num_prompt_tokens_by_request=(length,) * 2),
+    )
+    ids = execution.request_ids = ("a", "b")
+    pages = tuple(range((length + runner.kv_cache.block_size - 1) // runner.kv_cache.block_size))
+    batch = SimpleNamespace(
+        req_ids=ids,
+        token_ids=[1] * (2 * length),
+        positions=list(range(length)) * 2,
+        slot_mapping=list(range(2 * length)),
+        block_tables=(pages, pages),
+    )
+    table = runner._upload_batch(batch, (length - 1, 2 * length - 1))[-1]
+    temp = execution._temperatures
+    packed = table.untyped_storage().nbytes()
+    positions = {2: sum(pos.numel() for pos in execution._decode_positions)}
+    temperature_bytes = temp.nbytes
+
+    def missing_blocks(budget: Any) -> tuple[int, ...]:
+        blocks = execution.selection_inputs(positions, temperature_bytes, budget)
+        return cast(tuple[int, ...], blocks[2])
+
+    expected = packed, temp.untyped_storage().nbytes() - temp.nbytes
+    assert snapshots == [expected] * len(execution._decode_positions)
+    assert missing_blocks(idle) == expected
+    execution._prepare_prefix_table(ids, batch.block_tables, table)
+    retained = execution.suffix_memory_budget()
+    assert not missing_blocks(retained)
+
+    # Reordering and refreshing both detach the page table from the packed upload.
+    execution._prepare_prefix_table(ids[::-1], batch.block_tables, table)
+    missing = packed - table.nbytes - temp.nbytes
+    assert sum(missing_blocks(execution.suffix_memory_budget())) == missing
+    execution._prepare_prefix_table(ids, batch.block_tables, table)
+    execution._refresh_prompt_table(((9,) * len(pages), pages))
+    assert sum(missing_blocks(execution.suffix_memory_budget())) == missing
+
+    refs = weakref.ref(table), weakref.ref(temp)
+    del table, temp
+    execution._release_after_fence()
+    assert all(ref() is not None for ref in refs)
+    del retained
+    assert all(ref() is None for ref in refs)
 
 
 def test_native_gr_worker_platform_uses_upstream_attention_seam(
@@ -506,20 +606,22 @@ class _LeaseTestBackend:
         self.projected.append(stage_index)
         return torch.arange(8, dtype=torch.float32).repeat(hidden_states.shape[0], 1)
 
-    def select_for_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
-    ) -> ConstraintOutput:
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        from vllm_gr.constraints.backend import HostRoots, result_from_output
         from vllm_gr.platforms.npu.gr.beam.candidates import (
             select_unconstrained_candidates,
         )
 
         assert not self.closed
-        self.selected.append((metadata.current_step, trie_ids))
+        assert isinstance(request.routing, HostRoots)
+        self.selected.append((request.step, request.routing.roots))
         if self.fail_sample:
             raise RuntimeError("injected table selection failure")
         # Candidate legality is covered by test_candidates.py; here we exercise
         # the real native stage lifecycle with a version-observable selector.
-        return select_unconstrained_candidates(logits, metadata.temperatures, metadata.top_k)
+        return result_from_output(
+            select_unconstrained_candidates(logits, request.temperatures, request.top_k)
+        )
 
     def close(self) -> None:
         assert not self.closed
@@ -533,15 +635,16 @@ def _stage_frames(
     *,
     trie_ids: tuple[int, int] = (0, 1),
     reverse_prefill: bool = False,
+    depth: int = 3,
 ) -> list[Any]:
     params = v.BeamBatchParams(
         beam_width=4,
-        max_tokens=3,
+        max_tokens=depth,
         temperature=0.0,
         stop_token_ids=(),
         ignore_stop_tokens=True,
-        dynamic_beam_widths=(2, 4, 3),
-        per_parent_beam_widths=(2, 3, 2),
+        dynamic_beam_widths=(2, 4, 3) if depth == 3 else None,
+        per_parent_beam_widths=(2, 3, 2) if depth == 3 else None,
     )
     options = v.BeamOutputOptions(3, False, True, True)
     prompts = ([1, 2, 3], [3, 4])
@@ -552,7 +655,7 @@ def _stage_frames(
             request_id=rid,
             prompt_token_ids=np.array(prompt, dtype=np.int64),
             mm_features=None,
-            sampling_params=v.SamplingParams(max_tokens=3, ignore_eos=True),
+            sampling_params=v.SamplingParams(max_tokens=depth, ignore_eos=True),
             pooling_params=None,
             arrival_time=0.0,
             lora_request=None,
@@ -561,12 +664,12 @@ def _stage_frames(
         )
         items.append(v.BeamBatchItem(i, request, trie_ids[i]))
         native_requests.append(
-            v.Request(rid, prompt, v.SamplingParams(max_tokens=3, ignore_eos=True), None)
+            v.Request(rid, prompt, v.SamplingParams(max_tokens=depth, ignore_eos=True), None)
         )
     batch = v.BeamBatchRequest(v.BEAM_BATCH_PROTOCOL_VERSION, ids[0], tuple(items), params, options)
     capacity = v.GRExecutionCapacity(4)
     frames = []
-    for index in range(3):
+    for index in range(depth):
         frame = v.SchedulerOutput.make_empty()
         if index == 0:
             frame.scheduled_new_reqs = [
@@ -591,7 +694,7 @@ def _stage_frames(
             stage_index=index,
             kind=v.GRStageKind.PREFILL if index == 0 else v.GRStageKind.DECODE,
             decode_step=None if index == 0 else index - 1,
-            is_last_stage=index == 2,
+            is_last_stage=index == depth - 1,
             input_device_state=None if index == 0 else v.GRDeviceStateRef(ids[0], index - 1),
             output_device_state=v.GRDeviceStateRef(ids[0], index),
             beam_params=params,
@@ -606,6 +709,229 @@ def _stage_frames(
         frame.gr_stage_metadata = {ids[0]: metadata}
         frames.append(frame)
     return frames
+
+
+@pytest.mark.parametrize("depth", [4, 5, 6])  # type: ignore[misc]
+def test_trie_native_eager_dispatch(
+    native: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Run native stages with deterministic logits and two disjoint roots."""
+    import hashlib
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        TRIE_TABLE_FORMAT,
+        ConstraintBackendKind,
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.constraints.artifact import build_trie_artifact
+    from vllm_gr.v1.beam.admission import validate_gr_generation_budget
+
+    digest = "sha256:" + "b" * 64
+    paths: list[list[tuple[int, ...]]] = [
+        [(1, 3, 4, 5 + i), (1, 3, 4, 7 + i), (1, 3, 6, 8 + i), (2, 3, 4, 9 + i)] for i in range(2)
+    ]
+    paths = [[(*path, *([3] * (depth - 4))) for path in catalog] for catalog in paths]
+    data = build_trie_artifact(paths, vocab_size=16, tokenizer_digest=digest)
+    path = tmp_path / "trie.safetensors"
+    path.write_bytes(data)
+    spec = ConstraintTableSpec(
+        path=str(path),
+        format=TRIE_TABLE_FORMAT,
+        backend=ConstraintBackendKind.PLATFORM,
+        max_top_k=4,
+        artifact_digest="sha256:" + hashlib.sha256(data).hexdigest(),
+        tokenizer_digest=digest,
+    )
+    gr = GRConfig(
+        beam_max_decode_steps=depth,
+        constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
+        deployment=DeploymentOptions(
+            beam_width=(4,) * depth, candidate_width=(4,) * depth, beam_batch_sizes=(2,)
+        ),
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            get_vocab_size=lambda: 16,
+            dtype=torch.float16,
+            enforce_eager=False,
+            max_model_len=128,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1),
+            get_head_size=lambda: 128,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
+    )
+    gr.write_to_vllm_config(config)
+    with pytest.raises(ValueError, match="enforce_eager"):
+        native.resolve_options(config)
+    config.model_config.enforce_eager = True
+    config.model_config.max_model_len = depth
+    with pytest.raises(ValueError, match="prompt token"):
+        native.resolve_options(config)
+    config.model_config.max_model_len = depth + 1
+    assert native.resolve_options(config) == {"stage_lm_head": False}
+    config.model_config.max_model_len = 128
+    validate_gr_generation_budget(gr, depth)
+    for steps in (depth - 1, depth + 1):
+        with pytest.raises(ValueError, match="depth"):
+            validate_gr_generation_budget(gr, steps)
+    platform = native.AscendGRPlatform()
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda: platform)
+    monkeypatch.setattr(platform, "validate_constraint_backend", lambda **kw: None)
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    runner.model = torch.nn.Identity()
+    runner.stage_adapter.initialize(runner)
+    _prepare_cpu_runner(runner)
+    budget = runner.beam_execution.suffix_memory_budget()
+    assert budget.history == depth - 1
+    assert {stage for stage, _ in budget.shapes} == set(range(depth))
+    runner.profile_constraint_prefill = lambda backend, budget: None
+    runner.profile_constraint_decode = lambda budget: None
+    runner.profile_full_logits = lambda rows: torch.zeros(rows, 16)
+
+    def forward(
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        logits_indices: tuple[int, ...],
+        metadata: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        assert kwargs["logits_projection"] is None
+        if isinstance(metadata, native.BeamDecodeMetadata):
+            # Write tagged K/V rows, then check inherited history on the next
+            # Decode, including the reorder after the third SID selection.
+            step = metadata.decode_step
+            for offset, cache in enumerate(metadata.suffix_caches["layer"]):
+                history = cache[:, :, 0, :, 0]
+                assert history.shape == (2, 4, depth - 1)
+                if step:
+                    beams = runner.beam_execution.beams
+                    valid = beams.valid_mask
+                    expected = beams.sequences[:, :, :step] + offset
+                    assert torch.equal(history[:, :, :step][valid], expected[valid])
+                history[:, :, step].copy_(tokens.reshape(2, 4) + offset)
+        logits = torch.zeros(len(logits_indices), 16)
+        if isinstance(metadata, native.BeamDecodeMetadata) and metadata.decode_step == 2:
+            # Force a nontrivial reorder independently of the parents' legal counts.
+            for root, catalog in enumerate(paths):
+                for rank, index in enumerate((3, 2, 0)):
+                    logits[root * 4 : (root + 1) * 4, catalog[index][3]] = 3 - rank
+        return logits
+
+    runner._forward = forward
+    runner.beam_execution._copy_terminal = lambda packed: (
+        packed.clone(),
+        SimpleNamespace(synchronize=lambda: None),
+    )
+    try:
+        wrong = tmp_path / "wrong-depth.safetensors"
+        wrong.write_bytes(
+            build_trie_artifact([[(1, 2, 3)], [(3, 2, 1)]], vocab_size=16, tokenizer_digest=digest)
+        )
+        # A rebuild in different row order must be idempotent for a retained version.
+        active = runner.constraint_backend.reload(str(path), "stable")
+        path.write_bytes(
+            build_trie_artifact(
+                [row[::-1] for row in paths], vocab_size=16, tokenizer_digest=digest
+            )
+        )
+        assert runner.constraint_backend.reload(str(path), "stable") is active
+        changed = [paths[0][1:], paths[1]]
+        path.write_bytes(build_trie_artifact(changed, vocab_size=16, tokenizer_digest=digest))
+        with pytest.raises(ValueError, match="different contents"):
+            runner.constraint_backend.reload(str(path), "stable")
+        with pytest.raises(ValueError, match="depth"):
+            runner.constraint_backend.reload(str(wrong), "different-depth")
+        assert runner.constraint_backend.current is active
+
+        # Only the fourth level changes. Shrinking it leaves the overall maximum at two.
+        wider = [paths[0], paths[1] + [(1, 3, 4, 12) + (3,) * (depth - 4)]]
+        narrower = [catalog[1:] for catalog in paths]
+        # Add a sibling under a previously unary prefix. The per-level maxima stay fixed.
+        larger = [paths[0], paths[1] + [(2, 3, 4, 11) + (3,) * (depth - 4)]]
+
+        from vllm_gr.platforms.npu.gr.beam.constraints import AscendConstraintBackend
+
+        select = AscendConstraintBackend.select_for_rows
+        probed: list[AscendConstraintBackend] = []
+
+        def fail_at_capacity(candidate: Any, logits: torch.Tensor, meta: Any, roots: Any) -> Any:
+            result = select(candidate, logits, meta, roots)
+            if (
+                meta.current_step == fail_step
+                and logits.shape[0] == 8
+                and (fail_root is None or roots == (fail_root,) * 8)
+            ):
+                assert runner.constraint_backend.current is active
+                probed.append(candidate)
+                raise RuntimeError("injected profile failure")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AscendConstraintBackend, "select_for_rows", fail_at_capacity)
+            # Root 0 is widest only at Prefill. Decode still traverses its first
+            # level at eight rows, even though root 1 has more children at step 1.
+            wide_prefix = [
+                [(a,) + (1,) * (depth - 1) for a in range(16)],
+                [(1, b) + (1,) * (depth - 2) for b in range(2)],
+            ]
+            # At step 2, neither the first nor the current widest root
+            # covers the intermediate level on root 1.
+            wide_middle = [
+                [(a, 1, c) + (1,) * (depth - 3) for a in range(4) for c in range(2)],
+                [(1, b) + (1,) * (depth - 2) for b in range(16)],
+            ]
+            for version, catalogs, fail_step, fail_root in (
+                ("same-degrees", larger, depth - 1, None),
+                ("wider", wider, depth - 1, None),
+                ("narrower", narrower, depth - 1, None),
+                ("wide-prefix", wide_prefix, 1, 0),
+                ("wide-middle", wide_middle, 2, 1),
+            ):
+                path.write_bytes(
+                    build_trie_artifact(catalogs, vocab_size=16, tokenizer_digest=digest)
+                )
+                with pytest.raises(RuntimeError, match="injected profile failure"):
+                    runner.constraint_backend.reload(str(path), version)
+                assert runner.constraint_backend.current is active
+                assert runner.constraint_backend.version == "stable"
+                assert probed[-1].state.name == "CLOSED"
+                assert version not in runner.constraint_backend.tables
+                if version == "same-degrees":
+                    assert (
+                        probed[-1].info.table_metadata.max_degrees
+                        == active.info.table_metadata.max_degrees
+                    )
+                    assert probed[-1].info.device_memory_bytes > active.info.device_memory_bytes
+                elif version == "wider":
+                    assert probed[-1].profile_roots[3] == 1
+
+        for generation in (1, 2):
+            frames = _stage_frames(native, ("trie", "second"), generation, depth=depth)
+            for frame in frames:
+                assert runner.execute_model(frame) is None
+                out = runner.sample_tokens(None)
+            receipt = out.get_output().gr_worker_results["trie"]
+            assert receipt.finished and receipt.resources_released
+            for root, item in enumerate(receipt.terminal_result.output.items):
+                assert [seq.token_ids for seq in item.sequences] == [
+                    paths[root][i] for i in (3, 2, 0)
+                ]
+                assert [seq.cumulative_logprob for seq in item.sequences] == pytest.approx(
+                    np.array([3, 2, 1])
+                    - np.log(13 + np.exp([3, 2, 1]).sum())
+                    - (depth - 1) * np.log(16)
+                )
+                assert item.sequences[0].parent_beam_indices == (0, 1, 1, 2) + (0,) * (depth - 4)
+            runner.beam_execution.assert_drained()
+    finally:
+        runner.beam_execution.close()
+        runner.constraint_backend.close()
 
 
 def _retirement(v: Any, session_id: str, generation: int, retire_id: int) -> Any:
@@ -1125,6 +1451,121 @@ def test_native_constraint_backend_admission(native: SimpleNamespace, backend: s
     else:
         with pytest.raises(ValueError, match="require backend: auto or platform"):
             native.resolve_options(config)
+
+
+@pytest.mark.parametrize("depth", [3, 4, 5, 6])  # type: ignore[misc]
+def test_trie_reload_uses_admitted_batches(
+    native: SimpleNamespace, tmp_path: Path, depth: int
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        TRIE_TABLE_FORMAT,
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.platforms.npu.gr.beam.provider import profile_constraint_prefill
+    from vllm_gr.platforms.npu.gr.beam.warmup import _stage_shapes, _warmup_shapes
+    from vllm_gr.platforms.npu.gr.options import beam_capacity
+
+    table = ConstraintTableSpec(
+        path=str(tmp_path / "catalog.safetensors"),
+        format=TRIE_TABLE_FORMAT,
+        max_top_k=128,
+        artifact_digest="sha256:" + "a" * 64,
+        tokenizer_digest="sha256:" + "b" * 64,
+    )
+
+    def config(sizes: tuple[int, ...]) -> GRConfig:
+        return GRConfig(
+            beam_max_decode_steps=6,
+            constraint=ConstraintConfig(ConstraintMode.TABLE, table),
+            deployment=DeploymentOptions(
+                beam_width=(128,) * depth, candidate_width=(128,) * depth, beam_batch_sizes=sizes
+            ),
+        )
+
+    scheduler = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=384)
+    backend = SimpleNamespace(info=SimpleNamespace(max_rows=512), stage_projection=None)
+    gr = config((1, 4))
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=scheduler),
+        model_config=SimpleNamespace(max_model_len=128),
+        beam_execution=SimpleNamespace(gr_config=gr),
+        _profile_tokens=Mock(),
+    )
+    profile_constraint_prefill(runner, backend)
+    shapes = _stage_shapes(gr, scheduler, backend, 1, 128)
+    warm = list(_warmup_shapes(gr, scheduler, SimpleNamespace(max_batch_size=4)))
+    if depth == 3:
+        assert beam_capacity(config((4,)), scheduler) == (4, 384)
+        assert (384, 4) in shapes
+        assert (4, (96,) * 3, (96,) * 3) in warm
+        runner._profile_tokens.assert_called_once_with(384, batch=4, logits_projection=None)
+    else:
+        with pytest.raises(ValueError, match="max_num_batched_tokens=384"):
+            beam_capacity(config((4,)), scheduler)
+        assert beam_capacity(gr, scheduler) == beam_capacity(config((1,)), scheduler) == (1, 128)
+        assert shapes == [(128, 1)]
+        assert warm == [(1, (128,) * depth, (128,) * depth)]
+        runner._profile_tokens.assert_called_once_with(128 - depth, batch=1, logits_projection=None)
+
+    # Exercise the full startup path before the KV cache is bound. The largest
+    # legal Decode forward can be wider than the longest legal Prefill.
+    from vllm.config import CompilationMode
+
+    cfg = SimpleNamespace(
+        scheduler_config=scheduler,
+        cache_config=SimpleNamespace(block_size=128),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        model_config=SimpleNamespace(
+            max_model_len=128,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1),
+            get_head_size=lambda: 128,
+        ),
+    )
+    cold = native.AscendModelRunner(cfg, torch.device("cpu"))
+    cold.beam_execution = native.AscendBeamExecution(cold, gr, {}, backend)
+    cold.constraint_backend = backend
+    cold.get_kv_cache_layer_configs = lambda: {"layer": None}
+    cold._mask = lambda: None
+    cold._forward = Mock()
+    cold.synchronize = Mock()
+    cold.profile_run()
+    prefill, *decode = cold._forward.call_args_list
+    total, batch = (384, 4) if depth == 3 else (128 - depth, 1)
+    assert len(prefill.args[0]) == total and len(prefill.args[2]) == batch
+    assert max(len(call.args[0]) for call in decode) == (384 if depth == 3 else 128)
+    assert all(isinstance(call.args[3], native.BeamDecodeMetadata) for call in decode)
+    assert all(call.args[3].profile_kv is not None for call in [prefill, *decode])
+    assert cold.kv_cache is None
+    scheduler.max_num_scheduled_tokens = 4
+    scheduler.max_num_batched_tokens = 512
+    assert beam_capacity(gr, scheduler) == (4, 512)
+    cfg.model_config.max_model_len = depth + 1024
+    cfg.model_config.dtype = torch.bfloat16
+    scheduler.max_num_scheduled_tokens = 512
+    cold._forward.reset_mock()
+    cold.profile_run()
+    meta = cold._forward.call_args_list[0].args[3]
+    assert tuple(meta.seq_lens) == (509, 1, 1, 1)
+    assert meta.profile_kv.shape == (2, 7, 128, 1, 128)
+    assert meta.slot_mapping[-3:].tolist() == [512, 640, 768]
+
+    scheduler.max_num_scheduled_tokens = 4
+    cfg.model_config.max_model_len = depth + 1
+    cold._forward.reset_mock()
+    _prepare_cpu_runner(cold)
+    live = cast(Any, cold.kv_cache).caches["layer"]
+    cold.profile_constraint_prefill(backend, cold.beam_execution.suffix_memory_budget())
+    _, _, indices, meta = cold._forward.call_args.args
+    assert indices == (3, 2, 1, 0)
+    assert meta.profile_kv.data_ptr() != live.data_ptr()
+    assert meta.slot_mapping.tolist() == [0, 128, 256, 384]
 
 
 def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNamespace) -> None:
