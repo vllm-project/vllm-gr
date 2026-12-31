@@ -25,6 +25,7 @@ from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.v1.beam.dispatch import GRStageKind
+from vllm_gr.v1.worker.cuda import gr_inputs
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     get_stage_runner,
 )
@@ -44,8 +45,7 @@ pytestmark = [
 ]
 
 
-@torch.inference_mode()
-def test_runtime_recapture_refusal_preserves_live_request(monkeypatch):
+def _single_request_worker():
     gc.collect()
     worker = admission_worker(max_rows=32)
     worker.model_config.enforce_eager = False
@@ -55,6 +55,55 @@ def test_runtime_recapture_refusal_preserves_live_request(monkeypatch):
 
     worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=8)
     install_decode_model(worker, lambda ids, pos: (ids + pos)[:, None].to(torch.float16))
+    return worker
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@torch.inference_mode()
+def test_single_decode_reuses_startup_specialization(monkeypatch):
+    worker = _single_request_worker()
+    kernel = gr_inputs.bind_single_decode
+    run = kernel.run
+    calls = []
+
+    def observe(*args, **kwargs):
+        compiled = run(*args, **kwargs)
+        calls.append((kwargs["warmup"], compiled))
+        return compiled
+
+    monkeypatch.setattr(kernel, "run", observe)
+    assert capture_multibatch_forward(worker)
+    assert len(calls) == 1
+    warmup, specialization = calls[0]
+    assert warmup and specialization is not None
+
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV2)
+    try:
+        state = owner.beam.state
+        state.is_initialized[0] = True
+        state.active_mask[0].fill_(True)
+        state.input_ids[0].fill_(7)
+        for step in (0, 1):
+            state.num_generated_tokens[0] = step + 1
+            state.num_decode_steps[0] = step
+            decode = replace(metadata(step + 1), kv_blocks=((1,),))
+            owner.prepared = owner.prepare_cpu(decode, step)
+            owner._bind_attention(decode)
+            gr_inputs.bind_device_inputs(owner.prepared, owner)
+            assert len(calls) == step + 2
+            warmup, launched = calls[-1]
+            assert not warmup and launched is specialization
+            assert owner.input_ids.tolist() == [7] * 4
+    finally:
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+
+
+@torch.inference_mode()
+def test_runtime_recapture_refusal_preserves_live_request(monkeypatch):
+    worker = _single_request_worker()
     assert capture_multibatch_forward(worker)
     graph = worker._beam_decode_graph
     assert graph.ready
@@ -93,15 +142,7 @@ def test_runtime_recapture_refusal_preserves_live_request(monkeypatch):
 @torch.inference_mode()  # type: ignore[misc]
 def test_model_reload_retries_a_refused_decode_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """A replacement runtime must not inherit the previous one's refusals."""
-    gc.collect()
-    worker = admission_worker(max_rows=32)
-    worker.model_config.enforce_eager = False
-    update_worker_config(worker, beam_graph_enabled=True)
-    update_worker_config(worker, beam_worker_decision=True)
-    update_worker_config(worker, deployment=DeploymentOptions(beam_batch_sizes=(1,)))
-
-    worker.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=True, max_num_seqs=8)
-    install_decode_model(worker, lambda ids, pos: (ids + pos)[:, None].to(torch.float16))
+    worker = _single_request_worker()
     assert capture_multibatch_forward(worker)
     # Refuse every capture attempt the way an unsupported op does. Only the
     # capture call is refused, so the shape stays servable through eager.

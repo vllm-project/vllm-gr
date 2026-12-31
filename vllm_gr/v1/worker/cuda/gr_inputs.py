@@ -168,8 +168,8 @@ class GRInputBuffers:
         }
 
 
-def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
-    """Read the predecessor's device state on the compute stream, without D2H."""
+def bind_device_inputs(prepared: PreparedGRInputs, owner: Any, *, warmup: bool = False) -> None:
+    """Bind predecessor state on device, or only compile the eligible Triton kernel."""
     m = prepared.metadata
     bindings = prepared.binding if isinstance(prepared.binding, tuple) else (prepared.binding,)
     owner_bindings = getattr(owner, "bindings", (getattr(owner, "binding", None),))
@@ -196,7 +196,7 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
         and owner.input_ids.is_contiguous()
         and owner.positions.is_contiguous()
     ):
-        bind_single_decode[(1,)](
+        bind_single_decode.run(
             rows,
             state.is_initialized,
             state.is_finished,
@@ -223,10 +223,12 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
             state.sequence.shape[2],
             prefix.stride(0),
             prefix.shape[1],
+            grid=(1,),
+            warmup=warmup,
             num_warps=1,
         )
-        return
-    _bind_device_inputs_torch(owner, width, step)
+    elif not warmup:
+        _bind_device_inputs_torch(owner, width, step)
 
 
 def _bind_device_inputs_torch(owner: Any, width: int, step: int) -> None:
