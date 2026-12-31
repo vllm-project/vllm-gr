@@ -31,6 +31,14 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
     from vllm_gr.models import model_features
 
     gr = GRConfig.from_vllm_config(config)
+    if gr.enable_fused_beam_decode:
+        if platform_name != "CUDA":
+            raise ValueError("Fused Beam decode requires CUDA")
+        if gr.attention_backend is not GRAttentionBackend.CUSTOM or gr.beam_max_width is None:
+            raise ValueError(
+                "Fused Beam decode requires the CUSTOM attention backend "
+                "and a configured Beam width"
+            )
     if gr.beam_sid_stage_vocab:
         raise ValueError("beam.sid_stage_vocab requires the Ascend NPU backend")
     if gr.beam_max_width is None or gr.attention_backend is not GRAttentionBackend.CUSTOM:
