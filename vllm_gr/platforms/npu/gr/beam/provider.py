@@ -33,7 +33,7 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
     from vllm_gr.constraints.loader import load_constraint_backend
     from vllm_gr.v1.worker.hot_update import versioned_constraint_table
 
-    from .runner import AscendBeamExecution, prepare_constraint_backend
+    from .runner import AscendBeamExecution, constraint_preparer
 
     assert gr.beam_max_width is not None
     model = runner.vllm_config.model_config
@@ -54,9 +54,7 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
         versioned_table = versioned_constraint_table(
             runner,
             runner.constraint_backend,
-            prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
-            ),
+            prepare_backend=constraint_preparer(options, expected_depth=gr.constraint_depth),
             validate_activation=validate_constraint_activation,
         )
         runner.constraint_backend = versioned_table
@@ -94,13 +92,14 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
 
 def profile_constraint_prefill(runner, backend) -> None:
     """Check eager Prefill with the incoming and retained weights resident."""
-    from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
     from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
     assert runner.beam_execution is not None
     scheduler = runner.vllm_config.scheduler_config
     # Admission reserves the full SID depth and schedules Prefill in one frame.
-    prompt_limit = runner.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    prompt_limit = (
+        runner.model_config.max_model_len - runner.beam_execution.gr_config.constraint_depth
+    )
     budget = scheduler.max_num_batched_tokens
     scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
     if scheduled:
@@ -123,10 +122,10 @@ def profile_constraint_prefill(runner, backend) -> None:
 
 def profile_constraint_decode(runner, budget: SuffixMemoryBudget) -> None:
     """Check eager Decode with the suffix bank and any reorder scratch live."""
-    from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 
+    assert runner.beam_execution is not None
     history = budget.history
-    prefix = runner.model_config.max_model_len - CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    prefix = runner.model_config.max_model_len - runner.beam_execution.gr_config.constraint_depth
     if prefix < 1:
         return
     graph = runner.graph_manager

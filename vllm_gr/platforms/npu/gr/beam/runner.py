@@ -23,12 +23,13 @@ from vllm_ascend_native.worker.async_output import (
     AscendAsyncBeamOutput,
     BeamOutputHandler,
 )
-from vllm_gr.config.models import (
-    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
-    runtime_constraint_table,
+from vllm_gr.config.models import runtime_constraint_table
+from vllm_gr.constraints.backend import HostRoots, SelectionRequest, result_from_output
+from vllm_gr.platforms.npu.gr.options import (
+    beam_capacity,
+    candidate_capacity,
+    use_xllm_decision,
 )
-from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
@@ -40,14 +41,14 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
+from .constraints import AscendConstraintBackend, TrieStageVocabulary
 from .projection import StageProjection, StageVocabulary
 
 if TYPE_CHECKING:
+    from vllm_ascend_native.beam.sid_plan import CompactHistory
     from vllm_ascend_native.beam.state import BeamState
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
     from vllm_gr.v1.beam.dispatch import GRDispatchSession, GRStageMetadata
-
-    from .constraints import AscendConstraintBackend
 
 
 class _SuffixProfile(NamedTuple):
@@ -121,8 +122,34 @@ def _suffix_shapes(
     return tuple(profiles)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
-    """Prepare compact data and projection only for the selected plan."""
+def constraint_preparer(options, *, expected_depth: int | None = None):
+    """Apply the same resolved options at startup, Trie reload and weight refresh."""
+    from functools import partial
+
+    return partial(
+        prepare_constraint_backend,
+        stage_lm_head=bool(options.get("stage_lm_head")),
+        enable_narrow_trie=bool(options.get("enable_sid_fastpaths")),
+        expected_depth=expected_depth,
+    )
+
+
+def prepare_constraint_backend(
+    runner,
+    backend,
+    *,
+    stage_lm_head: bool,
+    expected_depth: int | None = None,
+    enable_narrow_trie: bool = False,
+) -> None:
+    """Check the selected plan before publishing an initial or replacement table."""
+    if not backend.info.capabilities.host_routing:
+        raise ValueError("Native Ascend constraints require host routing")
+    metadata = backend.info.table_metadata
+    if expected_depth is not None and metadata.depth != expected_depth:
+        raise ValueError("Trie depth must match the configured Beam schedule")
+    if isinstance(backend, AscendConstraintBackend):
+        backend.enable_narrow_trie = stage_lm_head and enable_narrow_trie
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -167,6 +194,8 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        self._prepare_backend = constraint_preparer(options)
+        self._compact_history: CompactHistory | None = None
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
@@ -225,7 +254,7 @@ class AscendBeamExecution:
             return
         if self.constraint_backend is not None:
             for backend in self.constraint_backend.tables.values():
-                prepare_constraint_backend(self.runner, backend, stage_lm_head=True)
+                self._prepare_backend(self.runner, backend)
         elif self.sid_vocab is not None:
             projection = StageProjection.from_model(self.runner.get_model(), self.sid_vocab)
             if self.projection is not None:
@@ -260,9 +289,7 @@ class AscendBeamExecution:
         """History slots used by Decode for every reachable session."""
         constrained, _ = self._suffix_constraint()
         max_tokens = (
-            CONSTRAINT_TABLE_MAX_DECODE_STEPS
-            if constrained
-            else self.gr_config.beam_max_decode_steps
+            self.gr_config.constraint_depth if constrained else self.gr_config.beam_max_decode_steps
         )
         steps = max(0, max_tokens - 1)
         graph = getattr(self.runner, "graph_manager", None)
@@ -300,7 +327,7 @@ class AscendBeamExecution:
         if constrained:
             if top_k is not None:
                 k = min(k, top_k)
-            max_tokens = CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            max_tokens = self.gr_config.constraint_depth
         else:
             max_tokens = gr.beam_max_decode_steps
         if max_tokens < 2:
@@ -315,8 +342,7 @@ class AscendBeamExecution:
             max_width = min(width_limit, budget // batch)
             if max_width <= 0:
                 continue
-            source_limit = min(max_width, k)
-            target_limit = min(max_width, source_limit * k)
+            target_limit = min(max_width, k ** (max_tokens - 1))
             # Each uncaptured bank owns one int64 offset per request.
             # Same-width scratch only duplicates the KV storage.
             banks: list[tuple[int, ...]] = [()] * (target_limit + 1)
@@ -326,23 +352,26 @@ class AscendBeamExecution:
                     banks[width] = (batch * width * row_bytes, batch * 8)
                 largest[width] = banks[width] or largest[width - 1]
             requirements[0, batch] = (_SuffixProfile(1, ()),)
-            if max_tokens == 2:
-                requirements[1, batch] = _suffix_shapes(banks[: source_limit + 1], live, banks)
-                continue
-            # A resize keeps both banks during reorder, then drops the source.
-            # An equal-width reorder retains its scratch through the last step.
-            reorder: list[tuple[int, ...]] = [()] * (source_limit + 1)
-            terminal = banks.copy()
-            for w0 in range(1, source_limit + 1):
-                resized = largest[min(target_limit, w0 * k)]
-                if resized == banks[w0]:
-                    resized = largest[w0 - 1]
-                terminal[w0] += (batch * w0 * row_bytes,)
-                reorder[w0] = banks[w0] + resized
-            requirements[1, batch] = _suffix_shapes(
-                terminal[: source_limit + 1], live, banks, reorder
-            )
-            requirements[2, batch] = _suffix_shapes(terminal, live, banks)
+            # A nonterminal step can keep same-width scratch or overlap a resize.
+            # Each subsequent projection consumes the preceding winners.
+            previous_limit = 0
+            limit = min(max_width, k)
+            for step in range(1, max_tokens):
+                terminal = step == max_tokens - 1
+                selection = banks[: limit + 1]
+                reorder: list[tuple[int, ...]] = [()] * (limit + 1)
+                for width in range(1, limit + 1):
+                    if not terminal or width <= previous_limit:
+                        selection[width] += (batch * width * row_bytes,)
+                    if not terminal:
+                        resized = largest[min(target_limit, width * k)]
+                        if resized == banks[width]:
+                            resized = largest[width - 1]
+                        reorder[width] = banks[width] + resized
+                requirements[step, batch] = _suffix_shapes(
+                    selection, live, banks, None if terminal else reorder
+                )
+                previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements
 
     def suffix_memory_bytes(self):
@@ -536,8 +565,9 @@ class AscendBeamExecution:
         cache.apply_scheduler_updates(frame)
         step = metadata.decode_step
         batch, width = view.batch_size, view.input_width
+        params = metadata.beam_params
         if self.suffix is None:
-            steps = metadata.beam_params.max_tokens - 1
+            steps = params.max_tokens - 1
             graph = runner.graph_manager
             # All banks in a session need the same history capacity so a
             # width transition may enter or leave a captured shape.
@@ -545,9 +575,11 @@ class AscendBeamExecution:
                 steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
-        params = metadata.beam_params
+            self._compact_history = self.suffix.history_for(
+                params.max_tokens, params.dynamic_beam_widths, params.per_parent_beam_widths
+            )
         use_xllm = runner.device.type == "npu" and supports_xllm_beam(
-            self.gr_config.npu_xllm_beam_decision,
+            use_xllm_decision(self.gr_config),
             batch,
             width,
             view.candidate_top_k,
@@ -561,18 +593,27 @@ class AscendBeamExecution:
             not metadata.is_last_stage
             and view.output_width == width
             and not use_xllm
+            and self._compact_history is None
             and self._suffix_scratch is None
         ):
-            self._suffix_scratch = self.suffix.new_scratch()
+            compact_trie = (
+                self.stage_lm_head
+                and self._active_backend is not None
+                and isinstance(self._active_backend.stage_vocab, TrieStageVocabulary)
+            )
+            self._suffix_scratch = self.suffix.new_scratch(separate_kv=compact_trie)
         rows = tuple(
             states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
         )
         table = self._refresh_prompt_table(rows)
+        caches = self.suffix.caches
+        if self._compact_history is not None:
+            caches = self._compact_history.views.get(step + 1, caches)
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
-            self.suffix.caches,
+            caches,
             step,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
@@ -614,35 +655,45 @@ class AscendBeamExecution:
         assert logits is not None and temperatures is not None
         if self._active_backend is not None:
             prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
+                # Admission has already matched this budget to the loaded layout.
+                (view.num_execution_rows, metadata.beam_params.max_tokens),
+                dtype=torch.int32,
+                device=logits.device,
             )
             if self.beams is not None:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
+            candidates = self._active_backend.select_request(
                 logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
+                SelectionRequest(
+                    prefixes,
+                    temperatures,
+                    metadata.stage_index,
+                    view.candidate_top_k,
+                    HostRoots(view.expand_per_request(self.trie_ids)),
                 ),
-                view.expand_per_request(self.trie_ids),
             )
         elif self.sid_vocab is not None:
-            candidates = select_sid_stage_candidates(
-                logits,
-                temperatures,
-                view.candidate_top_k,
-                metadata.stage_index,
-                self.sid_vocab,
-                compact_logits=self.projection is not None,
-                workspace=self.runner.candidate_workspace,
+            candidates = result_from_output(
+                select_sid_stage_candidates(
+                    logits,
+                    temperatures,
+                    view.candidate_top_k,
+                    metadata.stage_index,
+                    self.sid_vocab,
+                    compact_logits=self.projection is not None,
+                    workspace=self.runner.candidate_workspace,
+                )
             )
         else:
-            candidates = select_unconstrained_candidates(
-                logits,
-                temperatures,
-                view.candidate_top_k,
-                workspace=self.runner.candidate_workspace,
+            candidates = result_from_output(
+                select_unconstrained_candidates(
+                    logits,
+                    temperatures,
+                    view.candidate_top_k,
+                    workspace=self.runner.candidate_workspace,
+                )
             )
 
         if use_xllm:
@@ -679,6 +730,11 @@ class AscendBeamExecution:
 
     def _reorder_suffix(self, view, decision: BeamDecision, decode_step: int) -> None:
         assert self.suffix is not None
+        if self._compact_history is not None:
+            if view.input_width != view.output_width or decision.group_prefix_sums is not None:
+                raise RuntimeError("Unexpected schedule change during compact suffix replay")
+            self._compact_history.advance(decision.parent_indices, decode_step + 1)
+            return
         if decision.group_prefix_sums is not None:
             reorder_xllm_suffix(
                 self.suffix, decision.parent_indices, decision.group_prefix_sums, decode_step
@@ -775,6 +831,7 @@ class AscendBeamExecution:
         self._rejected_stage = None
         self.suffix = None
         self._suffix_scratch = None
+        self._compact_history = None
         self._temperatures = None
         self._prefix_lens = None
         self._decode_positions = ()

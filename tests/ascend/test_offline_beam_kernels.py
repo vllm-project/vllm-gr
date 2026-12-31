@@ -193,3 +193,20 @@ def test_failed_startup_clears_inproc_scope() -> None:
     ):
         core_client.GRInprocClient(Mock(), Mock(), False)
     assert not core_client.building_gr_inproc_core()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_trie_skips_first_slot_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config.models import TRIE_TABLE_FORMAT
+    from vllm_gr.platforms.npu.gr.runtime import use_offline_beam_kernels
+    from vllm_gr.v1.engine import core_client
+
+    config, gr = _offline_config(monkeypatch)
+    monkeypatch.setattr(core_client, "building_gr_inproc_core", lambda: True)
+    assert use_offline_beam_kernels(config)
+    assert gr.constraint.table is not None
+    table = replace(gr.constraint.table, format=TRIE_TABLE_FORMAT)
+    trie = replace(gr, constraint=replace(gr.constraint, table=table))
+    trie.write_to_vllm_config(config)
+    assert not use_offline_beam_kernels(config)

@@ -8,23 +8,33 @@ from typing import Any
 import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.models import TRIE_TABLE_FORMAT, runtime_constraint_table
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 OPTIONS_KEY = "ascend_gr"
+_BOOL_OPTIONS = (
+    "enable_trie_projection",
+    "enable_sid_fastpaths",
+    "enable_static_kernel",
+    "enable_super_kernel",
+)
 NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 MAX_CONSTRAINED_TOP_K = 256
+
+
+def use_xllm_decision(gr: GRConfig) -> bool:
+    """Trie Beam updates use the standard parent and history layout."""
+    table = runtime_constraint_table(gr)
+    return gr.npu_xllm_beam_decision and (table is None or table.format != TRIE_TABLE_FORMAT)
 
 
 def read_execution_options(config):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
-    if not isinstance(options, Mapping) or options.keys() - {
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    if not isinstance(options, Mapping) or options.keys() - set(_BOOL_OPTIONS):
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in _BOOL_OPTIONS:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     return options
