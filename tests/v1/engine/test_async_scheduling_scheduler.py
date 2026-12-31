@@ -995,6 +995,69 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps):
 
 
 @pytest.mark.l2
+@pytest.mark.parametrize("outcome", ["success", "cancel", "unexpected-export"])
+def test_repeated_populate_protects_checkpoint_until_retirement(tmp_path, monkeypatch, outcome):
+    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+
+    scheduler = _hybrid_checkpoint_scheduler(tmp_path)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    cache = scheduler._gr_user_kv_cache
+    initial_free = pool.get_num_free_blocks()
+    _submit_checkpoint_request(scheduler, "first", "v1", "populate")
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, worker_receipt(scheduler, first))
+    (original,) = cache._entries.values()
+    saved_free = pool.get_num_free_blocks()
+
+    take = manager.take_mamba_prefill_checkpoints
+
+    def check_no_export():
+        exports, retained = take()
+        assert not exports and not retained
+        if outcome == "unexpected-export":
+            exports[0] = {"again": (24, original.states[0].block_id)}
+        return exports, retained
+
+    session = _submit_checkpoint_request(scheduler, "again", "v1", "populate")
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "take_mamba_prefill_checkpoints", check_no_export)
+        repeat = scheduler.schedule()
+    assert repeat.num_scheduled_tokens == {"again": 40}
+    assert repeat.mamba_prefill_checkpoints is None
+    assert not session.user_kv.checkpoints and not cache.evict_idle()
+    if outcome == "cancel":
+        scheduler.finish_requests("again", RequestStatus.FINISHED_ABORTED)
+
+    # Even a successful terminal receipt cannot release the history before retirement.
+    scheduler.update_from_output(repeat, _successful_stage_receipt(repeat))
+    assert session.user_kv.pending is None
+    retirement = scheduler.schedule()
+    assert not cache.evict_idle() and not scheduler.reset_prefix_cache()
+    final = scheduler.update_from_output(retirement, release_receipt(retirement))
+    outputs = [out for client in final.values() for out in client.outputs]
+    if outcome == "cancel":
+        assert not outputs
+    else:
+        (output,) = outputs
+        failure = output.kv_transfer_params["gr_batch_result"].failure
+        if outcome == "success":
+            assert failure is None
+        else:
+            assert failure.code == "user_kv_checkpoint"
+    assert cache._entries[session.user_kv.key] is original
+    assert all(block.ref_cnt == 1 for block in original.blocks)
+    assert pool.get_num_free_blocks() == saved_free
+
+    _submit_checkpoint_request(scheduler, "next", "v1", "reuse")
+    reuse = scheduler.schedule()
+    assert reuse.num_scheduled_tokens == {"next": 16}
+    scheduler.update_from_output(reuse, worker_receipt(scheduler, reuse))
+    assert scheduler.reset_prefix_cache()
+    assert pool.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.l2
 @pytest.mark.parametrize("operation", ["populate", "reuse"])
 def test_cancel_invalid_checkpoint_dispatch(tmp_path, monkeypatch, operation):
     scheduler = _hybrid_checkpoint_scheduler(tmp_path)

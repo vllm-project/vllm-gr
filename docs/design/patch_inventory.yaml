@@ -199,6 +199,8 @@ patches:
     and epoch before allocation, and retries allocation after idle eviction.
     The manager and group guards installed at Beam session registration persist through async output and free.
     If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
+    Repeated hybrid populate keeps a matching equal or longer checkpoint through retirement
+    when it fits alongside the full request. The adapter omits detached checkpoint reservations.
     Before managed hybrid Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
     and the scheduler drains the failed session without staging history.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
@@ -227,6 +229,9 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_native_hybrid_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_cancel_invalid_checkpoint_dispatch
+  - tests/v1/engine/test_async_scheduling_scheduler.py::test_repeated_populate_protects_checkpoint_until_retirement
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history
+  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_replans_without_losing_the_checkpoint
   process_roles:
   - engine_core
   target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks,

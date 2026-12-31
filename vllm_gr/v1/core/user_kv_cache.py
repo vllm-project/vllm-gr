@@ -69,6 +69,9 @@ class _History:
     def blocks(self) -> tuple[KVCacheBlock, ...]:
         return self.pages + self.states
 
+    def covers(self, ref: UserKVRef, tokens: int) -> bool:
+        return self.ref == ref and self.tokens >= tokens
+
 
 @dataclass(slots=True)
 class UserKVSessionState:
@@ -81,6 +84,8 @@ class UserKVSessionState:
     pending: _History | None = None
     checkpoints: tuple[KVCacheBlock, ...] = ()
     retry_cold_prefill: bool = False
+    # Session-owned pin on a published snapshot until the Worker retires.
+    retained: _History | None = None
 
 
 class UserKVCache:
@@ -147,6 +152,13 @@ class UserKVCache:
             raise ValueError("user_kv history changed without a new history_version")
         return history
 
+    def covering_history(self, state: UserKVSessionState) -> _History | None:
+        """Find the same populate version at an equal or later checkpoint."""
+        previous = self._entries.get(state.key)
+        if previous is not None and previous.covers(state.ref, state.saved_tokens):
+            return previous
+        return None
+
     def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
         history = self._matching_history(state)
         source = (
@@ -170,13 +182,20 @@ class UserKVCache:
 
     def is_current(self, state: UserKVSessionState, plan: PrefillPlan) -> bool:
         """A fresh epoch or a replaced history invalidates an outstanding attempt."""
+        snapshot = plan.retained or plan.source
         return (
             plan.epoch == self.epoch == state.epoch
             and plan.source is state.source
-            and (plan.source is None or self._entries.get(state.key) is plan.source)
+            and (snapshot is None or self._entries.get(state.key) is snapshot)
             and plan.computed_tokens == state.computed_tokens
             and plan.checkpoint_tokens == state.saved_tokens
         )
+
+    def retain(self, state: UserKVSessionState, history: _History) -> None:
+        """Extend the plan's temporary protection through session cleanup."""
+        assert state.retained is None and state.source is None and not state.checkpoints
+        self.manager.block_pool.touch(history.blocks)
+        state.retained = history
 
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:
@@ -185,6 +204,8 @@ class UserKVCache:
     def stage(
         self, state: UserKVSessionState, request_id: str, dispatched_ids: tuple[int, ...]
     ) -> None:
+        if state.retained is not None:
+            return
         pages = cdiv(state.saved_tokens, self.block_size)
         groups = self.manager.get_blocks(request_id).blocks
         blocks = tuple(groups[self.layout.attention_group_id][:pages])
@@ -245,15 +266,18 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
-        pending = state.pending
-        if pending is None or state.epoch != self.epoch:
+        if state.epoch != self.epoch:
             return False
         previous = self._entries.get(state.key)
-        if (
-            previous is not None
-            and previous.ref == pending.ref
-            and previous.tokens >= pending.tokens
-        ):
+        if state.retained is not None:
+            if previous is not state.retained:
+                return False
+            self._entries.move_to_end(state.key)
+            return True
+        pending = state.pending
+        if pending is None:
+            return False
+        if previous is not None and previous.covers(pending.ref, pending.tokens):
             self._release_pending(state)
             self._entries.move_to_end(state.key)
             return True
@@ -289,6 +313,9 @@ class UserKVCache:
 
     def release(self, state: UserKVSessionState) -> None:
         self._release_pending(state)
+        if state.retained is not None:
+            self.manager.block_pool.free_blocks(reversed(state.retained.blocks))
+            state.retained = None
         if state.checkpoints:
             self.manager.block_pool.free_blocks(state.checkpoints)
             state.checkpoints = ()

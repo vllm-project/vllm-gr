@@ -149,17 +149,27 @@ two axes. No prompt state is copied or read back to the Host.
 
 With [user-history reuse](../../configuration/README.md#user-history-reuse-for-qwen35-on-cuda),
 native prefix caching is on and the last block of each GDN group holds the
-final prompt state. A `populate` Prefill also exports the state at the aligned
+final prompt state. A fresh `populate` Prefill exports the state at the aligned
 history boundary into one extra block per GDN group, without splitting Prefill.
+
+A repeated `populate` runs full Prefill even when the same version already
+has an equal or longer checkpoint. If the active request, including Decode
+lookahead, fits alongside that snapshot, the planner skips the export.
+Admission protects the snapshot from eviction and waits for temporary pressure
+to clear. Allocation pins the snapshot through retirement. Success refreshes
+its LRU position without staging a replacement. If the two cannot coexist
+in the entire pool, the normal eviction and export rules apply.
+
 Before dispatch, the adapter checks every group, request ID, token offset and
-destination block against the reservation. A `reuse` Prefill expects no exports.
+destination block against the reservation. Both `reuse` and a `populate`
+that keeps the saved snapshot expect no exports.
 On a mismatch, the Scheduler removes all checkpoint writes from this
 single-request step and fails the session with `user_kv_checkpoint`. The
 already scheduled Prefill runs without exports so native token accounting
 and Worker retirement can complete. Its receipt cannot stage history or
 trigger Decode. Normal session cleanup releases the reserved blocks.
 
-After a successful `populate` session,
+After a successful `populate` session with a new export,
 [UserKVCache](../../../vllm_gr/v1/core/user_kv_cache.py) publishes the
 checkpoints together with the attention pages. A `reuse` Prefill
 gets both through native block lookup, and native copy-on-write protects a

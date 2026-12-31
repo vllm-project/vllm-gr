@@ -39,6 +39,10 @@ def _cases() -> list[tuple[str, int, list[int], _Operation, int]]:
             prompt = history + [rng.randrange(1000, 100000) for _ in range(suffix)]
             hit = saved if i and len(prompt) - saved >= 2 else 0
             cases.append((f"user-{length}", length, prompt, "reuse" if i else "populate", hit))
+            if i == 0 and length == 576:
+                # A prompt ending on the saved boundary can export only 512.
+                # It still runs full Prefill and the next hit must retain 576.
+                cases.append((f"user-{length}", length, history, "populate", 0))
     # Come back to earlier users after other requests used the block pool.
     cases.extend(case for case in cases[:12] if case[3] == "reuse")
     return cases
@@ -71,17 +75,19 @@ def _run(model_env: str, mode: str, path: Path) -> None:
     params = BeamSearchParams(beam_width=_WIDTH, max_tokens=3, ignore_eos=True, temperature=1.0)
     results = []
     with GRLLM(**args, attention_config={"backend": "CUSTOM"}, gr=gr) as llm:
-        cached: list[int] = []
+        dispatched: list[tuple[int, int]] = []
+        populated: set[str] = set()
         if managed:
             cache = llm.llm_engine.engine_core.engine_core.scheduler._gr_user_kv_cache
             assert cache.layout.alignment == _GRID
-            plan = cache.plan_prefill
+            record_hit = cache.record_hit
 
-            def record(state: Any, prompt_length: int) -> None:
-                plan(state, prompt_length)
-                cached.append(state.computed_tokens)
+            def record(state: Any) -> None:
+                # Observe only the accepted Prefill after the native export check.
+                record_hit(state)
+                dispatched.append((state.computed_tokens, len(state.checkpoints)))
 
-            cache.plan_prefill = record
+            cache.record_hit = record
         for uid, length, prompt, operation, expected in _cases():
             options: dict[str, Any] = {}
             if managed:
@@ -95,7 +101,12 @@ def _run(model_env: str, mode: str, path: Path) -> None:
                 **options,
             )
             if managed:
-                assert cached[-1] == expected, (uid, len(prompt), operation, cached)
+                export = operation == "populate" and uid not in populated
+                groups = len(cache.layout.state_group_ids) if export else 0
+                assert dispatched == [(expected, groups)], (uid, len(prompt), operation, dispatched)
+                dispatched.clear()
+                if operation == "populate":
+                    populated.add(uid)
             assert len(result.sequences) == _WIDTH
             results.append([[s.tokens[len(prompt) :], s.cum_logprob] for s in result.sequences])
     path.write_text(json.dumps(results))

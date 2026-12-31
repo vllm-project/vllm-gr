@@ -594,12 +594,14 @@ def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256, checkpoint_a
 def _save_hybrid_history(scheduler, prompt, history, **options):
     session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", prompt, history, **options)
     manager = scheduler.kv_cache_manager
-    manager.block_pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    exports, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
     attention = manager.get_block_ids(native.request_id)[1]
     cache = scheduler._gr_user_kv_cache
     cache.stage(session.user_kv, native.request_id, tuple(attention))
     assert cache.publish(session.user_kv)
     _finish_hybrid_request(scheduler, session, native)
+    return len(exports)
 
 
 @pytest.mark.l1
@@ -705,20 +707,27 @@ def test_hybrid_user_kv_smallest_limits_save_and_reuse_a_history(num_blocks: int
 
 
 @pytest.mark.l1
-def test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history() -> None:
-    scheduler, cache = _hybrid_user_kv(40, max_blocks=10, checkpoint_alignment=64)
+@pytest.mark.parametrize("usable", [20, 21, 22, 23, 39])
+def test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history(usable: int) -> None:
+    scheduler, cache = _hybrid_user_kv(usable + 1, max_blocks=10, checkpoint_alignment=64)
     pool = scheduler.kv_cache_manager.block_pool
     history = list(range(128))
     snapshots = []
-    # A checkpoint falls strictly inside the prompt, so 128 tokens can save only 64.
-    for prompt_length, saved_tokens in ((128, 64), (130, 128), (128, 128)):
-        _save_hybrid_history(scheduler, list(range(prompt_length)), history)
+    # The third Prefill needs 11 live blocks. Keeping the 128-token history
+    # needs 10 more. A fresh export at this prompt length can save only 64.
+    keep = usable >= 21
+    for prompt_length, saved_tokens, exports in (
+        (128, 64, 2),
+        (130, 128, 2),
+        (128, 128 if keep else 64, 0 if keep else 2),
+    ):
+        assert _save_hybrid_history(scheduler, list(range(prompt_length)), history) == exports
         (saved,) = cache._entries.values()
         snapshots.append([block.block_id for block in saved.blocks])
         # One attention page per 16 tokens and 2 states. Everything else is free again.
         assert len(saved.blocks) == cache._resident_blocks == saved_tokens // 16 + 2
         assert all(block.ref_cnt == 1 for block in saved.blocks)
-        assert pool.get_num_free_blocks() == 39 - len(saved.blocks)
+        assert pool.get_num_free_blocks() == usable - len(saved.blocks)
 
         session, native, computed = _allocate_hybrid_prefill(
             scheduler, "reuse", list(range(130)), history
@@ -726,7 +735,67 @@ def test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history() -> None:
         assert computed == saved_tokens
         pool.free_blocks(scheduler.kv_cache_manager.take_kv_cache_block_copies()[1])
         _finish_hybrid_request(scheduler, session, native)
-    assert snapshots[2] == snapshots[1]
+    assert (snapshots[2] == snapshots[1]) is keep
+    assert cache.evict_idle() and pool.get_num_free_blocks() == usable
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("pressure", ["busy", "allocation", "replacement"])
+def test_repeated_populate_replans_without_losing_the_checkpoint(pressure: str) -> None:
+    scheduler, cache = _hybrid_user_kv(22, max_blocks=10, checkpoint_alignment=64)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    history = list(range(128))
+    _save_hybrid_history(scheduler, [*history, 1, 2], history)
+    (saved,) = cache._entries.values()
+    session, native = _submit_hybrid_prefill(scheduler, "populate", history, history)
+    state = session.user_kv
+    if pressure == "busy":
+        busy = pool.get_new_blocks(1)
+        with gr_admission(scheduler):
+            assert scheduler.max_num_scheduled_tokens == 0
+        pool.free_blocks(busy)
+    else:
+        allocate = manager.allocate_slots
+        attempt = Mock(return_value=None)
+        manager.allocate_slots = attempt
+        with gr_admission(scheduler):
+            blocks, computed, _ = manager.get_computed_blocks(native)
+            assert computed == 0 and blocks is manager.empty_kv_cache_blocks
+            if pressure == "replacement":
+                # Same contents, different snapshot. The old plan must not allocate.
+                saved = replace(saved)
+                cache._entries[state.key] = saved
+            assert manager.allocate_slots(native, len(history)) is None
+        manager.allocate_slots = allocate
+        assert attempt.call_count == int(pressure == "allocation")
+    assert state.retained is None and not state.checkpoints and not state.retry_cold_prefill
+    assert not session.terminal_result_pending
+    assert cache._entries[state.key] is saved and all(b.ref_cnt == 1 for b in saved.blocks)
+
+    assert _allocate_submitted_prefill(scheduler, session, native) == 0
+    assert session.user_kv.retained is saved
+    assert all(b.ref_cnt == 2 for b in saved.blocks)
+    assert pool.get_num_free_blocks() == 0
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
+    _finish_hybrid_request(scheduler, session, native)
+    assert cache.evict_idle() and pool.get_num_free_blocks() == 21
+
+
+@pytest.mark.l1
+def test_repeated_populate_protects_matching_history_during_admission() -> None:
+    # Both histories occupy four blocks. The new Prefill needs six of ten,
+    # so only the matching history can stay even though it is the oldest.
+    scheduler, cache = _hybrid_user_kv(11)
+    history = list(range(24))
+    for uid in ("a", "b"):
+        _save_hybrid_history(scheduler, [*history, 1, 2], history, uid=uid)
+    original, other = cache._entries.values()
+    assert _save_hybrid_history(scheduler, list(range(50)), history, uid="a") == 0
+    (remaining,) = cache._entries.values()
+    assert remaining is original
+    assert all(block.ref_cnt == 0 for block in other.blocks)
+    assert cache.evict_idle() and scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 10
 
 
 @pytest.mark.l1
