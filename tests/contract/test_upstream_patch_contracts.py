@@ -289,6 +289,49 @@ def test_scheduler_contracts() -> None:
     assert not hasattr(SchedulerOutput, "__slots__")
 
 
+@pytest.mark.l1
+def test_native_kv_adapter_contracts() -> None:
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+    )
+
+    # These instance replacements must accept the native caller's arguments.
+    lookup = inspect.signature(KVCacheManager.get_computed_blocks)
+    assert list(lookup.parameters) == ["self", "request", "max_cache_hit_length"]
+    assert lookup.parameters["max_cache_hit_length"].default is None
+    for cls in (KVCacheManager, KVCacheCoordinator):
+        assert _parameter_names(cls.cache_blocks) == ["self", "request", "num_computed_tokens"]
+    for cls in (SingleTypeKVCacheManager, MambaManager):
+        assert _parameter_names(cls.cache_blocks_on_free) == ["self", "request"]
+
+    # Check the arguments Beam supplies while allowing unrelated optional parameters.
+    inspect.signature(KVCacheManager.allocate_slots).bind(
+        None,
+        None,
+        2,
+        num_new_computed_tokens=16,
+        new_computed_blocks=None,
+        num_lookahead_tokens=1,
+        delay_cache_blocks=True,
+        reserved_blocks=2,
+    )
+    inspect.signature(KVCacheCoordinator.get_num_blocks_to_allocate).bind(
+        None,
+        request_id="beam",
+        num_tokens=19,
+        new_computed_blocks=(),
+        num_encoder_tokens=0,
+        total_computed_tokens=16,
+        num_local_computed_tokens=16,
+        num_tokens_main_model=18,
+        prefill_end=18,
+        num_prompt_tokens=18,
+    )
+
+
 def test_engine_args_descriptor_contracts() -> None:
     from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 

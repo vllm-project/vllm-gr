@@ -6,15 +6,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from vllm_gr.user_kv import UserKVRef, history_token_digest
+from vllm_gr.v1.core import native_kv_adapter
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -81,27 +80,6 @@ class UserKVSessionState:
     pending: _History | None = None
     checkpoints: tuple[KVCacheBlock, ...] = ()
     retry_cold_prefill: bool = False
-
-
-@contextmanager
-def without_native_checkpoints(manager: KVCacheManager) -> Iterator[None]:
-    """Drop native Prefill checkpoints from block estimates.
-
-    Beam allocation delays native caching, so native code never creates them,
-    but its estimate still adds one block per state group.
-    """
-    natives = [
-        native
-        for native in manager.coordinator.single_type_managers
-        if isinstance(native, MambaManager) and native.has_prefill_checkpoint_blocks
-    ]
-    for native in natives:
-        native.has_prefill_checkpoint_blocks = False
-    try:
-        yield
-    finally:
-        for native in natives:
-            native.has_prefill_checkpoint_blocks = True
 
 
 class UserKVCache:
@@ -184,11 +162,9 @@ class UserKVCache:
         if state.source is None:
             return self.manager.empty_kv_cache_blocks, 0, 0
         pages = list(state.source.pages[: cdiv(state.computed_tokens, self.block_size)])
-        # Native state groups hold only the state at the hit, after null blocks.
-        skipped = [self.manager.block_pool.null_block] * (len(pages) - 1)
-        groups = [[*skipped, block] for block in state.source.states]
-        groups.insert(self.layout.attention_group_id, pages)
-        blocks = self.manager.create_kv_cache_blocks(tuple(groups))
+        blocks = native_kv_adapter.history_blocks(
+            self.manager, self.layout.attention_group_id, pages, state.source.states
+        )
         return blocks, state.computed_tokens, 0
 
     def num_checkpoint_blocks(self, state: UserKVSessionState) -> int:
@@ -198,15 +174,9 @@ class UserKVCache:
     def reserve_checkpoints(self, state: UserKVSessionState, request_id: str) -> None:
         """Ask native Prefill to export the recurrent states at the end of the history."""
         assert state.source is None and not state.checkpoints
-        pool = self.manager.block_pool
-        blocks = tuple(pool.get_new_blocks(self.num_checkpoint_blocks(state)))
-        # The native Scheduler drops its own reference after the exporting step.
-        pool.touch(blocks)
-        for group_id, block in zip(self.layout.state_group_ids, blocks, strict=True):
-            native = self.manager.coordinator.single_type_managers[group_id]
-            assert isinstance(native, MambaManager)
-            native._pending_prefill_checkpoints[request_id] = (state.saved_tokens, block)
-        state.checkpoints = blocks
+        state.checkpoints = native_kv_adapter.reserve_checkpoints(
+            self.manager, request_id, self.layout.state_group_ids, state.saved_tokens
+        )
 
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:

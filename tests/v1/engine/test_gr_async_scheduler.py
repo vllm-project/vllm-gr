@@ -18,7 +18,10 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SingleTypeKVCacheManager,
+)
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
@@ -679,6 +682,56 @@ def test_hybrid_user_kv_counts_each_state_checkpoint_once(other_history: bool) -
         with gr_admission(scheduler):
             assert scheduler.max_num_scheduled_tokens == 0
         assert session.terminal_result_pending
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("failure", ["estimate", "allocate"])
+def test_hybrid_user_kv_restores_native_hooks_on_failure(failure: str) -> None:
+    scheduler, _ = _hybrid_user_kv(20)
+    manager = scheduler.kv_cache_manager
+    first, _, last = manager.coordinator.single_type_managers
+    last.has_prefill_checkpoint_blocks = False
+
+    def fail(*args, **kwargs):
+        assert not first.has_prefill_checkpoint_blocks
+        assert not last.has_prefill_checkpoint_blocks
+        raise RuntimeError("native KV failure")
+
+    if failure == "estimate":
+        manager.coordinator.get_num_blocks_to_allocate = fail
+    else:
+        manager.allocate_slots = fail
+    allocate = manager.allocate_slots
+    lookup = manager.get_computed_blocks
+    with pytest.raises(RuntimeError, match="native KV failure"):
+        _allocate_hybrid_prefill(scheduler, "populate", list(range(18)), list(range(16)))
+    assert manager.allocate_slots == allocate
+    assert manager.get_computed_blocks == lookup
+    assert first.has_prefill_checkpoint_blocks
+    assert not last.has_prefill_checkpoint_blocks
+
+
+@pytest.mark.l1
+def test_hybrid_cache_guards_only_skip_beam_during_async_output_and_free() -> None:
+    scheduler, _ = _hybrid_user_kv(20)
+    manager = scheduler.kv_cache_manager
+    manager.cache_blocks = cache_output = Mock()
+    groups = manager.coordinator.single_type_managers
+    on_free = [Mock() for _ in groups]
+    for group, callback in zip(groups, on_free, strict=True):
+        group.cache_blocks_on_free = callback
+
+    session, native, _ = _allocate_hybrid_prefill(
+        scheduler, "reuse", list(range(18)), list(range(16))
+    )
+    # Both calls happen after the temporary allocation hooks have been restored.
+    _finish_hybrid_request(scheduler, session, native)
+    ordinary = _RequestStub(request_id="ordinary", num_prompt_tokens=16)
+    manager.cache_blocks(ordinary, 18)
+    manager.free(ordinary)
+    cache_output.assert_called_once_with(ordinary, 18)
+    for callback in on_free:
+        callback.assert_called_once_with(ordinary)
 
 
 @pytest.mark.l1
@@ -2519,17 +2572,18 @@ def test_dispatch_lease_preserves_native_eviction_order(
 
 
 def test_async_output_cache_never_hashes_generated_placeholders() -> None:
-    from vllm_gr.v1.core.sched.beam_async_scheduler import (
-        _install_gr_prompt_cache_guard,
-    )
-
     calls: list[int] = []
-    scheduler = SimpleNamespace(
-        kv_cache_manager=SimpleNamespace(cache_blocks=lambda request, count: calls.append(count))
+    scheduler = _scheduler()
+    scheduler.kv_cache_manager = SimpleNamespace(
+        block_pool=SimpleNamespace(num_gpu_blocks=8),
+        max_model_len=64,
+        enable_caching=True,
+        cache_blocks=lambda request, count: calls.append(count),
     )
-    _install_gr_prompt_cache_guard(scheduler)
-    _install_gr_prompt_cache_guard(scheduler)
+    add_gr_session(scheduler, make_batch_request())
     cache = scheduler.kv_cache_manager.cache_blocks
+    add_gr_session(scheduler, make_batch_request(request_id="session-1"))
+    assert scheduler.kv_cache_manager.cache_blocks is cache
     gr = SimpleNamespace(gr_batch_request=object(), num_prompt_tokens=31)
     cache(gr, 30)
     cache(gr, 32)

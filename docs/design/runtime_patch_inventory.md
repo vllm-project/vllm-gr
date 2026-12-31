@@ -229,9 +229,11 @@ reload cleanup, and selector-cache fences remain active.
 
 Scope: `core`; backend ID: `null`
 
-Owner: `vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py`
+Owner: [Native KV adapter](../../vllm_gr/v1/core/native_kv_adapter.py),
+[GR scheduler](../../vllm_gr/v1/core/sched/gr_scheduler.py) and
+[Beam scheduler](../../vllm_gr/v1/core/sched/beam_async_scheduler.py)
 
-Installer: `GRSchedulerMixin.schedule`, `gr_admission` and `_install_gr_prompt_cache_guard`
+Installer: `guard_coordinator_cache`, `NativeKVAdapter.allocation` and `install_prompt_cache_guard`
 
 Beam engines select an importable scheduler class through `scheduler_cls` at
 configuration time and recheck it before EngineCore construction. Native
@@ -242,19 +244,24 @@ scheduler defers new arrivals at `_enqueue_waiting_request` until the native
 pass exits and preserves native reordering of remaining requests. Beam
 uses the standard async scheduler or an explicit platform composition
 with GRSchedulerMixin. Engines without Beam retain their native scheduler selection.
-The manager prompt guard persists across output handling. The coordinator
-guard and allocation overrides are restored when scheduling exits.
-For hybrid models with User KV, the same guards keep Beam requests out of the
-native prefix cache, including `cache_blocks_on_free` on each group manager.
-While it estimates or allocates blocks for these requests, the scheduler also
-clears `MambaManager.has_prefill_checkpoint_blocks`. Native code never creates
-their checkpoints, so counting them would reject requests that fit.
-To save a history, it registers its own checkpoint blocks in
-`MambaManager._pending_prefill_checkpoints`.
 
-The scheduler delegates User KV work to the Beam scheduler lifecycle.
-During native scheduling, it supplies computed blocks and retries allocation
-after reclaiming idle history. If an idle hit pins unused pages and blocks
+The adapter scopes each hook to the caller that needs it.
+
+- `GRSchedulerMixin.schedule` guards the coordinator's `cache_blocks` for one
+  pass. Inside `gr_admission`, the adapter overrides `allocate_slots` and,
+  when needed, `get_computed_blocks`. Each scope restores its original methods
+  on success or failure.
+- During hybrid estimation and allocation with User KV, the adapter temporarily
+  clears `MambaManager.has_prefill_checkpoint_blocks` to avoid counting the
+  same checkpoint twice. It registers detached destinations in
+  `MambaManager._pending_prefill_checkpoints` after successful allocation.
+- Beam session registration installs a manager guard that persists through
+  async output. Dense Beam can publish only prompt tokens. Hybrid Beam with
+  User KV bypasses native publication, including `cache_blocks_on_free` on
+  each group. Ordinary requests retain native behavior.
+
+The adapter supplies computed blocks and retries allocation after the
+directory reclaims idle history. If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one
 cold Prefill on the next schedule. A hybrid hit also pins the blocks that it
 copies. If it exceeds the whole pool but a full Prefill fits, the scheduler

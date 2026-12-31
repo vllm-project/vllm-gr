@@ -15,7 +15,10 @@ from tests.helpers.cuda_platform import CudaGRPlatform
 from tests.helpers.gr_config import SchedulerConfigStub, fixed_beam_mapping
 from tests.helpers.qwen35_kv import qwen35_model_config
 from vllm_gr.config import GRConfig
-from vllm_gr.config.execution import validate_gr_execution_config, validate_user_kv_startup
+from vllm_gr.config.execution import (
+    validate_gr_execution_config,
+    validate_user_kv_startup,
+)
 from vllm_gr.config.parser import resolve_startup_config
 from vllm_gr.models import get_beam_model_spec
 from vllm_gr.platforms.interface import GRPlatform

@@ -11,7 +11,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_gr.v1.core.sched.beam_async_scheduler import get_num_hybrid_blocks_to_allocate
+from vllm_gr.v1.core.native_kv_adapter import get_num_hybrid_blocks_to_allocate
 from vllm_gr.v1.core.user_kv_cache import (
     EagerUserKVPolicy,
     HistoryLayout,

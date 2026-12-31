@@ -188,12 +188,14 @@ patches:
 - id: GR-PATCH-010
   scope: core
   backend_id: null
-  owner: vllm_gr/v1/core/sched/gr_scheduler.py and beam_async_scheduler.py
+  owner: vllm_gr/v1/core/native_kv_adapter.py, vllm_gr/v1/core/sched/gr_scheduler.py,
+    vllm_gr/v1/core/sched/beam_async_scheduler.py
   shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/core/user_kv_cache.py
-  installer: GRSchedulerMixin.schedule, gr_admission and _install_gr_prompt_cache_guard
-  activation: Only the configured Beam scheduler scopes native KV calls during scheduling.
-    The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
-    If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
+  installer: guard_coordinator_cache, NativeKVAdapter.allocation and install_prompt_cache_guard
+  activation: GRSchedulerMixin.schedule scopes the coordinator guard to the scheduling pass.
+    During gr_admission the adapter supplies computed blocks and retries allocation after idle eviction.
+    The manager and group guards installed at Beam session registration persist through async output and free.
+    If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
@@ -204,7 +206,10 @@ patches:
   - tests/mlu/scheduler/test_mlu_scheduler.py
   - tests/mlu/e2e/test_beam_reorder_mlu.py
   - tools/mlu/probe_gr_startup.py
+  - tests/contract/test_upstream_patch_contracts.py::test_native_kv_adapter_contracts
   - tests/v1/core/test_user_kv_cache.py
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_restores_native_hooks_on_failure
+  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_cache_guards_only_skip_beam_during_async_output_and_free
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_full_history_pressure_retries_once_or_releases_owner

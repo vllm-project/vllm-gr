@@ -18,6 +18,7 @@ from vllm_gr.v1.beam.admission import beam_limits
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, GRAdmissionError
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+from vllm_gr.v1.core.native_kv_adapter import guard_coordinator_cache
 from vllm_gr.v1.core.sched import beam_async_scheduler as gr_sessions
 
 if TYPE_CHECKING:
@@ -534,48 +535,33 @@ class GRSchedulerMixin(_SchedulerBase):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self._gr_adding is not None:
             raise RuntimeError("Cannot schedule during GR batch admission")
-        # Cache only real prompt KV for V1: generated tokens are device-owned
-        # placeholders. Ordinary requests retain native cache semantics.
-        original_cache_blocks = self.kv_cache_manager.coordinator.cache_blocks
-        cached_patch = getattr(self, "_gr_cache_blocks_patch", None)
-        if cached_patch is None or cached_patch[0] is not original_cache_blocks:
-
-            def cache_prompt_blocks(request, num_computed_tokens):
-                if getattr(request, "gr_batch_request", None) is not None:
-                    if self.beam_kv_cache_mapping is not None:
-                        # Native block hashes cannot describe OneLA's prompt states.
-                        return None
-                    num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
-                return original_cache_blocks(request, num_computed_tokens)
-
-            cached_patch = (original_cache_blocks, cache_prompt_blocks)
-            self._gr_cache_blocks_patch = cached_patch
-        self.kv_cache_manager.coordinator.cache_blocks = cached_patch[1]
         try:
-            with gr_sessions.gr_admission(self):
-                if getattr(self, "_gr_owner", None) is not None:
-                    self._gr_pending_enqueues = []
-                output = super().schedule(throttle_prefills=throttle_prefills)
-            gr_stages = {}
-            sessions = getattr(self, "_gr_v1_sessions", {})
-            request_sessions = getattr(self, "_gr_v1_request_sessions", {})
-            scheduled_session_ids = dict.fromkeys(
-                request_sessions[req_id]
-                for req_id in output.num_scheduled_tokens
-                if req_id in request_sessions
-            )
-            for session_id in scheduled_session_ids:
-                session = sessions.get(session_id)
-                if session is None:
-                    continue
-                metadata = self.attach_gr_stage_metadata(output, session)
-                if metadata is not None:
-                    gr_stages[session_id] = metadata
-            setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
-            gr_sessions.attach_gr_retirement(self, output)
-            return output
+            with guard_coordinator_cache(
+                self.kv_cache_manager, hybrid=self.beam_kv_cache_mapping is not None
+            ):
+                with gr_sessions.gr_admission(self):
+                    if getattr(self, "_gr_owner", None) is not None:
+                        self._gr_pending_enqueues = []
+                    output = super().schedule(throttle_prefills=throttle_prefills)
+                gr_stages = {}
+                sessions = getattr(self, "_gr_v1_sessions", {})
+                request_sessions = getattr(self, "_gr_v1_request_sessions", {})
+                scheduled_session_ids = dict.fromkeys(
+                    request_sessions[req_id]
+                    for req_id in output.num_scheduled_tokens
+                    if req_id in request_sessions
+                )
+                for session_id in scheduled_session_ids:
+                    session = sessions.get(session_id)
+                    if session is None:
+                        continue
+                    metadata = self.attach_gr_stage_metadata(output, session)
+                    if metadata is not None:
+                        gr_stages[session_id] = metadata
+                setattr(output, GR_STAGE_OUTPUT_ATTR, gr_stages)
+                gr_sessions.attach_gr_retirement(self, output)
+                return output
         finally:
-            self.kv_cache_manager.coordinator.cache_blocks = original_cache_blocks
             pending = self._gr_pending_enqueues
             self._gr_pending_enqueues = None
             if pending:

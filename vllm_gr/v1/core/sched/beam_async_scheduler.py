@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -45,13 +45,18 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageMetadata,
     GRWorkerResult,
 )
+from vllm_gr.v1.core.native_kv_adapter import (
+    NativeKVAdapter,
+    get_num_hybrid_blocks_to_allocate,
+    install_prompt_cache_guard,
+)
 from vllm_gr.v1.core.sched.beam_session import (
     GRResourceStatus,
     GRSessionState,
     GRSessionStatus,
     GRStageCompletion,
 )
-from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache, without_native_checkpoints
+from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 if TYPE_CHECKING:
@@ -242,33 +247,6 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def get_num_hybrid_blocks_to_allocate(
-    manager: Any,
-    request_id: str,
-    num_prompt_tokens: int,
-    num_computed_tokens: int,
-    *,
-    lookahead: int,
-    computed_blocks: tuple[Sequence[KVCacheBlock], ...] | None = None,
-) -> int:
-    # Mirror allocate_slots at Prefill. Full attention reserves Decode lookahead,
-    # while the main-model length for native GDN state remains the prompt length.
-    with without_native_checkpoints(manager):
-        return manager.coordinator.get_num_blocks_to_allocate(
-            request_id=request_id,
-            num_tokens=num_prompt_tokens + lookahead,
-            new_computed_blocks=(
-                manager.empty_kv_cache_blocks.blocks if computed_blocks is None else computed_blocks
-            ),
-            num_encoder_tokens=0,
-            total_computed_tokens=num_computed_tokens,
-            num_local_computed_tokens=num_computed_tokens,
-            num_tokens_main_model=num_prompt_tokens,
-            prefill_end=num_prompt_tokens,
-            num_prompt_tokens=num_prompt_tokens,
-        )
-
-
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
@@ -412,83 +390,6 @@ def _retry_user_kv_prefill(
 
 
 @contextmanager
-def _user_kv_allocation(
-    scheduler: Any,
-    owner: GRSessionState | None,
-    cache: UserKVCache | None,
-    *,
-    planned_prefill: bool = False,
-) -> Iterator[None]:
-    """Supply cached blocks and reclaim idle history only during native scheduling."""
-    user_kv = owner.user_kv if owner is not None else None
-    if cache is None:
-        assert user_kv is None
-        yield
-        return
-    manager = scheduler.kv_cache_manager
-    allocate = manager.allocate_slots
-
-    managed_request_id = owner.request_ids[0] if owner is not None and user_kv is not None else None
-    # OneLA leaves Decode states out of native blocks, so hybrid Beam requests
-    # never exchange blocks with the native prefix cache.
-    hybrid_ids = (
-        frozenset(owner.request_ids)
-        if owner is not None and getattr(scheduler, "beam_kv_cache_mapping", None) is not None
-        else frozenset()
-    )
-    lookup = manager.get_computed_blocks if planned_prefill or hybrid_ids else None
-    failed_prefill = False
-
-    def computed_blocks(request, max_cache_hit_length=None):
-        assert lookup is not None
-        if planned_prefill and request.request_id == managed_request_id:
-            assert user_kv is not None
-            return cache.computed_blocks(user_kv)
-        if request.request_id in hybrid_ids:
-            return manager.empty_kv_cache_blocks, 0, 0
-        return lookup(request, max_cache_hit_length)
-
-    def allocate_with_history(request, num_new_tokens, *args, **kwargs):
-        nonlocal failed_prefill
-        managed = managed_request_id is not None and request.request_id == managed_request_id
-        checkpoint_blocks = (
-            cache.num_checkpoint_blocks(user_kv) if user_kv and managed and planned_prefill else 0
-        )
-        if checkpoint_blocks:
-            kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + checkpoint_blocks
-        if managed or request.request_id in hybrid_ids:
-            # The async output path caches the prompt after successful sampling.
-            # A pre-replay rejection produces no tokens and must leave no new APC entries.
-            kwargs["delay_cache_blocks"] = True
-        source = user_kv.source if user_kv is not None else None
-        hybrid = request.request_id in hybrid_ids
-        with without_native_checkpoints(manager) if hybrid else nullcontext():
-            result = allocate(request, num_new_tokens, *args, **kwargs)
-            while result is None and cache.evict_idle(source):
-                result = allocate(request, num_new_tokens, *args, **kwargs)
-        if managed and planned_prefill:
-            failed_prefill = result is None
-            if user_kv and checkpoint_blocks and result is not None:
-                cache.reserve_checkpoints(user_kv, request.request_id)
-        return result
-
-    try:
-        if lookup is not None:
-            manager.get_computed_blocks = computed_blocks
-        manager.allocate_slots = allocate_with_history
-        yield
-    finally:
-        manager.allocate_slots = allocate
-        if lookup is not None:
-            manager.get_computed_blocks = lookup
-
-    if failed_prefill:
-        assert owner is not None
-        # Native scheduling has already counted tokens using the previous hit.
-        _retry_user_kv_prefill(scheduler, owner, cache)
-
-
-@contextmanager
 def gr_admission(scheduler: Any) -> Iterator[None]:
     """Gate native selection and reserve the full logical KV extent on first allocation."""
     # A paused step can drain an owner, but only an unpaused step admits one.
@@ -499,8 +400,13 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         owner = None if owner_id is None else _sessions(scheduler).get(owner_id)
     cache = get_user_kv_cache(scheduler)
     if owner is None:
-        with _user_kv_allocation(scheduler, None, cache):
+        if cache is None:
             yield
+        else:
+            with NativeKVAdapter(
+                scheduler.kv_cache_manager, None, cache, hybrid=False
+            ).allocation():
+                yield
         return
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
@@ -557,35 +463,18 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             ):
                 _retry_user_kv_prefill(scheduler, owner, cache)
 
-    owner_ids = owner.request_ids
-    owner_id_set = frozenset(owner_ids)
-    with _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv):
-        allocate = manager.allocate_slots
-        hybrid_caching = (
-            cache is not None and getattr(scheduler, "beam_kv_cache_mapping", None) is not None
-        )
-
-        def reserve(request, num_new_tokens, *args, **kwargs):
-            if request.request_id not in owner_id_set:
-                raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
-            if hybrid_caching and request.num_computed_tokens >= request.num_prompt_tokens:
-                # Prefill reserved all attention pages. Native growth would retire
-                # the prompt states that OneLA still reads.
-                return manager.empty_kv_cache_blocks
-            computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
-            extent = request.num_prompt_tokens + owner.max_decode_steps
-            kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
-            result = allocate(request, num_new_tokens, *args, **kwargs)
-            if result is None and owner.issued_stages:
-                raise RuntimeError(
-                    "Asynchronous scheduling lost reserved KV capacity after Beam generation"
-                )
-            return result
-
+    adapter = NativeKVAdapter(
+        manager,
+        owner,
+        cache,
+        hybrid=getattr(scheduler, "beam_kv_cache_mapping", None) is not None,
+        planned_prefill=issue and planned_user_kv,
+    )
+    owner_id_set = adapter.owner_ids
+    with adapter.allocation():
         pool = manager.block_pool
         pool.touch(pins)
         try:
-            manager.allocate_slots = reserve
             if not issue:
                 scheduler.max_num_scheduled_tokens = 0
             waiting = scheduler.waiting
@@ -610,8 +499,12 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
                     yield
         finally:
             scheduler.max_num_scheduled_tokens = budget
-            manager.allocate_slots = allocate
             pool.free_blocks(reversed(pins))
+
+    if adapter.failed_prefill:
+        assert cache is not None
+        # Native scheduling has already counted tokens using the previous hit.
+        _retry_user_kv_prefill(scheduler, owner, cache)
 
 
 def has_active_gr_sessions(scheduler: Any) -> bool:
@@ -723,46 +616,6 @@ def consume_gr_retirement(scheduler: Any, output: Any, model_output: Any) -> GRS
     if not session.terminal_result_pending:
         _release_owner(scheduler, session)
     return session
-
-
-def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
-    """Cap native async output caching as well as schedule-time caching.
-
-    Hybrid Beam requests publish nothing: their state blocks keep the prompt state
-    while OneLA advances Decode, so native block hashes would name the wrong state.
-    """
-    manager = getattr(scheduler, "kv_cache_manager", None)
-    original = getattr(manager, "cache_blocks", None)
-    if (
-        manager is None
-        or not callable(original)
-        or getattr(manager, "_gr_prompt_cache_guard", False)
-    ):
-        return
-
-    hybrid = (
-        getattr(scheduler, "beam_kv_cache_mapping", None) is not None and manager.enable_caching
-    )
-
-    def cache_prompt(request: Any, num_computed_tokens: int) -> Any:
-        if getattr(request, "gr_batch_request", None) is not None:
-            if hybrid:
-                return None
-            num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
-        return original(request, num_computed_tokens)
-
-    def skip_beam_request(cache_on_free: Callable[[Any], None]) -> Callable[[Any], None]:
-        def cache_ordinary(request: Any) -> None:
-            if getattr(request, "gr_batch_request", None) is None:
-                cache_on_free(request)
-
-        return cache_ordinary
-
-    if hybrid:
-        for native in manager.coordinator.single_type_managers:
-            native.cache_blocks_on_free = skip_beam_request(native.cache_blocks_on_free)
-    manager.cache_blocks = cache_prompt
-    manager._gr_prompt_cache_guard = True
 
 
 def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
@@ -886,7 +739,11 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
 
 def _register_gr_session(scheduler: Any, session: GRSessionState) -> None:
     """Publish once all native members have been accepted by the Core."""
-    _install_gr_prompt_cache_guard(scheduler)
+    manager = getattr(scheduler, "kv_cache_manager", None)
+    if manager is not None:
+        install_prompt_cache_guard(
+            manager, hybrid=getattr(scheduler, "beam_kv_cache_mapping", None) is not None
+        )
     if getattr(scheduler, "_gr_execution_capacity", None) is None:
         scheduler._gr_execution_capacity = GRExecutionCapacity(
             session.request.beam_params.beam_width
