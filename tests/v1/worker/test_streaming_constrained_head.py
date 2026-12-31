@@ -193,7 +193,7 @@ def test_direct_projection_requires_native_qwen3_method() -> None:
             return hidden_states
 
     assert projection_capabilities(dense) == ProjectionCapabilities(
-        direct_head=True, indexed_stage=True, piecewise_capture=True
+        direct_head=True, indexed_stage=True
     )
     assert projection_capabilities(moe) == ProjectionCapabilities(indexed_stage=True)
     for model in (

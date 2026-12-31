@@ -14,8 +14,8 @@ process lifecycle.
 For vLLM 0.36.0, native Ascend uses the empty-device build and the GR
 platform plugin. `AscendGRPlatform.prepare_gr_engine` installs GR-PATCH-016
 and GR-PATCH-024. `AscendWorker.init_device` also ensures allocator cleanup
-is installed. GR-PATCH-026 runs only during native Ascend model construction.
-GR-PATCH-019, GR-PATCH-021 and GR-PATCH-023 are retired.
+is installed. GR-PATCH-027 runs only during FULL graph warmup and capture.
+GR-PATCH-019, GR-PATCH-021, GR-PATCH-023 and GR-PATCH-026 are retired.
 
 Verify ownership with `tests/contract/test_upstream_patch_contracts.py`.
 Run `bash tools/ci/run_native_npu_tests.sh ready` for the native contracts
@@ -325,21 +325,22 @@ the live config without replacing its `additional_config` mapping.
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
-### GR-PATCH-026 - Ascend JIT model construction
+### GR-PATCH-027 - Ascend FULL graph QKV fusion
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_ascend_native/compilation/compiler.py`
+Owner: `vllm_ascend_native/compilation/qkv_fusion.py`
 
-Installer: `vllm_ascend_native.compilation.compiler.jit_model_construction`
+Installer: `vllm_ascend_native.compilation.qkv_fusion.full_graph_qkv`
 
-Only in `VLLM_COMPILE` mode with the Ascend compiler, the wrapper disables AOT during
-native model construction for the selected
-Ascend compilation config before vLLM builds its compiler manager and Dynamo
-callable. The initializer is restored even if construction fails. Remove this
-hook once vLLM offers an equivalent backend option before initialization.
+On A2 and A5, the worker temporarily binds `forward` on
+compatible Qwen3 and Qwen3 MoE attention instances during FULL graph warmup
+and capture. Cached BNSD Prefill and layers without Q/K normalization keep
+the original forward method. The binding calls the fused QKV split, Q/K RMSNorm and RoPE
+operator. Exiting capture restores the original methods even on failure.
+Replay executes the recorded kernels directly.
 
-Risk: `high`; process roles: `worker`
+Risk: `high`; process role: `worker`
 
 ## Retired patches
 
@@ -363,3 +364,4 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 | `GR-PATCH-023` | Ascend request ordering | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |
 | `GR-PATCH-001` | `vllm.v1.attention.selector._cached_get_attn_backend` | Native platform inheritance publishes the Beam backend through `GRPlatform.get_attn_backend_cls`; the Worker no longer patches the native selector cache |
 | `GR-PATCH-013` | `AttentionBackendEnum.CUSTOM` Beam registration | Beam attention resolves through the native platform attention seam instead of the shared CUSTOM slot of the native registry |
+| `GR-PATCH-026` | `TorchCompileWithNoGuardsWrapper.__init__` | Native Ascend disables model compilation before model construction. |

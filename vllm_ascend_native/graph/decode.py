@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from torch_npu.npu import NPUGraph
 
     from ..worker.model_runner import AscendModelRunner
-    from .piecewise import BeamPiecewiseDescriptor
 
 
 @dataclass
@@ -31,14 +30,6 @@ class DecodeGraph:
     @property
     def ready(self) -> bool:
         return self.graph is not None and self.output is not None
-
-
-@dataclass
-class PiecewiseDecode:
-    descriptor: BeamPiecewiseDescriptor
-    ids: torch.Tensor
-    positions: torch.Tensor
-    ready: bool = False
 
 
 class DecodeGraphMixin:

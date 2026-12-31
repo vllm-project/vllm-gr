@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from vllm_ascend_native.graph.manager import AscendGraphManager, GraphSettings
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
@@ -11,7 +13,7 @@ from vllm_gr.config.models import (
     runtime_constraint_table,
 )
 from vllm_gr.engine.startup import building_offline_llm
-from vllm_gr.models import projection_capabilities
+from vllm_gr.models import model_features
 from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
 from .options import beam_capacity
@@ -20,6 +22,8 @@ from .runtime import use_offline_beam_kernels
 
 def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
+    model = config.model_config
+    text = getattr(model, "hf_text_config", None) or model.hf_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
     settings = GraphSettings(
@@ -30,7 +34,6 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         widths=gr.beam_graph_widths or (),
         decode_graphs=gr.beam_graph_active,
         width=gr.beam_max_width,
-        batch=gr.beam_graph_batch_size,
         prefill_buckets=tuple(get_default_buckets(config))
         if deployment.prefill_graph_enabled
         else (),
@@ -45,6 +48,10 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         repeat_prefill_shapes=gr.user_kv.repeat_prefill_shapes,
         user_kv_max_blocks=gr.user_kv.max_blocks or 0,
         prefix_caching=deployment.prefix_policy != "off",
-        piecewise_supported=lambda: projection_capabilities(runner.get_model()).piecewise_capture,
+        fused_qkv=(
+            model_features(text.model_type).fused_qkv
+            and model.dtype in (torch.float16, torch.bfloat16)
+            and config.additional_config.get("ascend_fused_qkv", True)
+        ),
     )
     return AscendGraphManager(runner, settings, options, constrained=constrained)

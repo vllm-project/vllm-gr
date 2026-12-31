@@ -275,20 +275,21 @@ patches:
   risk: high
   contract: mlu-config-additional-config-keys
   removal_condition: Cambricon vLLM accepts GR transport keys in additional_config or exposes a separate config namespace
-- id: GR-PATCH-026
+- id: GR-PATCH-027
   scope: backend
   backend_id: ascend
-  owner: vllm_ascend_native/compilation/compiler.py
-  installer: vllm_ascend_native.compilation.compiler.jit_model_construction
-  activation: Only while the native Ascend runner creates a model in VLLM_COMPILE mode with the Ascend compiler.
+  owner: vllm_ascend_native/compilation/qkv_fusion.py
+  installer: vllm_ascend_native.compilation.qkv_fusion.full_graph_qkv
+  activation: A2 and A5 FULL graph warmup and capture on compatible attention layers, except cached BNSD Prefill
   validator_or_test:
-  - tests/ascend/test_compilation.py::test_jit_only_applies_to_vllm_compiled_modules
+  - tests/ascend/test_qkv_fusion.py::test_full_graph_qkv_skips_disabled_norms
+  - tests/ascend/test_onerec_gr_beam.py::test_offline_eight_prompt_prefill_with_xllm_decisions_disabled
   process_roles:
   - worker
-  target: vllm.compilation.wrapper.TorchCompileWithNoGuardsWrapper.__init__
+  target: Qwen3Attention.forward and Qwen3MoeAttention.forward on the captured model
   risk: high
-  contract: ascend-jit-before-backend-init
-  removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+  contract: ascend-full-graph-qkv
+  removal_condition: vLLM exposes a platform hook for fused QKV split, Q/K RMSNorm and RoPE
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast
@@ -374,3 +375,9 @@ retired_patches:
   replacement_coverage:
   - tests/platforms/test_platform_attention_seam.py::test_native_custom_and_gr_custom_never_share_cached_selections
   - tests/v1/attention/test_beam_attention_platform_execution.py
+- id: GR-PATCH-026
+  historical_target: vllm.compilation.wrapper.TorchCompileWithNoGuardsWrapper.__init__
+  reason: Native Ascend disables model compilation before vLLM constructs the model.
+  replacement_coverage:
+  - tests/ascend/test_native_contract.py::test_ascend_disables_compilation_without_forcing_eager
+  - tests/ascend/test_onerec_gr_beam.py::test_onerec_gr_beam_qualification

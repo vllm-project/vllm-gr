@@ -68,13 +68,6 @@ class AscendGRWorker(AscendWorker):
         assert self.device is not None
         model = self.vllm_config.model_config
         features = model_features(model.hf_config.model_type)
-        # The compiler receives the vLLM config, independent of the runner instance.
-        if self._stage_adapter is not None:
-            text = getattr(model, "hf_text_config", model.hf_config)
-            options = self.vllm_config.additional_config
-            options["ascend_fused_qkv"] = model_features(text.model_type).fused_qkv and options.get(
-                "ascend_fused_qkv", True
-            )
         return AscendModelRunner(
             self.vllm_config,
             self.device,

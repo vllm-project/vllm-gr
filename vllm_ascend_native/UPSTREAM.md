@@ -64,6 +64,6 @@ relative to `vllm_ascend/`. All references use Apache-2.0.
 | vLLM-Ascend reference | Local scope | Focused test in `tests/ascend/` |
 | --- | --- | --- |
 | Platform, worker and attention contracts at `65cfb06d` | [Platform](platform.py), [worker](worker/worker.py) and [attention](attention/backend.py) implement the single-rank vLLM contracts locally. | `test_native_contract.py`, `test_npu_attention.py` |
-| `v0.30.0rc2` `ops/triton/linearnorm/split_qkv_rmsnorm_rope.py` | [QKV kernel](ops/triton/qkv_kernel.py) and [fusion pass](compilation/qkv_fusion.py) cover Qwen3 full-head NeoX RoPE with head size 128. | `test_qkv_fusion.py` |
-| `v0.34.0rc1` `compilation/compiler_interface.py`, `compilation/static_kernel.py`, `compilation/acl_graph.py` | [Compiler options](compilation/compiler.py) and [graph capture](graph/manager.py) use opt-in static and super kernels. | `test_compilation.py`, `test_acl_graph.py` |
+| `v0.30.0rc2` `ops/triton/linearnorm/split_qkv_rmsnorm_rope.py` | [QKV kernel](ops/triton/qkv_kernel.py) and [FULL graph fusion](compilation/qkv_fusion.py) cover Qwen3 full-head NeoX RoPE with head size 128. | `test_qkv_fusion.py` |
+| `v0.34.0rc1` `compilation/static_kernel.py`, `compilation/acl_graph.py` | [Static Kernel loading](compilation/compiler.py) and [graph capture](graph/manager.py) support opt-in static and super kernels. | `test_engine_shutdown.py`, `test_acl_graph.py` |
 | `v0.34.0rc1` `ops/triton/rope.py` | [Rotary embedding](ops/layers.py) requires full RoPE and uses the native fallback when K is absent. | `test_layers.py` |

@@ -10,10 +10,9 @@ from . import qwen3
 class ProjectionCapabilities(NamedTuple):
     direct_head: bool = False
     indexed_stage: bool = False
-    piecewise_capture: bool = False
 
 
-_DENSE = ProjectionCapabilities(direct_head=True, indexed_stage=True, piecewise_capture=True)
+_DENSE = ProjectionCapabilities(direct_head=True, indexed_stage=True)
 _INDEXED = ProjectionCapabilities(indexed_stage=True)
 _NATIVE_ONLY = ProjectionCapabilities()
 

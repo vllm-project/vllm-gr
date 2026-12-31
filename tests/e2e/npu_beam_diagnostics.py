@@ -124,11 +124,8 @@ class NPUV2BeamTrace:
             if changed and changed[0] in ("TND", "BSND", "BNSD"):
                 prefill_layout, padded = graph.last_prefill_replay
                 replay[str(padded)] = after[prefill_layout] - before[prefill_layout]
-            runtime_mode = "FULL" if changed else "NONE"
-            if "piecewise_decode" in changed:
-                runtime_mode = "PIECEWISE"
             event.update(
-                runtime_mode=runtime_mode,
+                runtime_mode="FULL" if changed else "NONE",
                 rows=num_tokens,
                 actual_tokens=num_tokens,
                 padded_tokens=padded,

@@ -248,7 +248,7 @@ def test_zero_page_release_waits_for_sync() -> None:
     mgr._capture = lambda e, md: setattr(e, "graph", graph)
     mgr._capture_prefill("TND", 512, 2)
     mgr.runner.synchronize = Mock(side_effect=[RuntimeError("pending work"), None])
-    mgr.decode, mgr.pool, mgr.piecewise = {}, object(), None
+    mgr.decode, mgr.pool = {}, object()
     mgr._static_kernel_initialized, mgr._profile_cache_restore = False, None
     live = weakref.ref(owner)
     mgr.runner.kv_cache = None

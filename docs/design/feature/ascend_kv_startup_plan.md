@@ -37,7 +37,7 @@ The suffix budget includes per-request offsets and planned FULL Decode
 history before the first capture and covers eager fallback widths. Older
 constrained plans are remeasured. Unconstrained plans omit the scorer policy.
 
-The graph plan includes FULL and PIECEWISE Decode shapes, BSND shapes,
+The graph plan includes FULL Decode shapes, QKV fusion eligibility, BSND shapes,
 TND buckets, batch and KV limits, step capacity, table dimensions, private
 page count and resolved options. TND capture starts with the largest bucket
 to share compatible FIA workspaces. Replay searches in ascending bucket order.

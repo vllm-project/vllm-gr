@@ -126,7 +126,6 @@ def test_exact_prefill_rejects_mismatched_metadata(
     ("mode", "batch_size", "layout"),
     [
         ("NONE", 2, "TND"),
-        ("PIECEWISE", 2, "TND"),
         ("FULL", 2, "TND"),
         ("FULL", 1, "TND"),
         ("FULL", 2, "BNSD"),
@@ -156,15 +155,13 @@ def test_forward_probe_observes_real_arguments_and_restores(
     )
     monkeypatch.setattr(BeamBatchExecutionView, "from_stage_metadata", lambda _: view)
     bucket = 2 * batch_size if layout == "BNSD" else 8
-    graph = SimpleNamespace(
-        replays={layout: 0, "piecewise_decode": 0}, last_prefill_replay=(layout, bucket)
-    )
+    graph = SimpleNamespace(replays={layout: 0}, last_prefill_replay=(layout, bucket))
 
     def forward(*args: Any) -> str:
         if fails:
             raise RuntimeError("forward failed")
-        if mode != "NONE":
-            graph.replays[layout if mode == "FULL" else "piecewise_decode"] += 1
+        if mode == "FULL":
+            graph.replays[layout] += 1
         return "observed"
 
     lengths = (130 if layout == "BNSD" else 2,) * batch_size

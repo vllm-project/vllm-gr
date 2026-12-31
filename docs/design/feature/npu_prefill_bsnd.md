@@ -50,7 +50,7 @@ this Prefill.
 | A User-history KV Prefill is admitted | Bypass BSND. Admission requires exact TND captures for the scheduled token counts. Cold fills and ordinary `reuse` replay the exact bucket. |
 | A repeated User-history KV `populate` qualifies for suffix replay | The physical graph can be larger than the suffix. For example, an 8-token suffix can replay on a 64-row graph. Padding writes go to private scratch slots. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
-| An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
+| An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the model eagerly without ACL Graph replay. |
 | A BF16 prefix hit matches a configured cached shape and only the TND padding exceeds the KV bound | Replay the exact per-request BNSD graph. |
 | Any other Prefill miss | Use eager Prefill. |
 | A capture fails | Propagate the error and fail startup. |

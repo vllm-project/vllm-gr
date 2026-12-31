@@ -4,6 +4,7 @@
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -249,7 +250,7 @@ def test_old_tuple_rejected(boot: Any, version: int) -> None:
         ("buckets", (128, 512)),
         ("bsnd_specs", ()),
         ("decode_shapes", ((1, 8),)),
-        ("piecewise_shape", (1, 8)),
+        ("fused_qkv", True),
         ("extra_blocks", 7),
         ("max_batch", 1),
         ("max_kvlen", 128),
@@ -275,6 +276,8 @@ def test_changed_plan_or_lower_free_memory_reprofiles(boot: Any, field: str, val
         runner.beam_execution.suffix_memory_bytes.return_value = value
     elif field == "workspace":
         runner.postprocessing_memory_bytes.return_value = value
+    elif field == "fused_qkv":
+        runner.graph_manager.settings = replace(runner.graph_manager.settings, fused_qkv=value)
     else:
         setattr(runner.graph_manager, field, value)
     changed.determine_available_memory()
