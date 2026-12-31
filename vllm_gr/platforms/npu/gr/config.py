@@ -42,8 +42,6 @@ def resolve_options(config, *, model=None):
         assert table is not None
         if table.backend not in (ConstraintBackendKind.AUTO, ConstraintBackendKind.PLATFORM):
             raise ValueError("Native Ascend constraints require backend: auto or platform")
-        if table.format == TRIE_TABLE_FORMAT and not config.model_config.enforce_eager:
-            raise ValueError("Trie layout currently requires enforce_eager=True")
         if (
             table.format == TRIE_TABLE_FORMAT
             and config.model_config.max_model_len <= gr.constraint_depth

@@ -766,8 +766,7 @@ def test_trie_native_eager_dispatch(
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
     )
     gr.write_to_vllm_config(config)
-    with pytest.raises(ValueError, match="enforce_eager"):
-        native.resolve_options(config)
+    assert native.resolve_options(config) == {"stage_lm_head": False}
     config.model_config.enforce_eager = True
     config.model_config.max_model_len = depth
     with pytest.raises(ValueError, match="prompt token"):

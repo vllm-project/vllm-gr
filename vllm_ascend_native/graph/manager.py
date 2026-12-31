@@ -111,7 +111,14 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             # Smaller captures can still be needed when TND padding must fit one request.
             tnd_buckets.update(bucket for bucket in legacy_buckets if bucket <= limit)
             self.buckets = tuple(sorted(tnd_buckets))
-            bsnd_buckets = tnd_buckets | legacy_buckets
+            # A fixed-width Decode can exclude a configured batch. Validate
+            # its original bucket before filtering shapes that cannot run.
+            configured_limit = min(max_tokens, max(settings.batch_sizes) * self.max_kvlen)
+            bsnd_buckets = (
+                tnd_buckets
+                | legacy_buckets
+                | {min(value, configured_limit) for value in configured}
+            )
             self.bsnd_specs = tuple(
                 (tokens, batch)
                 for tokens, batch in parse_bsnd_specs(settings.bsnd_specs, bsnd_buckets)
@@ -410,6 +417,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self.update_stream = torch.npu.Stream(device=self.device)
         for batch, width in self.decode_shapes:
             self._capture_decode(batch, width)
+            if self.decode_bank(batch, width, self.steps) is None:
+                raise RuntimeError(f"Missing FULL Decode bank for batch={batch}, width={width}")
         self._capture_piecewise_decode()
         for total, batch in self.bsnd_specs:
             self._capture_prefill("BSND", total, batch)

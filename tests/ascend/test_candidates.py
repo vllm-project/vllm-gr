@@ -702,6 +702,8 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
     from vllm_ascend_native.beam.state import PackedSuffixKV
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (
+        CONSTRAINT_TABLE_FORMAT,
+        TRIE_TABLE_FORMAT,
         ConstraintConfig,
         ConstraintMode,
         ConstraintTableSpec,
@@ -719,10 +721,16 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
     )
 
     def execution(
-        widths: tuple[int, ...], candidates: tuple[int, ...], top_k: int, steps: int
+        widths: tuple[int, ...],
+        candidates: tuple[int, ...],
+        top_k: int,
+        steps: int,
+        *,
+        trie: bool = False,
     ) -> Any:
         spec = ConstraintTableSpec(
             path=str(tmp_path / "table.safetensors"),
+            format=TRIE_TABLE_FORMAT if trie else CONSTRAINT_TABLE_FORMAT,
             enabled=True,
             max_top_k=top_k,
             artifact_digest="sha256:" + "a" * 64,
@@ -811,6 +819,46 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
     )
     assert captured_steps.suffix_memory_bytes() == 320 * mib + offsets
     assert captured_steps.suffix_memory_budget().missing_bytes == 320 * mib + offsets
+
+    # A three-step request can fall back to eager at W=127. Deeper Tries
+    # always consume the startup width, even when the graph bank is ready.
+    for depth in (3, 4, 5, 6):
+        full = execution((128,) * depth, (128,) * depth, 128, 6, trie=True)
+        graph = SimpleNamespace(steps=depth - 1, decode={})
+        graph.decode_bank = lambda batch, width, history: graph if width == 128 else None
+        full.runner.graph_manager = graph
+        scratch = 32 * mib * (depth - 1)
+        graph.decode_shapes = ((4, 127),)
+        assert full.suffix_memory_bytes() == 2 * scratch + offsets
+        graph.decode_shapes = ((4, 128),)
+        if depth > 3:
+            # The uncaptured batch of two still needs its own offsets.
+            assert full.suffix_memory_bytes() == scratch + 16
+        graph.decode_shapes = ((1, 128), (2, 128), (4, 128))
+        assert full.suffix_memory_bytes() == (scratch if depth > 3 else 2 * scratch + offsets)
+        graph.steps -= 1
+        assert full.suffix_memory_bytes() == 2 * scratch + offsets
+        graph.steps += 1
+        # Only a ready graph earns the same credit on reload.
+        assert full.suffix_memory_budget().missing_bytes == 2 * scratch + offsets
+        graph.decode = {"shape": True}
+        budget = full.suffix_memory_budget()
+        widths = [p.width for p in budget.stage_shapes(1, 4)]
+        assert widths == ([128, 127] if depth == 3 else [128])
+        if depth > 3:
+            assert budget.missing_bytes == scratch
+            from vllm_gr.platforms.npu.gr.beam.warmup import _stage_shapes
+
+            scheduler = full.runner.vllm_config.scheduler_config
+            scheduler.max_num_batched_tokens = 511
+            assert not full.suffix_memory_budget().stage_shapes(1, 4)
+            backend = SimpleNamespace(info=SimpleNamespace(max_rows=512))
+            shapes = _stage_shapes(full.gr_config, scheduler, backend, 1, 128)
+            assert (511 // 4 * 4, 4) not in shapes
+            assert (256, 2) in shapes
+            scheduler.max_num_batched_tokens = 127
+            with pytest.raises(ValueError, match="max_num_batched_tokens=127"):
+                _stage_shapes(full.gr_config, scheduler, backend, 1, 128)
 
 
 @pytest.mark.l1  # type: ignore[misc]

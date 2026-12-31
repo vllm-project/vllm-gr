@@ -24,6 +24,7 @@ from vllm_ascend_native.worker.async_output import (
     BeamOutputHandler,
 )
 from vllm_ascend_native.worker.input_batch import prefill_input_words
+from vllm_gr.config.beam_widths import SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.constraints.backend import HostRoots, SelectionRequest, result_from_output
 from vllm_gr.platforms.npu.gr.options import (
@@ -110,8 +111,14 @@ def _suffix_shapes(
     live: int,
     banks: list[tuple[int, ...]],
     resize: list[tuple[int, ...]] | None = None,
+    *,
+    fixed_width: bool = False,
 ) -> _SuffixShapes:
     """Keep narrower projections only when a phase needs more suffix storage."""
+
+    if fixed_width:
+        # A fixed-width request never resizes or enters a narrower eager bank.
+        return (_SuffixProfile(len(required) - 1, _shortfall(required[-1], live)),)
 
     profiles = []
     selection_peak = resize_peak = eager_peak = -1
@@ -322,6 +329,7 @@ class AscendBeamExecution:
             max_tokens = gr.beam_max_decode_steps
         if max_tokens < 2:
             return {}
+        fixed_width = constrained and max_tokens not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
         k = max(1, k)
         row_bytes = self._suffix_bank_row_bytes(steps)
         budget = scheduler.max_num_batched_tokens
@@ -350,16 +358,16 @@ class AscendBeamExecution:
                 terminal = step == max_tokens - 1
                 selection = banks[: limit + 1]
                 reorder: list[tuple[int, ...]] = [()] * (limit + 1)
-                for width in range(1, limit + 1):
+                for width in range(limit if fixed_width else 1, limit + 1):
                     if not terminal or width <= previous_limit:
                         selection[width] += (batch * width * row_bytes,)
-                    if not terminal:
+                    if not terminal and not fixed_width:
                         resized = largest[min(target_limit, width * k)]
                         if resized == banks[width]:
                             resized = largest[width - 1]
                         reorder[width] = banks[width] + resized
                 requirements[step, batch] = _suffix_shapes(
-                    selection, live, banks, None if terminal else reorder
+                    selection, live, banks, None if terminal else reorder, fixed_width=fixed_width
                 )
                 previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements
@@ -406,10 +414,20 @@ class AscendBeamExecution:
         """Budget the reachable simultaneous suffix buffers."""
         steps = self._suffix_history_steps(startup=True)
 
-        def gathered(batch, width, history):
-            return False
+        # FULL capture already charges its persistent banks. Only fixed
+        # schedules guarantee reuse. SID3 may fall back to an adjacent width.
+        graph = getattr(self.runner, "graph_manager", None)
+        constrained, _ = self._suffix_constraint()
+        fixed = (
+            constrained
+            and self.gr_config.constraint_depth not in SUPPORTED_BEAM_WIDTH_SCHEDULE_STEPS
+        )
+        planned = set(getattr(graph, "decode_shapes", ())) if fixed else set()
 
-        requirements = self._suffix_requirements(steps, gathered)
+        def captured(batch, width, history):
+            return (batch, width) in planned and getattr(graph, "steps", None) == history
+
+        requirements = self._suffix_requirements(steps, captured)
         return SuffixMemoryBudget(None, None, requirements, steps).missing_bytes
 
     def suffix_memory_budget(self) -> SuffixMemoryBudget:
