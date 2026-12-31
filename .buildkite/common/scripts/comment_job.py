@@ -146,6 +146,26 @@ def apply_legacy_recall_settings(job, commit):
             job["env"]["V1_RECALL_NPU_CALIBRATE"] = "1"
 
 
+def beam_performance_hardware(commit):
+    """Read only data from the pinned PR and select a trusted hardware preset."""
+    path = "tests/baseline/beam_v1_performance.json"
+    baseline = json.loads(subprocess.check_output(["git", "show", f"{commit}:{path}"]))
+    if "hardware_baselines" in baseline:
+        profiles = baseline["hardware_baselines"]
+        if not isinstance(profiles, dict):
+            raise ValueError("Expected a Beam hardware profile map")
+        devices = profiles.keys()
+    else:
+        # Older checkouts store a single reference at the top level.
+        devices = [baseline["reference"]["runtime"]["device"]]
+    models = {name.strip().casefold() for name in devices}
+    if "nvidia h100 80gb hbm3" in models:
+        return "h100_1"
+    if "nvidia l4" in models:
+        return "l4_1"
+    raise ValueError("No supported Beam performance baseline on the pinned checkout")
+
+
 def pipeline(device, selectors, commit):
     if device not in PIPELINES.values() or not selectors:
         raise ValueError("Expected a known platform and at least one job")
@@ -166,8 +186,10 @@ def pipeline(device, selectors, commit):
         check_dependencies(job, name, bootstrap, image_key)
         job["depends_on"] = image_key
         jobs.append(job)
-    # A manual run can pair the trusted templates with an older Recall gate.
+    # Manual runs can pair the trusted templates with older gates and baselines.
     for job in jobs:
+        if device == "cuda" and job["key"] == "beam-v1-performance":
+            job["mirror_hardwares"] = beam_performance_hardware(commit)
         if job["key"] in (f"l2-{key}", f"l3-{key}") and legacy_recall_gate(commit) is not None:
             raise ValueError(
                 f"{job['key']} requires tiered Recall. "

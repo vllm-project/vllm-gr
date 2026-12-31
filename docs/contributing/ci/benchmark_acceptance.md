@@ -39,10 +39,13 @@ and whether the default baseline was used.
 
 ### Beam latency
 
-Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance_gpu.py`
-on the current checkout. Each run uses the pinned OneRec-1.7B revision,
+Buildkite CUDA Ready runs the required `Beam Search Performance Test`
+on one NVIDIA H100 80GB HBM3 using
+`tests/e2e/test_beam_v1_performance_gpu.py::test_beam_v1_performance`.
+Each run uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
-1/2/4, ten warmups and twenty measured calls per batch size. On NVIDIA L4
+1/2/4, ten warmups and twenty measured calls per batch size.
+H100 runs in ascending batch order. On NVIDIA L4
 each pass runs **B=4, then B=2, then B=1** without a cooldown. This puts the
 heaviest batch first to reduce its exposure to clock drift under sustained
 load. Results retain the execution order in `settings.batch_sizes`. The L4
@@ -82,18 +85,18 @@ and is recorded as a calibration failure, which does not change a passing
 latency verdict. The result file must retain the completed comparison: a run
 fails when neither result update could save it.
 
-To collect H100 data, set `VLLM_GR_CALIBRATE_H100=1` on a separate Buildkite
+To collect H100 data without a comparison, set
+`VLLM_GR_CALIBRATE_H100=1` on a separate Buildkite
 build of the target commit. The optional `beam-h100-calibration` job runs
 four passes on one H100 and uploads `beam_h100_calibration/beam_v1_performance.json`.
 It skips comparison and can soft-fail. Check the job and artifact directly.
-The required Ready job stays on L4 until a reviewed H100 profile is available.
+The required Ready job runs independently of this flag.
 
 After reviewing the four runs, update the matching device profile in
-`tests/baseline/beam_v1_performance.json` in a separate change. For the first
-H100 profile, put the existing L4 profile and the candidate under
-`hardware_baselines`, keyed by their exact `reference.runtime.device` values.
-Keep the top-level `schema_version` and the L4 profile used by NPU workload
-preparation. Verify all nine latency rows for each profile before switching Ready.
+`tests/baseline/beam_v1_performance.json` in a separate change. Each entry in
+`hardware_baselines` uses its exact `reference.runtime.device` as the key.
+Preserve the other profiles, including L4 for NPU workload preparation.
+Verify all nine latency rows for each profile.
 
 Before editing the candidate, record its Buildkite artifact ID, URL and
 SHA256 under `source.calibration_runs`. Set `source.comment_url` to the
@@ -169,15 +172,34 @@ driver version, as provenance for the accepted measurements. A later driver
 update on the same GPU model keeps the existing calibration.
 Keep the accepted baseline outside the measurement output directory.
 
-The checked-in L4 performance baseline combines three complete measurements
+#### H100 reference
+
+The `NVIDIA H100 80GB HBM3` profile averages each per-run statistic across
+four passes in [Buildkite build 1022](https://buildkite.com/vllm/vllm-gr/builds/1022/list?sid=01a2cacc-25e8-4f1d-a2a6-7103a538c7b0)
+with vLLM 0.36.0 and ModelRunner V2. The limit is +3% for every row.
+
+| Batch size | Mean reference (ms) | p50 reference (ms) | p90 reference (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 15.203795 | 15.180787 | 15.299912 |
+| 2 | 21.680478 | 21.680477 | 21.803419 |
+| 4 | 36.403268 | 36.329469 | 36.748242 |
+
+The [calibration review](https://github.com/vllm-project/vllm-gr/pull/1419#issuecomment-8248294421)
+found a maximum increase of 2.50% against the four-run reference.
+When compared with the other three runs, the second run exceeded +3% for
+p90 at B=1 and B=2. These measurements cover one job on one GPU.
+
+#### L4 reference
+
+The retained L4 performance baseline combines three complete measurements
 from [Buildkite build 124](https://buildkite.com/vllm/vllm-gr/builds/124) and
 the complete measurement from
 [build 129](https://buildkite.com/vllm/vllm-gr/builds/129).
 Each reference metric is the arithmetic mean of that metric across the four
 runs. In particular, reference p50 and p90 are averages of the per-run
 percentiles, rather than percentiles of pooled samples. All four measurements
-were recorded on vLLM 0.30.0 with ModelRunner V1. The gate compares
-ModelRunner V2 runs against this calibration until a new calibration replaces it.
+were recorded on vLLM 0.30.0 with ModelRunner V1. Local L4 comparisons
+and NPU workload preparation still use this profile.
 
 | Batch size | Mean reference (ms) | p50 reference (ms) | p90 reference (ms) |
 | --- | ---: | ---: | ---: |
@@ -196,7 +218,9 @@ rose by 3.42% to 3.63% relative to the same baseline. The higher limits
 reduce sensitivity to variation but can also hide real regressions above
 3% and up to 4% for B=2 or 5% for B=4.
 
-Baseline schema 2 retains all four original measurements, including each
+#### Calibration and local validation
+
+Baseline schema 2 retains all four original measurements per device, including each
 run's twenty samples per batch size, under `calibration.measurements`.
 The reader recomputes each run's statistics and their arithmetic means,
 rejecting inconsistent references or workloads. Aggregate references do not
@@ -212,9 +236,8 @@ After reviewing at least three complete measurements for the same hardware
 and workload, use `make_calibrated_baseline()` in
 `tests/e2e/beam_performance_gate.py` to generate an accepted calibration.
 Legacy schema 1 baselines use the same per-device and per-batch limits.
-All four recorded measurements pass the calibrated comparison. This is
-artifact re-evaluation, not a fresh GPU run or a claim that the original
-failed jobs passed. A normal test run saves its result before failing if
+All four recorded measurements for each GPU pass their calibrated comparison.
+This checks the saved artifacts. A normal test run saves its result before failing if
 the accepted baseline is missing and never updates that baseline.
 
 Run the same test locally in a prepared CUDA environment with access to the

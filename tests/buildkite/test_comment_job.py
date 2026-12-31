@@ -18,6 +18,7 @@ from tools.pre_commit.check_buildkite_schema import SCHEMA
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 SHA = "a" * 40
 TIERED_GATE = (REPO_ROOT / "tests/e2e/beam_recall_gate.py").read_bytes()
+BEAM_BASELINE = "tests/baseline/beam_v1_performance.json"
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -62,7 +63,12 @@ def test_all_existing_commands_have_one_platform_image(
                 with pytest.raises(ValueError, match="conditions"):
                     selector["pipeline"](target, selectors, SHA)
                 continue
-            with patch.object(subprocess, "check_output", return_value=TIERED_GATE):
+            pinned = (
+                (REPO_ROOT / BEAM_BASELINE).read_bytes()
+                if original["key"] == "beam-v1-performance"
+                else TIERED_GATE
+            )
+            with patch.object(subprocess, "check_output", return_value=pinned):
                 result = selector["pipeline"](target, selectors, SHA)
             validator.validate(result)
             image, job = result["steps"]
@@ -74,6 +80,33 @@ def test_all_existing_commands_have_one_platform_image(
                 assert first == f"git rev-parse HEAD | grep -Fxq {SHA} || exit 1"
             assert "mirror_hardwares" not in job
             assert job.get("env") == original.get("env")
+
+
+def test_manual_beam_uses_the_pinned_baseline(selector: dict[str, Any]) -> None:
+    current = json.loads((REPO_ROOT / BEAM_BASELINE).read_bytes())
+    legacy = current["hardware_baselines"]["NVIDIA L4"]
+    selectors = ["beam-v1-performance", "ready/Beam Search Performance Test"]
+    for commit, baseline, queue, pool in (
+        (SHA, legacy, "l4-k8s", "l4-isolated"),
+        ("b" * 40, current, "mithril-h100-pool", "h100-isolated"),
+        ("c" * 40, {"hardware_baselines": {"NVIDIA L4": legacy}}, "l4-k8s", "l4-isolated"),
+    ):
+        with patch.object(
+            subprocess, "check_output", return_value=json.dumps(baseline).encode()
+        ) as git:
+            _, job = selector["pipeline"]("cuda", selectors, commit)["steps"]
+        git.assert_called_once_with(["git", "show", f"{commit}:{BEAM_BASELINE}"])
+        assert job["agents"]["queue"] == queue
+        pod = job["plugins"][0]["kubernetes"]["podSpec"]
+        assert pod["nodeSelector"]["vllm.ai/ci-pool"] == pool
+        assert job["command"].startswith(f"git rev-parse HEAD | grep -Fxq {commit}")
+
+
+def test_manual_beam_rejects_unsupported_profiles(selector: dict[str, Any]) -> None:
+    baseline = b'{"hardware_baselines": {"NVIDIA H100 PCIe": {}}}'
+    with patch.object(subprocess, "check_output", return_value=baseline):
+        with pytest.raises(ValueError, match="No supported Beam"):
+            selector["pipeline"]("cuda", ["beam-v1-performance"], SHA)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

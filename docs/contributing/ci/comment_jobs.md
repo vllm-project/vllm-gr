@@ -27,10 +27,16 @@ and `/ci-npu Ready L3: NPU Native E2E Test` selects `l3-npu-e2e`. Each refers
 to the original Merge job, so requesting both its label and key runs it once.
 
 Each platform resolves its own commands independently and builds one
-shared image. Repeating a job by key or label runs it once. Each job keeps
-its usual hardware, timeout, retries and artifacts. An unknown or ambiguous
+shared image. Repeating a job by key or label runs it once. Jobs retain their
+configured retries and artifacts. An unknown or ambiguous
 name, a group, or a job with extra dependencies or conditions prevents all
 uploads for that platform. A malformed command line fails both selectors.
+
+`/ci-cuda beam-v1-performance` uses the pinned PR commit's Beam latency
+baseline to select hardware. It prefers the `NVIDIA H100 80GB HBM3` profile
+and uses L4 on older checkouts with only an L4 reference. If neither device
+is supported, the selector stops before upload. The regular CUDA Ready
+pipeline always schedules this job on H100.
 
 ## Operator setup
 

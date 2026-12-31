@@ -6,7 +6,7 @@ steps:
     key: beam-v1-performance
     depends_on: upload-ready-pipeline
     timeout_in_minutes: 180
-    mirror_hardwares: l4_1
+    mirror_hardwares: h100_1
     env:
       V1_PERF_OUTPUT_DIR: v1_performance_results
     command: >-
