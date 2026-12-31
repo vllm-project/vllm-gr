@@ -25,9 +25,21 @@ require an accelerator. The
 their own triggers. Maintainers apply any required labels and arrange
 hardware runs that need shared infrastructure.
 
-[Buildkite](../../../.buildkite/pipeline.yml) checks the diff for PRs targeting
-`main` before building CUDA or NPU CI images or uploading the `ready`,
-`merge-test`, and `nightly-test` pipelines. A PR skips those steps if every
+For non-draft PRs targeting `main`, each Ready or Merge label selects one platform.
+For shared changes, apply both labels for the stage in either order.
+
+| Stage | CUDA | NPU |
+| --- | --- | --- |
+| Ready | `ready` | `ready-npu` |
+| Merge | `merge-test` | `merge-test-npu` |
+
+The CUDA unit suite covers Ascend host contracts. On NPU-only PRs the native
+runner runs those contracts once, preferring Ready when both stages run.
+Either Ready label triggers the shared wheel smoke matrix for eligible changes.
+`nightly-test` still runs both platforms.
+
+[Buildkite](../../../.buildkite/pipeline.yml) checks the diff before building
+the selected images or uploading tests. A PR skips those steps if every
 changed path is under `docs/`, ends in `.md`, or is the root `mkdocs.yml`.
 Changes to `docs/design/runtime_patch_inventory.md` or
 `docs/design/patch_inventory.yaml` use the usual Buildkite flow because the
@@ -44,7 +56,7 @@ the diff covers the entire PR merge. Mixed changes, direct pushes, missing
 or ambiguous activity, and lookup failures keep the usual CI steps.
 Scheduled builds, nightly runs on `main`, and manual rebuilds still run.
 
-The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
+The CUDA and NPU Ready pipelines each run a single L2 OneRec offline/online
 parity case on their respective devices. Both start separate engines with
 separate compile caches and compare ordered beam tokens and scores for one
 prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
@@ -106,7 +118,7 @@ original CUDA build and cache namespace.
 
 ### Additional Ready tests for runtime changes
 
-On a non-draft PR targeting `main` with the `ready` label, the
+For each platform selected by a Ready label, the
 [Buildkite selector](../../../.buildkite/common/scripts/upload_pipeline.py)
 uses the same PR diff as the documentation check to add L3 jobs. All
 existing Ready tests still run.
@@ -122,33 +134,36 @@ For example, a change to `vllm_gr/v1/core/sched/scheduler_patch.py` selects
 both jobs. A change under `vllm_gr/v1/worker/cuda/` selects only the extra
 CUDA job. The selector considers both sides of a rename and combines
 platforms across files. If Git cannot resolve the PR diff, Ready includes
-both jobs. A path match alone cannot start device tests on an unlabeled PR.
+both jobs as candidates. Each job requires its platform's Ready label.
 
-When Merge runs, it supplies both L3 jobs. With `ready` and `nightly-test`
-but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests.sh)
-already covers the NPU L3 tests. Ready still adds the CUDA scheduler job
-for CUDA or shared changes because CUDA Nightly omits it.
+Merge replaces the extra Ready job for the same platform. With `nightly-test`,
+[native NPU Nightly](../../../tools/ci/run_native_npu_tests.sh) also covers
+the extra NPU E2E job. The separate NPU L3 Recall job still requires
+`merge-test-npu`. CUDA Nightly omits the scheduler job, so CUDA Ready still
+adds it for CUDA or shared changes unless CUDA Merge runs.
 
 ### Recall on pull requests
 
-Each matching pipeline runs one [OneRec Recall@32](benchmark_acceptance.md#recall-job-layout)
-job per platform. CUDA and Ascend use the same fixed rows and select
+Each selected platform and stage runs one [OneRec Recall@32](benchmark_acceptance.md#recall-job-layout)
+job. CUDA and Ascend use the same fixed rows and select
 SID floors from their respective hardware calibrations.
 
-| PR label | Test level | Datasets | Samples per platform per round |
-| --- | --- | --- | ---: |
-| `ready` | L2 | `video` | 1,000 |
-| `merge-test` | L3 | `ad` and `product` | 2,000 |
-| `nightly-test` | L4 | `label_cond` and `interactive` | 2,000 |
+| CUDA label | NPU label | Test level | Datasets | Samples per platform per round |
+| --- | --- | --- | --- | ---: |
+| `ready` | `ready-npu` | L2 | `video` | 1,000 |
+| `merge-test` | `merge-test-npu` | L3 | `ad` and `product` | 2,000 |
+| `nightly-test` | `nightly-test` | L4 | `label_cond` and `interactive` | 2,000 |
 
-Labels select independent sets. For example, `ready` plus `merge-test` covers
-three datasets on each device. A regular push to `main` selects Merge. A
+For example, `ready` plus `merge-test` covers three datasets on CUDA.
+Add `ready-npu` and `merge-test-npu` for the same coverage on Ascend.
+A regular push to `main` selects Merge on both platforms. A
 scheduled build with `NIGHTLY=1` selects Nightly. Video-100 is a separate
 Nightly benchmark.
 
 For changes to Beam selection, constraints or scheduling that could affect
-ranking across datasets, request all three labels before merging. Check that
-Ready, Merge and Nightly passed on both platforms at the same PR head.
+ranking across datasets, apply all five labels before merging
+(`ready`, `ready-npu`, `merge-test`, `merge-test-npu` and `nightly-test`).
+Check that all six Recall jobs passed at the same PR head.
 Ready and Merge alone omit `label_cond` and `interactive`. A scheduled
 Nightly run on another commit cannot establish coverage for this revision.
 
@@ -159,14 +174,14 @@ affects the extra integration tests. It cannot change the Recall dataset list.
 ### Ready coverage experiment
 
 Set `VLLM_GR_READY_SHADOW=1` to add an advisory Buildkite annotation for
-webhook PR builds with only the `ready` label. The selector lists proposed
+webhook PR builds with only the `ready` and `ready-npu` labels. The selector lists proposed
 skips and their reasons. It always uploads the original steps, including
 CPU L1 on the CUDA image and any additional L3 jobs. An annotation failure
 does not block the upload.
 
 Both sides of a rename and every other changed path must match the same
 explicit `SHADOW_PATHS` allowlist. Unresolved diffs and unlisted paths
-produce no proposed skips. Drafts, rebuilds, retries, combined labels and
+produce no proposed skips. Drafts, rebuilds, retries, other label sets and
 nightly builds are outside the experiment. Compare the proposed job keys
 with actual failures on the same revision before considering a routing change.
 

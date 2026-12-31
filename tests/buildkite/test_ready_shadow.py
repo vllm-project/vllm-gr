@@ -28,7 +28,7 @@ def uploader(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "42")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_HEAD_COMMIT", "a" * 40)
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready-npu, ready")
     for key in (
         "BUILDKITE_REBUILT_FROM_BUILD_ID",
         "BUILDKITE_PULL_REQUEST_DRAFT",
@@ -77,7 +77,9 @@ def test_conservative_fallback(uploader: dict[str, Any], paths: list[bytes]) -> 
         ("BUILDKITE_RETRY_COUNT", "1"),
         ("BUILDKITE_PULL_REQUEST_DRAFT", "true"),
         ("NIGHTLY", "1"),
-        ("BUILDKITE_PULL_REQUEST_LABELS", "ready,merge-test"),
+        ("BUILDKITE_PULL_REQUEST_LABELS", "ready"),
+        ("BUILDKITE_PULL_REQUEST_LABELS", "ready-npu"),
+        ("BUILDKITE_PULL_REQUEST_LABELS", "ready,ready-npu,merge-test"),
         ("BUILDKITE_PULL_REQUEST_LABELS", "nightly-test,ready"),
         ("BUILDKITE_PULL_REQUEST_LABELS", "ready,high-risk"),
     ],

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
+import os
 import runpy
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import regex as re
 import yaml
 
 from tests.helpers.paths import REPO_ROOT
@@ -19,6 +21,18 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 BUILDKITE = REPO_ROOT / ".buildkite"
 CUDA = "ready-l3-gpu-onerec-v1-scheduler"
 NPU = "ready-l3-npu-e2e"
+ASCEND_RUNTIME_CASES = (
+    "tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings",
+    "tests/patch/test_patch_initialization.py::test_npu_spawn_patch_forces_spawn_only_when_npu_initialized",
+    "tests/platforms/test_runtime_boundaries.py::test_native_ascend_backend_does_not_import_gr_adapter",
+    "tests/platforms/test_runtime_boundaries.py::test_native_ascend_runners_import_without_gr_adapter",
+    "tests/platforms/test_runtime_boundaries.py::test_native_ascend_owns_model_admission",
+    "tests/platforms/test_runtime_wiring.py::test_partial_platform_failure_stops_common_plan_and_retains_cause",
+    "tests/platforms/test_runtime_wiring.py::test_plugin_routes_validation_and_patches_through_selected_integration[npu]",
+    "tests/v1/engine/test_user_kv_init.py::test_user_kv_driver_rejects_static_config[multi-rank]",
+    "tests/v1/engine/test_user_kv_init.py::test_user_kv_engine_rejects_static_config_before_native_init[multi-rank]",
+)
+ASCEND_CLEANUP = "tests/utils/test_engine_shutdown.py::test_ascend_engine_cleanup_window"
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -125,12 +139,33 @@ def test_bootstrap_upload(
             assert "bash tools/ci/run_native_npu_tests.sh merge" in job["command"]
 
 
+def test_image_labels_match_platform() -> None:
+    steps = yaml.safe_load((BUILDKITE / "ci-steps.yml").read_text())["steps"]
+    jobs = {step["key"]: step for step in steps if "key" in step}
+    # Manual H100 calibration can run without a PR on a non-main branch.
+    calibration = 'build.env("VLLM_GR_CALIBRATE_H100") == "1"'
+    assert jobs["cuda-image-build"]["if"].startswith(f"{calibration} || ")
+    assert "VLLM_GR_CALIBRATE_H100" not in jobs["npu-image-build"]["if"]
+    for platform, suffix in (("cuda", ""), ("npu", "-npu")):
+        condition = jobs[f"{platform}-image-build"]["if"]
+        assert set(re.findall(r'labels includes "([^"]+)"', condition)) == {
+            f"ready{suffix}",
+            f"merge-test{suffix}",
+            "nightly-test",
+        }
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("labels", "expected"),
     [
-        ({"ready"}, {CUDA, NPU}),
-        ({"ready", "nightly-test"}, {CUDA}),
+        ({"ready"}, {CUDA}),
+        ({"ready-npu"}, {NPU}),
+        ({"ready", "ready-npu"}, {CUDA, NPU}),
+        ({"ready", "ready-npu", "nightly-test"}, {CUDA}),
         ({"ready", "merge-test"}, set()),
+        ({"ready-npu", "merge-test-npu"}, set()),
+        ({"ready", "merge-test-npu"}, {CUDA}),
+        ({"ready-npu", "merge-test"}, {NPU}),
         ({"nightly-test"}, set()),
     ],
 )
@@ -142,19 +177,84 @@ def test_ready_e2e_labels(uploader: dict[str, Any], labels: set[str], expected: 
     predicates = {
         jobs["upload-ready-pipeline"]["if"]: "ready",
         jobs["upload-merge-pipeline"]["if"]: "merge-test",
+        jobs["upload-npu-ready-pipeline"]["if"]: "ready-npu",
+        jobs["upload-npu-merge-pipeline"]["if"]: "merge-test-npu",
         jobs["upload-npu-nightly-pipeline"]["if"]: "nightly-test",
     }
     enabled = set()
     for key in (CUDA, NPU):
         condition = jobs[key]["if"]
         for predicate, label in predicates.items():
-            assert f'labels includes "{label}"' in predicate
+            assert re.findall(r'labels includes "([^"]+)"', predicate) == [label]
             condition = condition.replace(f"({predicate})", str(label in labels))
         terms = condition.split(" && ")
         assert set(terms) <= {"True", "False", "!True", "!False"}
         if all(term in {"True", "!False"} for term in terms):
             enabled.add(key)
     assert enabled == expected
+
+
+def _npu_pytest_args(labels: str, phase: str) -> list[str]:
+    bash = os.environ.get("TEST_BASH") or (
+        "C:/Program Files/Git/bin/bash.exe" if sys.platform == "win32" else "bash"
+    )
+    if not shutil.which(bash):
+        pytest.skip("Bash is required for the native runner")
+    # Capture the first pytest invocation before device tests or model loading.
+    probe = """
+    python3() { if [[ $1 == -m && $2 == pytest ]]; then printf '%s\\n' "$@"; exit 0; fi; }
+    source tools/ci/run_native_npu_tests.sh "$1"
+    """
+    return subprocess.check_output(
+        [bash, "-c", probe, "probe", phase],
+        cwd=REPO_ROOT,
+        env={**os.environ, "BUILDKITE_PULL_REQUEST_LABELS": labels, "ONEREC_MODEL": "."},
+        text=True,
+    ).splitlines()
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("labels", "host_phase"),
+    [
+        ("ready-npu", "ready"),
+        ("other, ready-npu", "ready"),
+        ("rea dy, merge-test-npu", "merge"),
+        ("merge-test-npu", "merge"),
+        ("merge-test-npu,ready-npu", "ready"),
+        ("ready-npu,ready", None),
+        ("ready-npu, ready", None),
+        ("merge-test,merge-test-npu", None),
+        ("ready-npu,merge-test", None),
+    ],
+)
+def test_ascend_host_contracts(labels: str, host_phase: str | None) -> None:
+    for phase in ("ready", "merge"):
+        args = _npu_pytest_args(labels, phase)
+        # Ready also selects the terminal module separately for L2 device tests.
+        marker = args[args.index("-m", 1) + 1]
+        assert (marker == "l1 and cpu_test") == (phase == host_phase)
+        if phase == host_phase:
+            assert args.count("tests/platforms/test_ascend_startup_plan.py") == 1
+            assert args.count("tests/v1/worker/test_ascend_v2_terminal_npu.py") == 1
+            for node in (*ASCEND_RUNTIME_CASES, ASCEND_CLEANUP):
+                assert args.count(node) + args.count(node.split("::")[0]) == 1
+
+
+def test_ascend_runtime_cases_collect_as_l1() -> None:
+    # Collect the real host command once after verifying all three routes use it.
+    args = _npu_pytest_args("ready-npu", "ready")
+    assert args == _npu_pytest_args("merge-test-npu", "merge")
+    assert args == _npu_pytest_args("merge-test-npu,ready-npu", "ready")
+    pytest.importorskip("vllm")
+    collected = subprocess.check_output(
+        [sys.executable, *args, "--collect-only", "-qqq"],
+        cwd=REPO_ROOT,
+        text=True,
+    ).splitlines()
+    for node in ASCEND_RUNTIME_CASES:
+        assert collected.count(node) == 1
+    cleanup = [node for node in collected if node.startswith(ASCEND_CLEANUP + "[")]
+    assert len(cleanup) == len(set(cleanup)) == 7
 
 
 def test_unavailable_diff_preserves_both_platforms(uploader: dict[str, Any]) -> None:

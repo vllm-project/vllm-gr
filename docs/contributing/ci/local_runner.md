@@ -149,13 +149,13 @@ masks with the available devices and skip devices whose telemetry is missing
 or invalid. CUDA locks verify the physical device UUID. Ascend locks use
 sleep processes as advisory markers.
 
-Buildkite runs L1 CPU and L2 CUDA and Ascend tests in the Ready pipelines,
-and L3 CUDA and Ascend tests in the Merge pipelines. The GitHub Actions
-device job prepares and
-checks the accelerator and runs the isolated resource probe for automatic
-runs. CUDA Recall and performance A/B gates remain in GitHub Actions;
-the NPU Video-100 workload runs in Buildkite nightly. See
+For shared changes, apply both `ready` and `ready-npu`. Buildkite runs the
+full L1 CPU suite with CUDA Ready or Merge. NPU-only runs cover Ascend host
+contracts in the native runner without scheduling CUDA jobs. Each platform
+runs its own L2 Ready and L3 Merge tests. See the
+[PR label table](pr_merge_loop.md#pull-request-ci) and
 [benchmark acceptance](benchmark_acceptance.md).
+
 The separate Pre-commit checks workflow runs static hooks on Ubuntu for
 non-draft PRs without waiting for the `ready` label.
 By default the local test hook runs the full pytest suite with `--run-slow`
