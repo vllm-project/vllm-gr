@@ -15,6 +15,7 @@ from vllm_gr.platforms.npu.gr.options import (
     candidate_capacity,
     validate_unconstrained_steps,
 )
+from vllm_gr.v1.beam.admission import candidate_table_limit_error
 
 
 def validate_gr_request(config, request) -> None:
@@ -60,7 +61,6 @@ def validate_gr_request(config, request) -> None:
             else params.dynamic_beam_widths or (params.beam_width,)
         )
     assert table.max_top_k is not None
-    if max(widths) > table.max_top_k:
-        raise GRDeviceRequestError(
-            f"candidate_width={max(widths)} exceeds constraint_table.max_top_k={table.max_top_k}"
-        )
+    error = candidate_table_limit_error(widths, table.max_top_k)
+    if error:
+        raise GRDeviceRequestError(error)

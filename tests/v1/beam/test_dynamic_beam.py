@@ -4,6 +4,7 @@
 """Independent selection and KV ownership checks shared by both platforms."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -260,6 +261,30 @@ def test_select_ignores_non_finite_parent_scores_per_batch():
         atol=1e-6,
     )
     assert not torch.isnan(result["out_log_probs"]).any()
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu_test)])
+def test_candidate_storage_reused_across_schedules(device):
+    from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import GPUDynamicBeam
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    owner = Mock(bindings=[None] * 4)
+    owner.beam.session.context = context(4, device)
+    owner.beam.state.device = torch.device(device)
+    owner.beam.state.max_new_tokens = 3
+    adapter = GPUDynamicBeam(owner)
+    adapter.candidate_buffers(4, 128)
+    largest = adapter.candidate_buffers(512, 128)
+    for width in range(1, 129):
+        adapter.reset()
+        buffers = adapter.candidate_buffers(512, width)
+        assert tuple(t.dtype for t in buffers) == (torch.int32, torch.float32, torch.bool)
+        for t, backing in zip(buffers, largest):
+            assert t.shape == (512, width) and t.is_contiguous()
+            assert t.data_ptr() == backing.data_ptr()
+            assert t.untyped_storage().nbytes() == 512 * 128 * t.element_size()
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])

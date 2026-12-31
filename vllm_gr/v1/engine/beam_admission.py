@@ -9,7 +9,9 @@ from typing import Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import require_beam_config
+from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.v1.beam.admission import (
+    candidate_table_limit_error,
     validate_decode_token_budget,
     validate_gr_batch_size,
     validate_gr_device_config,
@@ -78,6 +80,13 @@ def validate_gr_request(
         gr_config = GRConfig.from_vllm_config(config)
         validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
+        widths = request.beam_params.per_parent_beam_widths
+        table = runtime_constraint_table(gr_config)
+        if widths is not None and table is not None and table.enabled:
+            assert table.max_top_k is not None
+            error = candidate_table_limit_error(widths, table.max_top_k)
+            if error:
+                raise ValueError(error)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
         validate_decode_token_budget(request, config)
 

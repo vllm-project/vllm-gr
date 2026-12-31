@@ -251,13 +251,15 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("path", ["queued", "socket", "inproc"])
 @pytest.mark.parametrize("capacity,overflow", [(4, 8), (8, 9)])
 @pytest.mark.parametrize("overflow_stages", ["middle", "last", "multiple"])
 def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recovers(
-    path: str, capacity: int, overflow: int, overflow_stages: str
+    device: str, path: str, capacity: int, overflow: int, overflow_stages: str
 ) -> None:
-    core = _core(_config(catalog=True, capacity=capacity), inproc=path == "inproc")
+    config = _config(device=device, catalog=True, capacity=capacity)
+    core = _core(config, inproc=path == "inproc")
     # The first step must produce the initial retained width. Keep that
     # independent shared invariant valid while exceeding the table later.
     schedules = {
@@ -295,8 +297,8 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
 
 
 @pytest.mark.l1
-def test_npu_per_parent_capacity_refusal_does_not_change_cuda_admission() -> None:
-    core = _core(_config(device="cuda", catalog=True, capacity=4))
+def test_unconstrained_cuda_per_parent_width_has_no_table_limit() -> None:
+    core = _core(_config(device="cuda"))
     _dispatch(core, _request(None, None, per_parent=(4, 8, 1)), "socket")
     core.preprocess_add_request.assert_called_once()
     core.add_request.assert_called_once()

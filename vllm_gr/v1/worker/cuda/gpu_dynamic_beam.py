@@ -28,7 +28,7 @@ class GPUDynamicBeam:
     def __init__(self, owner: Any) -> None:
         self.owner = weakref.proxy(owner)
         self.buffers: dict[int, dict[str, Any]] = {}
-        self.candidates: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
+        self.candidates: tuple[torch.Tensor, ...] = ()
         self.reset()
 
     def reset(self) -> None:
@@ -74,15 +74,17 @@ class GPUDynamicBeam:
             setattr(owner, name, value)
 
     def candidate_buffers(self, rows: int, width: int) -> tuple[torch.Tensor, ...]:
-        key = rows, width
-        if key not in self.candidates:
+        # Selection runs outside the captured forward. Each stage consumes its
+        # candidates before the next one, so only the largest flat storage is needed.
+        size = rows * width
+        if not self.candidates or self.candidates[0].numel() < size:
             device = self.owner.beam.state.device
-            self.candidates[key] = (
-                torch.empty(key, dtype=torch.int32, device=device),
-                torch.empty(key, dtype=torch.float32, device=device),
-                torch.empty(key, dtype=torch.bool, device=device),
+            self.candidates = (
+                torch.empty(size, dtype=torch.int32, device=device),
+                torch.empty(size, dtype=torch.float32, device=device),
+                torch.empty(size, dtype=torch.bool, device=device),
             )
-        return self.candidates[key]
+        return tuple(buffer[:size].view(rows, width) for buffer in self.candidates)
 
     def advance(self, view: Any, tensors: tuple[torch.Tensor, ...], last: bool) -> None:
         tokens, local_scores, mask = tensors
