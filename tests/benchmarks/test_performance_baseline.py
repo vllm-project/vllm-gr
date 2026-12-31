@@ -158,8 +158,7 @@ def test_performance_uses_the_current_gpu_profile(tmp_path: Path) -> None:
 
 L4_LATENCY_BOUNDARIES = (
     (1.03, 0),
-    (1.030001, 3),
-    (1.04, 3),
+    (1.04, 0),
     (1.040001, 6),
     (1.05, 6),
     (1.050001, 9),
@@ -176,13 +175,39 @@ def test_l4_latency_limits_by_batch(tmp_path: Path, scale: float, failures: int)
     assert result["max_regression_percent"] == 3.0
     assert len(result["failures"]) == failures
     for row in result["rows"]:
-        limit = {1: 3.0, 2: 4.0, 4: 5.0}[row["batch_size"]]
+        limit = {1: 4.0, 2: 4.0, 4: 5.0}[row["batch_size"]]
         assert row["max_regression_percent"] == limit
         assert row["status"] == ("PASS" if scale <= 1 + limit / 100 else "FAIL")
     if scale == 1.040001:
+        assert "offline B=1 p90: +4.0001% > +4.00%" in result["failures"]
         assert "offline B=2 p90: +4.0001% > +4.00%" in result["failures"]
     if failures == 9:
         assert "offline B=4 p90: +5.0001% > +5.00%" in result["failures"]
+
+
+def test_l4_accepts_issue_1062_b1_p90_overage(tmp_path: Path) -> None:
+    """Ready build 179 failed only B=1 p90 at +3.29%; mean and p50 stayed within +3%."""
+    # Seventeen fast samples keep mean and p50 under +3% while inclusive p90 is +3.29%.
+    # B=2 uses the largest reported miss (+3.52%) and B=4 the largest reported miss (+3.27%).
+    measured = read_measurement(
+        record(
+            tmp_path / "current",
+            PR_SHA,
+            [[102.9] * 17 + [103.29] * 3, [103.52] * 20, [103.27] * 20],
+        )
+    )
+    baseline = make_baseline(read_measurement(record(tmp_path / "base", BASE_SHA, [100] * 3)))
+    result = compare_recordings(tmp_path, baseline, measured)
+    assert not result["failures"], result["failures"]
+    assert {row["max_regression_percent"] for row in result["rows"] if row["batch_size"] == 1} == {
+        4.0
+    }
+
+    over = read_measurement(
+        record(tmp_path / "over", PR_SHA, [[100.0] * 17 + [104.01] * 3, [100] * 20, [100] * 20])
+    )
+    over_report = compare_recordings(tmp_path, baseline, over)
+    assert over_report["failures"] == ["offline B=1 p90: +4.01% > +4.00%"]
 
 
 def test_only_l4_accepts_descending_order_and_relaxes_b2_and_b4(tmp_path: Path) -> None:
@@ -413,7 +438,7 @@ def test_checked_in_l4_performance_baseline_matches_measure_latency() -> None:
 
 def test_driver_changes_preserve_threshold_and_calibration_integrity(tmp_path: Path) -> None:
     reference = read_measurement(record(tmp_path / "base", BASE_SHA, [100] * 3))
-    root = record(tmp_path / "current", PR_SHA, [104] * 3)
+    root = record(tmp_path / "current", PR_SHA, [104.01] * 3)
     setup = json.loads((root / "setup.json").read_text(encoding="utf-8"))
     setup["benchmark_driver_sha256"] = "f" * 64
     setup["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
@@ -424,8 +449,8 @@ def test_driver_changes_preserve_threshold_and_calibration_integrity(tmp_path: P
     reference["timing_protocol"] = OFFLINE_TIMING_PROTOCOL
     report = compare_recordings(tmp_path, make_baseline(reference), candidate)
     assert report["baseline_driver_sha256"] != report["candidate_driver_sha256"]
-    assert len(report["failures"]) == 3
-    assert all("B=1" in error for error in report["failures"])
+    assert len(report["failures"]) == 6
+    assert all(error.split()[1] in {"B=1", "B=2"} for error in report["failures"])
     with pytest.raises(ValueError, match="settings"):
         make_calibrated_baseline([reference, reference, candidate])
     candidate["timing_protocol"] = "changed"

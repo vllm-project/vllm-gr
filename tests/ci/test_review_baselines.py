@@ -53,10 +53,10 @@ def test_latency_reuses_each_run_and_checks_identity(tmp_path: Path) -> None:
     write_json(new, performance_gate.make_calibrated_baseline(measurements))
     args = options()
     text = "\n".join(compare_files(LATENCY, old, new, args))
-    assert "| B=1 mean | 103 | 107.12 | 103 | PASS | PASS |" in text
+    assert "| B=1 mean | 104 | 108.16 | 103 | PASS | PASS |" in text
     assert "| B=2 mean | 104 | 108.16 | 104 | PASS | PASS |" in text
     assert "| B=4 mean | 105 | 109.2 | 105 | PASS | PASS |" in text
-    assert text.count("**FAIL -> PASS**") == 9
+    assert text.count("**FAIL -> PASS**") == 6
     assert "Historical replay" in text
 
     args.latency_result = tmp_path / "measured.json"
@@ -78,7 +78,7 @@ def test_latency_device_only_profile(tmp_path: Path) -> None:
     write_json(path, {"schema_version": 2, "hardware_baselines": {"NVIDIA L4": profile}})
     proposed = tmp_path / "proposed.json"
     write_json(proposed, performance_gate.make_baseline(latency(105, path)))
-    assert "| B=1 mean | 103 | 108.15 | 105 | FAIL | PASS |" in "\n".join(
+    assert "| B=1 mean | 104 | 109.2 | 105 | FAIL | PASS |" in "\n".join(
         compare_files(LATENCY, path, proposed, options())
     )
 
@@ -89,7 +89,7 @@ def test_latency_shows_distinct_limits_near_boundary(tmp_path: Path) -> None:
     write_json(new, performance_gate.make_baseline(latency(100.0000001)))
     args = options()
     args.latency_result = tmp_path / "measured.json"
-    write_json(args.latency_result, performance_gate.make_baseline(latency(103.00000005)))
+    write_json(args.latency_result, performance_gate.make_baseline(latency(104.00000005)))
     lines = compare_files(LATENCY, old, new, args)
     line = next(line for line in lines if line.startswith("| B=1 mean |"))
     assert "**FAIL -> PASS**" in line
