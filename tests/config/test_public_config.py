@@ -524,6 +524,83 @@ def test_startup_logs_the_complete_public_snapshot(monkeypatch: pytest.MonkeyPat
     )
 
 
+def test_startup_log_redacts_hot_user_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config import execution
+    from vllm_gr.config.compile_factors import GRAdditionalConfig
+    from vllm_gr.engine import arg_utils_gr
+
+    sentinel = "vllm-gr-resolved-log-sentinel"
+    host = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(max_num_seqs=8, async_scheduling=True),
+    )
+    monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *a: host)
+    monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform("cuda"))
+    monkeypatch.setattr(execution, "validate_user_kv_startup", lambda *a: None)
+    args = SimpleNamespace(
+        additional_config={
+            "vllm_gr": {
+                "gr": {
+                    "user_kv": {
+                        "enabled": True,
+                        "namespace": "test",
+                        "max_users": 2,
+                        "max_blocks": 4,
+                        "hot_users": [sentinel],
+                    }
+                }
+            }
+        }
+    )
+    with patch.object(arg_utils_gr.logger, "info") as info:
+        assert arg_utils_gr.create_engine_config(args) is host
+    info.assert_called_once()
+    logged = info.call_args.args[1]
+    assert sentinel not in logged
+    assert json.loads(logged)["gr"]["user_kv"]["hot_users"] == "***"
+    assert GRConfig.from_vllm_config(host).user_kv.hot_users == (sentinel,)
+    assert isinstance(host.additional_config, GRAdditionalConfig)
+
+
+def test_hot_users_do_not_affect_compile_cache_factors() -> None:
+    from vllm.config import VllmConfig
+    from vllm.config.utils import hash_factors
+
+    from vllm_gr.config.compile_factors import GRAdditionalConfig
+
+    def additional(users: list[str]) -> GRAdditionalConfig:
+        config = gr_config_from_mapping(
+            {
+                "gr": {
+                    "user_kv": {
+                        "enabled": True,
+                        "namespace": "test",
+                        "max_users": 2,
+                        "max_blocks": 4,
+                        "hot_users": users,
+                    }
+                }
+            }
+        )
+        return GRAdditionalConfig({"vllm_gr": gr_config_to_mapping(config)})
+
+    forward = additional(["uid-alpha", "uid-beta"])
+    reversed_users = additional(["uid-beta", "uid-alpha"])
+    assert "uid-alpha" not in json.dumps(forward.compile_factors())
+    config_forward = VllmConfig()
+    config_forward.additional_config = forward
+    config_reversed = VllmConfig()
+    config_reversed.additional_config = reversed_users
+    assert config_forward.compile_factors()["additional"] == forward.compile_factors()
+    assert hash_factors(config_forward.compile_factors()) == hash_factors(
+        config_reversed.compile_factors()
+    )
+    assert config_forward.additional_config["vllm_gr"]["gr"]["user_kv"]["hot_users"] == [
+        "uid-alpha",
+        "uid-beta",
+    ]
+
+
 def test_native_attention_backend_reaches_worker_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """A requested native CUSTOM backend reaches the worker through GR settings."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum

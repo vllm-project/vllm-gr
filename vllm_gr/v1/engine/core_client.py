@@ -153,6 +153,13 @@ class GRInprocClient(InprocClient):
             self._gr_engine_failure = exc
             raise EngineDeadError() from exc
 
+    def call_utility(self, method: str, *args: Any) -> Any:
+        self._ensure_alive()
+        function = getattr(self.engine_core, method, None)
+        if not callable(function):
+            raise RuntimeError("User KV management requires EngineCore support")
+        return function(*args)
+
     def abort_requests(self, request_ids: list[str]) -> None:
         if inproc_engine_failure(self) is None:
             super().abort_requests(request_ids)

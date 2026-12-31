@@ -61,10 +61,10 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
         validate_ascend_user_kv_startup(config)
 
-    def get_user_kv_graph_policy(self, executor):
+    def get_user_kv_graph_policy(self, executor, *, generation_budget: int = 1):
         from .user_kv import load_ascend_user_kv_graph_policy
 
-        return load_ascend_user_kv_graph_policy(executor)
+        return load_ascend_user_kv_graph_policy(executor, generation_budget=generation_budget)
 
     def validate_gr_request(self, config, request) -> None:
         validate_gr_request(config, request)

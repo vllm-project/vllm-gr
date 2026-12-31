@@ -23,6 +23,7 @@ class AscendUserKVGraphPolicy:
 
     # (full, query) -> representative full length for this exact cached prefix.
     repeat_groups: Mapping[tuple[int, int], int] = field(default_factory=dict)
+    generation_budget: int = 1
 
     def supports_repeat_prefill(self, prompt_length: int, query: int, source_length: int) -> bool:
         target = (prompt_length, query)
@@ -40,6 +41,39 @@ class AscendUserKVGraphPolicy:
                 f"user_kv requires an exact TND Prefill capture for Q={query_tokens}, KV={kv_tokens}"
             )
 
+    def supports_reuse(
+        self, history_length: int, block_size: int, max_model_len: int | None = None
+    ) -> bool:
+        """Whether any captured Prefill shape can reuse at least one history page."""
+        if history_length <= 0 or block_size <= 0:
+            return False
+        pages = history_length // block_size
+        if pages <= 0:
+            return False
+        for query_tokens, bound in self.prefill_bounds.items():
+            if query_tokens <= 0:
+                continue
+            # Match graph setup: constrained table requests reserve all three
+            # generated tokens; unconstrained requests need one Decode token.
+            limit = (
+                bound
+                if max_model_len is None
+                else min(bound, max_model_len - self.generation_budget)
+            )
+            if limit < history_length:
+                continue
+            # Reusing every retained page reaches prompt = query + pages * block.
+            if history_length <= query_tokens + pages * block_size <= limit:
+                return True
+            # A shorter reuse is chosen only when the query itself fits in one
+            # page; otherwise the planner would consume another cached page.
+            if pages > 1 and query_tokens <= block_size:
+                lowest = max(1, -((query_tokens - history_length) // block_size))
+                highest = min(pages - 1, (limit - query_tokens) // block_size)
+                if lowest <= highest:
+                    return True
+        return False
+
 
 def validate_ascend_user_kv_startup(config: VllmConfig) -> None:
     if config.device_config.device_type != "npu":
@@ -50,7 +84,9 @@ def validate_ascend_user_kv_startup(config: VllmConfig) -> None:
         raise ValueError("gr.user_kv requires a single Ascend rank (world_size=1)")
 
 
-def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPolicy:
+def load_ascend_user_kv_graph_policy(
+    executor: Executor, *, generation_budget: int = 1
+) -> AscendUserKVGraphPolicy:
     reports = executor.collective_rpc("get_gr_beam_graph_runtime_stats")
     if not isinstance(reports, (list, tuple)) or len(reports) != 1:
         raise ValueError("gr.user_kv requires exactly one Ascend Worker graph report")
@@ -98,4 +134,6 @@ def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPol
         for (p, q), anchor in groups.items()
     ):
         raise ValueError(invalid_report)
-    return AscendUserKVGraphPolicy(bounds, widths, repeat_shapes, groups)
+    return AscendUserKVGraphPolicy(
+        bounds, widths, repeat_shapes, groups, generation_budget=generation_budget
+    )

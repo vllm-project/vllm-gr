@@ -981,6 +981,77 @@ def test_native_launchers_receive_prepared_snapshot(
     assert len(observed) == 1 and observed[0].deployment.result_width == 2
 
 
+def test_hot_user_ids_are_redacted_from_startup_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.entrypoints.common import startup
+    from vllm.entrypoints.common.startup import log_non_default_args
+
+    from vllm_gr.engine.startup import validate_startup_arg_redaction
+
+    if not hasattr(startup, "redact_sensitive_args"):
+        pytest.skip("vLLM does not provide startup sensitive-field redaction")
+
+    sentinel = "vllm-gr-hot-user-log-sentinel"
+    settings = {
+        "user_kv": {
+            "enabled": True,
+            "namespace": "test",
+            "max_users": 2,
+            "max_blocks": 4,
+            "hot_users": [sentinel],
+        }
+    }
+    args = prepared_engine_args(model=str(tmp_path), gr=settings)
+    assert validate_startup_arg_redaction() is None
+    assert args.additional_config[GR_CONFIG_KEY]["gr"]["user_kv"]["hot_users"] == [sentinel]
+
+    captured: list[str] = []
+    monkeypatch.setattr(
+        startup.logger, "info", lambda message, *arguments: captured.append(message % arguments)
+    )
+    log_non_default_args(args)
+    assert sentinel not in "\n".join(captured)
+    assert "hot_users" in "\n".join(captured)
+
+
+def test_grpc_log_filter_redacts_both_hot_user_copies() -> None:
+    import argparse
+    import io
+    import logging
+
+    from vllm_gr.engine.startup import install_grpc_startup_log_redaction
+
+    sentinel = "vllm-gr-hot-user-grpc-sentinel"
+    args = argparse.Namespace(
+        model="test",
+        gr=[{"user_kv": {"hot_users": [sentinel]}}],
+        additional_config={GR_CONFIG_KEY: {"gr": {"user_kv": {"hot_users": [sentinel]}}}},
+    )
+    stream = io.StringIO()
+    logger = logging.getLogger("vllm_gr.test.grpc_startup_log")
+    previous_level = logger.level
+    previous_propagate = logger.propagate
+    handler = logging.StreamHandler(stream)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    log_filter = install_grpc_startup_log_redaction(logger)
+    try:
+        logger.info("vLLM gRPC server args: %s", args)
+    finally:
+        logger.removeFilter(log_filter)
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        logger.propagate = previous_propagate
+
+    logged = stream.getvalue()
+    assert sentinel not in logged
+    assert logged.count("***") == 2
+    assert args.gr[0]["user_kv"]["hot_users"] == [sentinel]
+    assert args.additional_config[GR_CONFIG_KEY]["gr"]["user_kv"]["hot_users"] == [sentinel]
+
+
 @pytest.mark.parametrize("extra", [{"vllm_gr": {}}, {"vllm_gr_beam_max_width": 8}])  # type: ignore[misc]
 def test_driver_rejects_inline_settings(extra: Any) -> None:
     from vllm_gr.engine.startup import prepare_engine_settings

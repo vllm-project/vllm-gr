@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 
 def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     """Validate native storage before probing captured graphs or binding the directory."""
+    from vllm_gr.config.models import (
+        CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+        runtime_constraint_table,
+    )
     from vllm_gr.platforms import get_current_gr_platform
 
     manager = engine.scheduler.kv_cache_manager
@@ -49,5 +53,11 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     if max_blocks >= manager.block_pool.num_gpu_blocks - 1:
         raise ValueError("gr.user_kv.max_blocks must leave native KV capacity available")
     platform = get_current_gr_platform(required=False)
-    policy = platform.get_user_kv_graph_policy(engine.model_executor)
+    table = runtime_constraint_table(config)
+    generation_budget = (
+        CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1
+    )
+    policy = platform.get_user_kv_graph_policy(
+        engine.model_executor, generation_budget=generation_budget
+    )
     engine.scheduler._gr_user_kv_cache = UserKVCache(manager, config.user_kv, block_size, policy)

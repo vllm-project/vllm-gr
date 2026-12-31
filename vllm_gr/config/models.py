@@ -12,6 +12,7 @@ from pathlib import Path
 import regex as re
 
 from vllm_gr.config.schema import ConfigFieldSpec
+from vllm_gr.user_kv import normalize_user_kv_hot_users
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
 MULTI_TRIE_CONSTRAINT_TABLE_FORMAT = "constraint_table_v2"
@@ -50,7 +51,7 @@ def absolute_config_path(value: str, name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class UserKVConfig:
-    """Capacity and trusted namespace for the offline history directory."""
+    """Capacity, trusted namespace, repeated Prefill shapes, and optional hot-user HBM priority."""
 
     enabled: bool = False
     namespace: str | None = None
@@ -58,6 +59,7 @@ class UserKVConfig:
     max_blocks: int | None = None
     repeat_prefill_shapes: tuple[tuple[int, int], ...] = ()
     """Optional (full prompt tokens, uncached query tokens) pairs for repeated writes."""
+    hot_users: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -86,6 +88,11 @@ class UserKVConfig:
         if len(set(shapes)) != len(shapes):
             raise ValueError(f"{key} must not contain duplicate pairs")
         object.__setattr__(self, "repeat_prefill_shapes", tuple(shapes))
+        object.__setattr__(
+            self,
+            "hot_users",
+            normalize_user_kv_hot_users(self.hot_users, name="gr.user_kv.hot_users"),
+        )
 
 
 def parse_cached_prefill_spec(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]]:

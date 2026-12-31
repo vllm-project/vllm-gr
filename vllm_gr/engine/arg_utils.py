@@ -19,11 +19,13 @@ from vllm_gr.config import (
     load_gr_config,
     write_canonical_gr_config,
 )
+from vllm_gr.config.compile_factors import GRAdditionalConfig
 from vllm_gr.config.models import (
     resolve_constraint_backend,
 )
 from vllm_gr.config.parser import (
     GR_CONFIG_KEY,
+    redact_gr_config_hot_users,
     validate_additional_keys,
 )
 from vllm_gr.platforms import get_current_gr_platform
@@ -172,8 +174,12 @@ def create_engine_config(self, usage_context=None, headless=False):
 
     logger.info(
         "Resolved vLLM-GR configuration: %s",
-        json.dumps(gr_config_to_mapping(effective_gr_config), sort_keys=True),
+        json.dumps(
+            redact_gr_config_hot_users(gr_config_to_mapping(effective_gr_config)),
+            sort_keys=True,
+        ),
     )
+    config.additional_config = GRAdditionalConfig(config.additional_config)
     return config
 
 

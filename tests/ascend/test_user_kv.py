@@ -6,7 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_gr.platforms.npu.gr.user_kv import load_ascend_user_kv_graph_policy
+from vllm_gr.platforms.npu.gr.user_kv import (
+    AscendUserKVGraphPolicy,
+    load_ascend_user_kv_graph_policy,
+)
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -98,3 +101,64 @@ def test_native_policy_fails_without_required_captures(
     )
     with pytest.raises(ValueError, match=message):
         load_ascend_user_kv_graph_policy(executor)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "bounds",
+    (
+        {1: 512, 16: 512, 384: 512},
+        {1: 8, 3: 384},
+        {16: 128, 384: 512},
+        {384: 1024},
+    ),
+)
+@pytest.mark.parametrize("max_model_len", [None, 257, 512, 1025])  # type: ignore[misc]
+@pytest.mark.parametrize("history_length", [4, 128, 256, 320, 384, 512])  # type: ignore[misc]
+def test_native_policy_supports_only_captured_reuse_suffixes(
+    bounds: dict[int, int], max_model_len: int | None, history_length: int
+) -> None:
+    policy = AscendUserKVGraphPolicy(bounds, frozenset({128}))
+    limit = max(bounds.values(), default=0)
+    if max_model_len is not None:
+        limit = min(limit, max_model_len - 1)
+    expected = False
+    for prompt_length in range(history_length, limit + 1):
+        pages = min(history_length // 128, (prompt_length - 1) // 128)
+        if pages <= 0:
+            continue
+        query = prompt_length - pages * 128
+        try:
+            policy.validate_prefill(query, prompt_length)
+        except ValueError:
+            continue
+        expected = True
+        break
+    assert policy.supports_reuse(history_length, 128, max_model_len) is expected
+
+
+def test_native_policy_rejects_unusable_auto_retain_history() -> None:
+    policy = AscendUserKVGraphPolicy({1: 512, 16: 512, 384: 512}, frozenset({128}))
+    assert policy.supports_reuse(128, 128, 512)
+    assert not policy.supports_reuse(320, 128, 512)
+
+
+def test_native_policy_keeps_one_decode_token_before_model_limit() -> None:
+    policy = AscendUserKVGraphPolicy({384: 512}, frozenset({128}))
+    assert not policy.supports_reuse(128, 128, 512)
+    assert policy.supports_reuse(128, 128, 513)
+
+
+def test_native_policy_supports_shorter_reuse_within_model_limit() -> None:
+    policy = AscendUserKVGraphPolicy({128: 256}, frozenset({128}))
+    assert policy.supports_reuse(256, 128, None)
+    assert policy.supports_reuse(256, 128, 257)
+    assert not policy.supports_reuse(256, 128, 256)
+
+
+def test_native_policy_reserves_table_generation_budget() -> None:
+    policy = AscendUserKVGraphPolicy({16: 512, 382: 512}, frozenset({128}), generation_budget=3)
+    assert policy.supports_reuse(128, 128, 512)
+    assert not policy.supports_reuse(255, 128, 512)
+
+    unconstrained = AscendUserKVGraphPolicy({16: 512, 382: 512}, frozenset({128}))
+    assert unconstrained.supports_reuse(255, 128, 512)

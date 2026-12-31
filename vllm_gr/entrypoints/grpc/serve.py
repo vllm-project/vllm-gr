@@ -26,6 +26,8 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
     from grpc_reflection.v1alpha import reflection, reflection_pb2
     from vllm.entrypoints.launchers import grpc_server as upstream
 
+    from vllm_gr.engine.startup import install_grpc_startup_log_redaction
+
     # Reflection must describe our extended schema, not the original schema
     # imported into the default pool by the upstream runtime dependencies.
     pool = descriptor_pool.DescriptorPool()
@@ -39,6 +41,8 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
         add_file(file)
 
     with ExitStack() as stack:
+        log_filter = install_grpc_startup_log_redaction(upstream.logger)
+        stack.callback(upstream.logger.removeFilter, log_filter)
         shutdown_deadline: float | None = None
         cleanup_waits: set[asyncio.Timeout] = set()
 

@@ -22,7 +22,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from tests.helpers.gr_config import config_host
+from tests.helpers.gr_config import config_host, table_constraint
 from vllm_gr import platforms
 from vllm_gr.config.models import GRConfig, UserKVConfig
 from vllm_gr.engine import arg_utils
@@ -47,14 +47,15 @@ _INVALID_CONFIGS = [
 ]
 
 
-def _runtime(*, enabled: bool = True) -> SimpleNamespace:
+def _runtime(*, enabled: bool = True, table: bool = False) -> SimpleNamespace:
     runtime: SimpleNamespace = config_host(device="npu")
     runtime.attention_config = SimpleNamespace(use_non_causal=False)
     runtime.device_config = SimpleNamespace(device_type="npu")
     runtime.model_config.enforce_eager = False
     runtime.parallel_config = SimpleNamespace(world_size=1)
     user_kv = UserKVConfig(True, "test", 1, 2) if enabled else UserKVConfig()
-    GRConfig(beam_max_width=8, user_kv=user_kv).write_to_vllm_config(runtime)
+    constraint = table_constraint(max_top_k=8) if table else None
+    GRConfig(beam_max_width=8, user_kv=user_kv, constraint=constraint).write_to_vllm_config(runtime)
     return runtime
 
 
@@ -148,11 +149,27 @@ def test_user_kv_init_accepts_ascend_normalized_config(
     policy = engine.scheduler._gr_user_kv_cache.graph_policy
     policy.validate_prefill(16, 32)
     policy.validate_decode_width(8)
+    assert policy.generation_budget == 1
     with pytest.raises(ValueError, match="exact TND Prefill"):
         policy.validate_prefill(16, 129)
     with pytest.raises(ValueError, match="xllm Beam FULL"):
         policy.validate_decode_width(16)
     engine.model_executor.shutdown.assert_not_called()
+
+
+def test_user_kv_init_forwards_table_generation_budget(
+    monkeypatch: pytest.MonkeyPatch, engine: GREngineCore
+) -> None:
+    monkeypatch.setattr(platforms, "get_current_gr_platform", lambda **_: AscendGRPlatform())
+    ready = Mock(return_value=1)
+    monkeypatch.setattr(worker_readiness, "verify_engine_backend_readiness", ready)
+    engine.vllm_config = _runtime(table=True)
+    engine.model_executor.collective_rpc.return_value = [_CAPTURES]
+
+    _initialize(engine, monkeypatch)
+
+    policy = engine.scheduler._gr_user_kv_cache.graph_policy
+    assert policy.generation_budget == 3
 
 
 @pytest.mark.parametrize(

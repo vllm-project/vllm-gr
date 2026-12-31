@@ -32,6 +32,21 @@ if TYPE_CHECKING:
 logger = init_logger("vllm_gr.entrypoints.gr")
 
 
+def _normalize_user_kv_hot_user_sequence(
+    value: Sequence[str] | None, *, name: str = "hot_users"
+) -> tuple[str, ...] | None:
+    """Accept any non-string sequence at the public Python boundary."""
+    from vllm_gr.user_kv import normalize_user_kv_hot_users
+
+    if (
+        value is not None
+        and isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes, bytearray))
+    ):
+        value = list(value)
+    return normalize_user_kv_hot_users(value, name=name)
+
+
 def _install_renderer_eos_token_id_cache() -> None:
     """Cache ``Renderer.get_eos_token_id`` on the tokenizer object.
 
@@ -215,6 +230,45 @@ class GRLLM(LLM):
             list["BeamSearchOutput"] | list["CompactBeamSearchOutput"],
             run_beam_search(self._create_beam_search_client(), call),
         )
+
+    def _call_user_kv_utility(self, method: str, *args: Any) -> None:
+        client = getattr(self.llm_engine, "engine_core", None)
+        if client is None:
+            raise RuntimeError("User KV management requires an initialized engine core")
+        call_utility = getattr(client, "call_utility", None)
+        if not callable(call_utility):
+            raise RuntimeError("User KV management requires an EngineCore client with call_utility")
+        result = call_utility(method, *args)
+        if isinstance(result, dict) and result.get("ok") is False:
+            message = str(result.get("error", "User KV update failed"))
+            if result.get("error_type") == "invalid":
+                raise ValueError(message)
+            raise RuntimeError(message)
+
+    def set_user_kv_hot_users(self, hot_users: Sequence[str] | None) -> None:
+        """Queue a replacement of the hot-user priority without restarting the engine.
+
+        The engine applies the priority change at the next safe scheduling point.
+        ``None`` disables hot priority; a list, including an empty one, enables it.
+        The engine must have been started with ``gr.user_kv.enabled=True``.
+        """
+        users = _normalize_user_kv_hot_user_sequence(hot_users)
+        payload = None if users is None else list(users)
+        self._call_user_kv_utility("set_user_kv_hot_users", payload)
+
+    def promote_user_kv_hot_users(self, uids: Sequence[str]) -> None:
+        """Queue hot-user priority for existing or future residents."""
+        users = _normalize_user_kv_hot_user_sequence(uids, name="uids")
+        if users is None:
+            raise ValueError("uids must be a list of nonempty user IDs")
+        self._call_user_kv_utility("update_user_kv_hot_users", list(users), [])
+
+    def demote_user_kv_hot_users(self, uids: Sequence[str]) -> None:
+        """Queue removal of hot-user priority for the requested hot list."""
+        users = _normalize_user_kv_hot_user_sequence(uids, name="uids")
+        if users is None:
+            raise ValueError("uids must be a list of nonempty user IDs")
+        self._call_user_kv_utility("update_user_kv_hot_users", [], list(users))
 
     def _create_beam_search_client(self) -> "BeamSearchFrontend":
         """Create the offline A2 request/session adapter."""

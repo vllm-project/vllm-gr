@@ -270,6 +270,34 @@ def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
     return result
 
 
+def redact_gr_config_hot_users(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    """Return a log-safe copy of a public GR config mapping."""
+    gr = mapping.get("gr")
+    if not isinstance(gr, Mapping):
+        return mapping
+    user_kv = gr.get("user_kv")
+    if not isinstance(user_kv, Mapping) or user_kv.get("hot_users") is None:
+        return mapping
+    return {
+        **mapping,
+        "gr": {**gr, "user_kv": {**user_kv, "hot_users": "***"}},
+    }
+
+
+def compile_safe_gr_config_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    """Return a compile-factor copy with the runtime hot-user list removed."""
+    gr = mapping.get("gr")
+    if not isinstance(gr, Mapping):
+        return mapping
+    user_kv = gr.get("user_kv")
+    if not isinstance(user_kv, Mapping) or "hot_users" not in user_kv:
+        return mapping
+    return {
+        **mapping,
+        "gr": {**gr, "user_kv": {k: v for k, v in user_kv.items() if k != "hot_users"}},
+    }
+
+
 def resolve_startup_config(
     document: Mapping,
     overrides: Mapping | None = None,

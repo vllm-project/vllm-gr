@@ -32,6 +32,7 @@ CORE_PATCH_IDS = (
     "GR-PATCH-009",
     "GR-PATCH-010",
     "GR-PATCH-015",
+    "GR-PATCH-027",
 )
 
 

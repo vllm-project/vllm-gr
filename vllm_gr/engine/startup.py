@@ -3,11 +3,12 @@
 """Native startup settings shared by Python and CLI entrypoints."""
 
 import argparse
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any
 
 # A synchronous worker can identify the offline entry point without changing
@@ -178,4 +179,117 @@ def prepare_engine_settings(
         or None,
     )
     values["additional_config"] = {**additional, GR_CONFIG_KEY: gr_config_to_mapping(cfg)}
+    install_startup_arg_redaction()
     return values, host, port
+
+
+def _redact_gr_settings_hot_users(value: object) -> object:
+    """Return a log-safe copy of direct, nested, or CLI-block GR settings."""
+    if isinstance(value, Mapping):
+        user_kv = value.get("user_kv")
+        if isinstance(user_kv, Mapping) and user_kv.get("hot_users") is not None:
+            return {**value, "user_kv": {**user_kv, "hot_users": "***"}}
+        gr = value.get("gr")
+        if gr is not None:
+            redacted_gr = _redact_gr_settings_hot_users(gr)
+            if redacted_gr is not gr:
+                return {**value, "gr": redacted_gr}
+        return value
+    if isinstance(value, list):
+        redacted_items = [_redact_gr_settings_hot_users(item) for item in value]
+        if any(new is not old for new, old in zip(redacted_items, value)):
+            return redacted_items
+    elif isinstance(value, tuple):
+        redacted_tuple = tuple(_redact_gr_settings_hot_users(item) for item in value)
+        if any(new is not old for new, old in zip(redacted_tuple, value)):
+            return redacted_tuple
+    return value
+
+
+def _redacted_gr_field_updates(args: Mapping[str, Any]) -> dict[str, Any]:
+    from vllm_gr.config.parser import GR_CONFIG_KEY
+
+    updates: dict[str, Any] = {}
+    additional = args.get("additional_config")
+    if isinstance(additional, Mapping):
+        gr_mapping = additional.get(GR_CONFIG_KEY)
+        redacted_gr_mapping = _redact_gr_settings_hot_users(gr_mapping)
+        if redacted_gr_mapping is not gr_mapping:
+            updates["additional_config"] = {
+                **additional,
+                GR_CONFIG_KEY: redacted_gr_mapping,
+            }
+    raw_gr = args.get("gr")
+    redacted_raw_gr = _redact_gr_settings_hot_users(raw_gr)
+    if redacted_raw_gr is not raw_gr:
+        updates["gr"] = redacted_raw_gr
+    return updates
+
+
+def _redact_gr_hot_users(args: dict[str, Any]) -> dict[str, Any]:
+    """Hide configured hot-user IDs from vLLM's non-default argument log."""
+    updates = _redacted_gr_field_updates(args)
+    return args if not updates else {**args, **updates}
+
+
+def _redact_gr_startup_argument(value: Any) -> Any:
+    if not isinstance(value, argparse.Namespace):
+        return value
+    updates = _redacted_gr_field_updates(vars(value))
+    return value if not updates else argparse.Namespace(**{**vars(value), **updates})
+
+
+class _GRStartupLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not isinstance(record.args, tuple):
+            return True
+        redacted_args = tuple(_redact_gr_startup_argument(arg) for arg in record.args)
+        if any(new is not old for new, old in zip(redacted_args, record.args)):
+            record.args = redacted_args
+        return True
+
+
+def install_grpc_startup_log_redaction(logger: logging.Logger) -> logging.Filter:
+    """Redact both GR argument copies before the gRPC launcher formats them."""
+    log_filter = _GRStartupLogFilter()
+    logger.addFilter(log_filter)
+    return log_filter
+
+
+def install_startup_arg_redaction() -> None:
+    """Redact hot-user IDs when vLLM logs non-default startup arguments."""
+    try:
+        from vllm.entrypoints.common import startup as upstream_startup
+    except ImportError:
+        return
+
+    original = getattr(upstream_startup, "redact_sensitive_args", None)
+    if original is None or getattr(original, "_vllm_gr_redacts_hot_users", False):
+        return
+
+    @wraps(original)
+    def redact_sensitive_args(args: dict[str, Any]) -> dict[str, Any]:
+        return _redact_gr_hot_users(original(args))
+
+    redact_sensitive_args._vllm_gr_redacts_hot_users = True  # type: ignore[attr-defined]
+    upstream_startup.redact_sensitive_args = redact_sensitive_args
+
+
+def validate_startup_arg_redaction() -> str | None:
+    try:
+        from vllm.entrypoints.common import startup as upstream_startup
+    except ImportError:
+        return None
+
+    redact = getattr(upstream_startup, "redact_sensitive_args", None)
+    if redact is None:
+        return None
+    if not getattr(redact, "_vllm_gr_redacts_hot_users", False):
+        return "vllm-gr startup hot-user argument redaction is not installed"
+    from vllm_gr.config.parser import GR_CONFIG_KEY
+
+    sentinel = "vllm-gr-hot-user-redaction-probe"
+    sample = {"additional_config": {GR_CONFIG_KEY: {"gr": {"user_kv": {"hot_users": [sentinel]}}}}}
+    if sentinel in repr(redact(sample)):
+        return "vllm-gr startup hot-user argument redaction left the configured IDs visible"
+    return None

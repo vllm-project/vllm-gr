@@ -1465,6 +1465,69 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
     asyncio.run(run())
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_grpc_startup_log_redacts_both_hot_user_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import logging
+
+    from vllm.entrypoints.launchers import grpc_server as upstream
+
+    from vllm_gr.entrypoints.grpc.serve import patch_grpc_server
+
+    class StopAtEngineArgs(Exception):
+        pass
+
+    class Capture(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.messages: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.messages.append(self.format(record))
+
+    sentinel = "vllm-gr-hot-user-grpc-sentinel"
+    args = argparse.Namespace(
+        model="test",
+        gr=[{"user_kv": {"hot_users": [sentinel]}}],
+        additional_config={"vllm_gr": {"gr": {"user_kv": {"hot_users": [sentinel]}}}},
+    )
+    seen: list[Any] = []
+
+    def from_cli_args(parsed: Any) -> Any:
+        seen.append(parsed)
+        raise StopAtEngineArgs
+
+    logger = upstream.logger
+    previous_level = logger.level
+    filters_before = list(logger.filters)
+    capture = Capture()
+    logger.setLevel(logging.INFO)
+    logger.addHandler(capture)
+    monkeypatch.setattr(
+        upstream,
+        "AsyncEngineArgs",
+        SimpleNamespace(from_cli_args=from_cli_args),
+    )
+    try:
+        with patch_grpc_server():
+            with pytest.raises(StopAtEngineArgs):
+                asyncio.run(upstream.serve_grpc(args))
+    finally:
+        logger.removeHandler(capture)
+        logger.setLevel(previous_level)
+
+    assert logger.filters == filters_before
+    logged = "\n".join(capture.messages)
+    assert sentinel not in logged
+    assert "vLLM gRPC server args" in logged
+    assert logged.count("***") == 2
+    assert len(seen) == 1 and seen[0] is args
+    assert args.gr[0]["user_kv"]["hot_users"] == [sentinel]
+    assert args.additional_config["vllm_gr"]["gr"]["user_kv"]["hot_users"] == [sentinel]
+
+
 @pytest.mark.l2  # type: ignore[misc]
 def test_admin_stop_failure_still_drains_beam_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.entrypoints.launchers import grpc_server as upstream

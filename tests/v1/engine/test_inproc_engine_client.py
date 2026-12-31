@@ -7,8 +7,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import weakref
-from types import SimpleNamespace
-from typing import Any, NoReturn
+from collections.abc import Callable
+from types import MethodType, SimpleNamespace
+from typing import Any, NoReturn, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -33,6 +34,8 @@ class _FakeCore:
         self.added: list[Any] = []
         self.aborted: list[Any] = []
         self.submitted: list[Any] = []
+        self.utility_calls: list[tuple[Any, ...]] = []
+        self.requested_hot_users: frozenset[str] | None = frozenset({"resident"})
 
     def step_fn(self) -> tuple[Any, bool]:
         self.steps += 1
@@ -55,6 +58,19 @@ class _FakeCore:
 
     def submit_gr_session(self, batch_request: Any) -> None:
         self.submitted.append(batch_request)
+
+    def set_user_kv_hot_users(self, hot_users: list[str] | None) -> dict[str, object]:
+        self.utility_calls.append(("set", hot_users))
+        self.requested_hot_users = None if hot_users is None else frozenset(hot_users)
+        return {"ok": True}
+
+    def update_user_kv_hot_users(self, add: list[str], remove: list[str]) -> dict[str, object]:
+        self.utility_calls.append(("update", add, remove))
+        current = set(self.requested_hot_users or ())
+        current.update(add)
+        current.difference_update(remove)
+        self.requested_hot_users = frozenset(current)
+        return {"ok": True}
 
     def shutdown(self) -> None:
         self.shut_down = True
@@ -112,6 +128,38 @@ def test_a_healthy_inproc_engine_is_unchanged() -> None:
     assert core.aborted == [["session-0"]]
     assert core.submitted == [batch]
     assert inproc_engine_failure(client) is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_hot_user_updates_to_a_dead_inproc_engine_leave_the_policy_unchanged() -> None:
+    from vllm_gr.entrypoints.llm import GRLLM
+
+    oom = RuntimeError("CUDA out of memory (test)")
+    client, core = _client(oom)
+    with pytest.raises(EngineDeadError):
+        client.get_output()
+
+    llm_engine = SimpleNamespace(engine_core=client)
+    llm = SimpleNamespace(llm_engine=llm_engine)
+    llm._call_user_kv_utility = MethodType(GRLLM._call_user_kv_utility, llm)
+    calls: tuple[Callable[[], None], ...] = (
+        lambda: GRLLM.set_user_kv_hot_users(cast(Any, llm), ["next"]),
+        lambda: GRLLM.promote_user_kv_hot_users(cast(Any, llm), ["added"]),
+        lambda: GRLLM.demote_user_kv_hot_users(cast(Any, llm), ["resident"]),
+    )
+    for call in calls:
+        with pytest.raises(EngineDeadError) as raised:
+            call()
+        assert raised.value.__cause__ is oom
+    assert core.requested_hot_users == frozenset({"resident"})
+    assert core.utility_calls == []
+
+    healthy_client, healthy_core = _client(None)
+    llm_engine.engine_core = healthy_client
+    GRLLM.set_user_kv_hot_users(cast(Any, llm), ["a"])
+    GRLLM.promote_user_kv_hot_users(cast(Any, llm), ["b"])
+    GRLLM.demote_user_kv_hot_users(cast(Any, llm), ["a"])
+    assert healthy_core.requested_hot_users == frozenset({"b"})
 
 
 def test_a_dead_engine_does_not_affect_another_client() -> None:
