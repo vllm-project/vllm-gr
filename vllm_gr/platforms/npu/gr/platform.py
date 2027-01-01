@@ -95,8 +95,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         return patch_count
 
     def beam_kv_geometry(self, config):
-        model = config.model_config
-        return model.hf_config.num_key_value_heads, model.get_head_size()
+        return backend_config.local_kv_heads(config), config.model_config.get_head_size()
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
         backend_config.validate_constraint_backend(device=device, dtype=dtype, max_top_k=max_top_k)

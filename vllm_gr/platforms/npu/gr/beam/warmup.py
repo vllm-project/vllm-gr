@@ -12,11 +12,17 @@ from vllm_ascend_native.ops.xllm.beam import select_xllm_beams, supports_xllm_be
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
 from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    ConstraintMetadata,
+    ConstraintOutput,
+    HostRoots,
+    SelectionRequest,
+)
 from vllm_gr.constraints.versioned_table import current_backend
-from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.beam.distributed_topk import select_shard
 
+from ..options import beam_capacity, candidate_capacity, local_kv_heads
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 
 
@@ -70,7 +76,7 @@ def warmup_beam_ops(runner) -> None:
         return
     gr = execution.gr_config
     scheduler = runner.vllm_config.scheduler_config
-    if runner.candidate_workspace is None:
+    if execution.constraint_backend is not None:
         _profile_constraint_selection(runner, current_backend(execution.constraint_backend))
     for batch, widths, candidate_widths in _warmup_shapes(gr, scheduler, workspace):
         _warmup_shape(runner, batch, widths, candidate_widths)
@@ -236,6 +242,7 @@ def _profile_constraint_selection(
     gr = runner.beam_execution.gr_config
     k = min(candidate_capacity(gr), backend.info.max_top_k)
     workspace = getattr(runner, "beam_workspace", None)
+    shard = getattr(runner.beam_execution, "shard", None)
 
     def reserve(blocks):
         return [torch.empty(size, dtype=torch.uint8, device=runner.device) for size in blocks]
@@ -265,9 +272,21 @@ def _profile_constraint_selection(
             # Sampling can copy a strided full head. Keep its original storage
             # alongside that copy through selection for every routing pattern.
             contiguous = logits.contiguous()
-            for roots in groups[:-1]:
-                backend.select_for_rows(contiguous, metadata, roots)
-            selected = backend.select_for_rows(contiguous, metadata, groups[-1])
+            if shard is not None:
+                # Sharded masks are built one run at a time. Maximize its rows and fan-out.
+                roots = (backend.widest_root,) * rows
+                request = SelectionRequest(prefixes, temperatures, step, k, HostRoots(roots))
+                local = backend.prepare_shard(
+                    contiguous, request, shard, compact=weight is not None
+                )
+                selected = select_shard(
+                    local, request, group=runner.beam_execution.vocab_group, need_counts=False
+                )
+                del local
+            else:
+                for roots in groups[:-1]:
+                    backend.select_for_rows(contiguous, metadata, roots)
+                selected = backend.select_for_rows(contiguous, metadata, groups[-1])
             # The temporary contiguous copy dies at selection. The original
             # projection and all three candidate tensors survive the sort.
             del contiguous
@@ -300,7 +319,11 @@ def _profile_constraint_selection(
     projection = backend.stage_projection
     if projection is None or include_full_head:
         last = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
-        if budget is not None and any(
+        if shard is not None:
+            # Equal row counts can have different CSR degrees at every stage.
+            for step in range(last):
+                profile(step)
+        elif budget is not None and any(
             budget.stage_shapes(1, batch) != budget.stage_shapes(last, batch)
             for _, batch in _stage_shapes(gr, scheduler, backend, 1, k)
         ):
@@ -336,7 +359,17 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
         input_width = 1 if state is None else state.width
         rows = batch * input_width
         logits = None
-        if runner.candidate_workspace is None:
+        if getattr(execution, "shard", None) is not None and execution.constraint_backend is None:
+            if projection is None:
+                logits = runner.profile_full_logits(rows)
+            else:
+                hidden = torch.zeros(
+                    (rows, model.get_hidden_size()), dtype=model.dtype, device=device
+                )
+                logits = projection.compute_logits(hidden, stage)
+                del hidden
+            selected = execution.select_shard(logits, temperatures, candidates, stage)
+        elif runner.candidate_workspace is None:
             # Constraint selection was already profiled at full capacity.
             selected = ConstraintOutput(
                 torch.zeros((rows, candidates), dtype=torch.int32, device=device),
@@ -378,7 +411,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
                 min(deployment.result_width or widths[-1], widths[-1]),
                 is_last=is_last,
                 suffix_shape=(
-                    model.hf_config.num_key_value_heads,
+                    local_kv_heads(runner.vllm_config),
                     len(widths) - 1,
                     model.get_head_size(),
                 ),

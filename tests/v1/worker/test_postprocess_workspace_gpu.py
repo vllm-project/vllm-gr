@@ -164,6 +164,7 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
 def _flash_runner(
     *,
     constrained: bool = False,
+    tp: int = 1,
     beam_width: int = 64,
     width_schedule: tuple[int, ...] | None = None,
     candidate_schedule: tuple[int, ...] | None = None,
@@ -203,7 +204,11 @@ def _flash_runner(
             get_vocab_size=lambda: 176256,
         ),
         vllm_config=worker_config(
-            config, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+            config,
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+                scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+            ),
         ),
     )
 
@@ -212,6 +217,7 @@ def _flash_runner(
     ("deployment", "rows"),
     [
         ({}, 256),
+        ({"tp": 2}, 0),
         ({"topk_select": "i64"}, 0),
         ({"topk_select": "flash_wide"}, 0),
         ({"head_slice": 16384}, 0),
@@ -293,6 +299,7 @@ def test_workspace_reserves_flash_logits_for_multi_request_prefill(
     ("beam_width", "settings", "rows"),
     [
         (256, {}, 1024),
+        (256, {"tp": 2}, 0),
         (128, {}, 0),
         (256, {"head_slice": 16384}, 0),
         (256, {"constrained": True}, 0),

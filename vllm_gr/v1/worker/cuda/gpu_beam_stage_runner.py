@@ -25,7 +25,7 @@ from vllm_gr.config.models import (
     configured_constraint_mode,
     deployment_for,
 )
-from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.constraints.backend import ConstraintMetadata, request_from_metadata
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
@@ -528,6 +528,7 @@ class GPUBeamStageRunner:
         ):
             raise RuntimeError("Beam context already has an execution owner")
         self.worker, self.beam, self.bindings, self.backend = worker, beam, bindings, backend
+        self.local_projection = getattr(worker, "_gr_local_projection", None)
         self.binding = bindings[0]
         self.batch_view = beam.layout
         # Device indexing is part of Decode binding and must not upload a CPU
@@ -583,7 +584,11 @@ class GPUBeamStageRunner:
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        if (
+            backend is None
+            and self.hooks.supports_transposed_head
+            and self.local_projection is None
+        ):
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -636,6 +641,7 @@ class GPUBeamStageRunner:
         if (
             not self.gr_settings.head_slice
             or self.backend is None
+            or self.local_projection is not None
             or self.dynamic is not None
             or not hidden.is_contiguous()
         ):
@@ -873,6 +879,8 @@ class GPUBeamStageRunner:
         return int(cols) if use_slicing else 0
 
     def _decode_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.local_projection is not None:
+            return self.local_projection.project(hidden)
         logits = self._try_transposed_head_logits(hidden)
         if logits is not None:
             return logits
@@ -1069,7 +1077,36 @@ class GPUBeamStageRunner:
                             f"{expected} on {device}, got "
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
-                if self.backend is not None:
+                projection = self.local_projection
+                if projection is not None:
+                    from vllm_gr.v1.beam.distributed_topk import (
+                        ShardCandidates,
+                        select_shard,
+                    )
+
+                    request = request_from_metadata(
+                        ConstraintMetadata(
+                            self.prefixes[:rows],
+                            self.temperatures[:rows],
+                            m.stage_index,
+                            candidate_width,
+                            self.trie_ids_by_width.get(layout.input_width),
+                        )
+                    )
+                    logits = model_output[:rows]
+                    if self.backend is None:
+                        local = ShardCandidates(logits, projection.shard.token_ids)
+                    else:
+                        local = current_backend(self.backend).prepare_shard(
+                            logits, request, projection.shard
+                        )
+                    selected = select_shard(local, request, group=projection.group)
+                    candidates[0].copy_(selected.token_ids)
+                    candidates[1].copy_(selected.logprobs)
+                    candidates[2].copy_(selected.valid_mask)
+                    assert selected.valid_counts is not None
+                    self.counts[:rows].copy_(selected.valid_counts)
+                elif self.backend is not None:
                     hidden = self.hidden
                     # Recheck at the lookup boundary so a publication between
                     # Forward and sampling cannot reuse an old table workspace.
@@ -1405,7 +1442,10 @@ def get_stage_runner(
     if (
         torch.device(worker.device).type != "cuda"
         or not worker.vllm_config.scheduler_config.async_scheduling
-        or parallel.tensor_parallel_size != 1
+        or (
+            parallel.tensor_parallel_size != 1
+            and getattr(worker, "_gr_local_projection", None) is None
+        )
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or getattr(parallel, "decode_context_parallel_size", 1) != 1
@@ -1416,7 +1456,7 @@ def get_stage_runner(
         or cfg.beam_max_decode_steps < m.beam_params.max_tokens
     ):
         raise ValueError(
-            "persistent GR requires CUDA async, TP/PP/DP=1, FP16/BF16 and matching capacity"
+            "persistent GR requires CUDA async, PP/DP=1, a supported head, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
     current = current_backend(backend)
@@ -1566,7 +1606,13 @@ def get_stage_runner(
         and getattr(cfg, "beam_graph_enabled", False)
     )
     cache = getattr(worker, "_gr_gpu_stage_runner_cache", {})
+    from vllm_gr.v1.beam.decision import LOCAL_DECISIONS
+
+    decision_sync = getattr(worker, "_gr_decision_sync", None) or LOCAL_DECISIONS
+    if decision_sync.tp_size != worker.parallel_config.tensor_parallel_size:
+        raise RuntimeError("Beam decision synchronization is not bound for this TP group")
     cache_key = (
+        decision_sync,
         hooks_type,
         id(context),
         id(workspace),
@@ -1686,6 +1732,7 @@ def get_stage_runner(
                 workspace,
                 state_index=index,
                 workspace_index=index,
+                decision_sync=decision_sync,
             )
             for index, session in enumerate(session_tuple)
         )

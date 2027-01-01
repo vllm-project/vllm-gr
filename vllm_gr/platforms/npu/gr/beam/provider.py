@@ -69,7 +69,11 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
         output_handler=output_handler,
     )
     candidate_vocab = None
-    if versioned_table is None:
+    projection = runner.beam_execution.local_projection
+    if projection is not None:
+        # Distributed selection consumes local logits and owns its own scratch.
+        runner.default_logits_projection = projection.project
+    elif versioned_table is None:
         sid_vocab = runner.beam_execution.sid_vocab
         candidate_vocab = (
             model.get_vocab_size()

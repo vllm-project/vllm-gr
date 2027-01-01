@@ -25,6 +25,7 @@ from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     bootstrap_beam_outputs_out,
 )
+from vllm_gr.v1.beam.decision import LOCAL_DECISIONS, DecisionSync
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
 from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import BeamRadixSelectionGraph
@@ -93,6 +94,7 @@ class BeamSearchRunner:
         *,
         state_index: int = 0,
         workspace_index: int = 0,
+        decision_sync: DecisionSync = LOCAL_DECISIONS,
     ) -> None:
         if isinstance(state_index, bool) or not isinstance(state_index, int):
             raise TypeError("state_index must be an integer")
@@ -123,6 +125,7 @@ class BeamSearchRunner:
         layers, aux = len(context.pools), context.aux_key_buf
         self.state = state
         self.workspace = workspace
+        self.decision_sync = decision_sync
         self.state_index = state_index
         self.workspace_index = workspace_index
         self._closed = False
@@ -659,6 +662,17 @@ class BeamSearchRunner:
                 WRITE_FLAT_INDICES=True,
                 BLOCK=block,
             )
+        self.decision_sync.fixed(
+            final_decode=final_decode,
+            tokens=self._selected_tokens,
+            parents=self._selected_parents,
+            scores=self._selected_scores,
+            flat_indices=self._selected_flat,
+            execute=w["execute"],
+            reorder=w["reorder"],
+            next_completed=w["next_completed"],
+            error_code=s["error_code"],
+        )
         ops._append_completed_kernel[(rows,)](
             token_ids,
             w["terminal_ranks"],

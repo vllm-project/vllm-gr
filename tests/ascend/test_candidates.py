@@ -40,6 +40,7 @@ from vllm_gr.platforms.npu.gr.beam.projection import (
     StageVocabulary,
 )
 from vllm_gr.platforms.npu.gr.sid_vocab import parse_sid_vocab
+from vllm_gr.v1.beam.parallel import BeamVocabShard
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -218,6 +219,128 @@ def test_root_rebasing_keeps_artifact_immutable() -> None:
         assert offsets2[-1] == values2.size
         assert np.all(keys < table.metadata.vocab_size**2)
     assert tuple(getattr(table, name).tobytes() for name in table.tensor_names) == before
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_sharded_full_head_profiles_each_degree(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.gr.beam.warmup import _profile_constraint_selection
+
+    table = _table([[(0, 0, 1)], [(0, i, 1) for i in range(64)] + [(1, 0, 1)]])
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        table, device=device, max_top_k=4, max_rows=16, op=_fused_candidate_set_op
+    )
+    group = SimpleNamespace(all_gather=lambda x, dim: torch.cat((x, x), dim))
+    shard = BeamVocabShard(0, 256, device)
+    runner = SimpleNamespace(
+        device=device,
+        profile_full_logits=lambda rows: torch.zeros(rows, 256),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(beam_max_width=4), shard=shard, vocab_group=group
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+            model_config=None,
+        ),
+    )
+    mask = Mock(wraps=constraints.shard_eligibility)
+    monkeypatch.setattr(constraints, "shard_eligibility", mask)
+    _profile_constraint_selection(runner, backend)
+    probes = {(c.args[2], len(c.args[1]), c.kwargs["max_degree"]) for c in mask.call_args_list}
+    assert {(0, 4, 2), (1, 16, 64), (2, 16, 1)} <= probes
+    backend.close()
+
+
+@pytest.mark.parametrize("split", [0, 4])  # type: ignore[misc]
+@pytest.mark.parametrize("platform", ["cuda", "ascend"])  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_sharded_backends_share_mixed_root_scores(platform: str, split: int) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from vllm_gr.config.models import ConstraintBackendKind
+    from vllm_gr.constraints.backend import (
+        ConstraintBackendInfo,
+        DeviceRoots,
+        SelectionResult,
+    )
+    from vllm_gr.v1.beam.distributed_topk import select_shard
+
+    table = _table([[(1, 2, 3), (1, 4, 5)], [(1, 6, 7)]], vocab_size=8)
+    device = torch.device("cpu")
+    roots = (0, 1, 0)
+    if platform == "cuda":
+        from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
+
+        tensors: dict[str, Any] = {
+            name: torch.tensor(getattr(table, name)) for name in table.tensor_names
+        }
+        cuda = CUDAConstraintBackend(
+            **tensors,
+            max_first_degree=table.max_first_degree,
+            info=ConstraintBackendInfo(table.metadata, ConstraintBackendKind.CUDA, 2, 3, 0, 0),
+        )
+        cuda.mark_ready()
+        backend: CUDAConstraintBackend | AscendConstraintBackend = cuda
+        routing: DeviceRoots | HostRoots = DeviceRoots(torch.tensor(roots, dtype=torch.int32))
+    else:
+        backend = AscendConstraintBackend(
+            table, device=device, max_top_k=2, max_rows=3, op=_fused_candidate_set_op
+        )
+        routing = HostRoots(roots)
+
+    prefixes = torch.tensor([[1, 0, 0]] * 3, dtype=torch.int32)
+    temperatures = torch.tensor([1.0, 2.0, 0.5])
+    request = SelectionRequest(prefixes, temperatures, 1, 2, routing)
+    # Ineligible maxima still contribute to every parent's denominator.
+    # The last row ties across ranks when split at token 4.
+    logits = torch.tensor(
+        [[9, 0, 1, 0, 2, 0, 4, 0], [0, 0, 9, 0, 7, 0, 2, 1], [0, 1, 3, 0, 3, 0, 0, 6]],
+        dtype=torch.float32,
+    )
+    barrier = Barrier(2, timeout=10)
+    slots = [torch.empty(0), torch.empty(0)]
+
+    def select(rank: int) -> SelectionResult:
+        trace: list[tuple[torch.Size, torch.dtype, int]] = []
+
+        class Group:
+            def all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+                trace.append((tensor.shape, tensor.dtype, dim))
+                slots[rank] = tensor
+                barrier.wait()
+                result = torch.cat(slots, dim=dim)
+                barrier.wait()
+                return result
+
+        start, end = (0, split) if rank == 0 else (split, 8)
+        shard = BeamVocabShard(start, end, device)
+        local = backend.prepare_shard(logits[:, start:end], request, shard)
+        result = select_shard(local, request, group=Group())
+        assert trace == [
+            ((3, 1), torch.float32, -1),
+            ((3, 3), torch.float32, -1),
+            ((3, 2), torch.int32, -1),
+        ]
+        return result
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outputs = list(pool.map(select, (0, 1)))
+    finally:
+        backend.close()
+
+    ids = torch.tensor([[4, 2], [6, 0], [2, 4]], dtype=torch.int32)
+    valid = ids != 0
+    scores = (logits / temperatures[:, None]).log_softmax(dim=1).gather(1, ids.long())
+    for output in outputs:
+        torch.testing.assert_close(output.token_ids, ids)
+        torch.testing.assert_close(output.valid_mask, valid)
+        torch.testing.assert_close(output.logprobs, scores.masked_fill(~valid, -torch.inf))
+        assert output.valid_counts is not None and output.valid_counts.tolist() == [2, 1, 2]
 
 
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]

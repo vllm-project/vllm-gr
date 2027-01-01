@@ -310,8 +310,11 @@ def initialize_beam_postprocess_workspaces(
     # A forced positive head_slice slices every stage, so Flash never runs.
     flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
+    # The shard is installed after workspace planning. TP uses distributed Top-K.
+    parallel = getattr(runner.vllm_config, "parallel_config", None)
     if (
-        logits_dtype_matches
+        getattr(parallel, "tensor_parallel_size", 1) == 1
+        and logits_dtype_matches
         and deployment.topk_select in ("flash", "flash_wide")
         and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import gc
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -133,6 +133,7 @@ class AscendModelRunner:
         self.requests: dict[str, RequestState] = {}
         self._causal_mask: torch.Tensor | None = None
         self.beam_execution: BeamSession | None = None
+        self.default_logits_projection: Callable[[torch.Tensor], torch.Tensor] | None = None
         self.candidate_workspace: CandidateWorkspace | None = None
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintResource | None = None
@@ -156,6 +157,11 @@ class AscendModelRunner:
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
+        if (
+            config.hf_config.model_type == "qwen3_moe"
+            and self.vllm_config.parallel_config.tensor_parallel_size != 1
+        ):
+            raise NotImplementedError("Ascend Qwen3 MoE requires TP=1")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm.config import CompilationMode
@@ -573,13 +579,17 @@ class AscendModelRunner:
                     raise self._replay_error("user_kv requires a live xllm Beam Decode FULL graph")
                 hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
-            logits = (
-                self.get_model().compute_logits(selected)
-                if logits_projection is None
-                else logits_projection(selected)
-            )
+            return self._project_logits(selected, logits_projection)
+
+    def _project_logits(self, hidden: torch.Tensor, projection=None) -> torch.Tensor:
+        """Use the same projection for memory profiling and execution."""
+        if projection is None:
+            projection = self.default_logits_projection
+        if projection is None:
+            projection = self.get_model().compute_logits
+        logits = projection(hidden)
         if logits is None:
-            raise RuntimeError("Single-rank Ascend model did not produce logits")
+            raise RuntimeError("Ascend model did not produce logits")
         return logits
 
     def execute_step(
@@ -689,10 +699,7 @@ class AscendModelRunner:
         model = self.vllm_config.model_config
         hidden = torch.zeros((rows, model.get_hidden_size()), device=self.device, dtype=model.dtype)
         with set_current_vllm_config(self.vllm_config):
-            logits = self.get_model().compute_logits(hidden)
-        if logits is None:
-            raise RuntimeError("Single-rank Ascend model did not produce logits")
-        return logits
+            return self._project_logits(hidden)
 
     def profile_constraint_prefill(self, backend) -> None:
         assert self.beam_provider is not None
@@ -777,6 +784,7 @@ class AscendModelRunner:
         self._weights_valid = False
         with ExitStack() as cleanup:
             cleanup.callback(setattr, self, "model", None)
+            cleanup.callback(setattr, self, "default_logits_projection", None)
             cleanup.callback(setattr, self, "_causal_mask", None)
             cleanup.callback(self.requests.clear)
             cleanup.callback(self._release_layer_registrations)

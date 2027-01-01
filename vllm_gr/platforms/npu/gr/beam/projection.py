@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from vllm_gr.v1.beam.parallel import BeamVocabShard
+
 
 @dataclass(frozen=True, slots=True)
 class StageVocabulary:
@@ -84,25 +86,37 @@ class StageProjection:
         head_dtype: torch.dtype | None = None,
         scale: float = 1.0,
         soft_cap: float | None = None,
+        shard: BeamVocabShard | None = None,
     ) -> None:
         self.vocab_size = stage_vocab.vocab_size
+        self.token_ids = stage_vocab.stage_token_ids
+        offset = 0
+        if shard is not None:
+            offset = shard.start
+            self.token_ids = tuple(shard.sparse(ids) for ids in self.token_ids)
+        self.sharded = shard is not None
         self.dtype = head_dtype or weight.dtype
         self.scale = scale
         self.soft_cap = soft_cap
         with torch.no_grad():
             self.weights = tuple(
-                weight.index_select(0, ids).to(dtype=self.dtype)
-                for ids in stage_vocab.stage_token_ids
+                weight.index_select(0, ids - offset).to(dtype=self.dtype) for ids in self.token_ids
             )
             self.biases = tuple(
-                None if bias is None else bias.index_select(0, ids).to(dtype=self.dtype)
-                for ids in stage_vocab.stage_token_ids
+                None if bias is None else bias.index_select(0, ids - offset).to(dtype=self.dtype)
+                for ids in self.token_ids
             )
 
     @classmethod
     def from_model(cls, model: torch.nn.Module, stage_vocab: StageVocabulary) -> StageProjection:
         head = model.lm_head
         processor = model.logits_processor
+        shard = None
+        if getattr(head, "tp_size", 1) > 1:
+            from vllm_gr.ops.sliced_logits import get_rank_vocab_bounds
+
+            start, end = get_rank_vocab_bounds(head)
+            shard = BeamVocabShard(start, end, head.weight.device)
         return cls(
             head.weight,
             stage_vocab,
@@ -110,11 +124,14 @@ class StageProjection:
             head_dtype=getattr(processor, "head_dtype", None),
             scale=processor.scale,
             soft_cap=processor.soft_cap,
+            shard=shard,
         )
 
     def compute_logits(self, hidden_states: torch.Tensor, stage_index: int) -> torch.Tensor:
         if stage_index not in (0, 1, 2):
             raise ValueError("projection stage index must be 0, 1, or 2")
+        if self.weights[stage_index].shape[0] == 0:
+            return hidden_states.new_empty((hidden_states.shape[0], 0), dtype=self.dtype)
         logits = F.linear(
             hidden_states.to(dtype=self.dtype), self.weights[stage_index], self.biases[stage_index]
         )
@@ -122,8 +139,11 @@ class StageProjection:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:
             logits *= self.scale
+        if self.sharded:
+            return logits
         return F.pad(logits, (0, self.vocab_size - logits.shape[-1]), value=-float("inf"))
 
     def close(self) -> None:
         self.weights = ()
         self.biases = ()
+        self.token_ids = ()

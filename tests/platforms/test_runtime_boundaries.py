@@ -241,11 +241,18 @@ def test_native_ascend_owns_model_admission() -> None:
     from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     model = SimpleNamespace(hf_config=SimpleNamespace(), quantization=None, dtype=torch.bfloat16)
-    config: Any = SimpleNamespace(model_config=model)
+    config: Any = SimpleNamespace(
+        model_config=model, parallel_config=SimpleNamespace(tensor_parallel_size=1)
+    )
     runner = AscendModelRunner(config, torch.device("cpu"))
     for name in ("qwen3", "qwen3_moe"):
         model.hf_config.model_type = name
         runner._validate_model()
+    config.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(NotImplementedError, match="MoE requires TP=1"):
+        runner._validate_model()
+    model.hf_config.model_type = "qwen3"
+    runner._validate_model()
     model.hf_config.model_type = "unknown"
     with pytest.raises(NotImplementedError):
         runner._validate_model()

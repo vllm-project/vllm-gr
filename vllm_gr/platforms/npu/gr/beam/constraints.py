@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -31,12 +31,25 @@ from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.scoring import score_selected_tokens
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+from vllm_gr.constraints.validity import shard_eligibility
 from vllm_gr.platforms.npu.gr.options import MAX_CONSTRAINED_TOP_K
+from vllm_gr.v1.beam.distributed_topk import ShardCandidates
+from vllm_gr.v1.beam.parallel import BeamVocabShard
 
 from .projection import StageProjection, StageVocabulary
 from .routing import select_compact_rows
 
 ConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
+
+
+def _root_runs(roots: tuple[int, ...]) -> Iterator[tuple[int, slice]]:
+    start = 0
+    while start < len(roots):
+        stop = start + 1
+        while stop < len(roots) and roots[stop] == roots[start]:
+            stop += 1
+        yield roots[start], slice(start, stop)
+        start = stop
 
 
 def npu_trie_arrays(table: ConstraintTable, trie_id: int) -> tuple[NDArray[Any], ...]:
@@ -190,6 +203,7 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
+        self.widest_root = int(np.diff(table.root_offsets).argmax())
         self._root_tables = tuple(
             tuple(upload(array) for array in npu_trie_arrays(table, root))
             for root in range(table.metadata.trie_count)
@@ -394,22 +408,15 @@ class AscendConstraintBackend:
         self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]
     ) -> ConstraintOutput:
         parts = []
-        start = 0
-        while start < len(roots):
-            stop = start + 1
-            while stop < len(roots) and roots[stop] == roots[start]:
-                stop += 1
+        for root, rows in _root_runs(roots):
             temperatures = metadata.temperatures
             part = replace(
                 metadata,
-                prefix_token_ids=metadata.prefix_token_ids[start:stop],
-                temperatures=temperatures
-                if temperatures.numel() == 1
-                else temperatures[start:stop],
+                prefix_token_ids=metadata.prefix_token_ids[rows],
+                temperatures=temperatures if temperatures.numel() == 1 else temperatures[rows],
                 trie_ids=None,
             )
-            parts.append(self._invoke(logits[start:stop], part, roots[start]))
-            start = stop
+            parts.append(self._invoke(logits[rows], part, root))
         if len(parts) == 1:
             return parts[0]
         return ConstraintOutput(
@@ -418,10 +425,42 @@ class AscendConstraintBackend:
             torch.cat([part.valid_mask for part in parts], dim=0),
         )
 
-    def select_for_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
-    ) -> ConstraintOutput:
-        """Route immutable host root IDs in request-major physical row order."""
+    def prepare_shard(
+        self,
+        logits: torch.Tensor,
+        request: SelectionRequest,
+        shard: BeamVocabShard,
+        *,
+        compact: bool = False,
+    ) -> ShardCandidates:
+        """Prepare rank-local CSR lookups without issuing any collectives."""
+        if not isinstance(request.routing, HostRoots):
+            raise ValueError("Sharded Ascend selection requires HostRoots")
+        trie_ids = request.routing.roots
+        self._validate_roots(logits, trie_ids)
+        step = request.step
+        ids = shard.token_ids
+        if compact:
+            projection = self.stage_projection
+            if projection is None:
+                raise RuntimeError("Compact TP selection requires a stage projection")
+            ids = projection.token_ids[step]
+        info = self.info.table_metadata
+        mask = torch.empty_like(logits, dtype=torch.bool)
+        for root, rows in _root_runs(trie_ids):
+            tables = self._root_tables[root]
+            degree = (tables[0].numel(), info.max_prefix1_degree, info.max_prefix2_degree)[step]
+            mask[rows] = shard_eligibility(
+                ids,
+                request.prefixes[rows],
+                step,
+                tables,
+                vocab_size=info.vocab_size,
+                max_degree=degree,
+            )
+        return ShardCandidates(logits, ids, mask)
+
+    def _validate_roots(self, logits: torch.Tensor, trie_ids: tuple[int, ...]) -> None:
         if self.state is not BackendState.READY:
             raise RuntimeError("Ascend constraint backend is not ready or is closed")
         if not isinstance(trie_ids, tuple) or len(trie_ids) != logits.shape[0]:
@@ -431,6 +470,12 @@ class AscendConstraintBackend:
             for root in trie_ids
         ):
             raise ValueError("trie_id is outside the constraint table")
+
+    def select_for_rows(
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
+    ) -> ConstraintOutput:
+        """Route immutable host root IDs in request-major physical row order."""
+        self._validate_roots(logits, trie_ids)
         unrooted = replace(metadata, trie_ids=None)
         info = replace(self.info, table_metadata=replace(self.info.table_metadata, trie_count=1))
         stage_vocab = self._active_stage_vocab(logits)

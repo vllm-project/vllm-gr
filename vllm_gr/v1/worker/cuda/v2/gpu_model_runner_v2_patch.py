@@ -41,12 +41,10 @@ def configure_vocab_slice(runner: Any, backend: Any) -> None:
     from vllm_gr.v1.worker.model_runner_patch import _runner_vocab_size
 
     parallel = getattr(runner.vllm_config, "parallel_config", None)
-    if getattr(parallel, "tensor_parallel_size", 1) != 1:
-        # Preserve the full-logits collective on every rank, including reloads.
-        backend.disable_vocab_slice()
     if getattr(runner, "constraint_backend", None) is not None:
         return
-    window = backend.vocab_slice
+    # TP intersects the current table's window with the local shard at sampling.
+    window = backend.vocab_slice if getattr(parallel, "tensor_parallel_size", 1) == 1 else None
     if window == (0, _runner_vocab_size(runner)):
         window = None
     processors = tuple(m for m in runner.model.modules() if isinstance(m, LogitsProcessor))

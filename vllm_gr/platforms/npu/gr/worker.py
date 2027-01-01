@@ -98,6 +98,9 @@ class AscendGRWorker(AscendWorker):
         from vllm_gr.v1.worker.hot_update import reload_trie
 
         self._require_runner()
+        # Activation profiles locally leased versions, which can differ across ranks.
+        if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+            raise ValueError("Online Trie reload on Ascend requires TP=1")
         return reload_trie(self, path, version)
 
     def _apply_kv_plan(self, runner: AscendModelRunner, suffix: int) -> None:

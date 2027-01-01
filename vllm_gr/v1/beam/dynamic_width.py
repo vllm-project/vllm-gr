@@ -17,6 +17,7 @@ import torch
 
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
+from vllm_gr.v1.beam.decision import LOCAL_DECISIONS, DecisionSync
 
 
 def _positive_int(name: str, value: object) -> int:
@@ -140,8 +141,16 @@ class DynamicBeamState:
     order, while final winners remain in descending cumulative score order.
     """
 
-    def __init__(self, context: Any, batch_size: int, max_decode_steps: int) -> None:
+    def __init__(
+        self,
+        context: Any,
+        batch_size: int,
+        max_decode_steps: int,
+        *,
+        decision_sync: DecisionSync = LOCAL_DECISIONS,
+    ) -> None:
         self.context = context
+        self.decision_sync = decision_sync
         self.batch_size = _positive_int("batch_size", batch_size)
         self.max_decode_steps = _positive_int("max_decode_steps", max_decode_steps)
         if self.batch_size > context.max_batch:
@@ -171,7 +180,9 @@ class DynamicBeamState:
         if any(tensor.device != self.device for tensor in tensors):
             raise ValueError("Beam candidates and state must share a device")
 
-    def initialize(self, prefill: ConstraintOutput, width: int) -> None:
+    def initialize(
+        self, prefill: ConstraintOutput, width: int, *, error_code: torch.Tensor | None = None
+    ) -> None:
         """Seed SA winners without recomputing their local probabilities.
 
         ``width`` is the survivor count the state keeps (the stage's output
@@ -196,7 +207,6 @@ class DynamicBeamState:
         sequence = torch.zeros(shape, dtype=torch.int32, device=self.device)
         valid = prefill.valid_mask & torch.isfinite(prefill.logprobs)
         sequence[:, :live, 0].copy_(prefill.token_ids[:, :live].masked_fill(~valid[:, :live], 0))
-        self.sequence = sequence
         scores = torch.full(
             (self.batch_size, width),
             float("-inf"),
@@ -206,6 +216,8 @@ class DynamicBeamState:
         scores[:, :live].copy_(
             prefill.logprobs[:, :live].masked_fill(~valid[:, :live], float("-inf"))
         )
+        self.decision_sync.prefill(sequence=sequence, scores=scores, error_code=error_code)
+        self.sequence = sequence
         self.scores = scores
         self.parent_history = torch.zeros_like(sequence)
         self.current_width = width
@@ -222,6 +234,7 @@ class DynamicBeamState:
         *,
         is_last: bool = False,
         result_width: int | None = None,
+        error_code: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Select the next stage width, independently of its input width.
 
@@ -277,6 +290,9 @@ class DynamicBeamState:
             selected_scores = selected_scores.gather(1, order)
         token_ids = candidates.token_ids.reshape(self.batch_size, -1).gather(1, flat_indices)
         token_ids = token_ids.masked_fill(~torch.isfinite(selected_scores), 0)
+        self.decision_sync.dynamic(
+            tokens=token_ids, parents=parents, scores=selected_scores, error_code=error_code
+        )
         history_index = parents[:, :, None].expand(
             self.batch_size, output_width, self.max_decode_steps
         )

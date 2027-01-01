@@ -449,6 +449,26 @@ def test_bad_plan_rejected_before_allocation(
         native.cache.PagedKVCache(plan, torch.device("cpu"))
 
 
+def test_rank_projection_profiles_and_releases_with_runner(
+    native_attention: SimpleNamespace,
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    native_attention.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
+    model = SimpleNamespace(get_hidden_size=lambda: 4, dtype=torch.float32)
+    config = SimpleNamespace(model_config=model)
+    runner = native_attention.runner.AscendModelRunner(config, torch.device("cpu"))
+    runner.model = SimpleNamespace(compute_logits=Mock(side_effect=AssertionError("full gather")))
+    runner.default_logits_projection = lambda hidden: hidden[:, :2]
+    assert runner.profile_full_logits(3).shape == (3, 2)
+    hidden = torch.ones(3, 4)
+    assert runner._project_logits(hidden).shape == (3, 2)
+    assert runner._project_logits(hidden, lambda h: h[:, :1]).shape == (3, 1)
+    runner.shutdown()
+    assert runner.default_logits_projection is None
+
+
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("scheduled,expected", [(None, 8192), (4096, 4096)])  # type: ignore[misc]
 def test_reload_checks_eager_prefill_before_publishing(

@@ -15,6 +15,14 @@ NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 MAX_CONSTRAINED_TOP_K = 256
 
 
+def local_kv_heads(config) -> int:
+    """Match vLLM's GQA head partitioning, including replicated KV heads."""
+    parallel = getattr(config, "parallel_config", None)
+    if getattr(parallel, "tensor_parallel_size", 1) == 1:
+        return config.model_config.hf_config.num_key_value_heads
+    return config.model_config.get_num_kv_heads(parallel)
+
+
 def read_execution_options(config):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:

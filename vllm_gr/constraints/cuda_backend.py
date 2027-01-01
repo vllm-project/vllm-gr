@@ -6,9 +6,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import replace
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.beam.distributed_topk import ShardCandidates
+    from vllm_gr.v1.beam.parallel import BeamVocabShard
 
 from vllm_gr.constraints.backend import (
     BackendState,
@@ -134,6 +138,34 @@ class CUDAConstraintBackend:
         root_degree = self._max_first_degree if info.trie_count > 1 else self.tables()[0].numel()
         degree = max(top_k, root_degree, info.max_prefix1_degree, info.max_prefix2_degree, 1)
         return 1 << (degree - 1).bit_length()
+
+    def prepare_shard(
+        self, logits: torch.Tensor, request: SelectionRequest, shard: BeamVocabShard
+    ) -> ShardCandidates:
+        from vllm_gr.constraints.validity import shard_eligibility
+        from vllm_gr.v1.beam.distributed_topk import ShardCandidates
+
+        logits, token_ids = shard.window(logits, *self.projected_vocab_window)
+        metadata = metadata_from_request(request)
+        info = self.info.table_metadata
+        tables = self.tables()
+        if info.trie_count > 1 and metadata.trie_ids is None:
+            raise ValueError("multi-trie CUDA selection requires trie_ids")
+        root_degree = self._max_first_degree if info.trie_count > 1 else tables[0].numel()
+        degree = (root_degree, info.max_prefix1_degree, info.max_prefix2_degree)[
+            metadata.current_step
+        ]
+        mask = shard_eligibility(
+            token_ids,
+            metadata.prefix_token_ids,
+            metadata.current_step,
+            tables,
+            vocab_size=info.vocab_size,
+            max_degree=degree,
+            trie_ids=metadata.trie_ids if info.trie_count > 1 else None,
+            root_offsets=self._first_token_offsets,
+        )
+        return ShardCandidates(logits, token_ids, mask)
 
     def tables(self) -> _ConstraintTables:
         tables = (

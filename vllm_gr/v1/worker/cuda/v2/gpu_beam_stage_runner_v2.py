@@ -312,8 +312,12 @@ class CudaStageHooksV2(CudaStageHooks):
             indices = indices[order]
         # Restore only the sampled rows. Native request/KV order remains intact.
         sample_hidden = state.hidden_states[indices]
-        with gr_vocab_slice():
-            logits = worker.model.compute_logits(sample_hidden)
+        projection = getattr(worker, "_gr_local_projection", None)
+        if projection is not None:
+            logits = projection.project(sample_hidden)
+        else:
+            with gr_vocab_slice():
+                logits = worker.model.compute_logits(sample_hidden)
         # GR bypasses native sample_tokens/postprocess, which normally advances
         # this GPU counter. update_requests only updates its CPU mirror; without
         # the device update a continuation gathers the previous chunk again.

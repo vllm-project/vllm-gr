@@ -15,7 +15,7 @@ import pytest
 import torch
 
 if TYPE_CHECKING:
-    from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+    from vllm_gr.constraints.backend import SelectionRequest, SelectionResult
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -510,24 +510,51 @@ class _LeaseTestBackend:
         self.projected.append(stage_index)
         return torch.arange(8, dtype=torch.float32).repeat(hidden_states.shape[0], 1)
 
-    def select_for_rows(
-        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
-    ) -> ConstraintOutput:
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        from vllm_gr.constraints.backend import HostRoots, result_from_output
         from vllm_gr.platforms.npu.gr.beam.candidates import (
             select_unconstrained_candidates,
         )
 
         assert not self.closed
-        self.selected.append((metadata.current_step, trie_ids))
+        assert isinstance(request.routing, HostRoots)
+        self.selected.append((request.step, request.routing.roots))
         if self.fail_sample:
             raise RuntimeError("injected table selection failure")
         # Candidate legality is covered by test_candidates.py; here we exercise
         # the real native stage lifecycle with a version-observable selector.
-        return select_unconstrained_candidates(logits, metadata.temperatures, metadata.top_k)
+        return result_from_output(
+            select_unconstrained_candidates(logits, request.temperatures, request.top_k)
+        )
 
     def close(self) -> None:
         assert not self.closed
         self.closed = True
+
+
+def test_tp_reload_rejects_asymmetric_leases_before_loading(native: SimpleNamespace) -> None:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
+
+    for rank in (0, 1):
+        loader = Mock(return_value=_LeaseTestBackend("new"))
+        tables = VersionedConstraintTable(_LeaseTestBackend("old"), loader=loader)
+        version, _ = tables.acquire()
+        if rank == 0:
+            tables.release(version)
+        worker: Any = object.__new__(AscendGRWorker)
+        parallel = SimpleNamespace(tensor_parallel_size=2)
+        worker.vllm_config = SimpleNamespace(parallel_config=parallel)
+        worker.model_runner = SimpleNamespace(constraint_backend=tables)
+        with pytest.raises(ValueError, match="Online Trie reload"):
+            worker.reload_trie("new", "v2")
+        loader.assert_not_called()
+        assert tables.version == version
+        if rank == 1:
+            tables.release(version)
+        parallel.tensor_parallel_size = 1
+        assert worker.reload_trie("new", "v2") == {"version": "v2", "ready": True}
+        tables.close()
 
 
 def _stage_frames(
@@ -1428,7 +1455,9 @@ def test_postprocessing_warmup_uses_admitted_shapes(
 
     monkeypatch.setattr(warmup, "select_unconstrained_candidates", record_candidates)
     runner = SimpleNamespace(
-        beam_execution=SimpleNamespace(gr_config=gr, sid_vocab=None, projection=None),
+        beam_execution=SimpleNamespace(
+            gr_config=gr, sid_vocab=None, projection=None, constraint_backend=None
+        ),
         beam_workspace=SimpleNamespace(max_batch_size=4),
         candidate_workspace=object(),
         vllm_config=SimpleNamespace(

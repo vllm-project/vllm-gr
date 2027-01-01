@@ -49,8 +49,10 @@ defines when a session can observe a new table version.
 The constraint lookup addresses the selected root in the combined tables. With
 one Trie it uses the single-root addressing path. When LM-head slicing is
 active, the projection uses a continuous token-ID window spanning all stages of
-all Tries. Slicing is not applied when tensor parallelism exceeds 1 and is
-dropped when the computed window equals the full vocabulary. Legal candidate
+all Tries. At TP greater than one, each rank intersects that window with
+its unpadded local logits. The native logits processor keeps its full
+projection and skips the vocabulary gather. At TP1 the slice is dropped
+when the computed window equals the full vocabulary. Legal candidate
 selection uses the requested Trie, while log probabilities are normalized over
 the computed window. Adding a catalog can widen that window and affect scores;
 this is documented intent rather than a tested invariant. The

@@ -27,8 +27,18 @@ from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     runtime_constraint_table,
 )
-from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
+from vllm_gr.constraints.backend import (
+    ConstraintOutput,
+    HostRoots,
+    SelectionRequest,
+    SelectionResult,
+)
+from vllm_gr.platforms.npu.gr.options import (
+    beam_capacity,
+    candidate_capacity,
+    local_kv_heads,
+)
+from vllm_gr.v1.beam.decision import DecisionSync
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
@@ -36,7 +46,9 @@ from vllm_gr.v1.beam.dispatch import (
     validate_dispatch_session,
     validate_dispatch_step,
 )
+from vllm_gr.v1.beam.distributed_topk import distributed_topk, select_shard
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+from vllm_gr.v1.beam.parallel import LocalProjection
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
@@ -163,6 +175,10 @@ class AscendBeamExecution:
                 "sid_token_ids must be provided exactly when gr.sid_stage_vocab is enabled"
             )
         self.runner = runner
+        self.local_projection = projection = LocalProjection.for_runner(runner)
+        self.shard = projection.shard if projection is not None else None
+        self.vocab_group = projection.group if projection is not None else None
+        self.decision_sync = DecisionSync.for_runner(runner)
         self.output_handler = output_handler
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -171,6 +187,7 @@ class AscendBeamExecution:
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
         self.projection = None
+        self.local_sid_ids = None
         if sid_token_ids is not None:
             vocab_size = runner.model_config.get_vocab_size()
             self.sid_vocab = StageVocabulary.from_token_ids(
@@ -179,6 +196,10 @@ class AscendBeamExecution:
                 runner.device,
                 full_logits_width=_sid_full_logits_width(runner, vocab_size),
             )
+            if self.shard is not None and not self.stage_lm_head:
+                self.local_sid_ids = tuple(
+                    self.shard.sparse(ids) for ids in self.sid_vocab.stage_token_ids
+                )
         if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
@@ -281,7 +302,7 @@ class AscendBeamExecution:
         return (
             2
             * hf.num_hidden_layers
-            * hf.num_key_value_heads
+            * local_kv_heads(self.runner.vllm_config)
             * steps
             * model.get_head_size()
             * torch.empty((), dtype=model.dtype).element_size()
@@ -498,6 +519,16 @@ class AscendBeamExecution:
             self._prompt_block_rows = rows
         return self._decode_block_table
 
+    def select_shard(self, logits, temperatures, top_k, stage):
+        assert self.shard is not None
+        ids = self.shard.token_ids
+        if self.projection is not None:
+            ids = self.projection.token_ids[stage]
+        elif self.local_sid_ids is not None:
+            ids = self.local_sid_ids[stage]
+            logits = logits.index_select(1, ids - self.shard.start)
+        return distributed_topk(logits, ids, temperatures, top_k, group=self.vocab_group)
+
     def _projection(self, stage_index):
         if not self.stage_lm_head:
             return None
@@ -612,6 +643,7 @@ class AscendBeamExecution:
             )
         temperatures = self._temperatures
         assert logits is not None and temperatures is not None
+        candidates: ConstraintOutput | SelectionResult
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -620,12 +652,26 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                view.expand_per_request(self.trie_ids),
+            request = SelectionRequest(
+                prefixes,
+                temperatures,
+                metadata.stage_index,
+                view.candidate_top_k,
+                HostRoots(view.expand_per_request(self.trie_ids)),
+            )
+            if self.shard is None:
+                candidates = self._active_backend.select_request(logits.contiguous(), request)
+            else:
+                local = self._active_backend.prepare_shard(
+                    logits,
+                    request,
+                    self.shard,
+                    compact=self._active_backend.stage_projection is not None,
+                )
+                candidates = select_shard(local, request, group=self.vocab_group, need_counts=False)
+        elif self.shard is not None:
+            candidates = self.select_shard(
+                logits, temperatures, view.candidate_top_k, metadata.stage_index
             )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
@@ -667,6 +713,16 @@ class AscendBeamExecution:
                 workspace=self.runner.beam_workspace,
             )
             decision = BeamDecision(state, parents)
+        if self.shard is not None:
+            state = decision.state
+            self.decision_sync.ascend(
+                sequences=state.sequences,
+                scores=state.scores,
+                valid_mask=state.valid_mask,
+                parent_history=state.parent_history,
+                parent_indices=decision.parent_indices,
+                group_prefix_sums=decision.group_prefix_sums,
+            )
         self.beams = decision.state
         self.previous = metadata
         output = self.output_handler.logical_output(view.request_ids)

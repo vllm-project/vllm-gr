@@ -16,6 +16,8 @@ def close_gr_attention(runner: Any) -> None:
     runner._gr_ready = False
     runner._gr_loaded_config = None
     runner._gr_attention_layers = ()
+    runner._gr_local_projection = None
+    runner._gr_decision_sync = None
 
 
 def initialize_gr_attention(runner: Any) -> None:
@@ -89,6 +91,12 @@ def load_gr_model(original, *, close_runtime=None):
                 raise RuntimeError("GR configuration changed while loading the model")
             initialize_gr_attention(self)
             self._gr_pending_stage_sample = False
+            if expected_gr.beam_max_width is not None:
+                from vllm_gr.v1.beam.decision import DecisionSync
+                from vllm_gr.v1.beam.parallel import LocalProjection
+
+                self._gr_local_projection = LocalProjection.for_runner(self)
+                self._gr_decision_sync = DecisionSync.for_runner(self)
             return result
         except BaseException:
             from vllm_gr.v1.worker.model_runner_patch import close_constraint_backend

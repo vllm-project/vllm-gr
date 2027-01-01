@@ -35,7 +35,10 @@ class GPUDynamicBeam:
         owner = self.owner
         state = owner.beam.state
         self.state = DynamicBeamState(
-            owner.beam.session.context, len(owner.bindings), state.max_new_tokens
+            owner.beam.session.context,
+            len(owner.bindings),
+            state.max_new_tokens,
+            decision_sync=owner.beam.runners[0].decision_sync,
         )
 
     def activate(self, width: int, block_size: int) -> None:
@@ -93,7 +96,7 @@ class GPUDynamicBeam:
         errors.copy_(torch.where(bad, 3, errors))  # ERROR_INVALID_CANDIDATE
         candidates = ConstraintOutput(tokens, local_scores, mask & finite)
         if view.kind == "prefill":
-            self.state.initialize(candidates, view.output_width)
+            self.state.initialize(candidates, view.output_width, error_code=errors)
         else:
             self.state.select(
                 candidates,
@@ -101,6 +104,7 @@ class GPUDynamicBeam:
                 view.output_width,
                 view.stage_index,
                 is_last=last,
+                error_code=errors,
             )
         # Publish into the existing capacity-sized control state. Input binding
         # reads only the live-width slice; addresses used by controls stay fixed.

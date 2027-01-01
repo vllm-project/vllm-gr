@@ -425,7 +425,7 @@ def test_canonical_cuda_tp_falls_back_to_full_projection(monkeypatch: pytest.Mon
             == "loaded"
         )
         assert runner.constraint_backend.get() is backend
-        assert backend.vocab_slice is None
+        assert backend.vocab_slice == (3, 5)
         assert runner.model[0]._gr_vocab_slice is None
         actual = runner.model[0]._get_logits(hidden, head, None)
         torch.testing.assert_close(actual, head(hidden))
