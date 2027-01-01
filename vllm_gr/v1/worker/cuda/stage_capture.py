@@ -143,6 +143,7 @@ def _capture_batch(
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
         get_stage_runner,
     )
+    from vllm_gr.v1.worker.cuda.gr_inputs import bind_device_inputs
     from vllm_gr.v1.worker.gr_context import (
         _get_gr_config,
     )
@@ -209,6 +210,10 @@ def _capture_batch(
             owner.bind_prompt(m, None)
             owner.prepared = owner.prepare_cpu(decode, 0)
             owner._bind_attention(decode)
+            if batch_size == 1:
+                # Match the live views' alignment and strides without reading
+                # or updating the dummy session's uninitialized Beam state.
+                bind_device_inputs(owner.prepared, owner, warmup=True)
             # Keep the startup fallback graph at model capacity. Measured
             # length buckets are captured lazily against real request buffers.
             if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):

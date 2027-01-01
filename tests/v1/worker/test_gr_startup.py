@@ -17,6 +17,7 @@ from tests.helpers.gr_config import (
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT, DeploymentOptions
 from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+from vllm_gr.v1.worker.cuda import gr_inputs
 from vllm_gr.v1.worker.cuda import stage_capture as startup
 from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
@@ -107,6 +108,7 @@ def capture_runtime(monkeypatch: pytest.MonkeyPatch) -> CaptureRuntime:
 
     stream.synchronize.side_effect = synchronize
     monkeypatch.setattr(stages, "get_stage_runner", Mock(return_value=owner))
+    monkeypatch.setattr(gr_inputs, "bind_device_inputs", Mock())
     monkeypatch.setattr(torch, "Event", Mock(return_value=Mock()))
     monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=stream))
     health = Mock()
@@ -355,6 +357,11 @@ def test_opt_in_startup_capture_uses_requested_rows(
     assert prefill.num_prompt_tokens_by_request == (1,) * batch_size
     assert scheduled.num_scheduled_tokens == dict.fromkeys(prefill.request_ids, 1)
     assert decode.kv_blocks == ((0,),) * batch_size
+    bind = cast(Mock, gr_inputs.bind_device_inputs)
+    if batch_size == 1:
+        bind.assert_called_once_with(owner.prepared, owner, warmup=True)
+    else:
+        bind.assert_not_called()
     owner.release.assert_called_once()
 
 
