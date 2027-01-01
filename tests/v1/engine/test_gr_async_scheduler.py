@@ -947,14 +947,43 @@ def test_hybrid_user_kv_runs_cold_when_only_the_hit_exceeds_capacity(
         assert pool.get_num_free_blocks() == 0
         assert len(cache._entries) == 1
         return
-    with gr_admission(scheduler):
+    (saved,) = cache._entries.values()
+    with patch.object(cache, "_idle", wraps=cache._idle) as idle, gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 0
+    idle.assert_called_once_with(saved)
     assert session.user_kv.retry_cold_prefill and not session.terminal_result_pending
     assert not cache._entries and pool.get_num_free_blocks() == num_blocks - 1
     assert _allocate_submitted_prefill(scheduler, session, native) == 0
     assert pool.get_num_free_blocks() == num_blocks - 1 - 8
     _finish_hybrid_request(scheduler, session, native)
     assert pool.get_num_free_blocks() == num_blocks - 1
+
+
+@pytest.mark.l1
+def test_user_kv_waits_for_active_slot_before_evicting_idle_history() -> None:
+    scheduler, cache = _hybrid_user_kv(14)
+    manager = scheduler.kv_cache_manager
+    history = list(range(24))
+    for uid in ("a", "b"):
+        _save_hybrid_history(scheduler, [*history, 1, 2], history, uid=uid)
+    saved = tuple(cache._entries.values())
+    assert len(saved) == 2
+    session, native = _submit_hybrid_prefill(scheduler, "reuse", list(range(80)), history)
+    scheduler.max_num_active_reqs = 1
+    scheduler.running = [SimpleNamespace(request_id="ordinary")]
+    with gr_admission(scheduler):
+        assert scheduler.max_num_scheduled_tokens == 0
+    assert tuple(cache._entries.values()) == saved
+    assert not session.user_kv.retry_cold_prefill and not session.terminal_result_pending
+
+    # Once the slot opens, only the unrelated history may be evicted.
+    scheduler.running.clear()
+    assert _allocate_submitted_prefill(scheduler, session, native) == 24
+    (remaining,) = cache._entries.values()
+    assert remaining is saved[0]
+    manager.block_pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert cache.evict_idle() and manager.block_pool.get_num_free_blocks() == 13
 
 
 @pytest.mark.l1
@@ -970,8 +999,9 @@ def test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit() -> None:
     # Four pins, three partial-block copies, four new pages including
     # Decode lookahead and two final states exactly fill the 13 usable blocks.
     busy = pool.get_new_blocks(1)
-    with gr_admission(scheduler):
+    with patch.object(cache, "_idle", wraps=cache._idle) as idle, gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 0
+    idle.assert_not_called()
     assert not session.terminal_result_pending and not session.user_kv.retry_cold_prefill
     assert session.user_kv.epoch is None and session.user_kv.source is None
     assert session.user_kv.computed_tokens == 0
@@ -1121,9 +1151,11 @@ def test_hybrid_user_kv_keeps_history_when_cold_prefill_cannot_run(reason: str) 
         (saved,) = cache._entries.values()
         scheduler.kv_cache_manager.block_pool.touch(saved.states)
     session, _ = _submit_hybrid_prefill(scheduler, "reuse", prompt, history)
-    with gr_admission(scheduler):
+    with patch.object(cache, "_idle", wraps=cache._idle) as idle, gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 0
     assert session.terminal_result_pending and not session.user_kv.retry_cold_prefill
+    assert session._pending_terminal_result.failure.code == "admission_rejected"
+    assert idle.call_count == (1 if reason == "borrowed-history" else 0)
     assert len(cache._entries) == 1
 
 
@@ -2635,7 +2667,12 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     migrated_attributes: Any = vars(migrated)
     migrated_attributes.update(vars(scheduler))
     scheduler = migrated
-    failed = schedule_once()
+    # A partial hit needs exactly one ownership check, including when the
+    # source is borrowed or the platform later rejects the cold shape.
+    (saved,) = cache._entries.values()
+    with patch.object(cache, "_idle", wraps=cache._idle) as idle:
+        failed = schedule_once()
+    idle.assert_called_once_with(saved)
     assert not attempts
     assert not failed.num_scheduled_tokens
     assert not owner.worker_resources_allocated

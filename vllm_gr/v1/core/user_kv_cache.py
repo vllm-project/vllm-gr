@@ -242,32 +242,16 @@ class UserKVCache:
                 return True
         return False
 
-    def can_reclaim_source(self, state: UserKVSessionState, selection: UserKVSelection) -> bool:
-        source = selection.source
-        return source is not None and self.is_current(state, selection) and self._idle(source)
-
     def prepare_cold_prefill_retry(
         self,
         state: UserKVSessionState,
         selection: UserKVSelection,
         prompt_length: int,
-        *,
-        hit_exceeds_capacity: bool = False,
     ) -> bool:
-        """Reclaim an idle hit that pins extra pages after a failed native allocation.
-
-        A fully used hit normally waits for other blocks to become free. Set
-        ``hit_exceeds_capacity`` if it cannot fit even in an empty pool.
-        """
-        if state.retry_cold_prefill:
-            raise ValueError("user_kv could not reserve KV capacity on the cold Prefill retry")
+        """Return False if the selected history is absent, stale or still borrowed."""
         source = selection.source
-        if source is None or (
-            selection.computed_tokens >= source.tokens and not hit_exceeds_capacity
-        ):
+        if source is None or not self.is_current(state, selection) or not self._idle(source):
             return False
-        if not self.can_reclaim_source(state, selection):
-            raise ValueError("user_kv cannot safely reclaim its history for a cold Prefill retry")
         self.admission_policy.validate_prefill(prompt_length, prompt_length)
         self._remove(state.key)
         state.retry_cold_prefill = True
