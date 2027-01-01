@@ -31,7 +31,34 @@ class PreparedGRInputs:
         return m.session_id, m.owner_generation, m.dispatch_id
 
 
-class GRInputBuffers:
+class PinnedHostSlotBuffers:
+    """Two pinned int32 host staging slots with per-slot H2D completion fencing.
+
+    Callers wait on the selected slot's previous H2D event before overwriting
+    pinned host memory, then enqueue a non-blocking copy into the target device
+    buffer and record its completion event on the copy stream.
+    """
+
+    def __init__(self, slot_words: int) -> None:
+        self.host = torch.empty((2, slot_words), dtype=torch.int32, pin_memory=True)
+        self.h2d_done = [torch.Event(), torch.Event()]
+        self.uploaded = [False, False]
+
+    def _wait_host_slot(self, slot: int) -> None:
+        """Wait for any pending H2D copy from ``self.host[slot]`` before overwriting it."""
+        if self.uploaded[slot] and not self.h2d_done[slot].query():
+            self.h2d_done[slot].synchronize()
+
+    def _copy_host_slot(self, slot: int, dst: torch.Tensor, stream: Any) -> None:
+        """Copy ``self.host[slot]`` into ``dst`` asynchronously and fence ``slot``."""
+        if not hasattr(self.h2d_done[slot], "record"):
+            self.h2d_done[slot] = torch.Event()
+        dst.copy_(self.host[slot], non_blocking=True)
+        self.h2d_done[slot].record(stream)
+        self.uploaded[slot] = True
+
+
+class GRInputBuffers(PinnedHostSlotBuffers):
     """Two pinned upload slots, async H2D staging, and one fixed-address compute view.
 
     A slot belongs to a physical dispatch until its output is consumed. Writing
@@ -70,7 +97,7 @@ class GRInputBuffers:
             "suffix_offsets": rows + 1,
         }
         total = sum(sizes.values())
-        self.host = torch.empty((2, total), dtype=torch.int32, pin_memory=True)
+        super().__init__(total)
         self.device = torch.empty(total, dtype=torch.int32, device=device)
         self._device_obj = self.device.device
         self._use_async_h2d = self._device_obj.type == "cuda"
@@ -94,8 +121,6 @@ class GRInputBuffers:
         for name, size in sizes.items():
             self.slices[name] = slice(offset, offset + size)
             offset += size
-        self.h2d_done = [torch.Event(), torch.Event()]
-        self.uploaded = [False, False]
         self.identities: list[tuple[str, int, int] | None] = [None, None]
 
     def prepare_cpu(
@@ -164,8 +189,7 @@ class GRInputBuffers:
             max_blocks=self.max_blocks,
         )
         # Only the selected slot's previous H2D can block this CPU write.
-        if self.uploaded[slot] and not self.h2d_done[slot].query():
-            self.h2d_done[slot].synchronize()
+        self._wait_host_slot(slot)
         host = self.host[slot].numpy()
         for name, values in layout.items():
             span = self.slices[name]
@@ -174,16 +198,12 @@ class GRInputBuffers:
         self.identities[slot] = prepared.identity
         if self._use_async_h2d:
             assert self.h2d_stream is not None and self.staging_device is not None
-            if not hasattr(self.h2d_done[slot], "record"):
-                self.h2d_done[slot] = torch.Event()
             with torch.cuda.stream(self.h2d_stream):
                 if self._d2d_pending[slot]:
                     if not self._d2d_done[slot].query():
                         self.h2d_stream.wait_event(self._d2d_done[slot])
                     self._d2d_pending[slot] = False
-                self.staging_device[slot].copy_(self.host[slot], non_blocking=True)
-                self.h2d_done[slot].record(self.h2d_stream)
-            self.uploaded[slot] = True
+                self._copy_host_slot(slot, self.staging_device[slot], self.h2d_stream)
         return prepared
 
     def upload(self, prepared: PreparedGRInputs) -> dict[str, torch.Tensor]:
@@ -203,9 +223,7 @@ class GRInputBuffers:
             self._d2d_done[slot].record(stream)
             self._d2d_pending[slot] = True
         else:
-            self.device.copy_(self.host[slot], non_blocking=True)
-            self.h2d_done[slot].record(stream)
-            self.uploaded[slot] = True
+            self._copy_host_slot(slot, self.device, stream)
         # Fresh views are intentional: no layout/view cache participates.
         return {
             name: self.device[span.start : span.start + len(prepared.layout[name])]

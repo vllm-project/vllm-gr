@@ -23,10 +23,27 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
     from vllm_gr.v1.worker.hot_update import reload_trie
 
     assert issubclass(model_runner.CudaGRModelRunnerV2, GPUModelRunner)
-    assert model_runner.CudaGRModelRunnerV2.prepare_inputs is GPUModelRunner.prepare_inputs
     assert model_runner.CudaGRModelRunnerV2.add_requests is GPUModelRunner.add_requests
     assert CudaGRWorker.init_device is Worker.init_device
     assert CudaGRWorker.reload_trie is reload_trie
+
+    # Outside GR Prefill (both before runtime init and with the fast path
+    # disabled), CudaGRModelRunnerV2.prepare_inputs delegates unchanged to
+    # GPUModelRunner.prepare_inputs.
+    native_prepare = Mock(return_value=object())
+
+    def spy_prepare_inputs(self: object, *args: object, **kwargs: object) -> object:
+        return native_prepare(self, *args, **kwargs)
+
+    monkeypatch.setattr(GPUModelRunner, "prepare_inputs", spy_prepare_inputs)
+    runner = object.__new__(model_runner.CudaGRModelRunnerV2)
+    prepare_args = (object(), object(), object(), 2)
+    assert runner.prepare_inputs(*prepare_args) is native_prepare.return_value
+    native_prepare.assert_called_once_with(runner, *prepare_args)
+    runner._gr_v2_runtime = SimpleNamespace(prefill_fast_path_active=False)
+    native_prepare.reset_mock()
+    assert runner.prepare_inputs(*prepare_args) is native_prepare.return_value
+    native_prepare.assert_called_once_with(runner, *prepare_args)
 
     worker = object.__new__(CudaGRWorker)
     worker.vllm_config = SimpleNamespace(is_mm_encoder_only=False)

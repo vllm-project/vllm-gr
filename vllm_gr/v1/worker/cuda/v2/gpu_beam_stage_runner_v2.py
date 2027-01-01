@@ -13,8 +13,11 @@ that surface onto the V2 ModelRunner
 - prefill logits: native ``execute_model`` publishes ``ExecuteModelState``
   carrying ``hidden_states``; logits are computed from
   ``hidden_states[logits_indices]`` (the ``patched_sample_v2`` contract).
-- CPU input fence: not needed — V2 builds a fresh ``InputBatch`` per step and
-  never reuses pinned CPU input buffers across steps.
+- CPU input fence: remains a no-op — V2 builds a fresh ``InputBatch`` per
+  step, and although the GR Prefill fast path reuses a 2-slot pinned ring
+  buffer (``GRPrefillInputBuffers``), each slot's ``h2d_done`` event protects
+  host rewrites while draining the previous execution owner protects GPU
+  readers of the aliased device staging view.
 - native state consumption: the V2 per-step state machine
   (``finish_requests`` → ``free_states`` → ``add_requests`` →
   ``update_requests`` → ``block_tables.apply_staged_writes``), with
@@ -270,8 +273,14 @@ class CudaStageHooksV2(CudaStageHooks):
             if isinstance(manager, GRPrefillCudaGraphManager)
             else nullcontext()
         )
-        with scope:
-            out = original(worker, scheduler_output, *args, **kwargs)
+        runtime = get_v2_runtime(worker)
+        previous_fast_path = runtime.prefill_fast_path_active
+        runtime.prefill_fast_path_active = True
+        try:
+            with scope:
+                out = original(worker, scheduler_output, *args, **kwargs)
+        finally:
+            runtime.prefill_fast_path_active = previous_fast_path
         state = getattr(worker, "execute_model_state", None)
         if out is not None or state is None or state.hidden_states is None:
             raise RuntimeError(
@@ -328,8 +337,11 @@ class CudaStageHooksV2(CudaStageHooks):
         self.worker.execute_model_state = None
 
     def prefill_stage_fence(self) -> None:
-        # V2 prepares a fresh InputBatch per execute_model call; there are no
-        # reused pinned CPU input buffers to fence against.
+        # V2 builds a fresh InputBatch per execute_model call. The GR Prefill
+        # fast path reuses a 2-slot pinned ring buffer, but its per-slot H2D
+        # event protects host rewrites while draining the previous execution
+        # owner protects GPU readers of the device staging view, so no extra
+        # fence is needed here.
         return None
 
     def consume_native_state(self, scheduler_output: Any) -> None:

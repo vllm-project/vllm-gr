@@ -74,9 +74,12 @@ uses its own stream.
 
 The CUDA ModelRunner V2 can update native request state as soon as the first
 Decode layout is ready. Native Prefill builds a fresh `InputBatch` for every
-step, so the native-output fence over Prefill inputs is a no-op. GR Decode
-still reuses two pinned host slots and waits for a slot's previous H2D copy
-when necessary before overwriting it.
+step; although the GR Prefill fast path reuses a two-slot pinned ring buffer,
+each slot's `h2d_done` event protects host rewrites while draining the previous
+execution owner protects GPU readers of the aliased device staging view, so the
+native-output fence over Prefill inputs remains a no-op. GR Decode likewise
+reuses two pinned host slots and waits for a slot's previous H2D copy when
+necessary before overwriting it.
 
 ## Ascend stage execution
 
@@ -143,7 +146,7 @@ and graph execution.
 | --- | --- |
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
-| [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
+| [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Prefill fence remains a no-op (per-slot H2D events guard pinned Prefill rewrites and prior-owner drain protects device views); GR Decode reuses pinned host slots. |
 | [Ascend Beam runner](../../../vllm_gr/platforms/npu/gr/beam/runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
