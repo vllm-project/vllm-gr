@@ -283,12 +283,9 @@ def _plan_first_prefill(
     watermark = 0
     if waiting_count:
         watermark = manager.watermark_blocks if running_ids else static_watermark
-    protected = None
-    if owner.user_kv is not None:
-        # Admission can evict before the scheduling pass acquires its pins.
-        protected = batch.plans[owner.request_ids[0]].retained or owner.user_kv.source
+    source = owner.user_kv.source if owner.user_kv is not None else None
     while batch.required_free_blocks + watermark > pool.get_num_free_blocks():
-        if cache is None or not cache.evict_idle(protected):
+        if cache is None or not cache.evict_idle(source):
             return None
     return batch
 

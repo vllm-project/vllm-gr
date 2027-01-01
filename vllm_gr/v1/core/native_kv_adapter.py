@@ -358,12 +358,15 @@ class NativeKVAdapter:
                     break
         if plan is not None:
             self.failed_prefill = result is None
-            if plan.retained is not None and result is not None:
+            if plan.checkpoint_groups and result is not None:
                 assert user_kv is not None
-                cache.retain(user_kv, plan.retained)
-            elif plan.checkpoint_groups and result is not None:
-                assert user_kv is not None and user_kv.source is None and not user_kv.checkpoints
-                user_kv.checkpoints = reserve_checkpoints(
-                    self.manager, request.request_id, plan.checkpoint_groups, plan.checkpoint_tokens
-                )
+                # Keep the export budget through admission and every allocation retry.
+                # Either can evict the history that would make this export redundant.
+                if not cache.retain_if_covered(user_kv):
+                    user_kv.checkpoints = reserve_checkpoints(
+                        self.manager,
+                        request.request_id,
+                        plan.checkpoint_groups,
+                        plan.checkpoint_tokens,
+                    )
         return result

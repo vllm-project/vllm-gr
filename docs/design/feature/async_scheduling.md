@@ -152,13 +152,13 @@ native prefix caching is on and the last block of each GDN group holds the
 final prompt state. A fresh `populate` Prefill exports the state at the aligned
 history boundary into one extra block per GDN group, without splitting Prefill.
 
-A repeated `populate` runs full Prefill even when the same version already
-has an equal or longer checkpoint. If the active request, including Decode
-lookahead, fits alongside that snapshot, the planner skips the export.
-Admission protects the snapshot from eviction and waits for temporary pressure
-to clear. Allocation pins the snapshot through retirement. Success refreshes
-its LRU position without staging a replacement. If the two cannot coexist
-in the entire pool, the normal eviction and export rules apply.
+A repeated `populate` runs full Prefill. Admission and native allocation
+budget for Decode lookahead and all checkpoint destinations. Both can evict
+idle histories in LRU order, including the previous snapshot. Once allocation
+succeeds, the adapter checks whether the same history version still has an
+equal or longer checkpoint. If so, publication would discard the new export.
+The adapter skips that export and pins the existing history through Worker
+retirement. Success refreshes its LRU position without staging a replacement.
 
 Before dispatch, the adapter checks every group, request ID, token offset and
 destination block against the reservation. Both `reuse` and a `populate`

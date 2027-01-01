@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
@@ -41,8 +41,6 @@ class PrefillPlan:
     epoch: int | None = None
     checkpoint_tokens: int = 0
     checkpoint_groups: tuple[int, ...] = ()
-    # A repeated populate still runs full Prefill. Its saved history is never a hit.
-    retained: _History | None = None
 
     @property
     def query_tokens(self) -> int:
@@ -72,8 +70,6 @@ class PrefillBatch:
             self.query_tokens += plan.query_tokens
             self.new_blocks += plan.new_blocks
             held.update(plan.held_ids)
-            if plan.retained is not None:
-                pins.update((block.block_id, block) for block in plan.retained.blocks)
             if plan.hit is not None:
                 for group in plan.hit.blocks:
                     pins.update((block.block_id, block) for block in group if not block.is_null)
@@ -167,7 +163,7 @@ class PrefillPlanner:
             assert cache is not None
             cache.plan_prefill(history, prompt_tokens)
             hit, computed, _ = cache.computed_blocks(history)
-            plan = self.plan(
+            return self.plan(
                 request_id,
                 prompt_tokens,
                 lookahead,
@@ -177,14 +173,6 @@ class PrefillPlanner:
                 checkpoint_tokens=history.saved_tokens,
                 checkpoint_groups=cache.layout.state_group_ids if history.saved_tokens else (),
             )
-            if plan.checkpoint_groups:
-                # Managed Prefill runs alone. Use total capacity here so transient
-                # pressure cannot downgrade an otherwise retainable checkpoint.
-                previous = cache.covering_history(history)
-                usable = self.manager.block_pool.num_gpu_blocks - 1
-                if previous is not None and plan.native_blocks + len(previous.blocks) <= usable:
-                    return replace(plan, retained=previous, checkpoint_groups=())
-            return plan
         if self.hybrid:
             return self.plan(
                 request_id, prompt_tokens, lookahead, computed_tokens=request.num_computed_tokens

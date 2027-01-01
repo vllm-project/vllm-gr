@@ -152,13 +152,6 @@ class UserKVCache:
             raise ValueError("user_kv history changed without a new history_version")
         return history
 
-    def covering_history(self, state: UserKVSessionState) -> _History | None:
-        """Find the same populate version at an equal or later checkpoint."""
-        previous = self._entries.get(state.key)
-        if previous is not None and previous.covers(state.ref, state.saved_tokens):
-            return previous
-        return None
-
     def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
         history = self._matching_history(state)
         source = (
@@ -182,20 +175,28 @@ class UserKVCache:
 
     def is_current(self, state: UserKVSessionState, plan: PrefillPlan) -> bool:
         """A fresh epoch or a replaced history invalidates an outstanding attempt."""
-        snapshot = plan.retained or plan.source
         return (
             plan.epoch == self.epoch == state.epoch
             and plan.source is state.source
-            and (snapshot is None or self._entries.get(state.key) is snapshot)
+            and (plan.source is None or self._entries.get(state.key) is plan.source)
             and plan.computed_tokens == state.computed_tokens
             and plan.checkpoint_tokens == state.saved_tokens
         )
 
-    def retain(self, state: UserKVSessionState, history: _History) -> None:
-        """Extend the plan's temporary protection through session cleanup."""
+    def retain_if_covered(self, state: UserKVSessionState) -> bool:
+        """Pin the history that publish() would keep after normal allocation."""
+        assert state.ref.operation == "populate"
         assert state.retained is None and state.source is None and not state.checkpoints
+        history = self._entries.get(state.key)
+        if (
+            state.epoch != self.epoch
+            or history is None
+            or not history.covers(state.ref, state.saved_tokens)
+        ):
+            return False
         self.manager.block_pool.touch(history.blocks)
         state.retained = history
+        return True
 
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:

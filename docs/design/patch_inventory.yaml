@@ -199,8 +199,8 @@ patches:
     and epoch before allocation, and retries allocation after idle eviction.
     The manager and group guards installed at Beam session registration persist through async output and free.
     If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
-    Repeated hybrid populate keeps a matching equal or longer checkpoint through retirement
-    when it fits alongside the full request. The adapter omits detached checkpoint reservations.
+    Repeated hybrid populate budgets all exports through allocation and normal LRU eviction.
+    If a matching equal or longer checkpoint survives, the adapter skips the export and pins it through retirement.
     Before managed hybrid Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
     and the scheduler drains the failed session without staging history.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
@@ -230,8 +230,12 @@ patches:
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_native_hybrid_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_cancel_invalid_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_repeated_populate_protects_checkpoint_until_retirement
+  - tests/v1/engine/test_async_scheduling_scheduler.py::test_repeated_populate_preserves_history_selection
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history
-  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_replans_without_losing_the_checkpoint
+  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_preserves_lru
+  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_rechecks_after_allocation_retry
+  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_checks_current_snapshot
+  - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_waits_for_busy_history
   process_roles:
   - engine_core
   target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks,
