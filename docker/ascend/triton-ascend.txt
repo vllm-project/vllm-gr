@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+# CPython 3.12, Linux aarch64. The overlay shares files with upstream Triton.
+triton-ascend==3.6.0.post4 \
+    --hash=sha256:02c4383fe8a74863a7f03eb652ecfef460dd502bd91e60233edca17e8f7f1e2f

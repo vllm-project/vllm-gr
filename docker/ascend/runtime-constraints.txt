@@ -7,4 +7,5 @@ torchvision==0.29.0+cpu
 transformers==5.19.0
 numpy==2.2.6
 triton==3.6.0
-triton-ascend==3.6.0.post2
+triton-ascend==3.6.0.post4
+llnl-hatchet==2026.3.0

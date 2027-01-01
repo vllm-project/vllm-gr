@@ -26,7 +26,7 @@ separates prior hardware results from candidate installation steps.
 | --- | --- |
 | CANN | `9.3.0` |
 | `torch-npu` | `2.14.0` |
-| `triton-ascend` | `3.6.0.post2` |
+| `triton-ascend` | `3.6.0.post4` |
 
 The executable pins live in [platform compatibility checks](../../vllm_gr/platforms/compat.py)
 and the [CUDA requirements](../../requirements/cuda.txt). See the

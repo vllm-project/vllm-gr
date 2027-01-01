@@ -1,12 +1,11 @@
 diff --git a/triton/backends/ascend/utils.py b/triton/backends/ascend/utils.py
 --- a/triton/backends/ascend/utils.py
 +++ b/triton/backends/ascend/utils.py
-@@ -706,6 +706,7 @@
-             cc_cmd += get_backend_func("get_cc_cmd")
-
+@@ -773,5 +773,6 @@
+         cc_cmd.insert(5, f"-I{os.path.dirname(header_path)}")
+     cc_cmd += list(extra_cflags)
      cc_cmd += cann_version_compile_args()
 -    cc_cmd += ["-std=c++17", "-shared", "-fPIC", "-o", so_path]
 +    standard = "-std=c++20" if kernel_launcher == "torch" else "-std=c++17"
 +    cc_cmd += [standard, "-shared", "-fPIC", "-o", so_path]
-
-     result = subprocess.run(cc_cmd, capture_output=True, text=True)
+     return cc_cmd, so_path

@@ -18,9 +18,9 @@ vLLM build dependency alone does not establish that minimum for the
 empty-device runtime. Native Ascend does not load the vLLM-Ascend provider.
 
 The [runtime constraints](../../../docker/ascend/runtime-constraints.txt)
-pin the Python packages. The build installs Triton 3.6.0 followed by
-Triton-Ascend 3.6.0.post2 and provides the xLLM CANN operators and
-`custom_ops_lib` binding.
+pin the Python packages. The build installs Triton 3.6.0 and
+`llnl-hatchet` with its dependencies before Triton-Ascend 3.6.0.post4.
+It also provides the xLLM CANN operators and `custom_ops_lib` binding.
 
 Torch 2.14 requires C++20 for extensions that include its headers.
 The image applies a [Torch launcher patch](../../../docker/ascend/triton-torch-cxx20.patch)
@@ -54,12 +54,24 @@ export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
 python -m pip install -e . --no-build-isolation -c docker/ascend/runtime-constraints.txt
 ```
 
-For an existing environment with an unmodified Triton-Ascend 3.6.0.post2
-overlay, apply the same patch once before launching a worker. Check the
-target environment first and run the cold build test on an assigned NPU.
+For a clean Python 3.12 ARM64 environment with the native prerequisites
+above, use the same installation order as the image. The configured PyPI
+index must serve the [pinned wheel](../../../docker/ascend/triton-ascend.txt).
+The build checks its SHA256. Rebuild environments that still use post2
+to avoid leaving files from the old overlay.
 
 ```bash
-overlay=$(python -c 'from importlib.metadata import distribution; d = distribution("triton-ascend"); assert d.version == "3.6.0.post2"; print(d.locate_file(""))')
+python -I -m pip install -c docker/ascend/runtime-constraints.txt \
+  triton llnl-hatchet pybind11 'pyelftools>=0.29'
+python -I -m pip install --no-deps --only-binary=:all: --require-hashes \
+  -c docker/ascend/runtime-constraints.txt -r docker/ascend/triton-ascend.txt
+```
+
+Apply the patch once to an unmodified post4 overlay, then run the cold
+build test on an assigned NPU.
+
+```bash
+overlay=$(python -c 'from importlib.metadata import distribution; d = distribution("triton-ascend"); assert d.version == "3.6.0.post4"; print(d.locate_file(""))')
 patch_file="$PWD/docker/ascend/triton-torch-cxx20.patch"
 GIT_CEILING_DIRECTORIES="$(dirname "$overlay")" git -C "$overlay" apply "$patch_file"
 python -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin --strict-test-levels \
@@ -89,8 +101,8 @@ are unsupported. The native backend uses XAttention for Beam Decode.
 
 ## Dependency checking on Ascend
 
-The image retains NumPy 2.2.6 for OpenCV. Triton-Ascend 3.6.0.post2
-declares a conflicting NumPy 1.26.4 dependency. The image checks this
-specific exception and fails on other dependency conflicts. Installing
-upstream Triton again can overwrite the Ascend overlay. Verify that
-`triton.backends.backends` contains `ascend` after updating the environment.
+The image keeps NumPy 2.2.6 for OpenCV. Run `python -I -m pip check` in
+the inference environment. The build rejects all dependency conflicts,
+including missing dependencies of the overlay. Installing upstream Triton
+again can overwrite the Ascend overlay. Verify that `triton.backends.backends`
+contains `ascend` after updating the environment.

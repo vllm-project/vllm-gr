@@ -238,17 +238,18 @@ def test_compiler_keeps_live_inputs_without_disk_artifacts(
     assert torch.equal(graph(x), x * 2 + 3)
 
 
-def test_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("overlay", ["3.6.0.post2", "3.6.0.post4"])  # type: ignore[misc]
+def test_compile_factors(monkeypatch: pytest.MonkeyPatch, overlay: str) -> None:
     from vllm_ascend_native.compilation import compiler as compilation
 
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(__version__="2.10.0.post7"))
     monkeypatch.setitem(
         sys.modules, "torch_npu.utils", SimpleNamespace(get_cann_version=lambda _: "9.3.0")
     )
-    monkeypatch.setattr(compilation, "_triton_ascend_version", lambda: "3.6.0.post2")
+    monkeypatch.setattr(compilation, "_triton_ascend_version", lambda: overlay)
     factors = compilation.AscendCompiler().compile_factors(None)
     assert factors["torch_npu"] == "2.10.0.post7"
-    assert factors["triton_ascend"] == "3.6.0.post2"
+    assert factors["triton_ascend"] == overlay
     assert "soc.py" in factors["qkv_fusion_sources"]
     assert factors["cann"] == "9.3.0"
     assert factors["compiler_options"] == compilation.COMPILER_OPTIONS

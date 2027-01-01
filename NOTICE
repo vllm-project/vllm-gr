@@ -279,7 +279,7 @@ vllm_ascend_native/ops/triton/qkv_kernel.py is adapted from
 vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
 (Copyright (c) 2025 Huawei Technologies Co., Ltd., Apache License 2.0):
 https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
-The independent kernel uses the public Triton-Ascend 3.6.0.post2 runtime.
+The independent kernel uses the public Triton-Ascend 3.6.0.post4 runtime.
 
 Static/SuperKernel and Ascend 950 capability integration reference:
 vLLM-Ascend v0.34.0rc1 (Apache License 2.0), compilation/compiler_interface.py,

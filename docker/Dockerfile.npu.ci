@@ -129,18 +129,17 @@ COPY docs/cli/patches/vllm-0.36.0-gr-cli.patch docs/cli/patches/
 COPY tools/packaging/apply_gr_cli_patch.py tools/packaging/
 RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/packaging/apply_gr_cli_patch.py
 
-# Triton-Ascend is an overlay of upstream Triton. Install its compatible
-# dependencies before the overlay, retaining GR's NumPy 2 ABI: the vendor
-# wheel's NumPy 1.26.4 pin conflicts with vLLM 0.36's OpenCV requirement.
+# Resolve the runtime dependencies first. The Ascend wheel must overwrite
+# upstream Triton's files last, and post4 requires Hatchet at runtime.
 RUN --mount=type=cache,target=/root/.cache/pip \
     bash /opt/pip-install.sh python3 -m pip install \
         -c /opt/vllm-native-constraints.txt \
-        triton pybind11 'pyelftools>=0.29' \
+        triton llnl-hatchet pybind11 'pyelftools>=0.29' \
         'pytest>=8.3.2,<9' 'pytest-xdist==3.6.1'
+COPY docker/ascend/triton-ascend.txt /opt/ascend-build/
 RUN --mount=type=cache,target=/root/.cache/pip \
-    env -u PYTHONPATH python3 -m pip install --no-deps \
-        --index-url https://triton-ascend.osinfra.cn/pypi/simple \
-        -c /opt/vllm-native-constraints.txt triton-ascend
+    bash /opt/pip-install.sh python3 -m pip install --no-deps --only-binary=:all: \
+        --require-hashes -c /opt/vllm-native-constraints.txt -r /opt/ascend-build/triton-ascend.txt
 
 # Torch 2.14 headers require C++20. The overlay supplies its own final
 # -std flag, so CXXFLAGS cannot select the standard for these JIT builds.
@@ -150,7 +149,7 @@ from importlib.metadata import distribution
 import subprocess
 
 overlay = distribution("triton-ascend")
-if overlay.version != "3.6.0.post2":
+if overlay.version != "3.6.0.post4":
     raise RuntimeError("Recheck the Torch launcher standard before changing Triton-Ascend")
 subprocess.run(
     ["git", "apply", "/opt/ascend-build/triton-torch-cxx20.patch"],
@@ -164,9 +163,6 @@ RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
 from importlib.metadata import distributions, entry_points, requires, version
 from importlib.util import find_spec
 from pathlib import Path
-import os
-import subprocess
-import sys
 
 from packaging.requirements import Requirement
 import triton
@@ -188,14 +184,9 @@ gr_deps = {r.name.lower().replace('_', '-'): str(r.specifier)
 assert 'vllm-ascend' not in gr_deps
 assert all(gr_deps.get(name) == '==' + pins[name].split('+')[0] for name in ('vllm', 'torch', 'torch-npu'))
 assert triton.__version__ == pins['triton'] and 'ascend' in backends
-env = dict(os.environ)
-env.pop('PYTHONPATH', None)
-check = subprocess.run([sys.executable, '-m', 'pip', 'check'], env=env,
-                       capture_output=True, text=True, check=False)
-allowed = 'triton-ascend 3.6.0.post2 has requirement numpy==1.26.4, but you have numpy 2.2.6.'
-assert check.returncode == 0 or (check.returncode == 1 and check.stdout.strip() == allowed), check.stdout
-print(check.stdout, actual)
+print(actual)
 PY
+RUN python3 -I -m pip check
 
 # CI preloads libjemalloc.so.2. Keep plotting dependencies outside the inference environment.
 # Use the distro interpreter matching python3-venv, independent of inference PATH.
