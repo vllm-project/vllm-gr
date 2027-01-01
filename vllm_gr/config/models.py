@@ -11,6 +11,7 @@ from pathlib import Path
 
 import regex as re
 
+from vllm_gr.config.beam_widths import scalar_candidate_width
 from vllm_gr.config.schema import ConfigFieldSpec
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
@@ -630,9 +631,7 @@ class GRConfig:
         max_width = max(widths)
         # Matching dynamic schedules select candidates per step; a scalar K
         # would instead override request defaults during admission.
-        candidate_capacity = (
-            None if widths == candidates and len(set(widths)) > 1 else max(candidates)
-        )
+        candidate_capacity = scalar_candidate_width(widths, candidates)
         if self.beam_max_width is not None and self.beam_max_width != max_width:
             raise ValueError("beam_max_width conflicts with gr.beam_width")
         if (

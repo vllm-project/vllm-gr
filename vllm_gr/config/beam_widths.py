@@ -28,6 +28,11 @@ def stage_candidate_width(
     return output_width if candidate_width is None else candidate_width
 
 
+def scalar_candidate_width(retained: tuple[int, ...], expanded: tuple[int, ...]) -> int | None:
+    """Scalar K sent on the wire; None when matching dynamic schedules drive it."""
+    return None if retained == expanded and len(set(retained)) > 1 else max(expanded)
+
+
 def per_parent_width_error(
     beam_width: int,
     dynamic_beam_widths: Sequence[int] | None,

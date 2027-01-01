@@ -14,12 +14,18 @@ from dataclasses import dataclass, replace
 from threading import Condition, Lock
 from typing import TYPE_CHECKING, Any, cast
 
+import msgspec
 import torch
 from torch.cuda.streams import Event as CUDAEvent
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.config import resolve_candidate_width
+from vllm_gr.config.beam_widths import (
+    request_width_schedules,
+    scalar_candidate_width,
+    stage_candidate_width,
+)
 from vllm_gr.config.models import (
     ConstraintMode,
     configured_constraint_mode,
@@ -59,6 +65,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     SUPPORTED_BEAM_BATCH_SIZES,
     BeamBatchFailure,
     BeamBatchResult,
+    BeamOutputOptions,
 )
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -98,6 +105,7 @@ from vllm_gr.v1.worker.cuda.gr_inputs import (
 from vllm_gr.v1.worker.cuda.head_projection import (
     SLICE_AUTO,
     ProjectionSliceWorkspace,
+    SliceOrder,
     head_slice_order,
     head_slice_plan,
     project_slices,
@@ -854,13 +862,15 @@ class GPUBeamStageRunner:
 
         return _hidden_logits(self, self._forward_hidden(False))
 
-    def head_slice_cols(self, rows: int) -> int:
+    def head_slice_cols(self, rows: int, *, flash_temperature_ok: bool | None = None) -> int:
         """Vocabulary block width for one selection; 0 means "do not slice"."""
 
         layout = self._head_layout
         if layout is None:
             return 0
-        if self._flash_temperature_ok and self._head_buffers.can_project_wide(rows):
+        if flash_temperature_ok is None:
+            flash_temperature_ok = self._flash_temperature_ok
+        if flash_temperature_ok and self._head_buffers.can_project_wide(rows):
             return 0
         use_slicing, cols = head_slice_plan(
             rows,
@@ -889,6 +899,9 @@ class GPUBeamStageRunner:
         counts: torch.Tensor,
         *,
         decode_step: int | None = None,
+        observe_order: bool = True,
+        warm_flash_fallback: bool = False,
+        flash_enabled: bool | None = None,
     ) -> None:
         """Reduce the LM head one vocabulary block at a time.
 
@@ -916,24 +929,58 @@ class GPUBeamStageRunner:
 
         plan = None
         if decode_step is not None and scratch.select == "flash_sliced":
-            plan = head_slice_order(
-                self.worker.model.lm_head, decode_step, rows, top_k, transposed.shape[1], cols
-            )
+            if observe_order:
+                plan = head_slice_order(
+                    self.worker.model.lm_head,
+                    decode_step,
+                    rows,
+                    top_k,
+                    transposed.shape[1],
+                    cols,
+                )
+            else:
+                # Warmup reads any persisted slice hint without recording dummy
+                # tokens in the serving calibration state on the model's real head.
+                key = (decode_step, rows, top_k, transposed.shape[1], cols)
+                worker = getattr(self, "worker", None)
+                head = getattr(getattr(worker, "model", None), "lm_head", None)
+                cache = getattr(head, "_gr_slice_cache", None) if head is not None else None
+                plan = SliceOrder(key, cache)
         order = plan.order() if plan is not None else None
+        allow_flash = plan is not None and (
+            self._flash_temperature_ok if flash_enabled is None else flash_enabled
+        )
         slices = project_slices(hidden, transposed, buffer, order=order)
         for index, (start, logits) in enumerate(slices):
+            first = index == 0
+            tile_offset = start // LOCAL_TILE_SIZE
+            if first and warm_flash_fallback and allow_flash:
+                # A successful Flash selection returns before the first
+                # streaming kernel. A request whose temperature disables Flash
+                # still needs that FIRST=True specialization, so exercise it
+                # before the Flash-enabled call consumes the tile.
+                stream_slice(
+                    logits,
+                    temperatures,
+                    top_k,
+                    scratch,
+                    rows,
+                    tile_offset=tile_offset,
+                    first=True,
+                    allow_inplace_flash=False,
+                )
             stream_slice(
                 logits,
                 temperatures,
                 top_k,
                 scratch,
                 rows,
-                tile_offset=start // LOCAL_TILE_SIZE,
-                first=index == 0,
-                allow_inplace_flash=plan is not None and self._flash_temperature_ok,
+                tile_offset=tile_offset,
+                first=first,
+                allow_inplace_flash=allow_flash,
             )
         repair_emit(rows, top_k, scratch, *candidates, counts)
-        if plan is not None and order is None:
+        if plan is not None and order is None and observe_order:
             plan.observe(candidates[0], candidates[2])
 
     def _try_transposed_head_logits(self, hidden: torch.Tensor) -> torch.Tensor | None:
@@ -1114,29 +1161,15 @@ class GPUBeamStageRunner:
                         vocab_size = int(self._head_layout[0].shape[1])
                     else:
                         vocab_size = int(model_output.shape[-1])
-                    if (
-                        self.unconstrained_topk_scratch is None
-                        or self.unconstrained_topk_scratch.top_k != layout.candidate_top_k
-                        or self.unconstrained_topk_scratch.vocab_size != vocab_size
-                    ):
-                        selector = self.gr_settings.topk_select
-                        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
-                            selector = "i64"
-                        self.unconstrained_topk_scratch = allocate_unconstrained_topk_scratch(
-                            batch_size=len(self.bindings) * self.beam.state.beam_width,
-                            vocab_size=vocab_size,
-                            top_k=layout.candidate_top_k,
-                            device=device,
-                            keep_limit=self.gr_settings.topk_keep,
-                            select=selector,
-                            flash_logits=self.beam.workspace.flash_logits,
-                        )
+                    scratch = self._unconstrained_scratch(
+                        layout.candidate_top_k, vocab_size, device
+                    )
                     if sliced:
                         self._select_from_hidden_slices(
                             self.hidden,
                             rows,
                             layout.candidate_top_k,
-                            self.unconstrained_topk_scratch,
+                            scratch,
                             candidates,
                             self.counts[:rows],
                             decode_step=m.decode_step,
@@ -1146,7 +1179,7 @@ class GPUBeamStageRunner:
                             logits,
                             self.temperatures[:rows],
                             layout.candidate_top_k,
-                            self.unconstrained_topk_scratch,
+                            scratch,
                             candidates[0],
                             candidates[1],
                             candidates[2],
@@ -1194,6 +1227,9 @@ class GPUBeamStageRunner:
                 self.host_control[slot].copy_(self.device_control[slot], non_blocking=True)
                 self.copy_done[slot].record(self.copy_stream)
         self.hooks.finish_native_output()
+        # The dispatch consumed its native projection; drop the reference so
+        # the next Decode does not hold two [rows, vocab] matrices at once.
+        self.logits = None
         self.pending = None
         return AsyncGPUBeamOutput(self, execution, slot, terminal_payload)
 
@@ -1297,12 +1333,845 @@ class GPUBeamStageRunner:
         if not self.last_work.query():
             torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        # Cached adapters are drained and reused across sessions; drop the
+        # monolithic logits buffer so adapters for other batch sizes do not
+        # retain their own [rows, vocab] allocation between requests.
+        self._head_buffers.release_full()
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
         self.beam.workspace.execution_owner = None
         for member in self.bindings:
             self.worker._beam_sessions.pop(member.native_request_id, None)
+
+    def warmup_postprocess(self) -> None:
+        """Compile persistent Beam postprocess kernels before the first request."""
+        previous = self.previous
+        if previous is None:
+            raise RuntimeError("Beam postprocess warmup requires stage metadata")
+        self._warmup_stage_boundaries(previous)
+        self._warmup_candidates(previous)
+        self._warmup_shorter_budgets(previous)
+        # Populate the reserved candidate workspace once; every Prefill and
+        # Decode launch consumes one of its row slices instead of allocating
+        # transient candidate tensors, whose pointer offsets still match serving.
+        candidates = self._warmup_workspace_candidates()
+        prefill_candidates = tuple(
+            (
+                candidates[0][index : index + 1],
+                candidates[1][index : index + 1],
+                candidates[2][index : index + 1],
+            )
+            for index in range(len(self.beam.runners))
+        )
+        width = int(self.beam.state.beam_width)
+        decode_candidates = tuple(
+            (
+                candidates[0][index * width : (index + 1) * width],
+                candidates[1][index * width : (index + 1) * width],
+                candidates[2][index * width : (index + 1) * width],
+            )
+            for index in range(len(self.beam.runners))
+        )
+        # Run Prefill first so the rows are initialized before Decode input
+        # binding validates them. An uninitialized row sets ERROR_DISPATCH_STATE,
+        # which disables every advance and leaves no completed beam to pack.
+        for runner, runner_candidates in zip(self.beam.runners, prefill_candidates):
+            runner._warmup_prefill(runner_candidates)
+        # Bind each Decode step only after every batch row has advanced through
+        # its predecessor. Serving binds at the same transition, and Triton
+        # specializes integer arguments and WIDTH_BLOCK, so warm every configured
+        # input width for every Decode step.
+        decode_steps = max(self.beam.state.max_new_tokens - 1, 0)
+        bind_widths = self._warmup_decode_bind_widths()
+        for step in range(decode_steps):
+            for bind_width in bind_widths:
+                self._warmup_decode_bind(step, bind_width)
+            # Advance each runner through its Decode steps without resetting,
+            # so the completed beams are still present when final packing warms
+            # its kernels.
+            for runner, runner_candidates in zip(self.beam.runners, decode_candidates):
+                runner._warmup_decode_step(step, runner_candidates)
+        output = self._warmup_final_output(previous)
+        output.warmup(self)
+        if getattr(getattr(output, "layout", None), "fixed_columns", False) is True:
+            # gRPC requests may include parent indices, which disables fixed
+            # columns and launches the length-penalty ranking kernel. Warm that
+            # general layout too; drop the fixed buffer first so the profile
+            # peak is the larger selection scratch, not two payloads at once.
+            del output
+            alternate = self._warmup_final_output(previous, include_parent_beam_indices=True)
+            alternate.warmup(self)
+            del alternate
+        else:
+            del output
+        # A zero length penalty skips the ranking kernel and hands the raw
+        # completed-score rows to the unmasked Top-K. When the capacity is not
+        # a multiple of four, later rows are not 16-byte aligned and compile
+        # their own Top-K variant; warm that alignment through the general
+        # layout while holding a single payload.
+        completed_capacity = getattr(self.beam.state, "completed_capacity", None)
+        if (
+            completed_capacity is not None
+            and len(self.bindings) > 1
+            and int(completed_capacity) % 4 != 0
+        ):
+            zero_penalty = self._warmup_final_output(
+                previous, include_parent_beam_indices=True, length_penalty=0.0
+            )
+            zero_penalty.warmup(self)
+            del zero_penalty
+        # Restore the reset state only after final packing has read the beams.
+        self.beam.warmup_reset()
+
+    def _warmup_shorter_budgets(self, previous: GRStageMetadata, *, launch: bool = True) -> None:
+        """Warm shorter serving budgets (CAPACITY and STEPS specializations).
+
+        Only budgets below the capture budget are covered: the dummy state is
+        intentionally capped at ``_WARMUP_DECODE_STEPS`` so startup memory stays
+        bounded. A first request whose ``max_new_tokens`` exceeds that budget
+        still compiles its own CAPACITY/STEPS/MAX_TOKENS specializations.
+        """
+        if self.backend is not None:
+            # Constraint tables require exactly CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            # tokens, so the shorter serving budgets are unreachable.
+            return
+        state = self.beam.state
+        if not hasattr(state, "completed_capacity") or state.device.type != "cuda":
+            return
+        max_tokens = int(state.max_new_tokens)
+        if max_tokens <= 1:
+            return
+        width = int(state.beam_width)
+        candidate_width = int(state.candidate_width)
+        result_width = int(self._warmup_result_width())
+        length_penalty = float(previous.beam_params.length_penalty)
+        for short_tokens in range(1, max_tokens):
+            capacity = candidate_width + (short_tokens - 1) * width * candidate_width
+            if launch:
+                self._warmup_short_validate(short_tokens, capacity)
+            self._warmup_short_output(
+                short_tokens, capacity, result_width, length_penalty, launch=launch
+            )
+            if launch:
+                self._warmup_short_reset(short_tokens, capacity)
+
+    def _warmup_short_validate(self, short_tokens: int, capacity: int) -> None:
+        from vllm.triton_utils import triton
+
+        from vllm_gr.ops.cuda import beam_state as beam_state_ops
+
+        state = self.beam.state
+        width = int(state.beam_width)
+        block = triton.next_power_of_2(width)
+        # The warmup geometry describes ``short_tokens``, so feed the kernel a
+        # matching max-token scalar instead of the capture budget held by the
+        # real state. It is a runtime scalar (not specialized), but keeping the
+        # inputs consistent avoids a latent trap if anyone asserts warmup output.
+        batch_size = len(self.beam.runners)
+        short_limits = torch.full(
+            (batch_size,), short_tokens, dtype=torch.int32, device=state.device
+        )
+        for runner in self.beam.runners:
+            short_max = short_limits[runner.state_index : runner.state_index + 1]
+            s, w = runner._state, runner._scratch
+            calls = [(1, True, False)]
+            if short_tokens >= 2:
+                calls.append((width, False, True))
+            if short_tokens >= 3:
+                calls.append((width, False, False))
+            for rows, prefill, final_decode in calls:
+                beam_state_ops._validate_step_kernel[(1,)](
+                    s["is_initialized"],
+                    s["is_finished"],
+                    s["error_code"],
+                    s["num_generated_tokens"],
+                    s["num_decode_steps"],
+                    short_max,
+                    s["num_completed"],
+                    w["row_counts"],
+                    w["row_errors"],
+                    w["row_valid_counts"],
+                    w["row_offsets"],
+                    w["execute"],
+                    w["reorder"],
+                    w["next_completed"],
+                    ROWS=rows,
+                    BLOCK=block,
+                    CAPACITY=capacity,
+                    KV_CAPACITY=runner._kv_capacity,
+                    PREFILL=prefill,
+                    FINAL_DECODE=final_decode,
+                )
+
+    def _warmup_short_output(
+        self,
+        short_tokens: int,
+        capacity: int,
+        result_width: int,
+        length_penalty: float,
+        *,
+        launch: bool = True,
+    ) -> None:
+        from vllm.triton_utils import triton
+
+        from vllm_gr.ops.cuda import beam_state as beam_state_ops
+        from vllm_gr.ops.cuda.beam_selection import (
+            _hierarchical_topk_out,
+            allocate_beam_selection_scratch,
+        )
+        from vllm_gr.v1.worker.cuda.beam_final_output import (
+            _CONTROL_WORDS,
+            _PayloadLayout,
+        )
+
+        state = self.beam.state
+        width = int(state.beam_width)
+        candidate_width = int(state.candidate_width)
+        batch_size = len(self.bindings)
+        device = state.device
+        selected = self.tokens.view(-1)[:result_width]
+        # A short request allocates its history and completed arrays with the
+        # short strides; warming from the capture's longer buffers would leave
+        # the second request's pointer-alignment specialization cold. Use
+        # short-stride buffers to mirror serving.
+        history_tokens = torch.empty(
+            (batch_size, short_tokens, width), dtype=torch.int32, device=device
+        )
+        history_parents = torch.empty(
+            (batch_size, short_tokens, width), dtype=torch.int32, device=device
+        )
+        completed_tokens = torch.empty((batch_size, capacity), dtype=torch.int32, device=device)
+        completed_scores = torch.empty((batch_size, capacity), dtype=torch.float32, device=device)
+        completed_parents = torch.empty((batch_size, capacity), dtype=torch.int32, device=device)
+        completed_lengths = torch.empty((batch_size, capacity), dtype=torch.int32, device=device)
+        completed_reasons = torch.empty((batch_size, capacity), dtype=torch.int32, device=device)
+        for fixed in (True, False):
+            # Warm the terminal hierarchical Top-K for the shorter budget too:
+            # its capacity differs between the fixed and general layouts, so a
+            # one-token request otherwise compiles a new local Top-K variant.
+            selection_capacity = min(capacity, width * candidate_width) if fixed else capacity
+            selection_scratch = allocate_beam_selection_scratch(
+                1, 1, selection_capacity, result_width, device
+            )
+            zero_score = torch.zeros((1, 1), dtype=torch.float32, device=device)
+            selection_scores = torch.zeros(
+                (1, selection_capacity), dtype=torch.float32, device=device
+            )
+            if launch:
+                _hierarchical_topk_out(
+                    zero_score,
+                    selection_scores,
+                    None,
+                    1,
+                    1,
+                    selection_capacity,
+                    result_width,
+                    selection_scratch,
+                )
+                # The fixed layout and a zero length penalty pass the raw
+                # completed-score rows to the unmasked Top-K. Short budgets
+                # allocate those rows with the short stride, so a row whose
+                # pointer is not 16-byte aligned needs its own variant.
+                for request_index in range(batch_size):
+                    row_scores = completed_scores[request_index : request_index + 1]
+                    if row_scores.data_ptr() % 16 == selection_scores.data_ptr() % 16:
+                        continue
+                    row_scores.zero_()
+                    _hierarchical_topk_out(
+                        zero_score,
+                        row_scores,
+                        None,
+                        1,
+                        1,
+                        selection_capacity,
+                        result_width,
+                        selection_scratch,
+                    )
+                    break
+            layout_width = result_width if fixed else width
+            layout = _PayloadLayout.create(
+                layout_width, short_tokens, batch_size, fixed_columns=fixed
+            )
+            output = torch.empty(layout.size, dtype=torch.int32, device=device)
+            ranking = (
+                None if fixed else torch.empty((1, capacity), dtype=torch.float32, device=device)
+            )
+            if launch:
+                for request_index in range(batch_size):
+                    if ranking is not None:
+                        beam_state_ops._rank_final_beams_kernel[((capacity + 255) // 256,)](
+                            completed_scores[request_index : request_index + 1],
+                            completed_lengths[request_index],
+                            completed_reasons[request_index],
+                            0,
+                            ranking,
+                            CAPACITY=capacity,
+                            MAX_TOKENS=short_tokens,
+                            length_penalty=length_penalty,
+                            BLOCK=256,
+                        )
+                    member_offset = _CONTROL_WORDS + request_index * layout.member_stride
+                    beam_state_ops._pack_final_beams_kernel[(result_width,)](
+                        selected,
+                        state.num_completed[request_index : request_index + 1],
+                        completed_tokens[request_index],
+                        completed_scores[request_index],
+                        completed_parents[request_index],
+                        completed_lengths[request_index],
+                        completed_reasons[request_index],
+                        history_tokens[request_index],
+                        history_parents[request_index],
+                        output[member_offset:],
+                        WIDTH=width,
+                        STEPS=short_tokens,
+                        RESULT_WIDTH=result_width,
+                        ROW_STRIDE=layout.row_stride,
+                        ROW_BLOCK=triton.next_power_of_2(2 * short_tokens),
+                        FIXED_COLUMNS=fixed,
+                    )
+
+    def _warmup_short_reset(self, short_tokens: int, capacity: int) -> None:
+        from vllm_gr.ops.cuda import beam_state as beam_state_ops
+
+        state = self.beam.state
+        width = int(state.beam_width)
+        batch_size = len(self.bindings)
+        excluded = {
+            "sequence",
+            "beam_scores",
+            "max_new_tokens_tensor",
+            "stop_token_ids",
+            "num_stop_tokens",
+            "ignore_stop_tokens",
+        }
+        rows: list[tuple[torch.Tensor, int, bool]] = []
+        decision = state.decision
+        if len(self.beam.runners) == 1:
+            runner = self.beam.runners[0]
+            for name, value in runner._state.items():
+                if name in excluded:
+                    continue
+                if name in ("history_token_ids", "history_parent_ids"):
+                    size = short_tokens * width
+                elif name.startswith("completed_"):
+                    size = capacity
+                else:
+                    size = int(value.numel())
+                rows.append((value, size, name == "completed_scores"))
+            for value in (decision.sequence, decision.beam_scores, decision.group_token_num):
+                sliced = value[runner.state_index]
+                rows.append((sliced, int(sliced.numel()), False))
+        else:
+            for name, value in vars(state).items():
+                if not isinstance(value, torch.Tensor) or name in excluded:
+                    continue
+                sliced = value[:batch_size]
+                if not sliced.is_contiguous():
+                    return
+                if name in ("history_token_ids", "history_parent_ids"):
+                    size = batch_size * short_tokens * width
+                elif name.startswith("completed_"):
+                    size = batch_size * capacity
+                else:
+                    size = int(sliced.numel())
+                rows.append((sliced, size, name == "completed_scores"))
+            for value in (decision.sequence, decision.beam_scores, decision.group_token_num):
+                sliced = value[:batch_size]
+                if not sliced.is_contiguous():
+                    return
+                rows.append((sliced, int(sliced.numel()), False))
+        tensors = tuple(row[0] for row in rows)
+        sizes = tuple(row[1] for row in rows)
+        starts = [0]
+        for size in sizes:
+            starts.append(starts[-1] + (size + 255) // 256)
+        beam_state_ops._reset_session_state_kernel[(starts[-1],)](
+            tensors,
+            sizes,
+            tuple(starts),
+            tuple(row[2] for row in rows),
+            BLOCK=256,
+            num_warps=4,
+        )
+
+    def _warmup_workspace_candidates(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Populate the reserved candidate workspace once for all warmup launches."""
+        candidate_width = int(self.tokens.shape[1])
+        pattern = torch.arange(candidate_width, dtype=torch.int32, device=self.tokens.device)
+        self.tokens.copy_(pattern.unsqueeze(0).expand_as(self.tokens))
+        self.scores.zero_()
+        self.valid.fill_(True)
+        return self.tokens, self.scores, self.valid
+
+    def _configured_width_schedule(
+        self,
+    ) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None, int | None]:
+        """Request width defaults derived from the configured deployment schedule."""
+        options = self.gr_settings
+        widths = getattr(options, "beam_width", None)
+        candidates = getattr(options, "candidate_width", None)
+        if not widths or not candidates:
+            return None, None, None
+        retained = tuple(int(width) for width in widths)
+        expanded = tuple(int(width) for width in candidates)
+        dynamic, per_parent = request_width_schedules(retained, expanded)
+        if per_parent is not None and per_parent == dynamic:
+            per_parent = None
+        scalar_k = scalar_candidate_width(retained, expanded)
+        return dynamic, per_parent, scalar_k
+
+    def _warmup_candidate_geometries(
+        self,
+    ) -> tuple[tuple[bool, int, int, int | None], ...]:
+        """Reachable (Prefill, rows, K, decode_step) stage shapes.
+
+        The Decode step is part of the slice-order cache key, so distinct steps
+        must be exercised even when their rows and K match.
+        """
+        batch_size = len(self.bindings)
+        state = self.beam.state
+        workspace_k = int(self.tokens.shape[1])
+        dynamic, per_parent, scalar_k = self._configured_width_schedule()
+        decode_steps = max(int(state.max_new_tokens) - 1, 0)
+        if dynamic is None and per_parent is None:
+            prefill = (True, batch_size, workspace_k, None)
+            if getattr(self.gr_settings, "topk_select", None) == "flash_sliced":
+                # The slice-order cache key includes the Decode step, so warm
+                # each step even though the fixed rows and K are identical.
+                decodes = tuple(
+                    (False, batch_size * int(state.beam_width), workspace_k, step)
+                    for step in range(decode_steps)
+                )
+            else:
+                decodes = ((False, batch_size * int(state.beam_width), workspace_k, 0),)
+            return (prefill, *decodes)
+        output0 = int(dynamic[0]) if dynamic is not None else int(state.beam_width)
+        k0 = stage_candidate_width(output0, scalar_k, per_parent, 0)
+        stages: list[tuple[bool, int, int, int | None]] = [(True, batch_size, int(k0), None)]
+        schedule = dynamic if dynamic is not None else per_parent
+        assert schedule is not None
+        for stage_index in range(1, len(schedule)):
+            if stage_index > decode_steps:
+                break
+            if dynamic is not None:
+                input_width = int(dynamic[stage_index - 1])
+                output_width = int(dynamic[stage_index])
+            else:
+                input_width = output_width = int(state.beam_width)
+            top_k = stage_candidate_width(output_width, scalar_k, per_parent, stage_index)
+            stages.append((False, batch_size * input_width, int(top_k), stage_index - 1))
+        return tuple(stages)
+
+    def _warmup_decode_bind_widths(self) -> tuple[int, ...]:
+        """Configured Decode input widths plus the fixed startup width."""
+        from vllm_gr.v1.worker.gr_context import _get_gr_config
+
+        state_width = int(self.beam.state.beam_width)
+        dynamic, _, _ = self._configured_width_schedule()
+        widths: list[int] = []
+        if dynamic is not None:
+            for width in dynamic[:-1]:
+                value = int(width)
+                if value not in widths:
+                    widths.append(value)
+        # Requests shaped by an extra startup-captured graph width run Decode
+        # at that width, so its bind specialization must be warm as well.
+        for width in _get_gr_config(self.worker).beam_graph_widths or ():
+            value = int(width)
+            if value not in widths:
+                widths.append(value)
+        if state_width not in widths:
+            widths.append(state_width)
+        return tuple(widths)
+
+    def _warmup_prepared_for_width(
+        self, prepared: PreparedGRInputs, step: int, width: int
+    ) -> PreparedGRInputs:
+        """Prepared metadata whose Decode view consumes ``width`` parent rows."""
+        current = BeamBatchExecutionView.from_stage_metadata(prepared.metadata)
+        if current.input_width == width:
+            return prepared
+        m = prepared.metadata
+        params = m.beam_params
+        max_tokens = int(params.max_tokens)
+        widths = (
+            list(params.dynamic_beam_widths)
+            if params.dynamic_beam_widths is not None
+            else [int(params.beam_width)] * max_tokens
+        )
+        if len(widths) < max_tokens:
+            widths.extend([int(params.beam_width)] * (max_tokens - len(widths)))
+        widths = widths[:max_tokens]
+        widths[step] = int(width)
+        beam_params = msgspec.structs.replace(params, dynamic_beam_widths=tuple(widths))
+        metadata = replace(
+            m,
+            stage_index=step + 1,
+            decode_step=step,
+            beam_params=beam_params,
+        )
+        view = BeamBatchExecutionView.from_stage_metadata(metadata)
+        if isinstance(prepared, PreparedGRInputs):
+            return PreparedGRInputs(
+                metadata,
+                prepared.binding,
+                prepared.staging_slot,
+                prepared.layout,
+                view,
+            )
+        return replace(prepared, metadata=metadata, batch_view=view)
+
+    def profile_final_output_scratch(self) -> None:
+        """Allocate the capture-path buffers during profiling without JIT.
+
+        Actual capture builds a temporary ``GPUBeamFinalOutput`` and warms the
+        unconstrained Top-K path; mirroring both allocations here keeps the
+        profiled peak memory equal to the capture peak the KV budget is sized
+        against, without compiling any kernel.
+        """
+        previous = self.previous
+        if previous is None:
+            raise RuntimeError("Final output scratch allocation requires stage metadata")
+        # Mirror admit(): the final output's ranking and selection buffers are
+        # allocated before Prefill, so they are still live when Decode allocates
+        # logits. Hold the larger general-layout output across candidate and
+        # short-budget profiling so the profiled peak covers that simultaneity.
+        output = self._warmup_final_output(previous)
+        if getattr(getattr(output, "layout", None), "fixed_columns", False) is True:
+            del output
+            output = self._warmup_final_output(previous, include_parent_beam_indices=True)
+        self._warmup_candidates(previous, launch=False)
+        self._warmup_shorter_budgets(previous, launch=False)
+
+    def _warmup_final_output(
+        self,
+        previous: GRStageMetadata,
+        *,
+        include_parent_beam_indices: bool = False,
+        length_penalty: float | None = None,
+    ) -> GPUBeamFinalOutput:
+        capture_options = previous.output_options
+        options = BeamOutputOptions(
+            num_return_sequences=self._warmup_result_width(),
+            include_stop_token=capture_options.include_stop_token,
+            include_cumulative_logprob=capture_options.include_cumulative_logprob,
+            include_parent_beam_indices=include_parent_beam_indices,
+        )
+        params = previous.beam_params
+        if length_penalty is not None:
+            params = msgspec.structs.replace(params, length_penalty=length_penalty)
+        return GPUBeamFinalOutput(self, self.bindings, params, options)
+
+    def _warmup_result_width(self) -> int:
+        """Effective return width a default request resolves to at this deployment."""
+        configured = self.gr_settings.result_width
+        if configured is None:
+            return int(self.beam.state.beam_width)
+        return int(configured)
+
+    def _warmup_stage_boundaries(self, previous: GRStageMetadata) -> None:
+        """Compile the fused stage-boundary helpers the capture path bypasses."""
+        state = self.beam.state
+        batch_size = len(self.bindings)
+        # Device control rows are padded to 16 bytes, so production slots share
+        # one Triton pointer specialization. Warm each alignment a slot can
+        # present once; a packed layout would still cover both.
+        warmed: set[int] = set()
+        for slot in range(self.device_control.shape[0]):
+            control = self.device_control[slot, 0]
+            alignment = control.data_ptr() % 16
+            if alignment in warmed:
+                continue
+            warmed.add(alignment)
+            snapshot_admit_control_cuda(state.num_generated_tokens, control, batch_size)
+            prepare_prefill_stage_cuda(
+                num_generated=state.num_generated_tokens,
+                control=control,
+                temperatures=self.temperatures,
+                prefixes=self.prefixes,
+                batch_size=batch_size,
+                temperature=float(previous.beam_params.temperature),
+            )
+            write_stage_control_cuda(
+                state.num_generated_tokens,
+                state.is_finished,
+                state.error_code,
+                control,
+                batch_size,
+            )
+
+    def _warmup_decode_bind(self, step: int, width: int | None = None) -> None:
+        """Bind Decode inputs for ``step`` at a configured input width."""
+        prepared = getattr(self, "prepared", None)
+        if prepared is None or getattr(self, "metadata", None) is None:
+            return
+        if width is not None and width != int(self.beam.state.beam_width):
+            prepared = self._warmup_prepared_for_width(prepared, step, width)
+        bind_device_inputs(prepared, self, decode_step=step)
+
+    def _warmup_probe(
+        self, rows: int, layout: tuple[torch.Tensor, torch.Event], device: torch.device
+    ) -> torch.Tensor | None:
+        probe = torch.zeros((rows, int(layout[0].shape[0])), dtype=layout[0].dtype, device=device)
+        return probe if projection_accepts(probe, layout[0]) else None
+
+    def _warmup_logits_width(self, vocab_size: int) -> int:
+        """Native padded vocabulary width that serving logits retain as row stride."""
+        head = getattr(getattr(self.worker, "model", None), "lm_head", None)
+        if head is not None:
+            padded = getattr(head, "num_embeddings_padded", None)
+            if type(padded) is int and padded >= vocab_size:
+                return padded
+        try:
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                DEFAULT_VOCAB_PADDING_SIZE,
+                pad_vocab_size,
+            )
+        except ImportError:
+            return vocab_size
+        padding = getattr(head, "padding_size", DEFAULT_VOCAB_PADDING_SIZE)
+        if type(padding) is not int or padding <= 0:
+            padding = DEFAULT_VOCAB_PADDING_SIZE
+        return max(int(pad_vocab_size(vocab_size, padding)), vocab_size)
+
+    def _warmup_candidate_outputs(
+        self, rows: int, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Contiguous output views for one warmup geometry, reusing reserved storage."""
+
+        def view(base: torch.Tensor) -> torch.Tensor:
+            if tuple(base.shape) == (rows, top_k):
+                return base
+            flat = base.view(-1)
+            count = rows * top_k
+            if count <= flat.numel():
+                return flat[:count].view(rows, top_k)
+            return torch.empty((rows, top_k), dtype=base.dtype, device=base.device)
+
+        counts = self.counts[:rows]
+        if counts.shape[0] != rows:
+            flat_counts = self.counts.view(-1)
+            counts = (
+                flat_counts[:rows]
+                if rows <= flat_counts.numel()
+                else torch.empty((rows,), dtype=self.counts.dtype, device=self.counts.device)
+            )
+        return view(self.tokens), view(self.scores), view(self.valid), counts
+
+    def _warmup_candidates(self, previous: GRStageMetadata, *, launch: bool = True) -> None:
+        """Compile (or only allocate) the unconstrained vocabulary Top-K path."""
+        if self.backend is not None:
+            return
+        state = self.beam.state
+        device = state.device
+        layout = self._head_layout
+        temperature = float(previous.beam_params.temperature)
+        unit_temperature = temperature in (0, 1)
+        flash_temperature_ok = unit_temperature or 0 <= temperature <= 1
+        logits_dtype = (
+            getattr(self.worker.model_config, "head_dtype", None) or self.worker.model_config.dtype
+        )
+        dynamic_schedule, per_parent_schedule, _ = self._configured_width_schedule()
+        profile_dynamic = not launch and (
+            dynamic_schedule is not None or per_parent_schedule is not None
+        )
+        profile_candidates: dict[
+            tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        # Prefill consumes one row per request and always uses the full-vocabulary
+        # path (``execute`` clears ``self.hidden`` for Prefill). Decode consumes
+        # one row per parent Beam and may slice. Warm each configured stage with
+        # the deployed (rows, K) geometry while Forward capture stays full-width.
+        for prefill, rows, top_k, decode_step in self._warmup_candidate_geometries():
+            hidden: torch.Tensor | None = None
+            cols = 0
+            if not prefill and self._head_slice_request and layout is not None:
+                cols = self.head_slice_cols(rows)
+                if cols:
+                    hidden = self._warmup_probe(rows, layout, device)
+            if hidden is not None and layout is not None:
+                if profile_dynamic:
+                    self._profile_dynamic_candidates(rows, top_k, device, profile_candidates)
+                scratch = self._unconstrained_scratch(top_k, int(layout[0].shape[1]), device)
+                self._active_slice_cols = cols
+                if launch:
+                    outputs = self._warmup_candidate_outputs(rows, top_k)
+                    self._select_from_hidden_slices(
+                        hidden,
+                        rows,
+                        top_k,
+                        scratch,
+                        outputs[:3],
+                        outputs[3],
+                        decode_step=decode_step,
+                        observe_order=False,
+                        warm_flash_fallback=True,
+                    )
+                else:
+                    # Mirror the slice tile the capture path holds alongside
+                    # the retained Top-K scratch without launching a GEMM.
+                    self._head_buffers.slice_buffer(rows, cols)
+                self._active_slice_cols = 0
+            else:
+                vocab_size = int(self.worker.model_config.get_vocab_size())
+                fallback_cols = 0
+                if (
+                    not prefill
+                    and self._head_slice_request
+                    and layout is not None
+                    and self._head_buffers.can_project_wide(rows)
+                ):
+                    # A valid temperature outside Flash support disables Flash
+                    # Wide and falls back to vocabulary slicing for this shape.
+                    fallback_cols = self.head_slice_cols(rows, flash_temperature_ok=False)
+                if not prefill and layout is not None and self._head_buffers.can_project_wide(rows):
+                    # Wide Decode projects directly into the reserved shared
+                    # buffer; reuse it instead of allocating a second full matrix.
+                    logits = self._head_buffers.full_buffer(rows)
+                    if logits is None:
+                        raise RuntimeError("Flash Wide logits storage is unavailable")
+                    logits.zero_()
+                else:
+                    padded_width = self._warmup_logits_width(vocab_size)
+                    logits = torch.zeros((rows, padded_width), dtype=logits_dtype, device=device)
+                    if padded_width != vocab_size:
+                        logits = logits[:, :vocab_size]
+                # Mirror sample(): the dynamic candidate buffers are allocated
+                # while logits is live, before the Top-K scratch is rebuilt.
+                if profile_dynamic:
+                    self._profile_dynamic_candidates(rows, top_k, device, profile_candidates)
+                scratch = self._unconstrained_scratch(top_k, vocab_size, device)
+                if launch:
+                    outputs = self._warmup_candidate_outputs(rows, top_k)
+                    unconstrained_topk_out(
+                        logits,
+                        self.temperatures[:rows],
+                        top_k,
+                        scratch,
+                        outputs[0],
+                        outputs[1],
+                        outputs[2],
+                        outputs[3],
+                        unit_temperature=unit_temperature,
+                        allow_scaled_flash=flash_temperature_ok,
+                    )
+                    selector = getattr(scratch, "select", None) or getattr(
+                        self.gr_settings, "topk_select", None
+                    )
+                    if selector == "flash" and unit_temperature:
+                        # Regular Flash skips the local kernel on unit
+                        # temperatures. A valid non-unit temperature falls back
+                        # to the local kernel with a per-row temperature count,
+                        # so warm that fallback for every eligible Flash shape,
+                        # not only single-row Prefill.
+                        unconstrained_topk_out(
+                            logits,
+                            self.temperatures[:rows],
+                            top_k,
+                            scratch,
+                            outputs[0],
+                            outputs[1],
+                            outputs[2],
+                            outputs[3],
+                            unit_temperature=False,
+                            allow_scaled_flash=flash_temperature_ok,
+                        )
+                    if (
+                        selector == "flash_wide"
+                        and unit_temperature
+                        and not prefill
+                        and not fallback_cols
+                    ):
+                        # Flash Wide disables scaled Flash for a non-unit
+                        # temperature, falling back to full-vocabulary i64
+                        # selection on the shared wide buffer even when slicing
+                        # is disabled. Warm that fallback so a first warm
+                        # request adds no variants.
+                        unconstrained_topk_out(
+                            logits,
+                            self.temperatures[:rows],
+                            top_k,
+                            scratch,
+                            outputs[0],
+                            outputs[1],
+                            outputs[2],
+                            outputs[3],
+                            unit_temperature=False,
+                            allow_scaled_flash=False,
+                        )
+                    if fallback_cols and layout is not None:
+                        probe = self._warmup_probe(rows, layout, device)
+                        if probe is not None:
+                            self._active_slice_cols = fallback_cols
+                            self._select_from_hidden_slices(
+                                probe,
+                                rows,
+                                top_k,
+                                scratch,
+                                outputs[:3],
+                                outputs[3],
+                                decode_step=decode_step,
+                                observe_order=False,
+                                warm_flash_fallback=False,
+                                flash_enabled=False,
+                            )
+                            self._active_slice_cols = 0
+                elif fallback_cols and layout is not None:
+                    probe = self._warmup_probe(rows, layout, device)
+                    self._head_buffers.slice_buffer(rows, fallback_cols)
+                    _ = probe
+                elif fallback_cols:
+                    self._head_buffers.slice_buffer(rows, fallback_cols)
+                # Drop the monolithic logits before the next geometry allocates
+                # its own, so consecutive full-vocabulary Decode steps never hold
+                # two [rows, vocab] matrices at once.
+                del logits
+        self._head_buffers.release_slice()
+        self._head_buffers.release_full()
+        self._active_slice_cols = 0
+
+    def _profile_dynamic_candidates(
+        self,
+        rows: int,
+        top_k: int,
+        device: torch.device,
+        cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> None:
+        """Retain the candidate tensors ``GPUDynamicBeam.candidate_buffers`` caches."""
+        key = (rows, top_k)
+        if key in cache:
+            return
+        cache[key] = (
+            torch.empty(key, dtype=torch.int32, device=device),
+            torch.empty(key, dtype=torch.float32, device=device),
+            torch.empty(key, dtype=torch.bool, device=device),
+        )
+
+    def _unconstrained_scratch(
+        self, top_k: int, vocab_size: int, device: torch.device
+    ) -> UnconstrainedTopKScratch:
+        selector = self.gr_settings.topk_select
+        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
+            selector = "i64"
+        flash_logits = self.beam.workspace.flash_logits
+        key = (top_k, vocab_size, selector, self.gr_settings.topk_keep, id(flash_logits))
+        scratch = self.unconstrained_topk_scratch
+        if scratch is None or getattr(self, "_unconstrained_scratch_key", None) != key:
+            scratch = allocate_unconstrained_topk_scratch(
+                batch_size=len(self.bindings) * self.beam.state.beam_width,
+                vocab_size=vocab_size,
+                top_k=top_k,
+                device=device,
+                keep_limit=self.gr_settings.topk_keep,
+                select=selector,
+                flash_logits=flash_logits,
+            )
+            self.unconstrained_topk_scratch = scratch
+            self._unconstrained_scratch_key = key
+        return scratch
 
 
 # The upstream base is intentionally outside the explicit mypy boundary.
@@ -1545,6 +2414,19 @@ def get_stage_runner(
         and not resources_match
     ):
         raise ValueError("captured Beam resource addresses or layouts changed")
+    # Startup capture persists the key its Decode graphs were captured against.
+    # Adapter eviction (OOM/exception) clears `existing` but leaves the live
+    # graph bindings, so the address check must still fire on the next admission
+    # even though the drained owner is gone.
+    if for_startup_capture:
+        worker._gr_captured_resource_key = resource_key
+    if (
+        existing is None
+        and has_live_graphs
+        and getattr(worker, "_gr_captured_resource_key", None) is not None
+        and worker._gr_captured_resource_key != resource_key
+    ):
+        raise ValueError("captured Beam resource addresses or layouts changed")
     # The graph captures the adapter's fixed Forward and attention buffers,
     # not the request-local Beam state or its effective token budget.
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (
@@ -1630,18 +2512,43 @@ def get_stage_runner(
         existing.beam.reset_for_session()
         state = existing.beam.state
     else:
-        state = BeamSearchState(
-            context.decision,
-            beam_width=m.beam_params.beam_width,
-            max_new_tokens=m.beam_params.max_tokens,
-            stop_token_ids=m.beam_params.stop_token_ids,
-            ignore_stop_tokens=m.beam_params.ignore_stop_tokens,
-            # Completed-result storage is sized from the engine's K (W when K
-            # is unset): the widest candidate row any stage can produce.  With
-            # K unset the view's ``candidate_top_k`` is only this stage's output
-            # width, which would undersize a schedule that widens later.
-            candidate_width=candidate_width,
-        )
+        if existing is not None and (
+            reuse_adapter or cache_cleared or existing not in cache.values()
+        ):
+            # Retire the drained adapter's old state only when this adapter is
+            # being reused or discarded. A cached adapter for another batch
+            # stays live so it can be restored on the next switch.
+            existing.beam = None
+            existing.constraint_steps = None
+        try:
+            state = BeamSearchState(
+                context.decision,
+                beam_width=m.beam_params.beam_width,
+                max_new_tokens=m.beam_params.max_tokens,
+                stop_token_ids=m.beam_params.stop_token_ids,
+                ignore_stop_tokens=m.beam_params.ignore_stop_tokens,
+                # Completed-result storage is sized from the engine's K (W when K
+                # is unset): the widest candidate row any stage can produce.  With
+                # K unset the view's ``candidate_top_k`` is only this stage's output
+                # width, which would undersize a schedule that widens later.
+                candidate_width=candidate_width,
+            )
+        except torch.OutOfMemoryError:
+            torch.accelerator.empty_cache()
+            if existing is not None:
+                if getattr(worker, "_gr_gpu_stage_runner", None) is existing:
+                    worker._gr_gpu_stage_runner = None
+                cache.pop(view.batch_size, None)
+            raise
+        except Exception:
+            # Any failure after the old state was dropped leaves a partially
+            # reset adapter; evict it the same way so a later request constructs
+            # a fresh owner instead of tripping over the missing state.
+            if existing is not None:
+                if getattr(worker, "_gr_gpu_stage_runner", None) is existing:
+                    worker._gr_gpu_stage_runner = None
+                cache.pop(view.batch_size, None)
+            raise
     if hooks_type.uses_shared_worker_inputs:
         _prune_shared_stage_pools(worker, context, view)
     elif (

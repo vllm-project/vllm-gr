@@ -142,6 +142,19 @@ def _get_sliced_head(
     return lm_head._sliced_proxy
 
 
+def _aligned_contiguous(logits: torch.Tensor) -> torch.Tensor:
+    """Return contiguous logits whose base pointer satisfies Triton's 16-byte specialization.
+
+    A single-row vocabulary slice is already contiguous while retaining the
+    weight-slice offset, so it would otherwise compile a separate unaligned
+    specialization instead of reusing the prewarmed constraint Top-K kernel.
+    """
+    logits = logits.contiguous()
+    if logits.data_ptr() % 16 == 0:
+        return logits
+    return logits.clone()
+
+
 def compute_sliced_logits(
     hidden_states: torch.Tensor,
     lm_head: Any,
@@ -196,7 +209,7 @@ def compute_sliced_logits(
                 rank_start, rank_end = get_rank_vocab_bounds(lm_head)
                 start = max(offset, rank_start) - rank_start
                 end = max(start, min(offset + slice_size, rank_end) - rank_start)
-            return full_logits[..., start:end].contiguous()
+            return _aligned_contiguous(full_logits[..., start:end])
         return full_logits
 
     rank_start, rank_end = get_rank_vocab_bounds(lm_head)
@@ -232,6 +245,8 @@ def compute_sliced_logits(
 
     if lm_head._sliced_need_crop and logits is not None and logits.numel() > 0:
         # Canonical constraint backends require contiguous [rows, vocab] logits.
-        logits = logits[..., lm_head._sliced_rel_start : lm_head._sliced_rel_end].contiguous()
+        logits = _aligned_contiguous(
+            logits[..., lm_head._sliced_rel_start : lm_head._sliced_rel_end]
+        )
 
     return logits

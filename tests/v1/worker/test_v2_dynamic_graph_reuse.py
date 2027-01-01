@@ -402,6 +402,7 @@ def test_v2_startup_precaptures_beam_graph_widths_matrix_and_tracks_shape_failur
         allow_eager_fallback: bool,
         width: int | None = None,
         radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        warmup_postprocess: bool = True,
     ) -> str | None:
         assert hooks_type is CudaStageHooksV2
         captured_calls.append((batch_size, width))
@@ -496,6 +497,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         allow_eager_fallback: bool,
         width: int | None = None,
         radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        warmup_postprocess: bool = True,
     ) -> str | None:
         assert width is None
         fixed_calls.append(batch_size)
@@ -536,6 +538,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         allow_eager_fallback: bool,
         width: int | None = None,
         radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        warmup_postprocess: bool = True,
     ) -> str | None:
         dynamic_calls.append((batch_size, width))
         effective_width = 16 if width is None else width
@@ -575,6 +578,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         allow_eager_fallback: bool,
         width: int | None = None,
         radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        warmup_postprocess: bool = True,
     ) -> str:
         effective_width = 16 if width is None else width
         return f"unsupported B={batch_size} W={effective_width}"
@@ -631,6 +635,7 @@ def test_v2_decode_logits_refuses_silent_recapture_for_missing_startup_shape(
         allow_eager_fallback: bool,
         width: int | None = None,
         radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        warmup_postprocess: bool = True,
     ) -> str | None:
         effective_width = 16 if width is None else width
         return "shape (2, 8) unsupported" if (batch_size, effective_width) == (2, 8) else None
@@ -1312,3 +1317,72 @@ def test_get_stage_runner_rejects_kv_replacement_with_live_graphs_after_eager_fa
     )
     assert replacement is not adapter
     assert context.registry.num_active_sessions == 1
+
+
+def test_get_stage_runner_rejects_kv_replacement_after_adapter_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The captured KV address check survives adapter eviction (``existing`` -> None)."""
+    import vllm_gr.v1.worker.cuda.gpu_beam_stage_runner as runner_mod
+
+    cfg = GRConfig(
+        beam_graph_enabled=True,
+        beam_worker_decision=True,
+        beam_max_width=10,
+        beam_max_decode_steps=3,
+        beam_graph_widths=(9, 8, 7, 6, 5, 4, 3),
+        constraint=ConstraintConfig(mode=ConstraintMode.NONE),
+        deployment=DeploymentOptions(beam_batch_sizes=(1,)),
+    )
+    worker, context, workspace = _stage_runner_harness(monkeypatch, cfg, max_width=10)
+
+    def make_scheduled(widths: tuple[int, ...] | None) -> SimpleNamespace:
+        m = replace(
+            _decode_metadata(
+                batch_size=1,
+                max_width=10,
+                dynamic_widths=widths,
+                stage_index=0,
+                decode_step=None,
+            ),
+            kind=GRStageKind.PREFILL,
+            input_device_state=None,
+            kv_blocks=None,
+        )
+        scheduled = SimpleNamespace(num_scheduled_tokens=dict.fromkeys(m.request_ids, 7))
+        setattr(scheduled, GR_STAGE_OUTPUT_ATTR, {m.session_id: m})
+        return scheduled
+
+    # Startup capture records the key its graphs were captured against.
+    runner_mod.get_stage_runner(
+        worker, make_scheduled(None), hooks_type=CudaStageHooksV2, for_startup_capture=True
+    )
+    assert getattr(worker, "_gr_captured_resource_key", None) is not None
+
+    # The graph is captured after the startup owner was built.
+    worker._beam_decode_graph = SimpleNamespace(
+        _bindings={BeamDecodeGraphSignature(1, width, width): () for width in range(3, 11)}
+    )
+
+    def evict() -> None:
+        # Mirror the OOM/exception handler: drop the drained owner but keep the
+        # live Decode graph bindings.
+        worker._gr_gpu_stage_runner = None
+        context._gr_execution_owner = None
+        workspace.execution_owner = None
+        context.registry.num_active_sessions = 0
+        worker._beam_sessions.clear()
+
+    evict()
+
+    # With the original KV address, a fresh admission recovers cleanly.
+    runner_mod.get_stage_runner(worker, make_scheduled(None), hooks_type=CudaStageHooksV2)
+    assert context.registry.num_active_sessions == 1
+    evict()
+
+    # A replaced KV address is rejected even though `existing` was evicted.
+    context.pools[0].unshared_key = context.pools[0].unshared_key.clone()
+    with pytest.raises(ValueError, match="resource addresses or layouts changed"):
+        runner_mod.get_stage_runner(worker, make_scheduled(None), hooks_type=CudaStageHooksV2)
+    assert context.registry.num_active_sessions == 0
+    assert worker._beam_sessions == {}

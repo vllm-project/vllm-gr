@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    runtime_constraint_table,
+)
 from vllm_gr.logger import init_logger
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchParams,
@@ -43,6 +47,22 @@ def _ordered_capture_shapes(
     )
 
 
+# The dummy capture state is sized by its decode budget, so it is capped at
+# the phases postprocess warmup covers (Prefill, non-final and final Decode)
+# instead of following gr.max_decode_steps, which is a serving ceiling. Both
+# profiling and actual capture share this budget so their peak memory matches.
+_WARMUP_DECODE_STEPS = 3
+
+
+def _decode_budget(cfg: Any) -> int:
+    """Bounded Decode budget for the startup capture's dummy Beam state."""
+    ceiling = int(cfg.beam_max_decode_steps)
+    table = runtime_constraint_table(cfg)
+    if table is not None and table.enabled:
+        return min(ceiling, int(CONSTRAINT_TABLE_MAX_DECODE_STEPS))
+    return min(ceiling, _WARMUP_DECODE_STEPS)
+
+
 def _capture_batches(
     worker: Any,
     batches: tuple[int, ...],
@@ -50,6 +70,7 @@ def _capture_batches(
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
     log_radix_summary: bool = True,
+    warmup_postprocess: bool = True,
 ) -> dict[int, str]:
     from vllm_gr.v1.worker.gr_context import _get_gr_config
 
@@ -64,6 +85,7 @@ def _capture_batches(
         hooks_type=hooks_type,
         allow_eager_fallback=allow_eager_fallback,
         log_radix_summary=log_radix_summary,
+        warmup_postprocess=warmup_postprocess,
     )
     return failures
 
@@ -77,6 +99,7 @@ def _capture_batch_shapes(
     hooks_type: CudaStageHooksType,
     allow_eager_fallback: bool,
     log_radix_summary: bool = True,
+    warmup_postprocess: bool = True,
 ) -> tuple[dict[int, str], dict[tuple[int, int], str]]:
     from vllm_gr.v1.attention.backends.beam_prefix_calibrate import (
         ensure_prefix_calibration,
@@ -98,14 +121,20 @@ def _capture_batch_shapes(
                 hooks_type=hooks_type,
                 allow_eager_fallback=allow_eager_fallback,
                 radix_capture_rows=radix_capture_rows,
+                warmup_postprocess=warmup_postprocess,
             )
         else:
+            # Extra graph widths capture their own Decode graph but reuse the
+            # fixed-width postprocess warmup from the max-width shape. Skipping
+            # the warmup here also avoids driving GPUDynamicBeam.pack_final with
+            # a still-uninitialized dynamic state.
             error = _capture_batch(
                 worker,
                 batch,
                 hooks_type=hooks_type,
                 allow_eager_fallback=allow_eager_fallback,
                 width=width,
+                warmup_postprocess=False,
             )
         if error is not None:
             shape_failures[(batch, width)] = error
@@ -137,6 +166,7 @@ def _capture_batch(
     allow_eager_fallback: bool,
     width: int | None = None,
     radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+    warmup_postprocess: bool = True,
 ) -> str | None:
     """Capture the explicit batch selected by the V2 entry point."""
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeCaptureUnsupported
@@ -161,11 +191,17 @@ def _capture_batch(
     request_ids = (
         (name,) if batch_size == 1 else tuple(f"{name}_{index}" for index in range(batch_size))
     )
+    budget = _decode_budget(cfg)
     beam_params = (
-        BeamBatchParams(max_width, 2, 0.0, (), True)
+        BeamBatchParams(max_width, budget, 0.0, (), True)
         if capture_width == max_width
         else BeamBatchParams(
-            max_width, 2, 0.0, (), True, dynamic_beam_widths=(capture_width, capture_width)
+            max_width,
+            budget,
+            0.0,
+            (),
+            True,
+            dynamic_beam_widths=(capture_width,) * budget,
         )
     )
     m = GRStageMetadata(
@@ -243,6 +279,10 @@ def _capture_batch(
                         # Batch sizes reuse workspace rows, and a later batch
                         # can successfully retry a previously refused capture.
                         radix_capture_rows[id(workspace), row] = row in workspace.radix_graphs
+            if warmup_postprocess:
+                owner.warmup_postprocess()
+            else:
+                owner.profile_final_output_scratch()
         finally:
             done = torch.Event()
             done.record()

@@ -16,8 +16,10 @@ import triton
 
 from vllm_gr.ops.cuda import beam_state as beam_state_ops
 from vllm_gr.ops.cuda.beam_selection import (
+    BeamSelectionScratch,
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
+    beam_selection_scratch_slots,
 )
 from vllm_gr.ops.cuda.beam_state import FINISH_STOP
 from vllm_gr.v1.beam.batch_contracts import (
@@ -209,13 +211,7 @@ class GPUBeamFinalOutput:
             self._ranking_scores = torch.empty(
                 (1, state.completed_capacity), dtype=torch.float32, device=state.device
             )
-            self._selection = allocate_beam_selection_scratch(
-                1,
-                1,
-                state.completed_capacity,
-                state.beam_width,
-                state.device,
-            )
+            self._selection: BeamSelectionScratch | None = None
         self.host_numpy = self.host.numpy()
         self.pack_ready = torch.Event()
         self.ready = torch.Event()
@@ -257,12 +253,41 @@ class GPUBeamFinalOutput:
                 runner.session._state.prefix_len
                 for runner in getattr(owner.beam, "runners", (owner.beam,))
             )
+            self._ensure_selection(owner)
             self._result: BeamBatchResult | None = None
             self._enqueued = False
             self._delivered = False
             self._aborted = False
             self._done_recorded = False
             self._control_embedded = False
+
+    def _selection_capacity(self, state: Any) -> int:
+        capacity = int(state.completed_capacity)
+        if self.layout.fixed_columns:
+            # Fixed-length packing only considers the last step's fanout.
+            capacity = min(capacity, int(state.beam_width) * int(state.candidate_width))
+        return capacity
+
+    def _ensure_selection(self, owner: GPUBeamStageRunner) -> None:
+        state = owner.beam.state
+        capacity = self._selection_capacity(state)
+        result_width = int(self.options.num_return_sequences)
+        required_slots = beam_selection_scratch_slots(1, capacity, result_width)
+        selection = self._selection
+        if selection is not None and selection.local_scores.shape[1] >= required_slots:
+            return
+        # Release the previous session's scratch before growing, so the old
+        # buffers do not overlap the larger allocation at peak memory.
+        self._selection = None
+        selection = None
+        with torch.inference_mode(False):
+            self._selection = allocate_beam_selection_scratch(
+                1,
+                1,
+                capacity,
+                result_width,
+                state.device,
+            )
 
     def is_compatible(self, owner: GPUBeamStageRunner) -> bool:
         state = owner.beam.state
@@ -307,26 +332,25 @@ class GPUBeamFinalOutput:
         if getattr(owner, "dynamic", None) is not None:
             owner.dynamic.pack_final(self)
         else:
+            selection = self._selection
+            if selection is None:
+                raise RuntimeError("Final output selection scratch was not initialized")
             for request_index, binding in enumerate(self.bindings):
                 row = binding.state_row
                 ranking_scores = state.completed_scores[row : row + 1]
-                capacity = state.completed_capacity
-                if self.layout.fixed_columns:
-                    # Nothing finished before the last step. Its maximum fanout
-                    # bounds the pool, and the full-length penalty ratio is one.
-                    capacity = min(capacity, state.beam_width * state.candidate_width)
-                elif self.length_penalty != 0:
+                capacity = self._selection_capacity(state)
+                if not self.layout.fixed_columns and self.length_penalty != 0:
                     beam_state_ops._rank_final_beams_kernel[
                         (triton.cdiv(state.completed_capacity, 256),)
                     ](
                         ranking_scores,
                         state.completed_lengths[row],
                         state.completed_finish_reasons[row],
+                        int(self.prompt_lengths[request_index]),
                         self._ranking_scores,
                         CAPACITY=state.completed_capacity,
-                        PROMPT_LENGTH=self.prompt_lengths[request_index],
                         MAX_TOKENS=state.max_new_tokens,
-                        LENGTH_PENALTY=self.length_penalty,
+                        length_penalty=self.length_penalty,
                         BLOCK=256,
                     )
                     ranking_scores = self._ranking_scores
@@ -338,7 +362,7 @@ class GPUBeamFinalOutput:
                     1,
                     capacity,
                     result_width,
-                    self._selection,
+                    selection,
                 )
                 member_offset = _CONTROL_WORDS + request_index * self.layout.member_stride
                 beam_state_ops._pack_final_beams_kernel[(result_width,)](
@@ -382,6 +406,15 @@ class GPUBeamFinalOutput:
                 return False
             self._enqueue(owner, control)
             return self._enqueued and self._control_embedded
+
+    def warmup(self, owner: GPUBeamStageRunner) -> None:
+        """Compile final selection and packing kernels for this owner's batch."""
+        with self._lock:
+            if self._enqueued or self._delivered or self._aborted:
+                return
+            self._enqueue(owner)
+            self.ready.synchronize()
+            self._delivered = True
 
     def wait_embedded_control(self) -> list[int]:
         """Wait once for the terminal payload and return its control header."""

@@ -213,7 +213,9 @@ class GRInputBuffers:
         }
 
 
-def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
+def bind_device_inputs(
+    prepared: PreparedGRInputs, owner: Any, *, decode_step: int | None = None
+) -> None:
     """Read the predecessor's device state on the compute stream, without D2H."""
     m = prepared.metadata
     bindings = prepared.binding if isinstance(prepared.binding, tuple) else (prepared.binding,)
@@ -224,7 +226,7 @@ def bind_device_inputs(prepared: PreparedGRInputs, owner: Any) -> None:
         )
     state = owner.beam.state
     rows = owner.state_rows
-    step = m.decode_step
+    step = m.decode_step if decode_step is None else decode_step
     if step is None:
         raise ValueError("Asynchronous scheduling device binding requires Decode metadata")
     width = BeamBatchExecutionView.from_stage_metadata(m).input_width

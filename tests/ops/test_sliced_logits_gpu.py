@@ -100,6 +100,31 @@ def test_quantization_group_alignment() -> None:
     assert torch.allclose(sliced_logits, expected_slice_logits, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_single_row_crop_keeps_aligned_pointer() -> None:
+    # A single-row crop is contiguous without copying and retains the weight
+    # slice offset; the constraint backend must still see an aligned pointer so
+    # it reuses the prewarmed Triton specialization.
+    hidden_dim = 64
+    full_vocab_size = 50000
+    unaligned_offset = 20013
+    slice_size = 24000
+    lm_head = MockLMHead(full_vocab_size, hidden_dim, bias=False)
+    hidden_states = torch.randn(1, hidden_dim)
+    sliced_logits = compute_sliced_logits(
+        hidden_states=hidden_states,
+        lm_head=lm_head,
+        embedding_bias=None,
+        offset=unaligned_offset,
+        slice_size=slice_size,
+        quant_group_size=128,
+    )
+    assert sliced_logits is not None
+    assert sliced_logits.shape == (1, slice_size)
+    assert sliced_logits.is_contiguous()
+    assert sliced_logits.data_ptr() % 16 == 0
+
+
 class MockTPHead(nn.Module):  # type: ignore[misc]
     """Simulates a shard of lm_head.weight for a specific TP rank."""
 

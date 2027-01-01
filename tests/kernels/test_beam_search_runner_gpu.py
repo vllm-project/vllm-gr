@@ -1277,3 +1277,153 @@ def test_beam_search_runner_vec4_device_steps_and_rebind_slot():
         assert torch.equal(pool.unshared_key[1], exp_k1)
         assert torch.equal(pool.unshared_value[1], exp_v1)
     runner.end_session()
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_warmup_postprocess_restores_reset_state():
+    runner = _runtime(width=4, steps=3, ignore=True)
+    state = runner.state
+    runner.warmup_postprocess()
+    assert int(state.num_generated_tokens[0]) == 0
+    assert int(state.num_decode_steps[0]) == 0
+    assert not bool(state.is_initialized[0])
+    assert not bool(state.is_finished[0])
+    assert int(state.error_code[0]) == 0
+    assert not bool(state.active_mask[0].any())
+    assert bool(torch.isneginf(state.completed_scores[0]).all())
+    assert not bool(state.sequence[0].any())
+    tokens, scores, mask = _gpu([[1, 2, 3, 4]], [[-0.1, -0.2, -0.3, -0.4]])
+    runner.initialize_from_prefill(tokens, scores, mask)
+    assert int(state.num_generated_tokens[0]) == 1
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_warmup_advance_drives_valid_final_step_for_long_budget():
+    runner = _runtime(width=4, steps=4, ignore=True)
+    state = runner.state
+    runner._warmup_advance()
+    assert int(state.error_code[0]) == 0
+    assert int(state.num_completed[0]) > 0
+    assert int(state.num_generated_tokens[0]) == 4
+    runner._reset_device_state()
+    assert int(state.num_generated_tokens[0]) == 0
+    assert not bool(state.is_initialized[0])
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_rank_final_beams_kernel_takes_runtime_prompt_length():
+    from vllm_gr.ops.cuda import beam_state as beam_state_ops
+
+    device = torch.device("cuda")
+    capacity = 8
+    scores = torch.linspace(-1.0, -0.5, capacity, device=device, dtype=torch.float32)
+    lengths = torch.arange(1, capacity + 1, device=device, dtype=torch.int32)
+    reasons = torch.zeros(capacity, device=device, dtype=torch.int32)
+
+    def rank(prompt: int) -> torch.Tensor:
+        out = torch.empty(capacity, device=device, dtype=torch.float32)
+        beam_state_ops._rank_final_beams_kernel[(1,)](
+            scores,
+            lengths,
+            reasons,
+            prompt,
+            out,
+            CAPACITY=capacity,
+            MAX_TOKENS=3,
+            length_penalty=1.0,
+            BLOCK=256,
+        )
+        return out
+
+    short_prompt = rank(1)
+    long_prompt = rank(1024)
+    torch.accelerator.synchronize()
+    assert not torch.equal(short_prompt, long_prompt)
+    for prompt, got in ((1, short_prompt), (1024, long_prompt)):
+        ratio = float(prompt + 3) / (prompt + lengths).to(torch.float32)
+        want = scores * torch.exp(torch.log(ratio) * 1.0)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+        # The full-length candidate keeps its original score for every prompt.
+        assert got[2].item() == scores[2].item()
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_final_output_sizes_selection_scratch_for_dynamic_width_fixed_columns():
+    width, candidate_width, steps, result_width = 384, 256, 2, 256
+    runner = _runtime(width=width, steps=steps, ignore=True, candidate_width=candidate_width)
+    initial = _gpu([np.arange(candidate_width)], np.zeros((1, candidate_width)))
+    last = _gpu(
+        np.arange(width * candidate_width).reshape(width, candidate_width) + 1000,
+        np.zeros((width, candidate_width), dtype=np.float32),
+    )
+    runner.initialize_from_prefill(*initial)
+    runner.advance(*last, final_decode=True)
+    assert int(runner.state.error_code[0]) == 0
+    assert bool(runner.state.is_finished[0])
+
+    binding = SimpleNamespace(state_row=0, item_index=0, session_id="s", native_request_id="r")
+    owner = SimpleNamespace(beam=runner, last_work=torch.Event(), copy_stream=torch.cuda.Stream())
+    owner.last_work.record()
+    params = BeamBatchParams(width, steps, 0.0, (), True)
+    options = BeamOutputOptions(result_width, False, True, False)
+    output = GPUBeamFinalOutput(owner, binding, params, options)
+    result = materialize_beam_result(output.consume(owner))
+    assert output.layout.fixed_columns
+    assert result.failure is None
+    assert len(result.output.items[0].sequences) == result_width
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("state_index", [0, 1])
+@torch.inference_mode()
+def test_warmup_prefill_uses_batched_mask_offset(state_index, monkeypatch):
+    runner = _runtime(width=4, steps=3, batch=2, state_index=state_index, candidate_width=4)
+    captured_mask: list[torch.Tensor] = []
+    captured_prefill: list[bool] = []
+
+    def record(token_ids, logprobs, valid_mask, *, prefill, final_decode=False):
+        captured_mask.append(valid_mask)
+        captured_prefill.append(prefill)
+
+    monkeypatch.setattr(runner, "_advance", record)
+    runner._warmup_prefill()
+    assert captured_prefill == [True]
+    assert tuple(captured_mask[0].shape) == (1, 4)
+    # Serving slices the shared (B, K) boolean mask at row ``state_index``, so
+    # the row's base pointer sits ``state_index * K`` bytes past 16-byte
+    # alignment. The warmup must reproduce that offset, not a freshly aligned row.
+    top_k = runner.workspace.key.top_k
+    assert captured_mask[0].data_ptr() % 16 == (state_index * top_k) % 16
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("state_index", [0, 1])
+@torch.inference_mode()
+def test_warmup_decode_uses_batched_mask_offset(state_index, monkeypatch):
+    # W=K=2 makes the second request's boolean mask sit 4 bytes past 16-byte
+    # alignment; W=K=4 would hide the offset.
+    width = candidate_width = 2
+    runner = _runtime(
+        width=width,
+        steps=3,
+        batch=2,
+        state_index=state_index,
+        candidate_width=candidate_width,
+    )
+    captured_mask: list[torch.Tensor] = []
+    captured_final: list[bool] = []
+
+    def record(token_ids, logprobs, valid_mask, *, prefill, final_decode=False):
+        captured_mask.append(valid_mask)
+        captured_final.append(final_decode)
+
+    monkeypatch.setattr(runner, "_advance", record)
+    runner._warmup_decode()
+    assert captured_final == [False, True]
+    assert all(tuple(mask.shape) == (width, candidate_width) for mask in captured_mask)
+    offset = (state_index * width * candidate_width) % 16
+    assert all(mask.data_ptr() % 16 == offset for mask in captured_mask)

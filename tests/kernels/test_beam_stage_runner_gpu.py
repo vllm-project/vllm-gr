@@ -40,6 +40,7 @@ from vllm_gr.v1.beam.dispatch import (
     GR_STAGE_OUTPUT_ATTR,
     GR_WORKER_RESULT_ATTR,
     GRDeviceStateRef,
+    GRStageKind,
 )
 from vllm_gr.v1.worker import gr_context as _gr_context
 from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
@@ -306,6 +307,9 @@ def test_decode_stages_sample_k_candidates_per_row_when_k_differs_from_w(
         owner.logits = torch.zeros((1 if stage == 0 else 4, 6), dtype=torch.float16, device="cuda")
         # Consume each stage before the next admit: the runner has two slots.
         output = owner.sample().get_output()
+        # The consumed projection is released so the next Decode does not hold
+        # two [rows, vocab] matrices at once.
+        assert owner.logits is None
         results.append(getattr(output, GR_WORKER_RESULT_ATTR)["session-0"])
     assert requested == [(1, candidate_width), (4, candidate_width), (4, candidate_width)]
     assert [result.stage_index for result in results] == list(range(n))
@@ -1325,3 +1329,342 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     hp.close_head_slice_workspace(runner)
     restored = SliceOrderCache(head._gr_slice_cache.directory)
     assert restored.lookup((0, 1, 1, 32768, 16384)) == 1
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 2])
+@torch.inference_mode()
+def test_stage_warmup_binds_after_prefill_and_packs_completed_beams(batch, monkeypatch):
+    worker = admission_worker(dtype=torch.float16, max_rows=batch * 4)
+    if batch == 1:
+        m = metadata()
+    else:
+        m = replace(
+            metadata(),
+            num_prompt_tokens=12,
+            request_ids=("session-0", "session-0:1"),
+            num_prompt_tokens_by_request=(7, 5),
+            kv_blocks=((11,), (21,)),
+        )
+    scheduled = dispatch(m)
+    if batch == 2:
+        scheduled.num_scheduled_tokens["session-0:1"] = 5
+    owner = get_stage_runner(
+        worker, scheduled, hooks_type=CudaStageHooksV2, for_startup_capture=True
+    )
+    owner.previous = m
+    decode = replace(
+        m,
+        kind=GRStageKind.DECODE,
+        stage_index=1,
+        decode_step=0,
+        is_last_stage=True,
+        input_device_state=GRDeviceStateRef(m.session_id, 0),
+        output_device_state=GRDeviceStateRef(m.session_id, 1),
+        kv_blocks=((0,),) * batch,
+    )
+    owner.prepared = owner.prepare_cpu(decode, 0)
+    owner._bind_attention(decode)
+
+    state = owner.beam.state
+    from vllm_gr.v1.worker.cuda import gr_inputs as gr_inputs_module
+
+    binding_calls: list[tuple[int, int]] = []
+    original_bind_cuda = gr_inputs_module.bind_device_inputs_cuda
+
+    def record_bind_cuda(*args, **kwargs):
+        binding_calls.append((int(kwargs["step"]), int(kwargs["columns"])))
+        return original_bind_cuda(*args, **kwargs)
+
+    monkeypatch.setattr(gr_inputs_module, "bind_device_inputs_cuda", record_bind_cuda)
+    captured: dict[str, torch.Tensor] = {}
+    original_reset = owner.beam.warmup_reset
+
+    def recording_reset():
+        # Capture the state packing just read, before the reset clears it.
+        captured["error_code"] = state.error_code[:batch].clone()
+        captured["num_completed"] = state.num_completed[:batch].clone()
+        captured["num_generated"] = state.num_generated_tokens[:batch].clone()
+        original_reset()
+
+    monkeypatch.setattr(owner.beam, "warmup_reset", recording_reset)
+    owner.warmup_postprocess()
+
+    assert binding_calls == [(0, 1), (1, 2)]
+    assert captured["error_code"].tolist() == [0] * batch
+    assert all(value > 0 for value in captured["num_completed"].tolist())
+    assert captured["num_generated"].tolist() == [m.beam_params.max_tokens] * batch
+
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_stage_warmup_covers_unaligned_zero_penalty_raw_score_rows(monkeypatch):
+    from vllm_gr.v1.worker.cuda import beam_final_output as final_output
+
+    batch = 2
+    worker = admission_worker(dtype=torch.float16, max_rows=batch * 4)
+    config = worker.vllm_config._vllm_gr_parsed_config
+    worker.vllm_config._vllm_gr_parsed_config = replace(config, beam_candidate_width=3)
+    m = replace(
+        metadata(),
+        num_prompt_tokens=12,
+        request_ids=("session-0", "session-0:1"),
+        num_prompt_tokens_by_request=(7, 5),
+        kv_blocks=((11,), (21,)),
+    )
+    scheduled = dispatch(m)
+    scheduled.num_scheduled_tokens["session-0:1"] = 5
+    owner = get_stage_runner(
+        worker, scheduled, hooks_type=CudaStageHooksV2, for_startup_capture=True
+    )
+    owner.previous = m
+    decode = replace(
+        m,
+        kind=GRStageKind.DECODE,
+        stage_index=1,
+        decode_step=0,
+        is_last_stage=True,
+        input_device_state=GRDeviceStateRef(m.session_id, 0),
+        output_device_state=GRDeviceStateRef(m.session_id, 1),
+        kv_blocks=((0,),) * batch,
+    )
+    owner.prepared = owner.prepare_cpu(decode, 0)
+    owner._bind_attention(decode)
+    state = owner.beam.state
+    assert state.candidate_width == 3
+    assert state.completed_capacity == 27
+    alignments = []
+    original = final_output._hierarchical_topk_out
+
+    def record(cumulative, top_logprobs, *args, **kwargs):
+        alignments.append(top_logprobs.data_ptr() % 16)
+        return original(cumulative, top_logprobs, *args, **kwargs)
+
+    monkeypatch.setattr(final_output, "_hierarchical_topk_out", record)
+    owner.warmup_postprocess()
+    # Two ranked (aligned) rows, then the zero-penalty raw rows: row 0 is
+    # aligned and row 1 sits at 27 * 4 bytes, i.e. 12 mod 16.
+    assert alignments == [0, 0, 0, 12]
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.mark.l2
+def test_warmup_short_output_covers_unaligned_raw_score_rows(monkeypatch):
+    from vllm_gr.ops.cuda import beam_selection
+
+    device = torch.device("cuda")
+    owner = GPUBeamStageRunner.__new__(GPUBeamStageRunner)
+    owner.beam = SimpleNamespace(
+        state=SimpleNamespace(
+            device=device,
+            beam_width=4,
+            candidate_width=3,
+            num_completed=torch.zeros(2, dtype=torch.int32, device=device),
+        )
+    )
+    owner.bindings = (object(), object())
+    owner.tokens = torch.zeros((2, 3), dtype=torch.int32, device=device)
+    alignments = []
+    original = beam_selection._hierarchical_topk_out
+
+    def record(*args, **kwargs):
+        alignments.append(args[1].data_ptr() % 16)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(beam_selection, "_hierarchical_topk_out", record)
+    # short_tokens=2, K=3, W=4: capacity = 3 + 1 * 4 * 3 = 15. Row 1 sits at
+    # 15 * 4 bytes, i.e. 12 mod 16, so it needs its own pointer variant.
+    owner._warmup_short_output(2, 15, 4, 1.0, launch=True)
+    assert alignments == [0, 12, 0, 12]
+    torch.accelerator.synchronize(device)
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_release_drops_retained_full_logits():
+    owner = runtime(unconstrained=True)
+    owner._head_buffers.full = torch.empty((4, 16), dtype=torch.float16, device="cuda")
+    assert owner._head_buffers.full is not None
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+    assert owner._head_buffers.full is None
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_warmup_slice_order_does_not_touch_head_calibration(tmp_path):
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import allocate_mcap_topk_scratch
+    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+
+    rows, hidden_size, vocab, cols = 2, 8, 2048, 1024
+    device = torch.device("cuda")
+    weight = torch.zeros((hidden_size, vocab), dtype=torch.bfloat16, device=device)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    layout = (weight, ready)
+    head = SimpleNamespace(_gr_slice_cache=SliceOrderCache(tmp_path))
+    owner = SimpleNamespace(
+        worker=SimpleNamespace(model=SimpleNamespace(lm_head=head)),
+        _head_layout=layout,
+        _head_buffers=_HeadLogits(layout, device),
+        _active_slice_cols=cols,
+        _flash_temperature_ok=True,
+        temperatures=torch.ones(rows, device=device),
+    )
+    hidden = torch.zeros((rows, hidden_size), dtype=weight.dtype, device=device)
+    scratch = allocate_mcap_topk_scratch(rows, vocab, 1, device, select="flash_sliced")
+    candidates = tuple(
+        torch.empty((rows, 1), device=device, dtype=dtype)
+        for dtype in (torch.int32, torch.float32, torch.bool)
+    )
+    counts = torch.empty(rows, device=device, dtype=torch.int32)
+    with (
+        patch.object(stage_runner, "stream_slice", lambda *args, **kwargs: None),
+        patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None),
+    ):
+        stage_runner.GPUBeamStageRunner._select_from_hidden_slices(
+            owner,
+            hidden,
+            rows,
+            1,
+            scratch,
+            candidates,
+            counts,
+            decode_step=0,
+            observe_order=False,
+            warm_flash_fallback=True,
+        )
+    # Warmup must not create a plan or leave a pending calibration sample on
+    # the model head used by serving requests.
+    assert not hasattr(head, "_gr_slice_orders")
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_warmup_slice_order_reads_cached_hint_without_calibration(tmp_path):
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import allocate_mcap_topk_scratch
+    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+
+    rows, hidden_size, vocab, cols = 2, 8, 2048, 1024
+    device = torch.device("cuda")
+    weight = torch.zeros((hidden_size, vocab), dtype=torch.bfloat16, device=device)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    layout = (weight, ready)
+    cache = SliceOrderCache(tmp_path)
+    key = (0, rows, 1, vocab, cols)
+    cache.hints["-".join(map(str, key))] = 1
+    head = SimpleNamespace(_gr_slice_cache=cache)
+    owner = SimpleNamespace(
+        worker=SimpleNamespace(model=SimpleNamespace(lm_head=head)),
+        _head_layout=layout,
+        _head_buffers=_HeadLogits(layout, device),
+        _active_slice_cols=cols,
+        _flash_temperature_ok=True,
+        temperatures=torch.ones(rows, device=device),
+    )
+    hidden = torch.zeros((rows, hidden_size), dtype=weight.dtype, device=device)
+    scratch = allocate_mcap_topk_scratch(rows, vocab, 1, device, select="flash_sliced")
+    candidates = tuple(
+        torch.empty((rows, 1), device=device, dtype=dtype)
+        for dtype in (torch.int32, torch.float32, torch.bool)
+    )
+    counts = torch.empty(rows, device=device, dtype=torch.int32)
+    offsets: list[int] = []
+
+    def record_stream(*args, **kwargs):
+        offsets.append(int(kwargs["tile_offset"]))
+
+    with (
+        patch.object(stage_runner, "stream_slice", record_stream),
+        patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None),
+    ):
+        stage_runner.GPUBeamStageRunner._select_from_hidden_slices(
+            owner,
+            hidden,
+            rows,
+            1,
+            scratch,
+            candidates,
+            counts,
+            decode_step=0,
+            observe_order=False,
+            warm_flash_fallback=True,
+        )
+    assert offsets[0] == 1
+    assert not hasattr(head, "_gr_slice_orders")
+    assert cache._writer is None
+    assert cache.lookup(key) == 1
+
+
+@pytest.mark.l2
+@torch.inference_mode()
+def test_warmup_warms_non_flash_first_slice_when_flash_succeeds(monkeypatch):
+    from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
+    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
+
+    rows, hidden_size, vocab, cols = 2, 8, 2048, 1024
+    device = torch.device("cuda")
+    weight = torch.zeros((hidden_size, vocab), dtype=torch.bfloat16, device=device)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    layout = (weight, ready)
+    head = SimpleNamespace()
+    owner = SimpleNamespace(
+        worker=SimpleNamespace(model=SimpleNamespace(lm_head=head)),
+        _head_layout=layout,
+        _head_buffers=_HeadLogits(layout, device),
+        _active_slice_cols=cols,
+        _flash_temperature_ok=True,
+        temperatures=torch.ones(rows, device=device),
+    )
+    hidden = torch.zeros((rows, hidden_size), dtype=weight.dtype, device=device)
+    scratch = mcap.allocate_mcap_topk_scratch(rows, vocab, 1, device, select="flash_sliced")
+    candidates = tuple(
+        torch.empty((rows, 1), device=device, dtype=dtype)
+        for dtype in (torch.int32, torch.float32, torch.bool)
+    )
+    counts = torch.empty(rows, device=device, dtype=torch.int32)
+
+    launches: list[tuple[bool | None, bool]] = []
+
+    class _Recorder:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((kwargs["FIRST"], kwargs["PRUNE"]))
+
+            return launch
+
+    flash_calls: list[int] = []
+
+    def flash_succeeds(logits, temperatures, top_k, scratch, rows_arg, tile_offset):
+        flash_calls.append(tile_offset)
+        return True
+
+    monkeypatch.setattr(mcap, "_stream_slice_kernel", _Recorder())
+    monkeypatch.setattr(mcap, "local_slice", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mcap, "_try_flash_slice", flash_succeeds)
+    with patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None):
+        stage_runner.GPUBeamStageRunner._select_from_hidden_slices(
+            owner,
+            hidden,
+            rows,
+            1,
+            scratch,
+            candidates,
+            counts,
+            decode_step=0,
+            observe_order=False,
+            warm_flash_fallback=True,
+        )
+    assert flash_calls == [0]
+    assert launches == [(True, True), (False, True)]

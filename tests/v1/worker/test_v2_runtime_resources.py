@@ -138,6 +138,7 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
     owner.terminal_cleanup_pending = False
     owner.final_output = Mock()
     owner.last_work = Mock()
+    owner._head_buffers = SimpleNamespace(release_full=Mock())
     worker._gr_gpu_stage_runner = owner
     worker._beam_sessions = {binding.native_request_id: object()}
     worker._beam_context = context

@@ -101,29 +101,30 @@ _FINISH_STOP = tl.constexpr(FINISH_STOP)
 _FINISH_LENGTH = tl.constexpr(FINISH_LENGTH)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["prompt_length", "length_penalty"])
 def _rank_final_beams_kernel(
     scores,
     lengths,
     reasons,
+    prompt_length,
     ranking_scores,
     CAPACITY: tl.constexpr,
-    PROMPT_LENGTH: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
-    LENGTH_PENALTY: tl.constexpr,
+    length_penalty,
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     score = tl.load(scores + i, mask=i < CAPACITY, other=-float("inf"))
     length = tl.load(lengths + i, mask=i < CAPACITY, other=0)
     reason = tl.load(reasons + i, mask=i < CAPACITY, other=0)
+    prompt = prompt_length
     # Match the public Beam score's total decoder length, excluding the
     # terminal stop token. Keep raw cumulative scores for the output payload.
-    effective = tl.maximum(PROMPT_LENGTH + length - (reason == _FINISH_STOP), 1)
+    effective = tl.maximum(prompt + length - (reason == _FINISH_STOP), 1)
     # The common scale preserves full-length scores exactly, avoiding new
     # rounding ties for fixed-depth recommendation models.
-    ratio = (PROMPT_LENGTH + MAX_TOKENS) / effective.to(tl.float32)
-    ranked = score * tl.exp(tl.log(ratio) * LENGTH_PENALTY)
+    ratio = (prompt + MAX_TOKENS).to(tl.float32) / effective.to(tl.float32)
+    ranked = score * tl.exp(tl.log(ratio) * length_penalty)
     tl.store(ranking_scores + i, ranked, mask=i < CAPACITY)
 
 

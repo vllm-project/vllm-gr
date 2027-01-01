@@ -802,3 +802,94 @@ def test_batched_reset_for_session_parity():
         s_b.decision.group_token_num[:4], torch.zeros_like(s_b.decision.group_token_num[:4])
     )
     beam_batched.end_session()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch_size", [2, 4])
+def test_warmup_reset_matches_batched_session_reset(monkeypatch, batch_size):
+    from vllm_gr.ops.cuda import beam_state as beam_state_ops
+    from vllm_gr.v1.attention.backends.cuda.context import (
+        CudaBeamAttentionContext as BeamAttentionContext,
+    )
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+    from vllm_gr.v1.beam.session import BeamSearchSession
+    from vllm_gr.v1.worker.cuda.beam_search_runner import (
+        BeamBatchSearchRunner,
+        BeamSearchRunner,
+    )
+    from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        BeamPostprocessWorkspace,
+    )
+
+    def make_batch_runner() -> BeamBatchSearchRunner:
+        device = torch.device("cuda")
+        context = BeamAttentionContext(batch_size, 4, 1, 5, 8, 2, device, torch.float16)
+        state = BeamSearchState(
+            context.decision,
+            beam_width=4,
+            max_new_tokens=3,
+            stop_token_ids=(),
+            ignore_stop_tokens=True,
+            candidate_width=4,
+        )
+        workspace = BeamPostprocessWorkspace.allocate(
+            max_batch=batch_size,
+            beam_width=4,
+            top_k=4,
+            max_decode_steps=5,
+            device=device,
+            logits_dtype=torch.float16,
+        )
+        req_ids = tuple(f"session-0:{i}" if i else "session-0" for i in range(batch_size))
+        runners = []
+        for idx, req_id in enumerate(req_ids):
+            slot = context.registry.allocate(req_id, 4, 7)
+            session = BeamSearchSession(req_id, slot, context)
+            session.begin_session(4, 7, decision_index=idx)
+            runners.append(
+                BeamSearchRunner(session, state, workspace, state_index=idx, workspace_index=idx)
+            )
+        m = replace(
+            metadata(n=3),
+            num_prompt_tokens=7 * batch_size,
+            request_ids=req_ids,
+            num_prompt_tokens_by_request=(7,) * batch_size,
+        )
+        return BeamBatchSearchRunner(tuple(runners), BeamBatchExecutionView.from_stage_metadata(m))
+
+    launches = []
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, args, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(beam_state_ops, "_reset_session_state_kernel", RecordingKernel())
+
+    def signature(launch):
+        grid, args, kwargs = launch
+        tensors, sizes, starts, fill = args
+        return (
+            grid,
+            tuple((tuple(t.shape), str(t.dtype)) for t in tensors),
+            tuple(sizes),
+            tuple(starts),
+            tuple(fill),
+            dict(kwargs),
+        )
+
+    warm = make_batch_runner()
+    launches.clear()
+    warm.warmup_reset()
+    assert len(launches) == 1
+    warm_signature = signature(launches[0])
+
+    released = make_batch_runner()
+    released.end_session()
+    launches.clear()
+    released.reset_for_session()
+    assert len(launches) == 1
+    assert signature(launches[0]) == warm_signature

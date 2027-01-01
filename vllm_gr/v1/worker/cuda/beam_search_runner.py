@@ -261,6 +261,9 @@ class BeamSearchRunner:
         """
         if not self._closed:
             raise RuntimeError("Session reset requires a released Beam runner")
+        self._reset_device_state()
+
+    def _reset_device_state(self) -> None:
         plan = self._session_reset
         if plan is None:
             excluded = {
@@ -290,6 +293,97 @@ class BeamSearchRunner:
         ops._reset_session_state_kernel[(starts[-1],)](
             tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
         )
+
+    def _warmup_candidate_tensors(
+        self, rows: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dummy contiguous candidate rows for one Prefill or Decode advance."""
+        width = self.state.beam_width if rows is None else rows
+        device = self.state.device
+        candidate_width = self.workspace.key.top_k
+        token_ids = (
+            torch.arange(candidate_width, dtype=torch.int32, device=device)
+            .expand(width, -1)
+            .contiguous()
+        )
+        logprobs = torch.zeros((width, candidate_width), dtype=torch.float32, device=device)
+        valid_mask = torch.ones((width, candidate_width), dtype=torch.bool, device=device)
+        return token_ids, logprobs, valid_mask
+
+    def _warmup_prefill(
+        self,
+        candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        """Run Prefill on dummy candidates so rows are initialized before Decode."""
+        if candidates is None:
+            # Serving slices a shared ``(B, K)`` candidate batch per request row,
+            # so the ``state_index``-th row's base pointer sits
+            # ``state_index * K`` elements past the allocation base. Reproduce
+            # that row offset for direct callers; the stage warmup passes the
+            # reserved workspace row slice instead of allocating dummy storage.
+            rows = max(self.state.beam_width, self.state_index + 1)
+            token_ids, logprobs, valid_mask = self._warmup_candidate_tensors(rows)
+            row = slice(self.state_index, self.state_index + 1)
+            candidates = (token_ids[row], logprobs[row], valid_mask[row])
+        token_ids, logprobs, valid_mask = candidates
+        self._advance(token_ids, logprobs, valid_mask, prefill=True)
+
+    def _warmup_decode_candidates(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dummy Decode candidates laid out as the shared ``(B * W, K)`` batch."""
+        # Serving slices the shared candidate batch at ``state_index * beam_width``
+        # rows, so the row base sits ``state_index * W * K`` elements past the
+        # allocation base. Reproduce that pointer offset so the second-request
+        # alignment specialization of ``_prepare_candidates_kernel`` compiles
+        # during warmup rather than on the first batched Decode.
+        width = self.state.beam_width
+        rows = max(self.state.max_batch_size, self.state_index + 1) * width
+        token_ids, logprobs, valid_mask = self._warmup_candidate_tensors(rows)
+        row = slice(self.state_index * width, (self.state_index + 1) * width)
+        return token_ids[row], logprobs[row], valid_mask[row]
+
+    def _warmup_decode_step(
+        self,
+        step: int,
+        candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> None:
+        """Run Decode ``step`` (zero-based) on dummy candidates."""
+        if candidates is None:
+            candidates = self._warmup_decode_candidates()
+        token_ids, logprobs, valid_mask = candidates
+        # The final Decode runs at ``num_generated_tokens == max_new_tokens - 1``,
+        # which the validator requires (FINAL_DECODE rejects
+        # ``step + 1 != max_new_tokens``).
+        final_decode = step == self.state.max_new_tokens - 2
+        self._advance(token_ids, logprobs, valid_mask, prefill=False, final_decode=final_decode)
+
+    def _warmup_decode(self) -> None:
+        """Run every non-final Decode step and the final Decode on dummy candidates."""
+        candidates = self._warmup_decode_candidates()
+        for step in range(max(self.state.max_new_tokens - 1, 0)):
+            self._warmup_decode_step(step, candidates)
+
+    def _warmup_advance(self) -> None:
+        """Advance dummy candidates through Prefill, Decode and the final Decode.
+
+        Leaves the session holding the completed beams the final Decode
+        produced; the caller must reset device state afterwards.
+        """
+        self._warmup_prefill()
+        self._warmup_decode()
+
+    def warmup_postprocess(self) -> None:
+        """Compile this runner's Beam postprocess kernels before the first request.
+
+        Run the launches of a Prefill, every non-final Decode step and the final
+        Decode step on dummy candidates, then restore the reset state so a
+        released runner is reused unchanged.
+        """
+        if self._closed:
+            raise RuntimeError("Beam runner's session has been released")
+        self._warmup_advance()
+        self._reset_device_state()
 
     def initialize_from_prefill(
         self, token_ids: torch.Tensor, logprobs: torch.Tensor, valid_mask: torch.Tensor
@@ -814,13 +908,13 @@ class BeamBatchSearchRunner:
         if layout.batch_size != len(self.runners):
             raise ValueError("Beam batch size changed after resource binding")
 
-    def reset_for_session(self) -> None:
-        if not self.closed:
-            raise RuntimeError("Session reset requires a released Beam runner")
+    def _reset_batched_device_state(self) -> None:
+        """Reset every contiguous batch row in one launch.
+
+        Shared by session reuse and the startup warmup so both compile the
+        same ``SIZES``/``STARTS`` specialization.
+        """
         batch_size = len(self.runners)
-        if batch_size == 1:
-            self.runners[0].reset_for_session()
-            return
         plan = self._batch_session_reset
         if plan is None:
             excluded = {
@@ -850,7 +944,7 @@ class BeamBatchSearchRunner:
                     rows.append((sliced, False))
             if not contiguous:
                 for runner in self.runners:
-                    runner.reset_for_session()
+                    runner._reset_device_state()
                 return
             tensors = tuple(value for value, _ in rows)
             sizes = tuple(value.numel() for value in tensors)
@@ -863,6 +957,21 @@ class BeamBatchSearchRunner:
         ops._reset_session_state_kernel[(starts[-1],)](
             tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
         )
+
+    def reset_for_session(self) -> None:
+        if not self.closed:
+            raise RuntimeError("Session reset requires a released Beam runner")
+        if len(self.runners) == 1:
+            self.runners[0].reset_for_session()
+            return
+        self._reset_batched_device_state()
+
+    def warmup_reset(self) -> None:
+        """Compile the session reset without releasing a live runner."""
+        if len(self.runners) == 1:
+            self.runners[0]._reset_device_state()
+            return
+        self._reset_batched_device_state()
 
     def initialize_from_prefill(self, candidates: BeamCandidateBatch) -> None:
         candidates.validate(

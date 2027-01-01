@@ -242,6 +242,7 @@ def capture_multibatch_forward(
             hooks_type=CudaStageHooksV2,
             allow_eager_fallback=allow_eager_fallback,
             log_radix_summary=not profile_only,
+            warmup_postprocess=not profile_only,
         )
         runtime.startup_failures = failures
         runtime.startup_shape_failures = shape_failures
