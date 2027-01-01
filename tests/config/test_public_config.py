@@ -362,6 +362,17 @@ def test_radix_topk_round_trips_through_public_and_worker_config(
     assert GRConfig.from_vllm_config(driver_config).enable_radix_topk is False
 
 
+def test_explicit_radix_auto_reaches_worker(tmp_path: Path) -> None:
+    path = tmp_path / "radix.yaml"
+    path.write_text("gr:\n  enable_radix_topk: auto\n", encoding="utf-8")
+    config = load_gr_config(path)
+    assert config.enable_radix_topk == "auto"
+    driver = SimpleNamespace(additional_config={})
+    config.write_to_vllm_config(driver)
+    snapshot = json.loads(json.dumps(driver.additional_config))
+    assert GRConfig.from_vllm_config(SimpleNamespace(additional_config=snapshot)) == config
+
+
 @pytest.mark.parametrize("invalid", [None, 1, "true"])  # type: ignore[misc]
 def test_radix_topk_rejects_non_boolean_config(invalid: object) -> None:
     with pytest.raises(TypeError, match=r"gr\.enable_radix_topk must be a boolean"):

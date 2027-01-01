@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import fields, replace
-from typing import cast
+from typing import Literal, cast
 
 import regex as re
 
@@ -202,9 +202,11 @@ def validate_prefill_flash_attn_version(value: object) -> int | str | None:
     raise ValueError("beam.prefill_flash_attn_version must be null, 'auto', 2 or 3")
 
 
-def validate_enable_radix_topk(value: object) -> bool:
+def validate_enable_radix_topk(value: object) -> bool | Literal["auto"]:
+    if isinstance(value, str) and value == "auto":
+        return "auto"
     if not isinstance(value, bool):
-        raise TypeError("gr.enable_radix_topk must be a boolean")
+        raise TypeError("gr.enable_radix_topk must be a boolean or auto")
     return value
 
 

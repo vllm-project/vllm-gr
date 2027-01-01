@@ -251,6 +251,31 @@ independent costs, and leave headroom for workload variation.
 
 ## Top-K selection and merging
 
+### Request-level Beam selection
+
+`gr.enable_radix_topk` controls how each request selects its winning beams.
+The default `false` uses hierarchical selection. Set it to `true` to use
+Radix for intermediate fixed-width CUDA Decode and keep hierarchical
+terminal ranking. Set it to `auto` to compare both algorithms at
+startup on unconstrained CUDA deployments with W from 2 through 1024 and
+K from 1 through 1024.
+
+Calibration compares ordered indices and score bits before timing. If the
+pool has more than W entries, a separate input tests a tie for the last slot.
+It measures intermediate eager Decode, CUDA graph replay and terminal
+ranking separately. After one warmup per backend, it compares the median
+CUDA stream time of five interleaved samples using events. When the slower
+median is within 10% of the faster one, it adds five samples per backend.
+If the combined medians remain within 10%, it prefers hierarchical selection.
+A single validated backend skips timing. Each graph binds one workspace row.
+An incompatible binding uses eager selection. Terminal Radix selection
+requires the fixed-column layout, a pool of W x K candidates and W
+requested results (at least 64). With only Prefill and one Decode step,
+automatic selection skips intermediate calibration and keeps Radix
+scratch only if terminal ranking selects Radix.
+
+### Per-parent vocabulary selection
+
 For unconstrained CUDA selection, the MCAP implementation divides each logits
 row into 1,024-column vocabulary tiles. It selects local candidates, merges
 them, and repairs the result by scanning tiles when omitted candidates may

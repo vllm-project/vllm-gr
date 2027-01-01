@@ -15,6 +15,7 @@ import torch
 import triton
 
 from vllm_gr.ops.cuda import beam_state as beam_state_ops
+from vllm_gr.ops.cuda.beam_radix_topk import beam_radix_topk_out
 from vllm_gr.ops.cuda.beam_selection import (
     _hierarchical_topk_out,
     allocate_beam_selection_scratch,
@@ -31,6 +32,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamRequestOutput,
     BeamSequenceColumns,
 )
+from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import MIN_FIXED_COLUMN_RESULTS
 
 _CONTROL_WORDS = 3
 
@@ -245,7 +247,7 @@ class GPUBeamFinalOutput:
                 and (params.ignore_stop_tokens or not params.stop_token_ids)
                 and options.include_cumulative_logprob
                 and not options.include_parent_beam_indices
-                and options.num_return_sequences >= 64
+                and options.num_return_sequences >= MIN_FIXED_COLUMN_RESULTS
             ):
                 self.layout = _PayloadLayout.create(
                     options.num_return_sequences,
@@ -330,16 +332,35 @@ class GPUBeamFinalOutput:
                         BLOCK=256,
                     )
                     ranking_scores = self._ranking_scores
-                _, selected_indices, _ = _hierarchical_topk_out(
-                    self._zero_score,
-                    ranking_scores,
-                    None,
-                    1,
-                    1,
-                    capacity,
-                    result_width,
-                    self._selection,
-                )
+                workspace = owner.beam.workspace
+                if (
+                    self.layout.fixed_columns
+                    and workspace.terminal_radix
+                    and workspace.radix_scratch is not None
+                    and result_width == workspace.key.beam_width
+                    and capacity == workspace.key.beam_width * workspace.key.top_k
+                ):
+                    _, selected_indices, _ = beam_radix_topk_out(
+                        self._zero_score,
+                        ranking_scores.view(-1)[:capacity],
+                        None,
+                        1,
+                        1,
+                        capacity,
+                        result_width,
+                        workspace.radix_scratch,
+                    )
+                else:
+                    _, selected_indices, _ = _hierarchical_topk_out(
+                        self._zero_score,
+                        ranking_scores,
+                        None,
+                        1,
+                        1,
+                        capacity,
+                        result_width,
+                        self._selection,
+                    )
                 member_offset = _CONTROL_WORDS + request_index * self.layout.member_stride
                 beam_state_ops._pack_final_beams_kernel[(result_width,)](
                     selected_indices,

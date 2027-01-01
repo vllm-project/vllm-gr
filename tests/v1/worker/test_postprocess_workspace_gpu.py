@@ -121,6 +121,7 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
         max_batch=capacity,
         max_decode_steps=3,
         device_memory_bytes=0,
+        auto_group=False,
         radix_scratch=object() if enable_radix_topk else None,
     )
     allocate = Mock(return_value=workspace)

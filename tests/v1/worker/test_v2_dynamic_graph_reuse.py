@@ -401,7 +401,7 @@ def test_v2_startup_precaptures_beam_graph_widths_matrix_and_tracks_shape_failur
         hooks_type: object,
         allow_eager_fallback: bool,
         width: int | None = None,
-        radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        selection_capture_rows: dict[tuple[int, int], bool] | None = None,
     ) -> str | None:
         assert hooks_type is CudaStageHooksV2
         captured_calls.append((batch_size, width))
@@ -495,7 +495,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         hooks_type: object,
         allow_eager_fallback: bool,
         width: int | None = None,
-        radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        selection_capture_rows: dict[tuple[int, int], bool] | None = None,
     ) -> str | None:
         assert width is None
         fixed_calls.append(batch_size)
@@ -535,7 +535,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         hooks_type: object,
         allow_eager_fallback: bool,
         width: int | None = None,
-        radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        selection_capture_rows: dict[tuple[int, int], bool] | None = None,
     ) -> str | None:
         dynamic_calls.append((batch_size, width))
         effective_width = 16 if width is None else width
@@ -574,7 +574,7 @@ def test_v2_startup_capture_order_prevents_scratch_growth_and_preserves_diagnost
         hooks_type: object,
         allow_eager_fallback: bool,
         width: int | None = None,
-        radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        selection_capture_rows: dict[tuple[int, int], bool] | None = None,
     ) -> str:
         effective_width = 16 if width is None else width
         return f"unsupported B={batch_size} W={effective_width}"
@@ -630,7 +630,7 @@ def test_v2_decode_logits_refuses_silent_recapture_for_missing_startup_shape(
         hooks_type: object,
         allow_eager_fallback: bool,
         width: int | None = None,
-        radix_capture_rows: dict[tuple[int, int], bool] | None = None,
+        selection_capture_rows: dict[tuple[int, int], bool] | None = None,
     ) -> str | None:
         effective_width = 16 if width is None else width
         return "shape (2, 8) unsupported" if (batch_size, effective_width) == (2, 8) else None

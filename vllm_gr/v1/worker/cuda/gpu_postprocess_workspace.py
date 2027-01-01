@@ -16,13 +16,14 @@ from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 if TYPE_CHECKING:
     from vllm_gr.ops.cuda.beam_radix_topk import BeamRadixScratch
     from vllm_gr.ops.cuda.beam_state import BeamStateScratch
-    from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
-        BeamRadixSelectionGraph,
+    from vllm_gr.v1.worker.cuda.beam_selection_graph import (
+        BeamSelectionGraph,
     )
 
 logger = init_logger(__name__)
 
 _BEAM_POSTPROCESS_LOAD_PATCH_MARKER = "_vllm_gr_beam_postprocess_load_patched"
+MIN_FIXED_COLUMN_RESULTS = 64
 
 
 def _validate_positive_int(name: str, value: object) -> None:
@@ -98,10 +99,15 @@ class BeamPostprocessWorkspace:
     # devices or ineligible batch geometries.
     flash_logits: torch.Tensor | None = None
 
+    auto_group: bool = False
+    eager_radix: bool = False
+    terminal_radix: bool = False
+    graph_radix: bool | None = None
+
     # Request-local selection runs serially on the owning stream. Each graph
     # binds one input row while sharing the same output scratch.
     radix_scratch: BeamRadixScratch | None = None
-    radix_graphs: dict[int, BeamRadixSelectionGraph] = field(default_factory=dict)
+    selection_graphs: dict[int, BeamSelectionGraph] = field(default_factory=dict)
 
     @classmethod
     def allocate(
@@ -282,7 +288,7 @@ def initialize_beam_postprocess_workspaces(
     if not bool(gr_cfg.beam_worker_decision) or width is None:
         return None
     candidate_width = resolve_candidate_width(gr_cfg)
-    enable_radix_topk = gr_cfg.enable_radix_topk
+    enable_radix_topk = gr_cfg.enable_radix_topk is True
 
     context = getattr(runner, "_beam_context", None)
     # The Beam context is created later, on the first admitted batch, with
@@ -310,10 +316,11 @@ def initialize_beam_postprocess_workspaces(
     # A forced positive head_slice slices every stage, so Flash never runs.
     flash_rows = flash_vocab_size = 0
     deployment = gr_cfg.deployment
+    unconstrained = configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
     if (
         logits_dtype_matches
         and deployment.topk_select in ("flash", "flash_wide")
-        and configured_constraint_mode(gr_cfg) is ConstraintMode.NONE
+        and unconstrained
         and not (isinstance(deployment.head_slice, int) and deployment.head_slice > 0)
     ):
         if deployment.topk_select == "flash":
@@ -338,6 +345,17 @@ def initialize_beam_postprocess_workspaces(
             )
             flash_vocab_size = vocab if flash_rows else 0
 
+    intermediate = gr_cfg.beam_max_decode_steps > 2
+    # Only the fixed-column output layout bounds the terminal pool to W * K.
+    terminal = gr_cfg.beam_max_decode_steps > 1 and width >= MIN_FIXED_COLUMN_RESULTS
+    auto_radix = (
+        gr_cfg.enable_radix_topk == "auto"
+        and unconstrained
+        and (intermediate or terminal)
+        and 1 < width <= 1024
+        and 1 <= candidate_width <= 1024
+        and torch.version.hip is None
+    )
     key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)
     if existing is not None:
@@ -345,7 +363,8 @@ def initialize_beam_postprocess_workspaces(
         if (
             workspace.max_batch != resolved_max_batch
             or workspace.max_decode_steps != int(gr_cfg.beam_max_decode_steps)
-            or (workspace.radix_scratch is not None) != enable_radix_topk
+            or (not auto_radix and (workspace.radix_scratch is not None) != enable_radix_topk)
+            or workspace.auto_group != auto_radix
         ):
             raise RuntimeError(
                 "prewarmed Beam postprocess workspace geometry changed after "
@@ -364,6 +383,36 @@ def initialize_beam_postprocess_workspaces(
         flash_logits_vocab_size=flash_vocab_size,
         enable_radix_topk=enable_radix_topk,
     )
+    if auto_radix:
+        from vllm_gr.ops.cuda.beam_radix_topk import allocate_beam_radix_scratch
+        from vllm_gr.v1.worker.cuda.beam_selection_graph import calibrate_group
+
+        workspace.auto_group = True
+        try:
+            workspace.radix_scratch = allocate_beam_radix_scratch(
+                1, int(width), int(candidate_width), int(width), device
+            )
+            inputs = (
+                workspace.selected_scores[0],
+                workspace.topk_scores[0],
+                workspace.topk_valid_mask[0],
+                workspace.selection_scratch,
+                workspace.radix_scratch,
+            )
+            if intermediate:
+                workspace.eager_radix, _ = calibrate_group(*inputs, capture=False)
+            if terminal:
+                workspace.terminal_radix, _ = calibrate_group(*inputs, capture=False, terminal=True)
+            replay_possible = (
+                intermediate and gr_cfg.beam_graph_enabled and not runner.model_config.enforce_eager
+            )
+            if not (workspace.eager_radix or workspace.terminal_radix or replay_possible):
+                workspace.radix_scratch = None
+        except torch.OutOfMemoryError:
+            workspace.radix_scratch = None
+            workspace.eager_radix = False
+            workspace.terminal_radix = False
+            logger.warning("Insufficient memory for optional Radix selection, using hierarchical")
     pool = BeamPostprocessWorkspacePool()
     pool.add(workspace)
     runner._beam_postprocess_workspaces = pool

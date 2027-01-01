@@ -174,7 +174,7 @@ def test_repeated_capture_preserves_published_decode_failure(
         1,
         hooks_type=CudaStageHooksV2,
         allow_eager_fallback=True,
-        radix_capture_rows={},
+        selection_capture_rows={},
     )
 
 
@@ -270,10 +270,19 @@ def test_profile_decode_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> N
     freeze.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", [False, True])  # type: ignore[misc]
-@pytest.mark.parametrize("decode_only", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "failure,decode_only,replay_radix",
+    [
+        (False, False, None),
+        (False, True, None),
+        (True, False, None),
+        (True, True, None),
+        (False, False, True),
+        (False, False, False),
+    ],
+)
 def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
-    monkeypatch: pytest.MonkeyPatch, failure: bool, decode_only: bool
+    monkeypatch: pytest.MonkeyPatch, failure: bool, decode_only: bool, replay_radix: bool | None
 ) -> None:
     from contextlib import nullcontext
 
@@ -281,10 +290,10 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
     from vllm.config import CUDAGraphMode as Mode
     from vllm.v1.worker.gpu import cudagraph_utils as native
 
-    from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
-        BeamRadixSelectionGraph,
-    )
     from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
+    from vllm_gr.v1.worker.cuda.beam_selection_graph import (
+        BeamSelectionGraph,
+    )
     from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
         BeamPostprocessWorkspaceKey,
         BeamPostprocessWorkspacePool,
@@ -320,7 +329,11 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
     workspace = SimpleNamespace(
         key=BeamPostprocessWorkspaceKey(128, 128, torch.float16),
         radix_scratch=scratch,
-        radix_graphs={},
+        selection_scratch=object(),
+        auto_group=replay_radix is not None,
+        eager_radix=not replay_radix,
+        graph_radix=None,
+        selection_graphs={},
         topk_scores=scores,
         execution_owner=None,
     )
@@ -335,8 +348,12 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         "selection_mask": torch.empty(1, 128 * 128, dtype=torch.bool),
     }
     profiling_graph, serving_graph = object(), object()
-    capture_selection = Mock(side_effect=[profiling_graph, serving_graph])
-    monkeypatch.setattr(BeamRadixSelectionGraph, "capture", capture_selection)
+    calibrate = Mock(return_value=(replay_radix, profiling_graph))
+    monkeypatch.setattr("vllm_gr.v1.worker.cuda.beam_search_runner.calibrate_group", calibrate)
+    capture_selection = Mock(return_value=serving_graph)
+    if replay_radix is None:
+        capture_selection.side_effect = [profiling_graph, serving_graph]
+    monkeypatch.setattr(BeamSelectionGraph, "capture", capture_selection)
 
     def install(runner: Any) -> None:
         assert runner.cudagraph_manager is not manager
@@ -353,8 +370,8 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
         if not decode_only:
             manager._capture_mem_samples.extend([10 * mib, 2 * mib])
         worker._beam_decode_graph = graph
-        selection.capture_radix_selection()
-        assert workspace.radix_graphs[0] is profiling_graph
+        selection.capture_selection()
+        assert workspace.selection_graphs[0] is profiling_graph
         from threading import Lock
 
         worker._gr_gpu_stage_runner = SimpleNamespace(
@@ -413,13 +430,18 @@ def test_native_profiler_uses_gr_plan_and_cleans_temporary_decode(
     )
     graph.uninstall.assert_called_once()
     graph.clear.assert_called_once()
-    assert workspace.radix_graphs == {}
+    assert workspace.selection_graphs == {}
     assert workspace.topk_scores is scores and workspace.radix_scratch is scratch
     assert worker._beam_postprocess_workspaces is pool_workspaces
-    capture_selection.assert_called_once()
-    selection.capture_radix_selection()
-    assert capture_selection.call_count == 2
-    assert workspace.radix_graphs[0] is serving_graph
+    assert workspace.graph_radix is replay_radix
+    assert capture_selection.call_count == int(replay_radix is None)
+    selection.capture_selection()
+    assert calibrate.call_count == int(replay_radix is not None)
+    assert capture_selection.call_count == 1 + int(replay_radix is None)
+    expected = workspace.selection_scratch if replay_radix is False else scratch
+    assert capture_selection.call_args.args[-1] is expected
+    assert workspace.eager_radix is not replay_radix
+    assert workspace.selection_graphs[0] is serving_graph
 
 
 def test_profile_rejects_bound_runtime_and_preserves_non_beam(

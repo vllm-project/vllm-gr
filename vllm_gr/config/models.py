@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 import regex as re
 
@@ -555,7 +556,7 @@ class GRConfig:
     )
     """Resolved startup settings shared by the driver and workers."""
 
-    enable_radix_topk: bool = field(
+    enable_radix_topk: bool | Literal["auto"] = field(
         default=False,
         metadata={
             "gr": ConfigFieldSpec(
@@ -564,7 +565,7 @@ class GRConfig:
             )
         },
     )
-    """Opt into Radix Top-K for request-level CUDA Beam Decode selection."""
+    """Use hierarchical selection by default, true for intermediate Radix or auto to time both."""
 
     user_kv: UserKVConfig = field(
         default_factory=UserKVConfig,
