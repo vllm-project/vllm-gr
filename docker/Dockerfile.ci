@@ -20,8 +20,10 @@ COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
 COPY vllm_ascend_native/ vllm_ascend_native/
 RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]' \
-    && flashinfer download-kernels \
-    && python3 -m pip check
+    && flashinfer download-kernels
+
+RUN --mount=type=bind,source=tools/packaging/record_ci_dependencies.py,target=/tmp/record.py \
+    python3 -I /tmp/record.py
 
 # Keep plotting dependencies, including NumPy, outside the inference environment.
 # Use the distro interpreter matching python3-venv, independent of inference PATH.

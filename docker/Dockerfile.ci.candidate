@@ -56,7 +56,9 @@ COPY vllm_ascend_native/ vllm_ascend_native/
 COPY tools/packaging/check_cuda_ci.py tools/packaging/check_cuda_ci.py
 RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir --no-deps . \
     && cd /tmp \
-    && python3 -I -m pip check \
     && python3 -I /opt/vllm-gr/tools/packaging/check_cuda_ci.py
+
+RUN --mount=type=bind,source=tools/packaging/record_ci_dependencies.py,target=/tmp/record.py \
+    python3 -I /tmp/record.py
 
 ENTRYPOINT []

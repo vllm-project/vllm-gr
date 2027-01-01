@@ -87,6 +87,7 @@ ARG ASCEND_SOC=ascend910b
 RUN --mount=type=bind,from=xllm-source,source=/xllm-source,target=/opt/xllm-source \
     read -r source_revision < /opt/xllm-source/.vllm-gr-source-revision \
     && test "$source_revision" = 6bda7623e4b07374e936d91a5b2dde9242c656f8 \
+    && printf '%s\n' "$source_revision" > /opt/ascend-build/xllm-ops-revision \
     && cp -a /opt/xllm-source /tmp/xllm-ops \
     && cd /tmp/xllm-ops \
     && git apply /opt/ascend-build/xllm-ops-info.patch \
@@ -164,9 +165,6 @@ RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
 from importlib.metadata import distributions, entry_points, requires, version
 from importlib.util import find_spec
 from pathlib import Path
-import os
-import subprocess
-import sys
 
 from packaging.requirements import Requirement
 import triton
@@ -188,14 +186,12 @@ gr_deps = {r.name.lower().replace('_', '-'): str(r.specifier)
 assert 'vllm-ascend' not in gr_deps
 assert all(gr_deps.get(name) == '==' + pins[name].split('+')[0] for name in ('vllm', 'torch', 'torch-npu'))
 assert triton.__version__ == pins['triton'] and 'ascend' in backends
-env = dict(os.environ)
-env.pop('PYTHONPATH', None)
-check = subprocess.run([sys.executable, '-m', 'pip', 'check'], env=env,
-                       capture_output=True, text=True, check=False)
-allowed = 'triton-ascend 3.6.0.post2 has requirement numpy==1.26.4, but you have numpy 2.2.6.'
-assert check.returncode == 0 or (check.returncode == 1 and check.stdout.strip() == allowed), check.stdout
-print(check.stdout, actual)
+print(actual)
 PY
+
+RUN --mount=type=bind,source=tools/packaging/record_ci_dependencies.py,target=/tmp/record.py \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -I /tmp/record.py --allow-conflict \
+    'triton-ascend 3.6.0.post2 has requirement numpy==1.26.4, but you have numpy 2.2.6.'
 
 # CI preloads libjemalloc.so.2. Keep plotting dependencies outside the inference environment.
 # Use the distro interpreter matching python3-venv, independent of inference PATH.

@@ -13,6 +13,7 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
+    artifact_paths: ["results/ci-images/cuda.json"]
 
   - label: "Build Native NPU CI image"
     key: npu-image-build
@@ -33,6 +34,7 @@ steps:
     env:
       VLLM_GR_NPU_PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
     command: bash .buildkite/common/scripts/build-ci-image.sh npu
+    artifact_paths: ["results/ci-images/npu.json"]
 
   # Collect a candidate separately until the pool's exact GPU profile is reviewed.
   - label: "Beam Search H100 calibration"

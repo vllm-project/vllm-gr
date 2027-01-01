@@ -50,6 +50,31 @@ changing requirements or version metadata.
 python -m pytest --confcutdir=tests/packaging -q tests/packaging/test_install_metadata.py
 ```
 
+### Compare CI images
+
+The CUDA (including layered) and native Ascend image jobs upload Buildx
+metadata under `results/ci-images/`. Use `containerimage.digest` to identify
+the pushed image for the Buildkite commit. For Bake, read the `npu` target.
+The registry provenance records the base image reference and resolved digest.
+Compare digests even when two builds used the same tag.
+
+Each image contains the inference environment's `pip freeze --all`,
+`pip inspect` and `pip check` output. To retrieve them without a GPU or NPU,
+pull the image by digest for the target platform, then run the following
+commands with `IMAGE` set to that reference.
+
+```bash
+id=$(docker create "$IMAGE" /bin/true)
+docker cp "$id:/opt/vllm-gr-dependencies" ./dependencies
+docker rm "$id"
+```
+
+Diff `freeze.txt` between builds, use `inspect.json` to trace dependency
+constraints, and review `check.txt` for the [Ascend exception](../getting_started/installation/npu.md#dependency-checking-on-ascend).
+The Ascend image also stores the compiled xLLM source revision in
+`/opt/ascend-build/xllm-ops-revision`. The separate CPU monitor environment
+and packages installed after the image build are outside this snapshot.
+
 ### Wheel smoke test
 
 Check the built wheel's dependency metadata and import it outside the

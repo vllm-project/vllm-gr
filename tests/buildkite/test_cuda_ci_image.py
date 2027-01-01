@@ -49,6 +49,7 @@ def test_canary_and_baseline_push_and_pull_distinct_images(
         ).splitlines()
         pushed = args[args.index("--tag") + 1]
         assert pushed == f"{repository}:vllm-gr-{commit}{suffix}"
+        assert args[args.index("--metadata-file") + 1] == "results/ci-images/cuda.json"
         expected_file = "docker/Dockerfile.ci" + (".candidate" if suffix else "")
         assert args[args.index("--file") + 1] == expected_file
         assert ("--cache-from" in args) == ("--cache-to" in args) == (not suffix)
@@ -65,6 +66,11 @@ def test_canary_and_baseline_push_and_pull_distinct_images(
                 repository,
             ).replace("${BUILDKITE_COMMIT?}", commit)
             assert ref == (f"{repository}:vllm-gr-npu-{commit}-a2" if step is npu else pushed)
+
+    args = subprocess.check_output(
+        [bash, ".buildkite/common/scripts/build-ci-image.sh", "npu"], cwd=REPO_ROOT, text=True
+    ).splitlines()
+    assert args[args.index("--metadata-file") + 1] == "results/ci-images/npu.json"
 
 
 def test_layered_recipe_keeps_source_out_of_dependency_stage() -> None:

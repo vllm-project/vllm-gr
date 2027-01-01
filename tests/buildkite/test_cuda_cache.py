@@ -370,8 +370,12 @@ def check_retry(
 
 @pytest.mark.parametrize("failed", [True, False])  # type: ignore[misc]
 def test_remote_import_is_independent_of_local_hits(
-    cache: dict[str, Any], capsys: pytest.CaptureFixture[str], failed: bool
+    cache: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("VLLM_GR_BUILD_METADATA", "results/ci-images/cuda.json")
     remote = {"name": f"importing cache manifest from {REPO}@{DIGEST}", "completed": "1"}
     if failed:
         remote["error"] = "httpReadSeeker: cache config blob: 404 Not Found"
@@ -391,6 +395,8 @@ def test_remote_import_is_independent_of_local_hits(
         )
         assert cache["build"]("builder", IMAGE) == 0
         docker.assert_called_once()
+        args = docker.call_args.args[0]
+        assert args[args.index("--metadata-file") + 1] == "results/ci-images/cuda.json"
     summary = json.loads(capsys.readouterr().out.split("CUDA cache ")[-1])
     assert summary["import_digest"] == DIGEST
     assert summary["import_status"] == ("failed" if failed else "success")

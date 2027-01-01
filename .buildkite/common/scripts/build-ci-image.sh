@@ -39,27 +39,36 @@ fi
 docker buildx inspect "$builder" >/dev/null 2>&1 \
   || docker buildx create --name "$builder" --driver docker-container
 
+# Keep the pushed digest outside the image so the commit does not bust layer caches.
+mkdir -p results/ci-images
+export VLLM_GR_BUILD_METADATA="results/ci-images/${1:-cuda}.json"
+export BUILDX_METADATA_PROVENANCE=min
+
 if [[ "$dockerfile" == docker/Dockerfile.ci.candidate ]]; then
   if [[ -n "${VLLM_GR_CUDA_CACHE_REPOSITORY:-}" ]]; then
     exec python3 .buildkite/common/scripts/cuda_cache.py "$builder" "$image" "${@:2}"
   fi
   # Never fall back to the writable image repository for the canary cache.
   exec docker buildx build --builder "$builder" --push --progress=plain \
+    --metadata-file "$VLLM_GR_BUILD_METADATA" \
     --file "$dockerfile" --tag "$image" .
 fi
 
 cache_key="$(sha256sum "$dockerfile" "${dockerfile}.dockerignore" pyproject.toml setup.py \
-  tools/packaging/git_version.py requirements/*.txt "${npu_build_files[@]}" | sha256sum | cut -c1-16)"
+  tools/packaging/git_version.py tools/packaging/record_ci_dependencies.py \
+  requirements/*.txt "${npu_build_files[@]}" | sha256sum | cut -c1-16)"
 cache_ref="${repository}:vllm-gr-deps-cache-${cache_key}"
 echo "Building ${image} with cache ${cache_ref}"
 
 if [[ "${1:-cuda}" == npu ]]; then
   exec docker buildx bake --builder "$builder" --file docker/npu-ci.hcl --push \
+    --metadata-file "$VLLM_GR_BUILD_METADATA" \
     --progress=plain --set "npu.tags=$image" \
     --set "npu.cache-from=type=registry,ref=${cache_ref}" \
     --set "npu.cache-to=type=registry,ref=${cache_ref},mode=max,compression=zstd" npu
 fi
 docker buildx build --builder "$builder" --push --progress=plain \
+  --metadata-file "$VLLM_GR_BUILD_METADATA" \
   --cache-from "type=registry,ref=${cache_ref}" \
   --cache-to "type=registry,ref=${cache_ref},mode=max,compression=zstd" \
   --file "$dockerfile" \

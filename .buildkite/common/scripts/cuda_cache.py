@@ -312,7 +312,7 @@ def run_build(
     layers: frozenset[str] = frozenset(),
 ) -> int:
     with tempfile.TemporaryDirectory() as directory:
-        metadata = Path(directory) / "build.json"
+        metadata = Path(os.environ.get("VLLM_GR_BUILD_METADATA", Path(directory) / "build.json"))
         command = [
             "docker",
             "buildx",
