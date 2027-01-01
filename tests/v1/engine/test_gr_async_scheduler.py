@@ -66,7 +66,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRWorkerResult,
 )
 from vllm_gr.v1.core.native_kv_adapter import guard_checkpoint_dispatch
-from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlan
+from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlanner
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
     _gr_session_ready_to_finalize,
@@ -973,6 +973,8 @@ def test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit() -> None:
     with gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 0
     assert not session.terminal_result_pending and not session.user_kv.retry_cold_prefill
+    assert session.user_kv.epoch is None and session.user_kv.source is None
+    assert session.user_kv.computed_tokens == 0
     assert all(block.ref_cnt == 1 for block in saved.blocks)
     pool.free_blocks(busy)
 
@@ -1009,14 +1011,16 @@ def test_hybrid_user_kv_replans_after_stale_lookup(invalidate: str) -> None:
     operation = "reuse" if invalidate == "replace" else "populate"
     session, native = _submit_hybrid_prefill(scheduler, operation, prompt, history)
     state = session.user_kv
+    before = replace(state)
     allocate = Mock(wraps=manager.allocate_slots)
     manager.allocate_slots = allocate
     with gr_admission(scheduler):
         blocks, computed, _ = manager.get_computed_blocks(native)
+        assert state == before
         if invalidate == "replace":
             # Equal contents and the same pins, but a different published snapshot.
             assert computed == 24
-            cache._entries[state.key] = replace(state.source)
+            cache._entries[state.key] = replace(cache._entries[state.key])
         else:
             assert computed == 0
             assert cache.reset(manager.reset_prefix_cache)
@@ -1030,14 +1034,74 @@ def test_hybrid_user_kv_replans_after_stale_lookup(invalidate: str) -> None:
             is None
         )
     allocate.assert_not_called()
-    assert not state.checkpoints and not state.retry_cold_prefill
+    assert state == before
     assert not session.terminal_result_pending
     assert pool.get_num_free_blocks() == 19 - cache._resident_blocks
     assert _allocate_submitted_prefill(scheduler, session, native) == computed
+    assert state.epoch == cache.epoch and state.computed_tokens == computed
     if invalidate == "replace":
+        assert state.source is cache._entries[state.key]
         pool.free_blocks(manager.take_kv_cache_block_copies()[1])
     else:
         pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert cache.reset(manager.reset_prefix_cache)
+    assert pool.get_num_free_blocks() == 19
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("outcome", ["failed", "raised", "replaced"])
+def test_user_kv_commits_only_a_successful_current_allocation(monkeypatch, outcome: str) -> None:
+    scheduler, cache = _hybrid_user_kv(20)
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    history = list(range(24))
+    prompt = [*history, 1, 2]
+    _save_hybrid_history(scheduler, prompt, history)
+    session, native = _submit_hybrid_prefill(scheduler, "reuse", prompt, history)
+    state = session.user_kv
+    before = replace(state)
+    saved = cache._entries[state.key]
+    allocate = manager.allocate_slots
+
+    def attempt(*args, **kwargs):
+        assert state == before
+        if outcome == "failed":
+            return None
+        if outcome == "raised":
+            raise RuntimeError("failed allocation")
+        result = allocate(*args, **kwargs)
+        assert result is not None
+        cache._entries[state.key] = replace(saved)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "allocate_slots", attempt)
+        error = (
+            pytest.raises(RuntimeError, match="failed allocation")
+            if outcome == "raised"
+            else nullcontext()
+        )
+        with error, gr_admission(scheduler):
+            blocks, computed, _ = manager.get_computed_blocks(native)
+            assert computed == 24
+            assert (
+                manager.allocate_slots(
+                    native, 2, new_computed_blocks=blocks, num_new_computed_tokens=computed
+                )
+                is None
+            )
+    assert state == before and not session.terminal_result_pending
+    if outcome == "replaced":
+        assert cache._entries[state.key] is not saved
+    # Native copy endpoints are retained independently until step completion.
+    pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    assert all(block.ref_cnt == 1 for block in saved.blocks)
+    assert pool.get_num_free_blocks() == 19 - cache._resident_blocks
+    assert _allocate_submitted_prefill(scheduler, session, native) == 24
+    assert state.source is cache._entries[state.key]
+    assert state.epoch == cache.epoch and state.computed_tokens == 24
+    pool.free_blocks(manager.take_kv_cache_block_copies()[1])
     _finish_hybrid_request(scheduler, session, native)
     assert cache.reset(manager.reset_prefix_cache)
     assert pool.get_num_free_blocks() == 19
@@ -1067,10 +1131,26 @@ def test_hybrid_user_kv_keeps_history_when_cold_prefill_cannot_run(reason: str) 
 def test_prefill_batch_counts_shared_and_held_pages_once() -> None:
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
     shared, held = pool.get_new_blocks(2)
-    hit = KVCacheBlocks(([shared, held],))
-    first = PrefillPlan("first", 33, 2, 32, native_blocks=1, hit=hit)
-    second = replace(first, request_id="second")
-    running = PrefillPlan("running", 17, 2, 16, native_blocks=1, held_ids=(held.block_id,))
+    cached = [shared, held]
+    manager = SimpleNamespace(
+        get_blocks=lambda _: KVCacheBlocks(([held],)),
+        prefix_cache_lookup_enabled=lambda _: True,
+        coordinator=SimpleNamespace(find_longest_cache_hit=lambda *_: ((cached,), 32, 0)),
+    )
+    planner = PrefillPlanner(cast(KVCacheManager, manager), 16, hybrid=False)
+    request = SimpleNamespace(
+        request_id="first",
+        num_prompt_tokens=33,
+        block_hashes=[],
+        get_max_cache_hit_length=lambda: 32,
+    )
+    first = planner.for_request(cast(Request, request), 2, held=False, cache=None, selection=None)
+    second = first._replace(request_id="second")
+    running = planner.plan("running", 17, 2, computed_tokens=16, held=True)
+    assert first.mode == "hit" and running.mode == "held"
+    assert planner.plan("cold", 17, 2).mode == "cold"
+    cached.clear()
+    assert first.hit_blocks == ((shared, held),)
     batch = PrefillBatch([first, second, running])
     assert batch.query_tokens == 3 and batch.new_blocks == 3
     assert batch.pins == (shared, held) and batch.total_blocks == 5
@@ -2321,7 +2401,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         add_gr_session(scheduler, batch)
     scheduler._gr_user_kv_cache = cache
     state = cache.admit(request, populate.to_wire())
-    cache.plan_prefill(state, 3)
+    state.commit_prefill(cache.plan_prefill(state, 3))
     cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     pool.free_blocks((history, tail))
     assert cache.publish(state)
@@ -2348,7 +2428,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
     with pytest.raises(RuntimeError, match="native schedule failed"), gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 1
         blocks, computed, boundary = manager.get_computed_blocks(native, None)
-        assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)
+        assert (blocks.blocks, computed, boundary) == (((history,),), 2, 0)
         unrelated = SimpleNamespace(request_id="other")
         assert manager.get_computed_blocks(unrelated, 2) == (empty, 0, 0)
         lookup.assert_called_once_with(unrelated, 2)
@@ -2477,7 +2557,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     digest = history_token_digest([1, 2, 3, 4])
     populate = UserKVRef("a", "v1", 4, digest, "populate")
     published = cache.admit(request, populate.to_wire())
-    cache.plan_prefill(published, 4)
+    published.commit_prefill(cache.plan_prefill(published, 4))
     cache.stage(published, request.request_id, tuple(block.block_id for block in history))
     pool.free_blocks(tables.pop(request.request_id))
     assert cache.publish(published)
@@ -2660,7 +2740,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     digest = history_token_digest([1, 2])
     old_ref = UserKVRef("a", "v1", 2, digest, "populate")
     old = cache.admit(request, old_ref.to_wire())
-    cache.plan_prefill(old, 3)
+    old.commit_prefill(cache.plan_prefill(old, 3))
     cache.stage(old, request.request_id, (previous.block_id,))
     pool.free_blocks((previous,))
     assert cache.publish(old)
@@ -2687,6 +2767,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
         return scheduled, metadata
 
     with gr_admission(scheduler):
+        assert manager.allocate_slots(native, 3) is empty
         prefill, sent_prefill = dispatch(3)
     receipt = GRWorkerResult(
         session_id=session.session_id,
@@ -2748,11 +2829,11 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     assert result[0].outputs[0].kv_transfer_params["gr_batch_result"] == terminal
     assert state.pending is None
     assert (previous.ref_cnt, staged.ref_cnt, tail.ref_cnt) == (1, 0, 0)
-    for version, expected in (("v1", [previous]), ("v2", [])):
+    for version, expected in (("v1", ((previous,),)), ("v2", ())):
         reuse = UserKVRef("a", version, 2, digest, "reuse")
         query = cache.admit(request, reuse.to_wire())
-        cache.plan_prefill(query, 3)
-        assert cache.computed_blocks(query)[0].blocks == (expected,)
+        selection = cache.plan_prefill(query, 3)
+        assert cache.computed_blocks(selection) == expected
 
     next_batch = make_batch_request()
     scheduler.requests.update(_scheduler().requests)

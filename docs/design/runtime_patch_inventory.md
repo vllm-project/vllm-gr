@@ -270,8 +270,13 @@ hybrid estimate for startup, admission and cold retries. Startup releases the
 probe request from every group on exit. Each attempt keeps its hit layout,
 Decode extent and detached checkpoint reservation together. The batch counts
 shared pins once, separately from new blocks and native copy-on-write costs.
-The adapter checks the directory epoch and source identity before allocation.
-A stale attempt yields to a new plan on the next pass.
+A cold miss, a cache hit and KV already held by the request have distinct
+modes. A fresh lookup leaves the session unchanged. The plan fixes the block
+layout while the free-block budget follows live reference counts.
+The adapter checks the directory epoch and source identity before and after
+each allocation attempt. Only successful, current allocations commit the
+selection to the session. A stale attempt gives up any new request blocks
+and replans on the next pass. Native scheduling still owns step copy pins.
 
 A repeated hybrid `populate` includes the full export budget in admission and
 every native allocation attempt. If an equal or longer checkpoint for the same

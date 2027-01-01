@@ -59,7 +59,7 @@ from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 if TYPE_CHECKING:
-    from vllm_gr.v1.core.user_kv_cache import UserKVCache
+    from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVSelection
 
 logger = init_logger(__name__)
 GR_LOOKAHEAD_DEPTH = 2
@@ -247,7 +247,10 @@ def _prefill_token_budget(scheduler: Any) -> int:
 
 
 def _plan_first_prefill(
-    scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
+    scheduler: Any,
+    owner: GRSessionState,
+    cache: UserKVCache | None,
+    selection: UserKVSelection | None = None,
 ) -> PrefillBatch | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
@@ -257,14 +260,16 @@ def _plan_first_prefill(
     pool = manager.block_pool
     planner = PrefillPlanner(manager, scheduler.block_size, hybrid=mapping is not None)
     running_ids = {request.request_id for request in scheduler.running}
-    holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
+    holding_ids = running_ids
+    if scheduler.kv_holding_waiting:
+        holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
     batch = PrefillBatch(
         planner.for_request(
             scheduler.requests[request_id],
             owner.max_decode_steps,
             held=request_id in holding_ids,
             cache=cache,
-            history=owner.user_kv,
+            selection=selection,
         )
         for request_id in owner.request_ids
     )
@@ -283,19 +288,21 @@ def _plan_first_prefill(
     watermark = 0
     if waiting_count:
         watermark = manager.watermark_blocks if running_ids else static_watermark
-    source = owner.user_kv.source if owner.user_kv is not None else None
+    source = selection.source if selection is not None else None
     while batch.required_free_blocks + watermark > pool.get_num_free_blocks():
         if cache is None or not cache.evict_idle(source):
             return None
     return batch
 
 
-def _only_cold_prefill_fits(scheduler: Any, owner: GRSessionState, cache: UserKVCache) -> bool:
+def _only_cold_prefill_fits(
+    scheduler: Any, owner: GRSessionState, cache: UserKVCache, selection: UserKVSelection
+) -> bool:
     """Check a hybrid hit that exceeds the pool because it copies the blocks it pins."""
     if getattr(scheduler, "beam_kv_cache_mapping", None) is None:
         return False
     assert owner.user_kv is not None
-    if not cache.can_reclaim_source(owner.user_kv):
+    if not cache.can_reclaim_source(owner.user_kv, selection):
         return False
     request = scheduler.requests[owner.request_ids[0]]
     manager = scheduler.kv_cache_manager
@@ -312,6 +319,7 @@ def _retry_user_kv_prefill(
     scheduler: Any,
     owner: GRSessionState,
     cache: UserKVCache,
+    selection: UserKVSelection,
     *,
     hit_exceeds_capacity: bool = False,
 ) -> None:
@@ -326,7 +334,7 @@ def _retry_user_kv_prefill(
     prompt_length = scheduler.requests[owner.request_ids[0]].num_prompt_tokens
     try:
         if not cache.prepare_cold_prefill_retry(
-            user_kv, prompt_length, hit_exceeds_capacity=hit_exceeds_capacity
+            user_kv, selection, prompt_length, hit_exceeds_capacity=hit_exceeds_capacity
         ):
             return
     except ValueError as error:
@@ -356,6 +364,7 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     batch: PrefillBatch | None = None
+    selection = None
     issue = can_issue_gr_stage(scheduler, owner)
     first_prefill = issue and not owner.issued_stages
     holds_native_kv = first_prefill and _owner_holds_native_kv(scheduler, owner)
@@ -365,18 +374,23 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
     ):
         issue = False
     elif first_prefill:
-        planned_user_kv = owner.user_kv is not None and not holds_native_kv
         try:
-            batch = _plan_first_prefill(scheduler, owner, cache)
+            if owner.user_kv is not None and not holds_native_kv:
+                assert cache is not None
+                prompt_length = scheduler.requests[owner.request_ids[0]].num_prompt_tokens
+                selection = cache.plan_prefill(owner.user_kv, prompt_length)
+            batch = _plan_first_prefill(scheduler, owner, cache, selection)
         except GRAdmissionError as error:
             over_budget = isinstance(error, _PrefillBudgetExceeded)
             if (
-                planned_user_kv
+                selection is not None
                 and not over_budget
                 and cache is not None
-                and _only_cold_prefill_fits(scheduler, owner, cache)
+                and _only_cold_prefill_fits(scheduler, owner, cache, selection)
             ):
-                _retry_user_kv_prefill(scheduler, owner, cache, hit_exceeds_capacity=True)
+                _retry_user_kv_prefill(
+                    scheduler, owner, cache, selection, hit_exceeds_capacity=True
+                )
             else:
                 failure_code = (
                     PREFILL_BUDGET_EXCEEDED_CODE if over_budget else ADMISSION_REJECTED_CODE
@@ -397,10 +411,10 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             if (
                 batch is None
                 and cache is not None
-                and planned_user_kv
+                and selection is not None
                 and len(owner.request_ids) + len(scheduler.running) <= scheduler.max_num_active_reqs
             ):
-                _retry_user_kv_prefill(scheduler, owner, cache)
+                _retry_user_kv_prefill(scheduler, owner, cache, selection)
 
     adapter = NativeKVAdapter(
         manager,
@@ -442,9 +456,9 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
             pool.free_blocks(reversed(pins))
 
     if adapter.failed_prefill:
-        assert cache is not None
+        assert cache is not None and selection is not None
         # Native scheduling has already counted tokens using the previous hit.
-        _retry_user_kv_prefill(scheduler, owner, cache)
+        _retry_user_kv_prefill(scheduler, owner, cache, selection)
 
 
 def has_active_gr_sessions(scheduler: Any) -> bool:

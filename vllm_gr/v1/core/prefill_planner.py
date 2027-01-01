@@ -6,10 +6,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 
 from vllm_gr.v1.core import native_kv_adapter
 
@@ -21,13 +20,11 @@ if TYPE_CHECKING:
     from vllm_gr.v1.core.user_kv_cache import (
         HistoryLayout,
         UserKVCache,
-        UserKVSessionState,
-        _History,
+        UserKVSelection,
     )
 
 
-@dataclass(frozen=True, slots=True)
-class PrefillPlan:
+class PrefillPlan(NamedTuple):
     """Snapshot one attempt. Block identities are fixed, their refcounts remain live."""
 
     request_id: str
@@ -35,11 +32,10 @@ class PrefillPlan:
     lookahead: int
     computed_tokens: int
     native_blocks: int
+    mode: Literal["cold", "hit", "held"]
     held_ids: tuple[int, ...] = ()
-    hit: KVCacheBlocks | None = None
-    source: _History | None = None
-    epoch: int | None = None
-    checkpoint_tokens: int = 0
+    hit_blocks: tuple[tuple[KVCacheBlock, ...], ...] = ()
+    selection: UserKVSelection | None = None
     checkpoint_groups: tuple[int, ...] = ()
 
     @property
@@ -64,22 +60,34 @@ class PrefillBatch:
         self.query_tokens = 0
         self.new_blocks = 0
         pins: dict[int, KVCacheBlock] = {}
-        held: set[int] = set()
+        held: set[int] | None = None
         for plan in plans:
             self.plans[plan.request_id] = plan
             self.query_tokens += plan.query_tokens
             self.new_blocks += plan.new_blocks
-            held.update(plan.held_ids)
-            if plan.hit is not None:
-                for group in plan.hit.blocks:
-                    pins.update((block.block_id, block) for block in group if not block.is_null)
+            if plan.mode == "held":
+                if held is None:
+                    held = set()
+                held.update(plan.held_ids)
+            elif plan.mode == "hit":
+                for group in plan.hit_blocks:
+                    for block in group:
+                        if not block.is_null:
+                            pins[block.block_id] = block
         self.pins = tuple(pins.values())
-        self.total_blocks = self.new_blocks + len(held | pins.keys())
+        self.total_blocks = self.new_blocks + len(pins)
+        if held:
+            held.difference_update(pins)
+            self.total_blocks += len(held)
 
     @property
     def required_free_blocks(self) -> int:
         # Evicting an idle history can move a hit back to the free queue.
-        return self.new_blocks + sum(block.ref_cnt == 0 for block in self.pins)
+        required = self.new_blocks
+        for block in self.pins:
+            if block.ref_cnt == 0:
+                required += 1
+        return required
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,10 +103,9 @@ class PrefillPlanner:
         lookahead: int,
         *,
         computed_tokens: int = 0,
-        hit: KVCacheBlocks | None = None,
+        hit_blocks: tuple[tuple[KVCacheBlock, ...], ...] = (),
         held: bool = False,
-        history: UserKVSessionState | None = None,
-        checkpoint_tokens: int = 0,
+        selection: UserKVSelection | None = None,
         checkpoint_groups: tuple[int, ...] = (),
     ) -> PrefillPlan:
         """Estimate a cold, cached or already allocated request without acquiring pins."""
@@ -117,7 +124,7 @@ class PrefillPlanner:
                 prompt_tokens,
                 computed_tokens,
                 lookahead=lookahead,
-                computed_blocks=hit.blocks if hit is not None else None,
+                computed_blocks=hit_blocks or None,
             )
         else:
             pages = cdiv(prompt_tokens + lookahead, self.block_size)
@@ -132,10 +139,9 @@ class PrefillPlanner:
             computed_tokens=computed_tokens,
             native_blocks=native_blocks,
             held_ids=held_ids,
-            hit=hit,
-            source=history.source if history is not None else None,
-            epoch=history.epoch if history is not None else None,
-            checkpoint_tokens=checkpoint_tokens,
+            hit_blocks=hit_blocks,
+            mode="held" if held else "hit" if hit_blocks else "cold",
+            selection=selection,
             checkpoint_groups=checkpoint_groups,
         )
 
@@ -146,9 +152,9 @@ class PrefillPlanner:
         *,
         held: bool,
         cache: UserKVCache | None,
-        history: UserKVSessionState | None,
+        selection: UserKVSelection | None,
     ) -> PrefillPlan:
-        """Use the directory only for the first allocation of a managed request."""
+        """Use the selected history only for a fresh managed allocation."""
         request_id = request.request_id
         prompt_tokens = request.num_prompt_tokens
         if held:
@@ -159,19 +165,18 @@ class PrefillPlanner:
                 computed_tokens=request.num_computed_tokens,
                 held=True,
             )
-        if history is not None:
+        if selection is not None:
             assert cache is not None
-            cache.plan_prefill(history, prompt_tokens)
-            hit, computed, _ = cache.computed_blocks(history)
             return self.plan(
                 request_id,
                 prompt_tokens,
                 lookahead,
-                computed_tokens=computed,
-                hit=hit,
-                history=history,
-                checkpoint_tokens=history.saved_tokens,
-                checkpoint_groups=cache.layout.state_group_ids if history.saved_tokens else (),
+                computed_tokens=selection.computed_tokens,
+                hit_blocks=cache.computed_blocks(selection),
+                selection=selection,
+                checkpoint_groups=cache.layout.state_group_ids
+                if selection.checkpoint_tokens
+                else (),
             )
         if self.hybrid:
             return self.plan(
@@ -187,7 +192,7 @@ class PrefillPlanner:
                 prompt_tokens,
                 lookahead,
                 computed_tokens=computed,
-                hit=KVCacheBlocks(cached),
+                hit_blocks=tuple(tuple(group) for group in cached) if computed else (),
             )
         return self.plan(request_id, prompt_tokens, lookahead)
 
@@ -199,11 +204,10 @@ class PrefillPlanner:
                 request_id,
                 tokens + 1,
                 0,
-                checkpoint_tokens=tokens,
                 checkpoint_groups=layout.state_group_ids,
             )
             hit = native_kv_adapter.probe_history_blocks(
                 self.manager, layout, cdiv(tokens, self.block_size)
             )
-            reuse = self.plan(request_id, tokens + 2, 0, computed_tokens=tokens, hit=hit)
+            reuse = self.plan(request_id, tokens + 2, 0, computed_tokens=tokens, hit_blocks=hit)
         return max(PrefillBatch([populate]).total_blocks, PrefillBatch([reuse]).total_blocks)

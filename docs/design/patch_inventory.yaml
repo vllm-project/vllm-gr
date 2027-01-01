@@ -196,7 +196,9 @@ patches:
   activation: GRSchedulerMixin.schedule scopes the coordinator guard to the scheduling pass.
     Startup probes use the same Prefill planner and release their per-group request tables on exit.
     During gr_admission the adapter consumes the planned hit and reservation, revalidates the source
-    and epoch before allocation, and retries allocation after idle eviction.
+    and epoch before and after allocation, and retries allocation after idle eviction.
+    Planning leaves the session unchanged. Only successful, current allocations commit the selection.
+    A stale allocation releases fresh request blocks and leaves step copy pins with the native scheduler.
     The manager and group guards installed at Beam session registration persist through async output and free.
     If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
     Repeated hybrid populate budgets all exports through allocation and normal LRU eviction.
@@ -226,6 +228,7 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_startup_leaves_no_native_requests
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_replans_after_stale_lookup
+  - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_commits_only_a_successful_current_allocation
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_native_hybrid_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_cancel_invalid_checkpoint_dispatch

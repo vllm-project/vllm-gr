@@ -57,7 +57,7 @@ def _stage_history(
     manager.live_blocks = KVCacheBlocks((blocks,))
     state = cache.admit(request, ref.to_wire())
     assert request.prompt_token_ids is not None
-    cache.plan_prefill(state, len(request.prompt_token_ids))
+    state.commit_prefill(cache.plan_prefill(state, len(request.prompt_token_ids)))
     cache.stage(state, request.request_id, tuple(block.block_id for block in blocks))
     return state
 
@@ -81,17 +81,18 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     assert (history.ref_cnt, tail.ref_cnt) == (1, 1)
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
     query = cache.admit(request, reuse.to_wire())
-    cache.plan_prefill(query, 3)
-    assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.source is None and selection.computed_tokens == 0
+    assert cache.computed_blocks(selection) == ()
 
     cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     pool.free_blocks((history, tail))
     assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
     assert cache.publish(state)
     cache.release(state)
-    cache.plan_prefill(query, 3)
-    blocks, computed, boundary = cache.computed_blocks(query)
-    assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.computed_tokens == 2
+    assert cache.computed_blocks(selection) == ((history,),)
 
     different_tail = msgspec.structs.replace(request, prompt_token_ids=[1, 2, 4])
     changed = UserKVRef("a", "v1", 3, history_token_digest([1, 2, 4]), "reuse")
@@ -123,17 +124,18 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
 
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
     query = cache.admit(request, reuse.to_wire())
-    cache.plan_prefill(query, 3)
-    assert query.source is not None
-    assert not cache.evict_idle(query.source)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.source is not None
+    assert not cache.evict_idle(selection.source)
 
     other_ref = UserKVRef("b", "v1", 3, digest, "populate")
     other_state = _stage_history(cache, manager, request, other_ref, [other])
     pool.free_blocks((other,))
     assert cache.publish(other_state)
     assert (history.ref_cnt, other.ref_cnt) == (0, 1)
-    cache.plan_prefill(query, 3)
-    assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.source is None and selection.computed_tokens == 0
+    assert cache.computed_blocks(selection) == ()
 
 
 def test_user_kv_reset_restores_pins_on_native_failure(
@@ -173,12 +175,13 @@ def test_user_kv_reset_restores_pins_on_native_failure(
     assert cache.epoch == 0 and history.ref_cnt == 1
     reuse = UserKVRef("a", "v1", 2, digest, "reuse")
     query = cache.admit(request, reuse.to_wire())
-    cache.plan_prefill(query, 3)
-    blocks, computed, boundary = cache.computed_blocks(query)
-    assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.computed_tokens == 2
+    assert cache.computed_blocks(selection) == ((history,),)
 
     assert cache.reset(native_reset)
     assert native_calls == [0, 0, 0]
     assert cache.epoch == 1 and history.ref_cnt == 0
-    cache.plan_prefill(query, 3)
-    assert cache.computed_blocks(query) == (manager.empty_kv_cache_blocks, 0, 0)
+    selection = cache.plan_prefill(query, 3)
+    assert selection.source is None and selection.computed_tokens == 0
+    assert cache.computed_blocks(selection) == ()

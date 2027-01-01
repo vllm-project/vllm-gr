@@ -14,11 +14,12 @@ from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
@@ -92,25 +93,29 @@ def startup_probe(manager: KVCacheManager) -> Iterator[str]:
 
 def probe_history_blocks(
     manager: KVCacheManager, layout: HistoryLayout, pages: int
-) -> KVCacheBlocks:
+) -> tuple[tuple[KVCacheBlock, ...], ...]:
     """Model pinned pages and final states without borrowing from the live pool."""
     blocks = [
         KVCacheBlock(block_id=i + 1, ref_cnt=1) for i in range(pages + len(layout.state_group_ids))
     ]
-    return history_blocks(manager, layout.attention_group_id, blocks[:pages], tuple(blocks[pages:]))
+    return history_blocks(
+        manager, layout.attention_group_id, tuple(blocks[:pages]), tuple(blocks[pages:])
+    )
 
 
 def history_blocks(
     manager: KVCacheManager,
     attention_group_id: int,
-    pages: list[KVCacheBlock],
+    pages: tuple[KVCacheBlock, ...],
     states: tuple[KVCacheBlock, ...],
-) -> KVCacheBlocks:
+) -> tuple[tuple[KVCacheBlock, ...], ...]:
     """Place each recurrent state at the final page of the attention hit."""
-    skipped = [manager.block_pool.null_block] * (len(pages) - 1)
-    groups = [[*skipped, block] for block in states]
+    if not states:
+        return (pages,)
+    skipped = (manager.block_pool.null_block,) * (len(pages) - 1)
+    groups = [(*skipped, block) for block in states]
     groups.insert(attention_group_id, pages)
-    return manager.create_kv_cache_blocks(tuple(groups))
+    return tuple(groups)
 
 
 def reserve_checkpoints(
@@ -261,9 +266,8 @@ class NativeKVAdapter:
         self.managed_id = request_ids[0] if self.user_kv is not None else None
         self.hybrid_caching = hybrid and cache is not None and owner is not None
         self.plans = plans
-        # A fresh managed miss has an explicit empty hit. Held requests use native tables.
         plan = plans[self.managed_id] if plans is not None and self.managed_id is not None else None
-        self.user_plan = plan if plan is not None and plan.hit is not None else None
+        self.user_plan = plan if plan is not None and plan.mode != "held" else None
         self.failed_prefill = False
 
     @contextmanager
@@ -291,10 +295,12 @@ class NativeKVAdapter:
     ) -> tuple[KVCacheBlocks, int, int]:
         plan = self.user_plan
         if plan is not None and request.request_id == self.managed_id:
-            assert self.cache is not None and self.user_kv is not None and plan.hit is not None
-            if not self.cache.is_current(self.user_kv, plan):
+            assert (
+                self.cache is not None and self.user_kv is not None and plan.selection is not None
+            )
+            if plan.mode == "cold" or not self.cache.is_current(self.user_kv, plan.selection):
                 return self.manager.empty_kv_cache_blocks, 0, 0
-            return plan.hit, plan.computed_tokens, 0
+            return KVCacheBlocks(plan.hit_blocks), plan.computed_tokens, 0
         if self.hybrid_caching and request.request_id in self.owner_ids:
             return self.manager.empty_kv_cache_blocks, 0, 0
         assert self._lookup is not None
@@ -345,28 +351,41 @@ class NativeKVAdapter:
                 plan.checkpoint_groups
             )
 
-        source = user_kv.source if user_kv is not None else None
+        selection = plan.selection if plan is not None else None
+        source = selection.source if selection is not None else None
+
         with _without_native_checkpoints(self.manager) if self.hybrid_caching else nullcontext():
             while True:
-                if plan is not None:
+                if selection is not None:
                     assert user_kv is not None
-                    if not cache.is_current(user_kv, plan):
-                        # A stale attempt must replan, never reclaim a replacement history.
+                    if not cache.is_current(user_kv, selection):
                         return None
                 result = self._allocate(request, num_new_tokens, *args, **kwargs)
+                if selection is not None:
+                    assert user_kv is not None
+                    if not cache.is_current(user_kv, selection):
+                        # This fresh request held no blocks before the attempt. Leave
+                        # step-owned copy references to the native scheduler.
+                        if result is not None:
+                            self.manager.free(request)
+                        return None
                 if result is not None or not cache.evict_idle(source):
                     break
+
         if plan is not None:
-            self.failed_prefill = result is None
-            if plan.checkpoint_groups and result is not None:
-                assert user_kv is not None
+            if result is None:
+                self.failed_prefill = True
+                return None
+            assert user_kv is not None and selection is not None
+            if plan.checkpoint_groups:
                 # Keep the export budget through admission and every allocation retry.
                 # Either can evict the history that would make this export redundant.
-                if not cache.retain_if_covered(user_kv):
+                if not cache.retain_if_covered(user_kv, selection):
                     user_kv.checkpoints = reserve_checkpoints(
                         self.manager,
                         request.request_id,
                         plan.checkpoint_groups,
-                        plan.checkpoint_tokens,
+                        selection.checkpoint_tokens,
                     )
+            user_kv.commit_prefill(selection)
         return result

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from vllm.utils.math_utils import cdiv, round_down
 
@@ -16,13 +16,12 @@ from vllm_gr.user_kv import UserKVRef, history_token_digest
 from vllm_gr.v1.core import native_kv_adapter
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.engine import EngineCoreRequest
 
     from vllm_gr.config.models import UserKVConfig
     from vllm_gr.v1.beam.batch_contracts import BeamBatchParams
-    from vllm_gr.v1.core.prefill_planner import PrefillPlan
 
 _UserKey = tuple[str, str | None, str]
 
@@ -64,6 +63,15 @@ class _History:
         return self.ref == ref and self.tokens >= tokens
 
 
+class UserKVSelection(NamedTuple):
+    """A directory lookup for one attempt. It owns no block references."""
+
+    epoch: int
+    source: _History | None
+    computed_tokens: int
+    checkpoint_tokens: int
+
+
 @dataclass(slots=True)
 class UserKVSessionState:
     ref: UserKVRef
@@ -77,6 +85,12 @@ class UserKVSessionState:
     retry_cold_prefill: bool = False
     # Session-owned pin on a published snapshot until the Worker retires.
     retained: _History | None = None
+
+    def commit_prefill(self, selection: UserKVSelection) -> None:
+        """Record the prefix actually adopted by native allocation."""
+        self.epoch = selection.epoch
+        self.source = selection.source
+        self.computed_tokens = selection.computed_tokens
 
 
 class UserKVCache:
@@ -142,7 +156,7 @@ class UserKVCache:
             raise ValueError("user_kv history changed without a new history_version")
         return history
 
-    def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
+    def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> UserKVSelection:
         history = self._matching_history(state)
         source = (
             history if state.ref.operation == "reuse" and not state.retry_cold_prefill else None
@@ -150,36 +164,34 @@ class UserKVCache:
         computed = self._reusable_tokens(source, prompt_length) if source else 0
         query = prompt_length - computed
         self.admission_policy.validate_prefill(query, prompt_length)
-        state.epoch = self.epoch
-        state.source = source if computed else None
-        state.computed_tokens = computed
-
-    def computed_blocks(self, state: UserKVSessionState) -> tuple[KVCacheBlocks, int, int]:
-        if state.source is None:
-            return self.manager.empty_kv_cache_blocks, 0, 0
-        pages = list(state.source.pages[: cdiv(state.computed_tokens, self.block_size)])
-        blocks = native_kv_adapter.history_blocks(
-            self.manager, self.layout.attention_group_id, pages, state.source.states
+        return UserKVSelection(
+            self.epoch, source if computed else None, computed, state.saved_tokens
         )
-        return blocks, state.computed_tokens, 0
 
-    def is_current(self, state: UserKVSessionState, plan: PrefillPlan) -> bool:
+    def computed_blocks(self, selection: UserKVSelection) -> tuple[tuple[KVCacheBlock, ...], ...]:
+        source = selection.source
+        if source is None:
+            return ()
+        pages = source.pages[: cdiv(selection.computed_tokens, self.block_size)]
+        return native_kv_adapter.history_blocks(
+            self.manager, self.layout.attention_group_id, pages, source.states
+        )
+
+    def is_current(self, state: UserKVSessionState, selection: UserKVSelection) -> bool:
         """A fresh epoch or a replaced history invalidates an outstanding attempt."""
         return (
-            plan.epoch == self.epoch == state.epoch
-            and plan.source is state.source
-            and (plan.source is None or self._entries.get(state.key) is plan.source)
-            and plan.computed_tokens == state.computed_tokens
-            and plan.checkpoint_tokens == state.saved_tokens
+            selection.epoch == self.epoch
+            and selection.checkpoint_tokens == state.saved_tokens
+            and (selection.source is None or self._entries.get(state.key) is selection.source)
         )
 
-    def retain_if_covered(self, state: UserKVSessionState) -> bool:
+    def retain_if_covered(self, state: UserKVSessionState, selection: UserKVSelection) -> bool:
         """Pin the history that publish() would keep after normal allocation."""
         assert state.ref.operation == "populate"
         assert state.retained is None and state.source is None and not state.checkpoints
         history = self._entries.get(state.key)
         if (
-            state.epoch != self.epoch
+            selection.epoch != self.epoch
             or history is None
             or not history.covers(state.ref, state.saved_tokens)
         ):
@@ -230,12 +242,17 @@ class UserKVCache:
                 return True
         return False
 
-    def can_reclaim_source(self, state: UserKVSessionState) -> bool:
-        source = state.source
-        return source is not None and self._entries.get(state.key) is source and self._idle(source)
+    def can_reclaim_source(self, state: UserKVSessionState, selection: UserKVSelection) -> bool:
+        source = selection.source
+        return source is not None and self.is_current(state, selection) and self._idle(source)
 
     def prepare_cold_prefill_retry(
-        self, state: UserKVSessionState, prompt_length: int, *, hit_exceeds_capacity: bool = False
+        self,
+        state: UserKVSessionState,
+        selection: UserKVSelection,
+        prompt_length: int,
+        *,
+        hit_exceeds_capacity: bool = False,
     ) -> bool:
         """Reclaim an idle hit that pins extra pages after a failed native allocation.
 
@@ -244,15 +261,15 @@ class UserKVCache:
         """
         if state.retry_cold_prefill:
             raise ValueError("user_kv could not reserve KV capacity on the cold Prefill retry")
-        source = state.source
-        if source is None or (state.computed_tokens >= source.tokens and not hit_exceeds_capacity):
+        source = selection.source
+        if source is None or (
+            selection.computed_tokens >= source.tokens and not hit_exceeds_capacity
+        ):
             return False
-        if not self.can_reclaim_source(state):
+        if not self.can_reclaim_source(state, selection):
             raise ValueError("user_kv cannot safely reclaim its history for a cold Prefill retry")
         self.admission_policy.validate_prefill(prompt_length, prompt_length)
         self._remove(state.key)
-        state.source = None
-        state.computed_tokens = 0
         state.retry_cold_prefill = True
         return True
 
