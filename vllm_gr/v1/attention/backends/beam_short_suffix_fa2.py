@@ -33,6 +33,13 @@ def _short_suffix_fa2_merge_kernel(
     Out,
     Step,
     Active,
+    CurrentK,
+    CurrentV,
+    Indices,
+    Lengths,
+    k_strides: gl.constexpr,
+    v_strides: gl.constexpr,
+    REQUEST_WIDTH: gl.constexpr,
     q_strides: gl.constexpr,
     pool_strides: gl.constexpr,
     prefix_strides: gl.constexpr,
@@ -97,7 +104,18 @@ def _short_suffix_fa2_merge_kernel(
         + kv_head * pool_strides[2]
         + k_step * pool_strides[3]
     )
-    key = gl.load(K + base[None, :] + kd[:, None] * pool_strides[4], live[None, :], other=0)
+    pool_k = K + base[None, :] + kd[:, None] * pool_strides[4]
+    if CurrentK is not None:
+        # Each (beam, KV head) belongs to exactly one CTA. Read the current
+        # token from the strided QKV view and persist it without reloading it.
+        write_k = live & (k_step == step)
+        src_k = gl.load(Indices + k_beam, write_k, other=0).to(gl.int64)
+        current_k = CurrentK + (src_k * k_strides[0] + kv_head * k_strides[1])[None, :]
+        current_k = current_k + kd[:, None] * k_strides[2]
+        key = gl.load(gl.where(write_k[None, :], current_k, pool_k), live[None, :], other=0)
+        gl.store(pool_k, key, write_k[None, :])
+    else:
+        key = gl.load(pool_k, live[None, :], other=0)
 
     # FA2 uses kWidth=2 MMA operands. A different operand layout changes the
     # FP32 addition order even though the BF16/FP16 dot operands are identical.
@@ -141,7 +159,16 @@ def _short_suffix_fa2_merge_kernel(
         + kv_head * pool_strides[2]
         + v_step * pool_strides[3]
     )
-    value = gl.load(V + v_base[:, None] + d[None, :] * pool_strides[4], v_live[:, None], other=0)
+    pool_v = V + v_base[:, None] + d[None, :] * pool_strides[4]
+    if CurrentV is not None:
+        write_v = v_live & (v_step == step)
+        src_v = gl.load(Indices + v_beam, write_v, other=0).to(gl.int64)
+        current_v = CurrentV + (src_v * v_strides[0] + kv_head * v_strides[1])[:, None]
+        current_v = current_v + d[None, :] * v_strides[2]
+        value = gl.load(gl.where(write_v[:, None], current_v, pool_v), v_live[:, None], other=0)
+        gl.store(pool_v, value, write_v[:, None])
+    else:
+        value = gl.load(pool_v, v_live[:, None], other=0)
 
     probability_mma = gl.convert_layout(rounded_probabilities, DotOperandLayout(0, mma_layout, 2))
     value_mma = gl.convert_layout(value, DotOperandLayout(1, mma_layout, 2))
@@ -152,16 +179,20 @@ def _short_suffix_fa2_merge_kernel(
     suffix = gl.convert_layout(suffix, q_layout).to(gl.float32)
     suffix_lse = gl.convert_layout(suffix_lse, SliceLayout(1, q_layout))
 
+    # FA can leave both fields uninitialized for a zero-length paged prefix.
+    prefix_valid = valid
+    if Lengths is not None:
+        prefix_valid = valid & (gl.load(Lengths + beam // REQUEST_WIDTH, valid, other=0) > 0)
     prefix = gl.load(
         Prefix
         + beam[:, None] * prefix_strides[0]
         + head[:, None] * prefix_strides[1]
         + d[None, :] * prefix_strides[2],
-        valid[:, None],
+        prefix_valid[:, None],
         other=0,
     ).to(gl.float32)
     prefix_lse = gl.load(
-        LSE + head * lse_strides[0] + beam * lse_strides[1], valid, other=-float("inf")
+        LSE + head * lse_strides[0] + beam * lse_strides[1], prefix_valid, other=-float("inf")
     )
 
     # An absent FA2 prefix uses +inf LSE and must not read stale output data.
@@ -203,10 +234,15 @@ def merge_short_suffix_fa2(
     decode_step: torch.Tensor,
     scale: float,
     active_mask: torch.Tensor | None,
+    *,
+    current_kv: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    prefix_lengths: torch.Tensor | None = None,
+    request_width: int = 1,
 ) -> None:
     width, heads, dim = query.shape
     kv_heads = pool_key.shape[2]
     scale = _float32(scale)
+    key, value, indices = current_kv if current_kv is not None else (None, None, None)
 
     _short_suffix_fa2_merge_kernel[(triton.cdiv(width, 16 // (heads // kv_heads)), kv_heads)](
         query,
@@ -217,6 +253,13 @@ def merge_short_suffix_fa2(
         output,
         decode_step,
         active_mask,
+        key,
+        value,
+        indices,
+        prefix_lengths,
+        key.stride() if key is not None else (),
+        value.stride() if value is not None else (),
+        request_width,
         query.stride(),
         pool_key.stride(),
         prefix_output.stride(),

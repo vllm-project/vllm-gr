@@ -215,6 +215,90 @@ class CudaBeamAttentionImpl(BeamAttentionImpl):
             return key_cache.view(dtype), value_cache.view(dtype)
         return key_cache, value_cache
 
+    def _try_fused_beam_decode(
+        self, output, query, key, value, key_cache, value_cache, metadata, session, pool
+    ) -> bool:
+        # The regular path owns mixed batches, long suffixes and non-CUDA backends.
+        step = getattr(session.context, "decode_step_buf", None)
+        if (
+            not getattr(session.context, "enable_short_suffix_attention", False)
+            or step is None
+            or not step.is_cuda
+            or not getattr(self._ops, "can_fuse_kv_append", False)
+            or not self._ops._is_pure_beam_decode(metadata, session.beam_width)
+        ):
+            return False
+
+        from vllm_gr.v1.attention.backends.beam_short_suffix import supports_fa2_merge
+
+        widths = getattr(metadata, "prefix_seqlens_q_cpu", None)
+        lengths = metadata.prefix_seqlens_kv_device
+        indices = metadata.prefix_indices
+        rows = session.beam_width
+        pool_k, pool_v = pool.unshared_key, pool.unshared_value
+        if (
+            not widths
+            or widths[0] * len(widths) != rows
+            or any(w != widths[0] for w in widths)
+            or lengths is None
+            or lengths.numel() != len(widths)
+            or not lengths.is_contiguous()
+            or lengths.device != query.device
+            or metadata.prefix_block_table is None
+            or indices.device != query.device
+            or indices.dtype not in (torch.int32, torch.int64)
+            or not indices.is_contiguous()
+            or indices.numel() != rows
+            or key.shape != value.shape
+            or key.shape[0] < rows
+            or key.shape[1:] != (pool_k.shape[2], query.shape[2])
+            or not (key.device == value.device == query.device)
+            or not (key.dtype == value.dtype == key_cache.dtype == value_cache.dtype == query.dtype)
+            or pool_k.shape[1] < rows
+            or pool_k.shape[-1] != query.shape[2]
+            or pool_k.shape != pool_v.shape
+            or pool_k.stride() != pool_v.stride()
+            or not supports_fa2_merge(query, output, pool_k, pool_v)
+        ):
+            return False
+
+        from vllm_gr.v1.attention.backends.beam_short_suffix_fa2 import (
+            merge_short_suffix_fa2,
+        )
+
+        # Only the suffix uses the current token. The paged prefix can run
+        # first, with empty requests masked by device length inside the merge.
+        q = query[:rows]
+        prefix, lse = self._ops.prefix_attention(
+            q,
+            key_cache,
+            value_cache,
+            metadata,
+            scale=self.scale,
+            fa_version=self.vllm_flash_attn_version,
+            sliding_window_size=self.sliding_window,
+            logits_soft_cap=self.logits_soft_cap,
+            alibi_slopes=self.alibi_slopes,
+            s_aux=self.sinks,
+            defer_empty_mask=True,
+        )
+        merge_short_suffix_fa2(
+            output[:rows],
+            q,
+            prefix,
+            lse,
+            pool_k,
+            pool_v,
+            session.slot,
+            step,
+            self.scale,
+            getattr(metadata, "beam_active_mask", None),
+            current_kv=(key, value, indices),
+            prefix_lengths=lengths,
+            request_width=widths[0],
+        )
+        return True
+
     def _cache_beam_kv(self, pool, key, value, session, metadata):
         decode_step_buf = getattr(session.context, "decode_step_buf", None)
         if decode_step_buf is None or not decode_step_buf.is_cuda:
