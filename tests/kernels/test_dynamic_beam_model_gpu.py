@@ -8,9 +8,14 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0. This is execution correctness, not accuracy.
 """
 
 import os
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
+
+if TYPE_CHECKING:
+    from vllm_gr.entrypoints.gr import GRLLM
 
 pytestmark = pytest.mark.skipif(
     os.getenv("VLLM_GR_RUN_MODEL_SMOKE") != "1" or not torch.cuda.is_available(),
@@ -18,7 +23,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True):
+def build_tiny_engine(
+    tmp_path: Path, *, capacity: int = 4, dense_catalog: bool = False, graph: bool = True
+) -> tuple["GRLLM", Path]:
     """Build a random tiny Llama and a matching CUDA Constraint Table engine."""
     from dataclasses import replace
 
@@ -122,69 +129,66 @@ def build_tiny_engine(tmp_path, *, capacity=4, dense_catalog=False, graph=True):
     return llm, model_path
 
 
-def test_tiny_model_dynamic_decode(tmp_path):
+def test_tiny_model_dynamic_decode(tiny_beam_engine):
     from vllm.inputs import tokens_input
 
     from vllm_gr.sampling_params import BeamSearchParams
 
-    llm, _ = build_tiny_engine(tmp_path)
-    with llm:
-        legal = {(1, 2, 0), (1, 2, 1), (1, 4, 3), (3, 5, 1), (3, 5, 4)}
-        runner = (
-            llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
-        )
-        graph = runner._beam_decode_graph
-        expected_shapes = (
-            {(shape.batch_size, shape.beam_width) for shape in graph._bindings}
-            if graph is not None
-            else set()
-        )
-        prior_captures = (
-            {
+    llm, _ = tiny_beam_engine
+    legal = {(1, 2, 0), (1, 2, 1), (1, 4, 3), (3, 5, 1), (3, 5, 4)}
+    runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+    graph = runner._beam_decode_graph
+    expected_shapes = (
+        {(shape.batch_size, shape.beam_width) for shape in graph._bindings}
+        if graph is not None
+        else set()
+    )
+    prior_captures = (
+        {
+            shape: id(next(iter(entries.values())).cudagraph)
+            for shape, entries in graph._registries.items()
+            if entries
+        }
+        if graph is not None
+        else {}
+    )
+    for batch in (1, 2, 4, 1):
+        prompts = [tokens_input([1, 4, 2] + [3] * i) for i in range(batch)]
+        for widths in ([4, 2, 1], [1, 3, 4], [3, 3, 2], [4, 4, 4]):
+            params = BeamSearchParams(
+                beam_width=4,
+                dynamic_beam_widths=widths,
+                result_width=min(2, widths[-1]),
+                max_tokens=3,
+                ignore_eos=True,
+                temperature=0.0,
+            )
+            outputs = llm.beam_search(prompts, params, output_mode="full")
+            graph = runner._beam_decode_graph
+            expected_shapes.update((batch, width) for width in widths[:-1])
+            assert {
+                (shape.batch_size, shape.beam_width) for shape in graph._bindings
+            } == expected_shapes
+            captures = {
                 shape: id(next(iter(entries.values())).cudagraph)
                 for shape, entries in graph._registries.items()
                 if entries
             }
-            if graph is not None
-            else {}
-        )
-        for batch in (1, 2, 4, 1):
-            prompts = [tokens_input([1, 4, 2] + [3] * i) for i in range(batch)]
-            for widths in ([4, 2, 1], [1, 3, 4], [3, 3, 2], [4, 4, 4]):
-                params = BeamSearchParams(
-                    beam_width=4,
-                    dynamic_beam_widths=widths,
-                    result_width=min(2, widths[-1]),
-                    max_tokens=3,
-                    ignore_eos=True,
-                    temperature=0.0,
-                )
-                outputs = llm.beam_search(prompts, params, output_mode="full")
-                graph = runner._beam_decode_graph
-                expected_shapes.update((batch, width) for width in widths[:-1])
-                assert {
-                    (shape.batch_size, shape.beam_width) for shape in graph._bindings
-                } == expected_shapes
-                captures = {
-                    shape: id(next(iter(entries.values())).cudagraph)
-                    for shape, entries in graph._registries.items()
-                    if entries
-                }
-                for shape, graph_id in prior_captures.items():
-                    assert captures[shape] == graph_id
-                prior_captures = captures
-                repeated = llm.beam_search(prompts, params, output_mode="full")
-                assert captures == {
-                    shape: id(next(iter(entries.values())).cudagraph)
-                    for shape, entries in graph._registries.items()
-                    if entries
-                }
-                assert [[tuple(s.tokens) for s in out.sequences] for out in repeated] == [
-                    [tuple(s.tokens) for s in out.sequences] for out in outputs
-                ]
-                assert len(outputs) == batch
-                for output in outputs:
-                    sequences = [tuple(sequence.tokens[-3:]) for sequence in output.sequences]
-                    assert 1 <= len(sequences) <= params.result_width
-                    assert len(set(sequences)) == len(sequences)
-                    assert set(sequences) <= legal
+            for shape, graph_id in prior_captures.items():
+                assert captures[shape] == graph_id
+            prior_captures = captures
+            repeated = llm.beam_search(prompts, params, output_mode="full")
+            assert captures == {
+                shape: id(next(iter(entries.values())).cudagraph)
+                for shape, entries in graph._registries.items()
+                if entries
+            }
+            assert [[tuple(s.tokens) for s in out.sequences] for out in repeated] == [
+                [tuple(s.tokens) for s in out.sequences] for out in outputs
+            ]
+            assert len(outputs) == batch
+            for output in outputs:
+                sequences = [tuple(sequence.tokens[-3:]) for sequence in output.sequences]
+                assert 1 <= len(sequences) <= params.result_width
+                assert len(set(sequences)) == len(sequences)
+                assert set(sequences) <= legal

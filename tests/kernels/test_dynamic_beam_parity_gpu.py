@@ -67,50 +67,46 @@ def oracle(model, prompt, widths, result_width):
     return beams[:result_width]
 
 
-def test_dynamic_matches_cpu_oracle(tmp_path):
+def test_dynamic_matches_cpu_oracle(tiny_beam_engine):
     from transformers import LlamaForCausalLM
     from vllm.inputs import tokens_input
 
-    from tests.kernels.test_dynamic_beam_model_gpu import build_tiny_engine
     from vllm_gr.sampling_params import BeamSearchParams
 
-    llm, model_path = build_tiny_engine(tmp_path)
+    llm, model_path = tiny_beam_engine
     model = LlamaForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32).eval()
     prompts = ([1, 4, 3], [1, 4, 3, 3])
-    try:
-        for widths, result_width, length_penalty in CASES:
-            schedule = (4, 4, 4) if widths is None else widths
-            for batch in (1, 2):
-                params = BeamSearchParams(
-                    beam_width=4,
-                    dynamic_beam_widths=None if widths is None else list(widths),
-                    result_width=result_width,
-                    max_tokens=3,
-                    ignore_eos=True,
-                    temperature=0.0,
-                    length_penalty=length_penalty,
+    for widths, result_width, length_penalty in CASES:
+        schedule = (4, 4, 4) if widths is None else widths
+        for batch in (1, 2):
+            params = BeamSearchParams(
+                beam_width=4,
+                dynamic_beam_widths=None if widths is None else list(widths),
+                result_width=result_width,
+                max_tokens=3,
+                ignore_eos=True,
+                temperature=0.0,
+                length_penalty=length_penalty,
+            )
+            outputs = llm.beam_search(
+                [tokens_input(p) for p in prompts[:batch]], params, output_mode="full"
+            )
+            assert len(outputs) == batch
+            for prompt, output in zip(prompts[:batch], outputs):
+                expected = oracle(model, prompt, schedule, result_width)
+                # Engine sequences include the prompt prefix.
+                got = [
+                    (tuple(sequence.tokens)[len(prompt) :], sequence.cum_logprob)
+                    for sequence in output.sequences
+                ]
+                context = (
+                    f"widths={widths} result_width={result_width} "
+                    f"length_penalty={length_penalty} batch={batch} prompt={prompt}"
                 )
-                outputs = llm.beam_search(
-                    [tokens_input(p) for p in prompts[:batch]], params, output_mode="full"
+                assert [tokens for tokens, _ in got] == [tokens for tokens, _ in expected], (
+                    f"{context} got={got} expected={expected}"
                 )
-                assert len(outputs) == batch
-                for prompt, output in zip(prompts[:batch], outputs):
-                    expected = oracle(model, prompt, schedule, result_width)
-                    # Engine sequences include the prompt prefix.
-                    got = [
-                        (tuple(sequence.tokens)[len(prompt) :], sequence.cum_logprob)
-                        for sequence in output.sequences
-                    ]
-                    context = (
-                        f"widths={widths} result_width={result_width} "
-                        f"length_penalty={length_penalty} batch={batch} prompt={prompt}"
-                    )
-                    assert [tokens for tokens, _ in got] == [tokens for tokens, _ in expected], (
+                for (_, got_score), (_, expected_score) in zip(got, expected):
+                    assert got_score == pytest.approx(expected_score, abs=SCORE_TOLERANCE), (
                         f"{context} got={got} expected={expected}"
                     )
-                    for (_, got_score), (_, expected_score) in zip(got, expected):
-                        assert got_score == pytest.approx(expected_score, abs=SCORE_TOLERANCE), (
-                            f"{context} got={got} expected={expected}"
-                        )
-    finally:
-        llm.__exit__(None, None, None)
