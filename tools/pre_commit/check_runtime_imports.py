@@ -24,8 +24,10 @@ HUB_APIS = {
 # Individual kernels outside ops/cuda/ that use device Triton.
 TRITON_KERNELS = {
     "platforms/npu/ops/beam_kernel.py",
+    "platforms/npu/qwen35/conv_pack.py",
     "platforms/npu/ops/candidate_topk.py",
     "platforms/npu/ops/catalog_mask.py",
+    "platforms/npu/ops/gdn_kernel.py",
     "platforms/npu/ops/qkv_kernel.py",
     "v1/attention/backends/beam_prefix_kernels.py",
     "v1/attention/backends/beam_short_suffix.py",
