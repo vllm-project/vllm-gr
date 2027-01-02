@@ -20,7 +20,6 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
@@ -64,7 +63,11 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRWorkerResult,
 )
-from vllm_gr.v1.core.native_kv_adapter import guard_checkpoint_dispatch
+from vllm_gr.v1.core.native_kv_adapter import (
+    CheckpointFault,
+    CheckpointMismatch,
+    validate_checkpoint_dispatch,
+)
 from vllm_gr.v1.core.prefill_planner import PrefillBatch, PrefillPlanner
 from vllm_gr.v1.core.sched.beam_async_scheduler import (
     _admit_owner,
@@ -635,11 +638,11 @@ def test_zero_export_action_rejects_writes(operation: str, cached: bool) -> None
         assert state.checkpoint_plan == CheckpointPlan("reuse", native.request_id, 0)
         assert computed == (24 if cached else 0)
     assert manager.take_mamba_prefill_checkpoints() == ({}, [])
-    output = SchedulerOutput.make_empty()
-    assert guard_checkpoint_dispatch(output, native.request_id, state) is None
-    output.mamba_prefill_checkpoints = {0: {native.request_id: (24, 5)}}
-    assert guard_checkpoint_dispatch(output, native.request_id, state) is not None
-    assert output.mamba_prefill_checkpoints is None
+    assert validate_checkpoint_dispatch(None, native.request_id, state) is None
+    exports = {0: {native.request_id: (24, 5)}}
+    assert validate_checkpoint_dispatch(exports, native.request_id, state) == CheckpointMismatch(
+        CheckpointFault.UNEXPECTED, action=state.checkpoint_plan.action
+    )
     manager.block_pool.free_blocks(manager.take_kv_cache_block_copies()[1])
     _finish_hybrid_request(scheduler, session, native)
     assert state.checkpoint_plan is None
@@ -656,12 +659,10 @@ def test_checkpoint_plan_binds_dispatch_and_staging_to_allocated_request() -> No
     state = session.user_kv
     exports, retained = manager.take_mamba_prefill_checkpoints()
     manager.block_pool.free_blocks(retained)
-    output = SchedulerOutput.make_empty()
-    output.mamba_prefill_checkpoints = {
-        group: {"other": targets[native.request_id]} for group, targets in exports.items()
-    }
-    assert guard_checkpoint_dispatch(output, "other", state) is not None
-    assert output.mamba_prefill_checkpoints is None
+    other = {group: {"other": targets[native.request_id]} for group, targets in exports.items()}
+    assert validate_checkpoint_dispatch(other, "other", state) == CheckpointMismatch(
+        CheckpointFault.PLAN
+    )
     pages = tuple(manager.get_block_ids(native.request_id)[1])
     with pytest.raises(ValueError, match="committed request"):
         cache.stage(state, "other", pages)

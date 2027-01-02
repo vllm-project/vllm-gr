@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.interface import PauseState
@@ -44,8 +44,8 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.core.native_kv_adapter import (
     NativeKVAdapter,
-    guard_checkpoint_dispatch,
     install_prompt_cache_guard,
+    validate_checkpoint_dispatch,
 )
 from vllm_gr.v1.core.prefill_admission import (
     PrefillDecision,
@@ -64,6 +64,7 @@ from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.core.native_kv_adapter import CheckpointMismatch
     from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVSelection
 
 logger = init_logger(__name__)
@@ -723,10 +724,19 @@ def can_issue_gr_stage(scheduler: Any, session: GRSessionState) -> bool:
     )
 
 
-def attach_gr_stage_metadata(
-    scheduler: Any, scheduler_output: Any, session: GRSessionState
-) -> GRStageMetadata | None:
-    request_ids = session.request_ids
+class _ScheduledStage(NamedTuple):
+    stage_index: int
+    prompt_tokens: tuple[int, ...]
+    mismatch: CheckpointMismatch | None
+
+
+_LeaseGroups = tuple[tuple[Any, ...], ...]
+
+
+def _validate_dispatch(
+    scheduler: Any, scheduler_output: Any, session: GRSessionState, request_ids: tuple[str, ...]
+) -> _ScheduledStage | None:
+    """Check native progress and checkpoint targets without mutating the step."""
     scheduled_ids = tuple(
         request_id
         for request_id in request_ids
@@ -749,22 +759,24 @@ def attach_gr_stage_metadata(
     if not can_issue_gr_stage(scheduler, session):
         raise RuntimeError("native Scheduler selected a blocked Asynchronous scheduling dispatch")
 
-    progress = tuple(
-        {
-            "request_id": request_id,
-            "scheduled_tokens": scheduler_output.num_scheduled_tokens[request_id],
-            "num_computed_tokens": native_request.num_computed_tokens,
-            "num_prompt_tokens": native_request.num_prompt_tokens,
-            "num_output_placeholders": getattr(native_request, "num_output_placeholders", None),
-            "is_prefill_chunk": bool(native_request.is_prefill_chunk),
-        }
-        for request_id, native_request in zip(request_ids, native_requests, strict=True)
-    )
-    prefill_states = tuple(item["is_prefill_chunk"] for item in progress)
-    if any(prefill_states):
+    # Detailed progress is only needed for diagnostics on invalid native steps.
+    def progress() -> tuple[dict[str, Any], ...]:
+        return tuple(
+            {
+                "request_id": request_id,
+                "scheduled_tokens": scheduler_output.num_scheduled_tokens[request_id],
+                "num_computed_tokens": native_request.num_computed_tokens,
+                "num_prompt_tokens": native_request.num_prompt_tokens,
+                "num_output_placeholders": getattr(native_request, "num_output_placeholders", None),
+                "is_prefill_chunk": bool(native_request.is_prefill_chunk),
+            }
+            for request_id, native_request in zip(request_ids, native_requests, strict=True)
+        )
+
+    if any(request.is_prefill_chunk for request in native_requests):
         raise RuntimeError(
             "beam_search cannot schedule partial Prefill or recompute: "
-            f"session_id={session.session_id!r}, progress={progress!r}"
+            f"session_id={session.session_id!r}, progress={progress()!r}"
         )
     dispatch_id = session._next_dispatch_id
     # Native _update_after_schedule already advanced this extent, independently
@@ -778,7 +790,7 @@ def attach_gr_stage_metadata(
             "GR batch members crossed the Prefill/Decode stage boundary: "
             f"session_id={session.session_id!r}, dispatch_id={dispatch_id}, "
             f"scheduled_output_ids={tuple(scheduler_output.num_scheduled_tokens)!r}, "
-            f"stage_indices={stage_indices!r}, progress={progress!r}"
+            f"stage_indices={stage_indices!r}, progress={progress()!r}"
         )
     stage_index = stage_indices[0]
     if not 0 <= stage_index < session.total_stages:
@@ -786,7 +798,7 @@ def attach_gr_stage_metadata(
             "native GR stage exceeds the effective generation budget: "
             f"session_id={session.session_id!r}, dispatch_id={dispatch_id}, "
             f"stage_index={stage_index}, total_stages={session.total_stages}, "
-            f"progress={progress!r}"
+            f"progress={progress()!r}"
         )
     previous = session.latest_device_state
     expected_previous = (
@@ -802,96 +814,138 @@ def attach_gr_stage_metadata(
             f"session_request_ids={request_ids!r}, "
             f"in_flight_dispatches={tuple(sorted(session._in_flight_dispatches))!r}, "
             f"issued_stages={session.issued_stages}, "
-            f"completed_stages={session.completed_stages}, progress={progress!r}"
+            f"completed_stages={session.completed_stages}, progress={progress()!r}"
         )
-    kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
+    prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
     user_kv = session.user_kv
-    checkpoint_error = None
-    if user_kv is not None and kind is GRStageKind.PREFILL:
+    mismatch = None
+    if user_kv is not None and stage_index == 0:
+        # The membership check above only projects onto this session. Clearing
+        # the whole export map is safe only when no other request was scheduled.
+        if len(request_ids) != 1 or len(scheduler_output.num_scheduled_tokens) != 1:
+            raise RuntimeError("user_kv Prefill requires exclusive ownership of the native step")
         if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
-            native_requests[0].num_prompt_tokens - user_kv.computed_tokens
+            prompt_tokens[0] - user_kv.computed_tokens
         ):
             raise RuntimeError("native Scheduler changed the user_kv Prefill token count")
+        mismatch = validate_checkpoint_dispatch(
+            getattr(scheduler_output, "mamba_prefill_checkpoints", None), request_ids[0], user_kv
+        )
+    return _ScheduledStage(stage_index, prompt_tokens, mismatch)
+
+
+def _acquire_dispatch_lease(
+    scheduler: Any, request_ids: tuple[str, ...]
+) -> tuple[tuple[tuple[int, ...], ...] | None, _LeaseGroups]:
+    """Collect all rows before pinning. Only full-attention IDs go to Beam."""
+    manager = getattr(scheduler, "kv_cache_manager", None)
+    if manager is None:
+        return None, ()
+    # Scheduler owns the native block refcounts. Python references in a
+    # Worker cannot prevent block reuse after abort or preemption.
+    touched: list[Any] = []
+    lease_groups: list[tuple[Any, ...]] = []
+    block_rows: list[tuple[int, ...]] = []
+    mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
+    for request_id in request_ids:
+        kv = manager.get_blocks(request_id)
+        for group in kv.blocks:
+            touched.extend(group)
+            lease_groups.append(tuple(reversed(group)))
+        # All groups stay leased while Beam uses just the full-attention block table.
+        if mapping is not None:
+            (full_attention_block_ids,) = kv.get_block_ids(
+                group_ids=(mapping.full_attention_group_id,)
+            )
+            block_rows.append(tuple(full_attention_block_ids))
+        elif len(kv.blocks) == 1:
+            block_ids = getattr(kv, "get_block_ids", None)
+            if callable(block_ids):
+                groups = block_ids()
+                if len(groups) == 1:
+                    block_rows.append(tuple(groups[0]))
+            else:
+                block_rows.append(
+                    tuple(
+                        block if isinstance(block, int) else getattr(block, "block_id", block)
+                        for block in kv.blocks[0]
+                    )
+                )
+    kv_blocks = tuple(block_rows) if len(block_rows) == len(request_ids) else None
+    if not touched:
+        return kv_blocks, ()
+    manager.block_pool.touch(touched)
+    return kv_blocks, tuple(lease_groups)
+
+
+def _record_dispatch(
+    scheduler: Any,
+    session: GRSessionState,
+    metadata: GRStageMetadata,
+    leases: _LeaseGroups,
+    mismatch: CheckpointMismatch | None,
+) -> None:
+    """Track even a rejected Prefill until its receipt releases the dispatch lease."""
+    dispatch_id = metadata.dispatch_id
+    if leases:
+        session._kv_dispatch_leases[dispatch_id] = leases
+    session._dispatch_records[dispatch_id] = metadata
+    session._next_dispatch_id += 1
+    session._in_flight_dispatches.add(dispatch_id)
+    session.worker_resources_allocated = True
+    _progress(scheduler)
+    if mismatch is None:
+        session.status = GRSessionStatus.RUNNING
+    else:
+        # Native scheduling already advanced the request. Drain this Prefill
+        # without exports so its receipt releases leases but cannot stage history.
+        _begin_terminal_drain(
+            session, _make_failure_result(session, "user_kv_checkpoint", str(mismatch))
+        )
+
+
+def attach_gr_stage_metadata(
+    scheduler: Any, scheduler_output: Any, session: GRSessionState
+) -> GRStageMetadata | None:
+    request_ids = session.request_ids
+    stage = _validate_dispatch(scheduler, scheduler_output, session, request_ids)
+    if stage is None:
+        return None
+
+    stage_index = stage.stage_index
+    kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
+    user_kv = session.user_kv
+    if stage.mismatch is not None:
+        scheduler_output.mamba_prefill_checkpoints = None
+    elif user_kv is not None and kind is GRStageKind.PREFILL:
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
-        checkpoint_error = guard_checkpoint_dispatch(scheduler_output, request_ids[0], user_kv)
-        if checkpoint_error is None:
-            cache.record_hit(user_kv)
-    output_state = GRDeviceStateRef(session.session_id, stage_index)
-    prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
-    manager = getattr(scheduler, "kv_cache_manager", None)
-    kv_blocks: tuple[tuple[int, ...], ...] | None = None
-    if manager is not None:
-        # Scheduler owns the native block refcounts. Python references in a
-        # Worker cannot prevent block reuse after abort or preemption.
-        touched: list[Any] = []
-        lease_groups: list[tuple[Any, ...]] = []
-        block_rows: list[tuple[int, ...]] = []
-        mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
-        for request_id in request_ids:
-            kv = manager.get_blocks(request_id)
-            for group in kv.blocks:
-                touched.extend(group)
-                lease_groups.append(tuple(reversed(group)))
-            # All groups stay leased while Beam uses just the full-attention block table.
-            if mapping is not None:
-                (full_attention_block_ids,) = kv.get_block_ids(
-                    group_ids=(mapping.full_attention_group_id,)
-                )
-                block_rows.append(tuple(full_attention_block_ids))
-            elif len(kv.blocks) == 1:
-                block_ids = getattr(kv, "get_block_ids", None)
-                if callable(block_ids):
-                    groups = block_ids()
-                    if len(groups) == 1:
-                        block_rows.append(tuple(groups[0]))
-                else:
-                    block_rows.append(
-                        tuple(
-                            block if isinstance(block, int) else getattr(block, "block_id", block)
-                            for block in kv.blocks[0]
-                        )
-                    )
-        if len(block_rows) == len(request_ids):
-            kv_blocks = tuple(block_rows)
-        if touched:
-            manager.block_pool.touch(touched)
-            session._kv_dispatch_leases[dispatch_id] = tuple(lease_groups)
+        cache.record_hit(user_kv)
+
+    kv_blocks, leases = _acquire_dispatch_lease(scheduler, request_ids)
     metadata = GRStageMetadata(
         session_id=session.session_id,
-        dispatch_id=dispatch_id,
+        dispatch_id=session._next_dispatch_id,
         stage_index=stage_index,
         kind=kind,
         decode_step=None if kind == GRStageKind.PREFILL else stage_index - 1,
         is_last_stage=stage_index == session.total_stages - 1,
         input_device_state=session.latest_device_state,
-        output_device_state=output_state,
+        output_device_state=GRDeviceStateRef(session.session_id, stage_index),
         beam_params=session.request.beam_params,
         output_options=session.request.output_options,
-        num_prompt_tokens=sum(prompt_tokens),
+        num_prompt_tokens=sum(stage.prompt_tokens),
         produces_output=True,
         session_init=session.request if stage_index == 0 else None,
         owner_generation=session.owner_generation,
         execution_capacity=scheduler._gr_execution_capacity,
         kv_blocks=kv_blocks,
         request_ids=request_ids,
-        num_prompt_tokens_by_request=prompt_tokens,
+        num_prompt_tokens_by_request=stage.prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
     )
-    session._dispatch_records[dispatch_id] = metadata
-    session._next_dispatch_id += 1
-    session._in_flight_dispatches.add(dispatch_id)
-    session.worker_resources_allocated = True
-    _progress(scheduler)
-    if checkpoint_error is None:
-        session.status = GRSessionStatus.RUNNING
-    else:
-        # Native scheduling already advanced the request. Drain this Prefill
-        # without exports so its receipt releases leases but cannot stage history.
-        _begin_terminal_drain(
-            session, _make_failure_result(session, "user_kv_checkpoint", checkpoint_error)
-        )
+    _record_dispatch(scheduler, session, metadata, leases, stage.mismatch)
     return metadata
 
 

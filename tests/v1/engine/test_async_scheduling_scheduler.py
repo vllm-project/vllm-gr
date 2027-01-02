@@ -936,10 +936,54 @@ def _submit_checkpoint_request(
 
 
 @pytest.mark.l2
+def test_managed_prefill_rejects_shared_step_before_dispatch(tmp_path, monkeypatch):
+    """A mixed native step is a scheduler invariant violation, not a bad export."""
+    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+
+    scheduler = _hybrid_checkpoint_scheduler(tmp_path)
+    session = _submit_checkpoint_request(scheduler, "owner", "v1", "populate")
+    attach = scheduler.attach_gr_stage_metadata
+    manager = scheduler.kv_cache_manager
+    free = manager.block_pool.get_num_free_blocks()
+
+    def check_exclusivity(output, owner):
+        exports = output.mamba_prefill_checkpoints
+        assert owner is session and set(exports) == {0, 2}
+        blocks = [b for group in manager.get_blocks("owner").blocks for b in group]
+        before = [b.ref_cnt for b in blocks]
+        mixed = replace(
+            output,
+            num_scheduled_tokens={**output.num_scheduled_tokens, "other": 1},
+            mamba_prefill_checkpoints={**exports, 1: {"other": (24, 5)}},
+        )
+        with pytest.raises(RuntimeError, match="exclusive"):
+            attach(mixed, owner)
+        assert mixed.mamba_prefill_checkpoints == {**exports, 1: {"other": (24, 5)}}
+        assert [b.ref_cnt for b in blocks] == before
+        assert not owner._kv_dispatch_leases and not owner._in_flight_dispatches
+        assert not owner.worker_resources_allocated and not owner.terminal_result_pending
+        assert owner.issued_stages == owner._next_dispatch_id == 0
+        return attach(output, owner)
+
+    monkeypatch.setattr(scheduler, "attach_gr_stage_metadata", check_exclusivity)
+    step = scheduler.schedule()
+    scheduler.update_from_output(step, worker_receipt(scheduler, step))
+    assert not scheduler.has_requests()
+    assert scheduler.reset_prefix_cache()
+    assert manager.block_pool.get_num_free_blocks() == free
+
+
+@pytest.mark.l2
 @pytest.mark.parametrize("steps", [1, 3], ids=["fused-release", "retirement"])
 @pytest.mark.parametrize(
     "fault",
     [
+        "missing",
+        "extra-group",
+        "wrong-group",
+        "wrong-request",
+        "malformed",
+        "destination",
         "offset",
         "changed-offset",
         "changed-groups",
@@ -973,10 +1017,21 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
         checkpoints, retained = take()
         offset, destination = checkpoints[2]["bad"]
         assert offset == 24
-        # Corrupt both the output and the mutable data that used to validate it.
-        # Neither may change the allocation-time contract.
-        if fault == "offset":
+        if fault == "missing":
+            checkpoints.clear()
+        elif fault == "extra-group":
+            checkpoints[1] = {"bad": (offset, destination)}
+        elif fault == "wrong-group":
+            checkpoints[1] = checkpoints.pop(2)
+        elif fault == "wrong-request":
+            checkpoints[2]["other"] = checkpoints[2].pop("bad")
+        elif fault == "malformed":
+            checkpoints[2]["bad"] = (offset,)
+        elif fault == "destination":
+            checkpoints[2]["bad"] = (offset, original.states[0].block_id)
+        elif fault == "offset":
             checkpoints[2]["bad"] = (16, destination)
+        # Changing both sides of the old comparison must not bypass validation.
         elif fault == "changed-offset":
             session.user_kv.saved_tokens = 16
             for group in checkpoints.values():
@@ -1001,6 +1056,7 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert bad.mamba_prefill_checkpoints is None
     assert bad.num_scheduled_tokens == {"bad": 40}
     assert session.resource_status is GRResourceStatus.DRAINING
+    assert session._kv_dispatch_leases.keys() == session._in_flight_dispatches == {0}
     assert scheduler.schedule().total_num_scheduled_tokens == 0
     reserved = session.user_kv.checkpoints
     assert len(reserved) == 2
@@ -1008,6 +1064,8 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert all(block.ref_cnt == 1 for block in original.blocks)
     final = scheduler.update_from_output(bad, worker_receipt(scheduler, bad))
     assert session.user_kv.pending is None
+    assert not session._kv_dispatch_leases and not session._in_flight_dispatches
+    assert session.issued_stages == 1
     if steps > 1:
         assert all(block.ref_cnt == 1 for block in reserved)
         assert not scheduler.reset_prefix_cache()
@@ -1037,6 +1095,50 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert cache.evict_idle()
     assert pool.get_num_free_blocks() == initial_free
     assert scheduler.reset_prefix_cache()
+
+
+@pytest.mark.l2
+def test_rejected_checkpoint_after_eviction_leaves_a_cold_read(tmp_path, monkeypatch):
+    from tests.v1.engine.test_gr_admission_queue import worker_receipt
+
+    scheduler = _hybrid_checkpoint_scheduler(
+        tmp_path, usable=21, alignment=64, max_blocks=10, max_len=256
+    )
+    manager = scheduler.kv_cache_manager
+    cache = scheduler._gr_user_kv_cache
+    _submit_checkpoint_request(scheduler, "seed", "v1", "populate", prompt=130, history=128)
+    seed = scheduler.schedule()
+    scheduler.update_from_output(seed, worker_receipt(scheduler, seed))
+    (original,) = cache._entries.values()
+    assert original.tokens == 128
+    take = manager.take_mamba_prefill_checkpoints
+
+    def drop_export():
+        # The 10-block history and 13-block allocation cannot coexist.
+        assert not cache._entries
+        exports, retained = take()
+        del exports[2]
+        return exports, retained
+
+    _submit_checkpoint_request(scheduler, "bad", "v1", "populate", steps=3, prompt=128, history=128)
+    _submit_checkpoint_request(scheduler, "next", "v1", "reuse", prompt=130, history=128)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "take_mamba_prefill_checkpoints", drop_export)
+        bad = scheduler.schedule()
+    assert bad.num_scheduled_tokens == {"bad": 128} and bad.mamba_prefill_checkpoints is None
+    scheduler.update_from_output(bad, worker_receipt(scheduler, bad))
+    retirement = scheduler.schedule()
+    assert not retirement.num_scheduled_tokens
+    final = scheduler.update_from_output(retirement, release_receipt(retirement))
+    (error,) = [out for client in final.values() for out in client.outputs]
+    assert error.kv_transfer_params["gr_batch_result"].failure.code == "user_kv_checkpoint"
+    assert not cache._entries
+
+    following = scheduler.schedule()
+    assert following.num_scheduled_tokens == {"next": 130}
+    scheduler.update_from_output(following, worker_receipt(scheduler, following))
+    assert not scheduler.has_requests() and scheduler.reset_prefix_cache()
+    assert manager.block_pool.get_num_free_blocks() == 21
 
 
 @pytest.mark.l2

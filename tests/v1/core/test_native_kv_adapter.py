@@ -11,16 +11,17 @@ from unittest.mock import Mock
 import pytest
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.helpers.qwen35_kv import checkpointed_groups, qwen35_groups
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.user_kv import UserKVRef, history_token_digest
 from vllm_gr.v1.core.native_kv_adapter import (
+    CheckpointFault,
+    CheckpointMismatch,
     NativeKVAdapter,
     get_num_hybrid_blocks_to_allocate,
-    guard_checkpoint_dispatch,
+    validate_checkpoint_dispatch,
 )
 from vllm_gr.v1.core.prefill_planner import PrefillPlan
 from vllm_gr.v1.core.user_kv_cache import (
@@ -166,21 +167,54 @@ def test_native_checkpoint_pin_recovery(
 
 
 @pytest.mark.parametrize(
-    "exports",
+    "exports, reason, group",
     [
-        pytest.param(None, id="absent"),
-        pytest.param({0: {"r": (24, 5)}}, id="missing-group"),
-        pytest.param({0: {"r": (24, 5)}, 1: {"r": (24, 6)}}, id="wrong-group"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24, 6)}, 3: {}}, id="extra-group"),
-        pytest.param({0: {"x": (24, 5)}, 2: {"r": (24, 6)}}, id="wrong-request"),
-        pytest.param({0: {"r": (24, 5), "x": (24, 7)}, 2: {"r": (24, 6)}}, id="extra-request"),
-        pytest.param({0: {"r": (24, 6)}, 2: {"r": (24, 5)}}, id="swapped-destinations"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24,)}}, id="malformed-target"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24.0, 6)}}, id="float-offset"),
-        pytest.param({False: {"r": (24, 5)}, 2: {"r": (24, 6)}}, id="bool-group"),
+        pytest.param(None, CheckpointFault.GROUPS, None, id="absent"),
+        pytest.param({0: {"r": (24, 5)}}, CheckpointFault.GROUPS, None, id="missing-group"),
+        pytest.param(
+            {0: {"r": (24, 5)}, 1: {"r": (24, 6)}}, CheckpointFault.GROUPS, None, id="wrong-group"
+        ),
+        pytest.param(
+            {0: {"r": (24, 5)}, 2: {"r": (24, 6)}, 3: {}},
+            CheckpointFault.GROUPS,
+            None,
+            id="extra-group",
+        ),
+        pytest.param(
+            {False: {"r": (24, 5)}, 2: {"r": (24, 6)}},
+            CheckpointFault.GROUPS,
+            None,
+            id="bool-group",
+        ),
+        pytest.param(
+            {0: {"x": (24, 5)}, 2: {"r": (24, 6)}}, CheckpointFault.REQUEST, 0, id="wrong-request"
+        ),
+        pytest.param(
+            {0: {"r": (24, 5), "x": (24, 7)}, 2: {"r": (24, 6)}},
+            CheckpointFault.REQUEST,
+            0,
+            id="extra-request",
+        ),
+        pytest.param(
+            {0: {"r": (24, 6)}, 2: {"r": (24, 5)}},
+            CheckpointFault.DESTINATION,
+            0,
+            id="swapped-destinations",
+        ),
+        pytest.param(
+            {0: {"r": (24, 5)}, 2: {"r": (24,)}}, CheckpointFault.TARGET, 2, id="malformed-target"
+        ),
+        pytest.param(
+            {0: {"r": (24, 5)}, 2: {"r": (24.0, 6)}}, CheckpointFault.TARGET, 2, id="float-offset"
+        ),
+        pytest.param(
+            {0: {"r": (24, 5)}, 2: {"r": (16, 6)}}, CheckpointFault.OFFSET, 2, id="wrong-offset"
+        ),
     ],
 )
-def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -> None:
+def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(
+    exports: Any, reason: CheckpointFault, group: int | None
+) -> None:
     ref = UserKVRef("a", "v1", 30, history_token_digest(range(30)), "populate")
     blocks = (KVCacheBlock(5, ref_cnt=1), KVCacheBlock(6, ref_cnt=1))
     plan = CheckpointPlan("export", "r", 24, ((0, 5), (2, 6)))
@@ -191,10 +225,7 @@ def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -
         checkpoint_plan=plan,
         pins=ReservedCheckpoints(blocks),
     )
-    output = SchedulerOutput.make_empty()
-    output.mamba_prefill_checkpoints = exports
-    assert guard_checkpoint_dispatch(output, "r", state) is not None
-    assert output.mamba_prefill_checkpoints is None
+    assert validate_checkpoint_dispatch(exports, "r", state) == CheckpointMismatch(reason, group)
     assert state.checkpoints == blocks and all(block.ref_cnt == 1 for block in blocks)
 
 

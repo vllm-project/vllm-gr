@@ -262,11 +262,12 @@ The adapter scopes each hook to the caller that needs it.
   it removes stale registrations for that request, rejects the export and
   returns each outstanding step pin once to the native release path. A
   rollback leaves just the session pin. Copy-on-write pins stay separate.
-- Before dispatching a managed Prefill, `guard_checkpoint_dispatch`
-  checks `SchedulerOutput.mamba_prefill_checkpoints` against the reserved
-  groups, request ID, token offset and block IDs. A mismatch suppresses all
-  exports for the isolated step. The session drains without publishing and
-  releases its own pins through normal cleanup.
+- The scheduler verifies that a managed Prefill owns the entire step.
+  `validate_checkpoint_dispatch` compares `SchedulerOutput.mamba_prefill_checkpoints`
+  with the committed groups, request ID, token offset and block IDs.
+  On a mismatch the scheduler clears the isolated step's exports and
+  drains the Prefill without publishing. The receipt releases the dispatch
+  leases and normal session cleanup releases the remaining pins.
 - Beam session registration installs a manager guard that persists through
   async output. Dense Beam can publish only prompt tokens. Hybrid Beam with
   User KV bypasses native publication, including `cache_blocks_on_free` on
