@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Select an engine-local asynchronous scheduler for Beam engines."""
+"""Select an engine-local scheduler for Beam and dense ranking engines."""
 
 from __future__ import annotations
 
@@ -17,11 +17,24 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 GR_ASYNC_SCHEDULER = "vllm_gr.v1.core.sched.gr_scheduler.GRAsyncScheduler"
+RANKING_SCHEDULER = "vllm_gr.v1.core.sched.ranking_scheduler.RankingScheduler"
+ASYNC_RANKING_SCHEDULER = "vllm_gr.v1.core.sched.ranking_scheduler.AsyncRankingScheduler"
 
 
 def select_gr_scheduler(config: VllmConfig) -> None:
-    """Preserve native defaults outside Beam and reject unsupported Beam policies."""
+    """Select the Beam or dense-ranking scheduler for this engine; keep native otherwise."""
     gr = GRConfig.from_vllm_config(config)
+    if _is_ranking_model(config):
+        validate_ranking_gr_config(gr)
+        _validate_ranking_prefill(config)
+        _select_ranking_scheduler(config)
+        # Direct EngineCore callers can bypass EngineArgs. Keep worker startup
+        # and readiness checks on the same path as the ranking scheduler.
+        if gr.beam_max_width is not None or gr.attention_backend is not None:
+            config.additional_config = dict(config.additional_config)
+            config.additional_config.pop("vllm_gr_limits", None)
+            GRConfig().write_to_vllm_config(config)
+        return
     if gr.beam_max_width is None:
         if gr.attention_backend is GRAttentionBackend.CUSTOM:
             validate_gr_core_backend(config)
@@ -51,6 +64,74 @@ def select_gr_scheduler(config: VllmConfig) -> None:
         beam_scheduler = copy(scheduler)
         beam_scheduler.scheduler_cls = path
         config.scheduler_config = beam_scheduler
+
+
+def _is_ranking_model(config: VllmConfig) -> bool:
+    from vllm_gr.models.registry import ranking_gr_model
+
+    return ranking_gr_model(config)
+
+
+def validate_ranking_gr_config(gr: GRConfig) -> None:
+    """Reject incompatible settings before discarding the packaged Beam profile."""
+    if gr.deployment.beam_only:
+        raise ValueError("Dense ranking is incompatible with gr.beam_only=True")
+    if gr.user_kv.enabled:
+        raise ValueError("Dense ranking does not support gr.user_kv.enabled=True")
+
+
+def _validate_ranking_prefill(config: VllmConfig) -> None:
+    """Ranking scores the full prompt in one step, including its candidate suffix."""
+    if config.scheduler_config.enable_chunked_prefill is not False:
+        raise ValueError("Dense ranking requires enable_chunked_prefill=False")
+    if config.cache_config.enable_prefix_caching is not False:
+        raise ValueError("Dense ranking requires enable_prefix_caching=False")
+    for owner in (config, config.scheduler_config):
+        resolver = getattr(owner, "resolve_unchunked_prefill", None)
+        if callable(resolver):
+            resolver()
+            break
+    scheduler = config.scheduler_config
+    model_len = config.model_config.max_model_len
+    if scheduler.max_num_batched_tokens < model_len:
+        raise ValueError(
+            "Dense ranking disables chunked prefill, so max_num_batched_tokens "
+            f"({scheduler.max_num_batched_tokens}) must be at least "
+            f"max_model_len ({model_len})"
+        )
+
+
+def _select_ranking_scheduler(config: VllmConfig) -> None:
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_gr.v1.core.sched.ranking_scheduler import (
+        AsyncRankingScheduler,
+        RankingScheduler,
+    )
+
+    scheduler = config.scheduler_config
+    try:
+        selected = scheduler.get_scheduler_cls()
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(
+            f"Cannot resolve {scheduler.scheduler_cls!r}. Dense ranking requires the standard "
+            "vLLM Scheduler or AsyncScheduler."
+        ) from exc
+    if selected is Scheduler or selected is RankingScheduler:
+        path = RANKING_SCHEDULER
+    elif selected is AsyncScheduler or selected is AsyncRankingScheduler:
+        path = ASYNC_RANKING_SCHEDULER
+    else:
+        raise ValueError(
+            f"Dense ranking requires the standard vLLM Scheduler or AsyncScheduler, got {selected!r}."
+        )
+
+    if scheduler.scheduler_cls != path:
+        # Other engines may share the caller's SchedulerConfig.
+        ranking_scheduler = copy(scheduler)
+        ranking_scheduler.scheduler_cls = path
+        config.scheduler_config = ranking_scheduler
 
 
 def _platform_scheduler_path(selected: type) -> str:

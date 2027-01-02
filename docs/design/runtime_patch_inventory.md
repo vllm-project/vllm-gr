@@ -37,9 +37,9 @@ hook. Its installer can run later, for example when a Worker initializes its
 device or when native configuration becomes available. The patch modules
 verify native bindings so repeated initialization can reuse existing wrappers.
 
-The ROCm platform owns no hooks of its own. It selects the CUDA Worker, so the
-CUDA-owned hooks also run on ROCm, and the machine inventory records its runtime
-pin under `rocm` in `current_runtime`.
+The ROCm platform owns no hooks of its own. It selects the CUDA Worker but
+does not install the CUDA plugin's global ranking hooks. The machine inventory
+records its runtime pin under `rocm` in `current_runtime`.
 
 ## Maintaining a patch
 
@@ -130,6 +130,11 @@ GR serve and `GRLLM` pass a validated snapshot through native
 `EngineArgs.additional_config`. The `create_engine_config` hook finalizes
 platform settings, selects the native `worker_cls` unless explicitly specified,
 and publishes compact Beam admission limits before Worker startup.
+For dense HSTU ranking, it rejects Beam-only admission and enabled User KV
+before disabling the packaged Beam profile and omitting Beam limits.
+EngineArgs disables chunked prefill and prefix caching. Direct EngineCore
+callers must disable both. Scheduler selection checks that the token budget
+covers `max_model_len` and preserves the native scheduling mode.
 
 ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
 
@@ -341,6 +346,28 @@ callable. The initializer is restored even if construction fails. Remove this
 hook once vLLM offers an equivalent backend option before initialization.
 
 Risk: `high`; process roles: `worker`
+
+### GR-PATCH-028 - CUDA V2 dense ranking
+
+Scope: `backend`; backend ID: `cuda`
+
+Owner: `vllm_gr/v1/worker/cuda/v2/ranking.py`
+
+Installer: `vllm_gr.platforms.cuda.platform.CudaGRPlatform.install_ranking_attention_hooks`
+
+The general plugin and the EngineCore child patch plan each check CUDA
+compatibility before installing the ranking hooks. Repeated installation
+reuses the wrappers on four native `GPUModelRunner` methods.
+For HSTU, `add_requests` records
+ranking parameters and `execute_model` removes finished requests and wraps
+the model state's `prepare_inputs` to supply the ranking batch. `sample_tokens`
+returns candidate scores through prompt logprobs. Memory profiling calls
+`_dummy_sampler_run` directly, so that hook skips vocabulary sampling while
+retaining the model forward pass. Other models keep native behavior.
+Remove these hooks when vLLM supports per-model request inputs and score-only
+output with sampler-free profiling.
+
+Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 

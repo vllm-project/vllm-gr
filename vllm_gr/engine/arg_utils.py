@@ -19,13 +19,9 @@ from vllm_gr.config import (
     load_gr_config,
     write_canonical_gr_config,
 )
-from vllm_gr.config.models import (
-    resolve_constraint_backend,
-)
-from vllm_gr.config.parser import (
-    GR_CONFIG_KEY,
-    validate_additional_keys,
-)
+from vllm_gr.config.models import resolve_constraint_backend
+from vllm_gr.config.parser import GR_CONFIG_KEY, validate_additional_keys
+from vllm_gr.config.scheduler import select_gr_scheduler, validate_ranking_gr_config
 from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.platforms.interface import GRPlatform
 
@@ -59,6 +55,51 @@ def _beam_worker_decision_default(
         if worker_decision is None:
             return True
     return worker_decision
+
+
+def _ranking_model_requested(model_ref):
+    """Return whether the requested model is a vLLM-GR ranking model.
+
+    ``create_engine_config`` resolves the HF config later, so the registry
+    match is read from ``config.json`` while the worker class is still open.
+    """
+    from vllm_gr.models.registry import ranking_model_requested_from_config
+
+    if not isinstance(model_ref, str) or not model_ref:
+        return False
+    config_path = Path(model_ref) / "config.json"
+    try:
+        with config_path.open(encoding="utf-8") as handle:
+            model_config = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(model_config, Mapping):
+        return False
+    return ranking_model_requested_from_config(model_config)
+
+
+def _apply_ranking_model_defaults(config) -> bool:
+    """Dense ranking returns one score per candidate, not text.
+
+    The whole prompt must reach the model in one pass, so chunked prefill
+    and prefix caching are both off and the runner is the plain generate one.
+    Dense ranking runs on ModelRunner V2 only.
+    """
+    from vllm_gr.models.registry import ranking_gr_model
+
+    if ranking_gr_model(config):
+        platform = get_current_gr_platform(required=False)
+        if platform.requires_beam_only:
+            raise ValueError("Dense ranking is unsupported on a Beam-only platform")
+        config.scheduler_config.enable_chunked_prefill = False
+        config.cache_config.enable_prefix_caching = False
+        config.model_config.runner_type = "generate"
+        # Each candidate has one score. The CUDA profiling hook separately
+        # skips the native sampler's fixed-width warmup.
+        config.model_config.max_logprobs = 1
+        platform.configure_ranking_model(config)
+        return True
+    return False
 
 
 def _backend_name(value: object) -> str:
@@ -95,12 +136,23 @@ def create_engine_config(self, usage_context=None, headless=False):
     if requested_backend is None:
         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
     requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
+    ranking_requested = _ranking_model_requested(getattr(self, "model", None))
+    if ranking_requested:
+        self.enable_chunked_prefill = False
     additional = getattr(self, "additional_config", None)
     if not isinstance(additional, Mapping) or not any(
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
         for key in additional
     ):
-        return origin_create_engine_config(self, usage_context, headless)
+        if ranking_requested and getattr(self, "worker_cls", None) in (None, "auto"):
+            native_args = copy(self)
+            native_args.worker_cls = get_current_gr_platform().get_gr_worker_cls()
+            config = origin_create_engine_config(native_args, usage_context, headless)
+        else:
+            config = origin_create_engine_config(self, usage_context, headless)
+        if _apply_ranking_model_defaults(config):
+            select_gr_scheduler(config)
+        return config
     # Upstream can add kernel selectors to its dictionary during construction.
     # Give each creation its own copy, including when creation raises.
     validate_additional_keys(additional)
@@ -112,14 +164,32 @@ def create_engine_config(self, usage_context=None, headless=False):
         )
     else:
         effective_gr_config = load_gr_config()
+    if ranking_requested:
+        validate_ranking_gr_config(effective_gr_config)
     service = get_current_gr_platform()
+    # GR serve can also supply CUSTOM through the native attention arguments.
+    # Clear that Beam default on the engine's private copy before vLLM sees it.
+    if ranking_requested and requested_custom:
+        native_args.attention_backend = None
+        attention = getattr(native_args, "attention_config", None)
+        if (
+            attention is not None
+            and _backend_name(getattr(attention, "backend", None)).upper() == "CUSTOM"
+        ):
+            native_args.attention_config = attention = copy(attention)
+            attention.backend = None
     # Publish the worker's actual capability to the shared admission path.
-    if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
+    if (
+        not ranking_requested
+        and service.requires_beam_only
+        and not effective_gr_config.deployment.beam_only
+    ):
         effective_gr_config = replace(
             effective_gr_config, deployment=replace(effective_gr_config.deployment, beam_only=True)
         )
-    beam_configured = effective_gr_config.beam_max_width is not None
-    gr_custom = (
+    # The packaged GR profile supplies Beam widths even for dense ranking.
+    beam_configured = not ranking_requested and effective_gr_config.beam_max_width is not None
+    gr_custom = not ranking_requested and (
         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
         or requested_custom
         or (beam_configured and service.requires_custom_beam_attention)
@@ -137,10 +207,20 @@ def create_engine_config(self, usage_context=None, headless=False):
         effective_gr_config = replace(
             effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
         )
-    needs_worker = beam_configured or gr_custom
+    needs_worker = beam_configured or gr_custom or ranking_requested
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
     config = origin_create_engine_config(native_args, usage_context, headless)
+    ranking = _apply_ranking_model_defaults(config)
+    if ranking and not ranking_requested:
+        # Only the resolved HF configuration identified the ranking model.
+        validate_ranking_gr_config(effective_gr_config)
+    config.additional_config.pop("vllm_gr_limits", None)
+    if ranking:
+        write_canonical_gr_config(config, GRConfig())
+        select_gr_scheduler(config)
+        return config
+
     worker_decision = _beam_worker_decision_default(
         service,
         beam_width_configured=beam_configured,
@@ -156,14 +236,11 @@ def create_engine_config(self, usage_context=None, headless=False):
     # restored at engine construction. The GR Worker writes the CUSTOM choice
     # into ``attention_config.backend`` (part of vLLM's selector cache key)
     # right before building its runner.
-    config.additional_config.pop("vllm_gr_limits", None)
     if effective_gr_config.user_kv.enabled:
         from vllm_gr.config.execution import validate_user_kv_startup
 
         validate_user_kv_startup(config, service)
     service.check_and_update_gr_config(config)
-    from vllm_gr.config.scheduler import select_gr_scheduler
-
     select_gr_scheduler(config)
 
     from dataclasses import asdict

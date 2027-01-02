@@ -8,7 +8,7 @@ pre_upgrade_baseline:
 current_runtime:
   cuda:
     vllm: 0.36.0
-  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
+  # ROCm reuses the CUDA Worker without installing the CUDA plugin's global ranking hooks.
   rocm:
     vllm: 0.36.0
   npu:
@@ -80,7 +80,9 @@ patches:
   owner: vllm_gr/engine/arg_utils.py
   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
   activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
-    Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
+    Dense ranking rejects Beam-only admission and enabled User KV before disabling
+    the packaged Beam profile and selecting the matching synchronous or asynchronous
+    ranking scheduler. Beam finalization publishes the selected platform's limits. Remote admission reads that snapshot;
     local admission before publication asks the selected platform and never infers capabilities from device names.
     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
   validator_or_test:
@@ -289,6 +291,28 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-028
+  scope: backend
+  backend_id: cuda
+  owner: vllm_gr/v1/worker/cuda/v2/ranking.py
+  shared_helpers: vllm_gr/v1/worker/ranking_v2.py, vllm_gr/v1/worker/ranking_common.py
+  installer: vllm_gr.platforms.cuda.platform.CudaGRPlatform.install_ranking_attention_hooks
+  activation: The general plugin and the EngineCore child patch plan each check the CUDA
+    environment before installing idempotent wrappers.
+    Only dense ranking models use the request registry, model input bridge and score output
+    or bypass the native sampler during memory profiling.
+  validator_or_test:
+  - tests/platforms/test_runtime_wiring.py::test_environment_failure_prevents_runtime_patch_installation
+  - tests/platforms/test_runtime_wiring.py::test_plugin_routes_validation_and_patches_through_selected_integration
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model, add_requests,
+    sample_tokens and _dummy_sampler_run, and the ranking model state's prepare_inputs
+  risk: high
+  contract: cuda-v2-dense-ranking
+  removal_condition: vLLM supports per-model request inputs and score-only output with sampler-free profiling.
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

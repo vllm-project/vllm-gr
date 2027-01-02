@@ -304,6 +304,10 @@ class GRSchedulerMixin(_SchedulerBase):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         config = args[0] if args else kwargs.get("vllm_config")
         if config is not None:
+            from vllm_gr.models.registry import ranking_gr_model
+
+            if ranking_gr_model(config):
+                raise ValueError("Dense ranking cannot use the GR Beam scheduler")
             validate_gr_execution_config(config)
         super().__init__(*args, **kwargs)
 
