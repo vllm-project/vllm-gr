@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import struct
 import time
 from copy import copy
 from typing import Any
@@ -38,6 +39,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchItem,
     BeamBatchParams,
     BeamBatchRequest,
+    BeamContractError,
     BeamOutputOptions,
     to_int64_tokens,
 )
@@ -153,9 +155,20 @@ def _prepare_prompt(request: EngineCoreRequest, begin_token_id: int | None) -> l
         # The batch contract normalizes the sequence exactly once; copying it
         # here only to convert it later would unbox every token twice.
         return original
-    tokens = to_int64_tokens(original)
-    owned = np.empty(tokens.size + 1, dtype=np.int64)
-    owned[:-1] = tokens
+    if type(original) is list and (count := len(original)):
+        # Write signed int64s directly into the final buffer. Unlike an
+        # ndarray cast, pack_into rejects floats and out-of-range integers.
+        owned = np.empty(count + 1, dtype=np.int64)
+        try:
+            struct.pack_into(f"={count}q", owned, 0, *original)
+        except (struct.error, TypeError, OverflowError) as error:
+            raise BeamContractError(
+                f"prompt_token_ids must contain int64 token ids: {error}"
+            ) from error
+    else:
+        tokens = to_int64_tokens(original)
+        owned = np.empty(tokens.size + 1, dtype=np.int64)
+        owned[:-1] = tokens
     owned[-1] = begin_token_id
     request.prompt_token_ids = owned
     return original

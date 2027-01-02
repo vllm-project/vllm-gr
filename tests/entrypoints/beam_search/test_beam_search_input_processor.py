@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.exceptions import VLLMValidationError
@@ -37,6 +38,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchOutput,
     BeamBatchRequest,
     BeamBatchResult,
+    BeamContractError,
     BeamOutputSequence,
     BeamRequestOutput,
 )
@@ -1245,6 +1247,82 @@ def test_constraint_table_rejects_explicit_catalog_strategy() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_begin_token_is_packed_without_modifying_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = [np.int64(7), 0, 2**63 - 1]
+    request: Any = SimpleNamespace(prompt_embeds=None, prompt_token_ids=tokens)
+    normalize = Mock(wraps=input_module.to_int64_tokens)
+    monkeypatch.setattr(input_module, "to_int64_tokens", normalize)
+    assert input_module._prepare_prompt(request, None) is tokens
+    assert request.prompt_token_ids is tokens
+    assert input_module._prepare_prompt(request, 3) is tokens
+    normalize.assert_not_called()
+    packed = request.prompt_token_ids
+    assert packed.dtype == np.int64 and packed.flags.c_contiguous and packed.flags.owndata
+    assert tokens == [7, 0, 2**63 - 1]
+    tokens[0] = 9
+    assert packed.tolist() == [7, 0, 2**63 - 1, 3]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tokens",
+    [
+        [],
+        [1, 1.5],
+        ["1"],
+        [None],
+        [2**63],
+        [-(2**63) - 1],
+        np.arange(3, dtype=np.int32),
+        np.arange(4, dtype=np.int64)[::2],
+    ],
+)
+def test_begin_token_does_not_mask_invalid_prompt_tokens(tokens: Any) -> None:
+    request: Any = SimpleNamespace(prompt_embeds=None, prompt_token_ids=tokens)
+    with pytest.raises(BeamContractError, match="prompt_token_ids"):
+        input_module._prepare_prompt(request, 3)
+    assert request.prompt_token_ids is tokens
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("begin", [None, "<begin>"])  # type: ignore[misc]
+def test_online_and_offline_prompts_own_the_same_token_ids(device: str, begin: str | None) -> None:
+    tokens = [0, 5, 6]
+    accepted = []
+    for online in (True, False):
+        engine = _make_engine(additional_config={"vllm_gr": _canonical_gr_config(backend=device)})
+        engine.vllm_config.device_config = SimpleNamespace(device=device)
+        publish_test_limits(engine.vllm_config, device)
+        params = BeamSearchParams(
+            beam_width=2, max_tokens=3 + int(begin is not None), begin_token=begin, ignore_eos=True
+        )
+        batch = _prepare_request(engine, tokens, params, online=online)
+        assert batch.beam_params.max_tokens == 3
+        accepted.append(batch.items[0].request.prompt_token_ids)
+    assert tokens == [0, 5, 6]
+    tokens[0] = 99
+    for ids in accepted:
+        assert ids.dtype == np.int64 and ids.flags.c_contiguous
+        assert ids.tolist() == [0, 5, 6] + ([7] if begin else [])
+    assert not np.shares_memory(*accepted)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
+def test_begin_token_keeps_negative_id_admission_check(online: bool) -> None:
+    engine = _make_engine()
+    tokens = [3, -1]
+    params = BeamSearchParams(beam_width=2, max_tokens=4, begin_token="<begin>", ignore_eos=True)
+    with pytest.raises(BeamSearchRequestError, match="non-negative token IDs"):
+        _prepare_request(engine, tokens, params, online=online)
+    assert tokens == [3, -1]
+    engine.submit_gr_session.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
