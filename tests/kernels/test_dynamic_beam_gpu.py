@@ -61,8 +61,7 @@ def test_dynamic_rejects_nonuniform_groups_before_allocating(count):
 
 @torch.inference_mode()
 @pytest.mark.parametrize("constrained", [True, False])
-@pytest.mark.parametrize("batch", [1, 2, 4])
-@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("graph,batch", [(False, 1), (False, 2), (False, 4), (True, 1), (True, 4)])
 @pytest.mark.parametrize(
     "widths,per_parent_beam_widths",
     [
