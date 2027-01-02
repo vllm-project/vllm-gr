@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any
+from enum import Enum
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -20,7 +21,6 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
     from vllm_gr.v1.core.prefill_planner import PrefillPlan
@@ -133,36 +133,63 @@ def reserve_checkpoints(
     return blocks
 
 
-def _checkpoint_dispatch_error(
+class CheckpointFault(Enum):
+    PLAN = "Missing or mismatched user_kv checkpoint plan"
+    RETENTION = "Native retained blocks do not match GDN checkpoint reservations"
+    UNEXPECTED = "Unexpected GDN checkpoint export"
+    RESERVATIONS = "Missing GDN checkpoint reservations"
+    GROUPS = "GDN checkpoint groups do not match the history layout"
+    REQUEST = "GDN checkpoint request mismatch"
+    TARGET = "Malformed GDN checkpoint target"
+    OFFSET = "GDN checkpoint offset mismatch"
+    DESTINATION = "GDN checkpoint destination mismatch"
+
+
+class CheckpointMismatch(NamedTuple):
+    """Internal dispatch diagnostic. Only its text crosses the Beam error boundary."""
+
+    reason: CheckpointFault
+    group_id: int | None = None
+    action: str | None = None
+
+    def __str__(self) -> str:
+        message = self.reason.value
+        if self.group_id is not None:
+            return f"{message} in group {self.group_id}"
+        if self.action is not None:
+            return f"{message} on user_kv {self.action}"
+        return message
+
+
+def validate_checkpoint_dispatch(
     exports: object,
     request_id: str,
     state: UserKVSessionState,
-) -> str | None:
-    # A managed Prefill owns the whole step. Even an extra export could
-    # overwrite a block that belongs to another history.
+) -> CheckpointMismatch | None:
+    """Compare native writes with the committed plan without changing output or pins."""
     plan = state.checkpoint_plan
     if plan is None or plan.request_id != request_id:
-        return "Missing or mismatched user_kv checkpoint plan"
+        return CheckpointMismatch(CheckpointFault.PLAN)
     if state.retention_error:
-        return "Native retained blocks do not match GDN checkpoint reservations"
+        return CheckpointMismatch(CheckpointFault.RETENTION)
     if plan.action != "export":
         if exports is None or (isinstance(exports, dict) and not exports):
             return None
-        return f"Unexpected GDN checkpoint export on user_kv {plan.action}"
+        return CheckpointMismatch(CheckpointFault.UNEXPECTED, action=plan.action)
     if not plan.destinations or len(state.checkpoints) != len(plan.destinations):
-        return "Missing GDN checkpoint reservations"
+        return CheckpointMismatch(CheckpointFault.RESERVATIONS)
     if (
         not isinstance(exports, dict)
         or len(exports) != len(plan.destinations)
         or any(type(group_id) is not int for group_id in exports)
     ):
-        return "GDN checkpoint groups do not match the history layout"
+        return CheckpointMismatch(CheckpointFault.GROUPS)
     for (group_id, block_id), block in zip(plan.destinations, state.checkpoints, strict=True):
         if group_id not in exports:
-            return "GDN checkpoint groups do not match the history layout"
+            return CheckpointMismatch(CheckpointFault.GROUPS)
         group = exports[group_id]
         if not isinstance(group, dict) or len(group) != 1 or request_id not in group:
-            return f"GDN checkpoint request mismatch in group {group_id}"
+            return CheckpointMismatch(CheckpointFault.REQUEST, group_id)
         target = group[request_id]
         if (
             not isinstance(target, tuple)
@@ -170,27 +197,13 @@ def _checkpoint_dispatch_error(
             or type(target[0]) is not int
             or type(target[1]) is not int
         ):
-            return f"Malformed GDN checkpoint target in group {group_id}"
+            return CheckpointMismatch(CheckpointFault.TARGET, group_id)
         offset, destination = target
         if offset != plan.offset:
-            return f"GDN checkpoint offset mismatch in group {group_id}"
+            return CheckpointMismatch(CheckpointFault.OFFSET, group_id)
         if destination != block_id or block.block_id != block_id:
-            return f"GDN checkpoint destination mismatch in group {group_id}"
+            return CheckpointMismatch(CheckpointFault.DESTINATION, group_id)
     return None
-
-
-def guard_checkpoint_dispatch(
-    output: SchedulerOutput,
-    request_id: str,
-    state: UserKVSessionState,
-) -> str | None:
-    """Suppress mismatched checkpoint writes without changing block ownership."""
-    error = _checkpoint_dispatch_error(
-        getattr(output, "mamba_prefill_checkpoints", None), request_id, state
-    )
-    if error is not None:
-        output.mamba_prefill_checkpoints = None
-    return error
 
 
 def _prompt_only(

@@ -185,11 +185,18 @@ Worker retirement. A repeated write can instead hold `RetainedHistory`, a
 temporary pin on an existing directory entry. Cleanup releases only the
 references the session still owns, including on failure or cancellation.
 
-On a mismatch, the Scheduler removes all checkpoint writes from this
-single-request step and fails the session with `user_kv_checkpoint`. The
-already scheduled Prefill runs without exports so native token accounting
-and Worker retirement can complete. Its receipt cannot stage history or
-trigger Decode. Normal session cleanup releases the reserved blocks.
+Before taking a dispatch lease, the Scheduler checks that the managed
+Prefill is the only request in the native step. A mixed step violates
+scheduling isolation. The Scheduler rejects it without clearing another
+request's writes or recording a dispatch.
+
+For an isolated Prefill, a checkpoint mismatch clears all writes and fails
+the session with `user_kv_checkpoint`. Native scheduling has already advanced
+the request, so the Prefill still runs with a lease on every KV group.
+Its receipt releases those leases without staging history or starting
+Decode. Retirement releases the remaining session pins. A rejected write
+cannot replace a saved snapshot, but memory pressure may already have
+evicted that snapshot during admission or allocation, before validation.
 
 After a successful `populate` session with a new export,
 [UserKVCache](../../../vllm_gr/v1/core/user_kv_cache.py) publishes the

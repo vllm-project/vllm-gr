@@ -206,8 +206,9 @@ patches:
     For a managed hybrid Prefill the adapter checks the returned native pins against pending registrations
     and session reservations. It removes registrations left behind for the managed request.
     On mismatch only outstanding step pins follow the native release fence, once per destination.
-    Before managed Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
-    and the scheduler drains the failed session without staging history.
+    The scheduler checks that a managed Prefill owns the entire step before taking dispatch leases.
+    If validate_checkpoint_dispatch reports a mismatch, the scheduler suppresses all exports
+    and drains the leased Prefill without staging history or starting Decode.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
