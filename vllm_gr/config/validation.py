@@ -208,6 +208,12 @@ def validate_enable_radix_topk(value: object) -> bool:
     return value
 
 
+def validate_enable_sid_exclusions(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("gr.enable_sid_exclusions must be a boolean")
+    return value
+
+
 def validate_enable_short_suffix_attention(value: object) -> bool:
     if not isinstance(value, bool):
         raise TypeError("beam.enable_short_suffix_attention must be a boolean")
