@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "name": "minionerec_accuracy",
+  "description": "MiniOneRec evaluate.py HR@10 and NDCG@10 on the full Amazon Reviews 2018 test splits; the gate floor is each value minus benchmarks.minionerec.compare.MARGIN_PT points",
+  "inputs": {
+    "minionerec_commit": "0cbd94de9ea58c59a6b05d4d1dbda7edf8d5b3b1",
+    "hf_repo": "kkknight/MiniOneRec",
+    "hf_revision": "365a03fc6601ed36abd69cc9a0a59025a3d31cdc"
+  },
+  "source": {
+    "run": "evaluate.py, unmodified, on the full test splits, December 17, 2026, NVIDIA A100-SXM4-40GB; batch size 8, 50 beams, length penalty 0.0",
+    "raw_results": "https://github.com/lisawocado/minionerec-vllm-gr-results/tree/390002b4579393126342b88fc87362a9c20f3acd",
+    "reference_sha256": {
+      "Industrial_and_Scientific": "93375831ff6eaa5371f5f9f0a3a8a1224e7f6cee94737ebc36b6e074042a6551",
+      "Office_Products": "b4be6ec4965b303f4252713280c2818181be9482d3b44a181a89be87906d586f"
+    }
+  },
+  "categories": {
+    "Industrial_and_Scientific": {
+      "rows": 4533,
+      "prompts_digest": "sha256:c9716616841ce56ff4b41f6857c11146c4e3f1960d1b576ec8965bbc7384ba3d",
+      "evaluate_py": {
+        "HR@10": 0.15817339510258108,
+        "NDCG@10": 0.11757162517455132
+      }
+    },
+    "Office_Products": {
+      "rows": 4866,
+      "prompts_digest": "sha256:1145c082f87336a20968b65beb5bc70f88ba779aa5a311b7f5f17222c388db63",
+      "evaluate_py": {
+        "HR@10": 0.1586518701191944,
+        "NDCG@10": 0.12470261863124432
+      }
+    }
+  }
+}

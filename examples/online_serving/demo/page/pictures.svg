@@ -1,0 +1,222 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project -->
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="pen" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <rect x="28" y="6" width="8" height="32" rx="3" fill="var(--color, #5f82c4)"/>
+      <rect x="35" y="10" width="2.6" height="16" rx="1" fill="#4a5160"/>
+      <rect x="28" y="34" width="8" height="11" rx="1" fill="#4a5160"/>
+      <path d="M28 45h8l-4 11z" fill="#c8ccd3"/>
+    </g>
+  </symbol>
+  <symbol id="pencil" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <rect x="27" y="14" width="10" height="31" fill="#e2b44f"/>
+      <rect x="31" y="14" width="3" height="31" fill="#eec878"/>
+      <rect x="27" y="7" width="10" height="6" rx="2" fill="#dd8468"/>
+      <rect x="27" y="12" width="10" height="3" fill="#c8ccd3"/>
+      <path d="M27 45h10l-5 12z" fill="#f3dfb8"/>
+      <path d="M30.2 52.5h3.6L32 57z" fill="#4a5160"/>
+    </g>
+  </symbol>
+  <symbol id="marker" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <rect x="24" y="24" width="16" height="30" rx="4" fill="#efd257"/>
+      <rect x="24" y="33" width="16" height="9" fill="#fff"/>
+      <rect x="25.5" y="8" width="13" height="18" rx="3" fill="#d7b52f"/>
+      <rect x="37" y="11" width="2.6" height="12" rx="1" fill="#b7971d"/>
+    </g>
+  </symbol>
+  <symbol id="ink" viewBox="0 0 64 64">
+    <rect x="13" y="16" width="38" height="32" rx="5" fill="#4a5160"/>
+    <rect x="19" y="22" width="26" height="16" rx="2" fill="#fff"/>
+    <path d="M32 24c3 4 4.6 5.8 4.6 8a4.6 4.6 0 0 1-9.2 0c0-2.2 1.6-4 4.6-8z" fill="var(--color, #5f82c4)"/>
+    <rect x="25" y="48" width="14" height="5" rx="1" fill="#343a46"/>
+  </symbol>
+  <symbol id="pad" viewBox="0 0 64 64">
+    <rect x="15" y="9" width="34" height="46" rx="3" fill="#eceef1"/>
+    <rect x="15" y="9" width="34" height="9" rx="3" fill="#dd8468"/>
+    <path d="M21 27h22M21 34h22M21 41h15" fill="none" stroke="#b4bac4" stroke-width="2"/>
+  </symbol>
+  <symbol id="notebook" viewBox="0 0 64 64">
+    <rect x="15" y="8" width="35" height="48" rx="4" fill="#5fa39b"/>
+    <rect x="15" y="8" width="8" height="48" rx="3" fill="#47867f"/>
+    <rect x="28" y="17" width="16" height="9" rx="2" fill="#fff"/>
+    <path d="M44 8v48" fill="none" stroke="#47867f" stroke-width="2"/>
+  </symbol>
+  <symbol id="binder" viewBox="0 0 64 64">
+    <rect x="12" y="9" width="40" height="46" rx="3" fill="var(--color, #5f82c4)"/>
+    <rect x="12" y="9" width="11" height="46" rx="3" fill="#000" opacity="0.2"/>
+    <circle cx="17.5" cy="45" r="3" fill="#fff"/>
+    <rect x="14.5" y="15" width="6" height="14" rx="1" fill="#fff"/>
+    <rect x="29" y="17" width="17" height="10" rx="1" fill="#fff" opacity="0.4"/>
+  </symbol>
+  <symbol id="folder" viewBox="0 0 64 64">
+    <path d="M8 17a3 3 0 0 1 3-3h13l5 6h24a3 3 0 0 1 3 3v26a3 3 0 0 1-3 3H11a3 3 0 0 1-3-3z" fill="#cf9f3a"/>
+    <rect x="15" y="18" width="34" height="24" rx="1" fill="#fff"/>
+    <path d="M8 28h48v21a3 3 0 0 1-3 3H11a3 3 0 0 1-3-3z" fill="#e2b44f"/>
+  </symbol>
+  <symbol id="tape" viewBox="0 0 64 64">
+    <circle cx="32" cy="31" r="22" fill="var(--color, #e2b44f)"/>
+    <circle cx="32" cy="31" r="15" fill="#f3dfb8"/>
+    <circle cx="32" cy="31" r="10" fill="var(--tile)"/>
+    <rect x="32" y="48" width="23" height="5" fill="var(--color, #e2b44f)"/>
+  </symbol>
+  <symbol id="calculator" viewBox="0 0 64 64">
+    <rect x="15" y="7" width="34" height="50" rx="6" fill="#4a5160"/>
+    <rect x="20" y="12" width="24" height="11" rx="2" fill="#c5dfcf"/>
+    <rect x="20" y="28" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="28.7" y="28" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="37.4" y="28" width="6.5" height="5.5" rx="1.5" fill="#dd8468"/>
+    <rect x="20" y="36.5" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="28.7" y="36.5" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="37.4" y="36.5" width="6.5" height="5.5" rx="1.5" fill="#dd8468"/>
+    <rect x="20" y="45" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="28.7" y="45" width="6.5" height="5.5" rx="1.5" fill="#c8ccd3"/>
+    <rect x="37.4" y="45" width="6.5" height="5.5" rx="1.5" fill="#dd8468"/>
+  </symbol>
+  <symbol id="label" viewBox="0 0 64 64">
+    <path d="M9 30 29 10h22a3 3 0 0 1 3 3v22L34 55a4 4 0 0 1-5.6 0L9 35.6a4 4 0 0 1 0-5.6z" fill="#dd8468"/>
+    <circle cx="45" cy="19" r="3.6" fill="var(--tile)"/>
+    <path d="M23 34l9 9M29 28l9 9" fill="none" stroke="#fff" stroke-width="2.6"/>
+  </symbol>
+  <symbol id="printer" viewBox="0 0 64 64">
+    <rect x="18" y="9" width="28" height="18" rx="2" fill="#e4e7ec"/>
+    <rect x="9" y="23" width="46" height="22" rx="5" fill="#4a5160"/>
+    <rect x="17" y="36" width="30" height="19" rx="2" fill="#eceef1"/>
+    <path d="M22 43h20M22 48h13" fill="none" stroke="#b4bac4" stroke-width="2"/>
+    <circle cx="48" cy="30" r="2" fill="#8fd0a5"/>
+  </symbol>
+  <symbol id="strap" viewBox="0 0 64 64">
+    <path d="M22 10c-8 14-6 24 10 30 16-6 18-16 10-30" fill="none" stroke="#5fa39b" stroke-width="5"/>
+    <rect x="28" y="38" width="8" height="6" rx="1" fill="#c8ccd3"/>
+    <path d="M32 44v4" fill="none" stroke="#4a5160" stroke-width="3"/>
+    <rect x="26" y="47" width="12" height="9" rx="3" fill="#4a5160"/>
+  </symbol>
+  <symbol id="bag" viewBox="0 0 64 64">
+    <rect x="7" y="19" width="50" height="30" rx="9" fill="#dd8468"/>
+    <path d="M14 27h36" fill="none" stroke="#fff" stroke-width="2.4"/>
+    <rect x="44" y="25" width="4" height="10" rx="2" fill="#4a5160"/>
+  </symbol>
+  <symbol id="paper" viewBox="0 0 64 64">
+    <rect x="20" y="8" width="30" height="40" rx="2" fill="#d9dde3"/>
+    <rect x="14" y="14" width="30" height="42" rx="2" fill="#eceef1"/>
+    <path d="M20 24h18M20 31h18M20 38h12" fill="none" stroke="#b4bac4" stroke-width="2"/>
+  </symbol>
+  <symbol id="board" viewBox="0 0 64 64">
+    <rect x="7" y="12" width="50" height="34" rx="3" fill="#b4bac4"/>
+    <rect x="10" y="15" width="44" height="28" rx="2" fill="#f5f6f8"/>
+    <path d="M17 32c5-10 9 6 14-3s8-4 12-6" fill="none" stroke="#5f82c4" stroke-width="2.6"/>
+    <rect x="24" y="46" width="16" height="4" rx="1" fill="#4a5160"/>
+  </symbol>
+  <symbol id="envelope" viewBox="0 0 64 64">
+    <rect x="8" y="16" width="48" height="33" rx="3" fill="#f3dfb8"/>
+    <path d="M9 19l23 17 23-17" fill="none" stroke="#cfa964" stroke-width="2.4"/>
+  </symbol>
+  <symbol id="desk" viewBox="0 0 64 64">
+    <rect x="12" y="8" width="40" height="5" rx="1" fill="#4a5160"/>
+    <rect x="12" y="8" width="4" height="48" rx="1" fill="#4a5160"/>
+    <rect x="48" y="8" width="4" height="48" rx="1" fill="#4a5160"/>
+    <rect x="12" y="24" width="40" height="4" rx="1" fill="#4a5160"/>
+    <rect x="12" y="41" width="40" height="4" rx="1" fill="#4a5160"/>
+    <rect x="20" y="15" width="6" height="9" rx="1" fill="#5f82c4"/>
+    <rect x="27" y="13" width="5" height="11" rx="1" fill="#dd8468"/>
+    <rect x="34" y="32" width="10" height="9" rx="1" fill="#e2b44f"/>
+  </symbol>
+  <symbol id="spool" viewBox="0 0 64 64">
+    <rect x="12" y="10" width="7" height="44" rx="3" fill="#8a919d"/>
+    <rect x="45" y="10" width="7" height="44" rx="3" fill="#8a919d"/>
+    <rect x="19" y="15" width="26" height="34" rx="1" fill="var(--color, #5fa39b)"/>
+    <path d="M24 16v32M29 16v32M34 16v32M39 16v32" fill="none" stroke="#000" opacity="0.13" stroke-width="1.5"/>
+    <path d="M45 44c8 2 9 8 6 13" fill="none" stroke="var(--color, #5fa39b)" stroke-width="2.4"/>
+  </symbol>
+  <symbol id="thermometer" viewBox="0 0 64 64">
+    <rect x="12" y="9" width="40" height="46" rx="7" fill="#e4e7ec"/>
+    <rect x="17" y="14" width="30" height="19" rx="3" fill="#c5dfcf"/>
+    <path d="M23 19v9M30 19h6v9h-6z" fill="none" stroke="#4a5160" stroke-width="2.4"/>
+    <circle cx="41" cy="20" r="1.6" fill="#4a5160"/>
+    <path d="M20 42h16" fill="none" stroke="#b4bac4" stroke-width="3"/>
+    <circle cx="43" cy="43" r="3" fill="#dd8468"/>
+  </symbol>
+  <symbol id="glue" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <path d="M29 6h6l2 12H27z" fill="#dd8468"/>
+      <rect x="23" y="18" width="18" height="36" rx="4" fill="#e2b44f"/>
+      <rect x="23" y="28" width="18" height="12" fill="#fff"/>
+      <path d="M27 34h10" fill="none" stroke="#4a5160" stroke-width="2.4"/>
+    </g>
+  </symbol>
+  <symbol id="drill" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <rect x="28" y="40" width="8" height="16" rx="1" fill="#8a919d"/>
+      <path d="M28 12l4-7 4 7v28h-8z" fill="#c8ccd3"/>
+      <path d="M28.5 18l7-5M28.5 26l7-5M28.5 34l7-5M29.5 40l6-4" fill="none" stroke="#8a919d" stroke-width="2.2"/>
+    </g>
+  </symbol>
+  <symbol id="screw" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <rect x="22" y="8" width="20" height="8" rx="3" fill="#8a919d"/>
+      <path d="M28 16h8v28l-4 10-4-10z" fill="#c8ccd3"/>
+      <path d="M26 23l12-3M26 30l12-3M26 37l12-3M27 44l10-3" fill="none" stroke="#8a919d" stroke-width="2.2"/>
+    </g>
+  </symbol>
+  <symbol id="hose" viewBox="0 0 64 64">
+    <path d="M10 46c0-34 20-34 22-14s22 18 22-14" fill="none" stroke="var(--color, #5fa39b)" stroke-width="8"/>
+    <rect x="4" y="44" width="12" height="9" rx="2" fill="#e2b44f"/>
+    <rect x="48" y="10" width="12" height="9" rx="2" fill="#e2b44f"/>
+  </symbol>
+  <symbol id="wire" viewBox="0 0 64 64">
+    <path d="M32 40c0 14-20 14-20 2s14-10 14-20" fill="none" stroke="#4a5160" stroke-width="4"/>
+    <rect x="24" y="22" width="16" height="18" rx="4" fill="#dd8468"/>
+    <rect x="27" y="12" width="3.6" height="11" rx="1" fill="#c8ccd3"/>
+    <rect x="33.5" y="12" width="3.6" height="11" rx="1" fill="#c8ccd3"/>
+  </symbol>
+  <symbol id="flask" viewBox="0 0 64 64">
+    <path d="M27 9h10v15l13 25a5 5 0 0 1-4.5 7h-27a5 5 0 0 1-4.5-7l13-25z" fill="#cfe0e4"/>
+    <path d="M20 41h24l5 9a4 4 0 0 1-3.5 6h-27a4 4 0 0 1-3.5-6z" fill="#5fa39b"/>
+    <rect x="24" y="7" width="16" height="4" rx="2" fill="#a9c0c6"/>
+  </symbol>
+  <symbol id="bottle" viewBox="0 0 64 64">
+    <rect x="26" y="7" width="12" height="9" rx="2" fill="#4a5160"/>
+    <path d="M25 16h14c0 6 6 7 6 13v24a4 4 0 0 1-4 4H23a4 4 0 0 1-4-4V29c0-6 6-7 6-13z" fill="#5f82c4"/>
+    <rect x="19" y="33" width="26" height="14" fill="#fff"/>
+    <path d="M24 38h16M24 42h9" fill="none" stroke="#b4bac4" stroke-width="2"/>
+  </symbol>
+  <symbol id="stapler" viewBox="0 0 64 64">
+    <path d="M8 47h48v6H8z" fill="#8a919d"/>
+    <path d="M10 30C24 18 42 16 55 22a4 4 0 0 1 1 7l-3 3-40 8a4 4 0 0 1-5-4z" fill="#dd8468"/>
+    <path d="M46 34l8-2v15h-8z" fill="#4a5160"/>
+    <path d="M12 43l30-6" fill="none" stroke="#c8ccd3" stroke-width="3"/>
+  </symbol>
+  <symbol id="clip" viewBox="0 0 64 64">
+    <path d="M40 20v24a9 9 0 0 1-18 0V17a6.5 6.5 0 0 1 13 0v26a3 3 0 0 1-6 0V22" fill="none" stroke="#7f8896" stroke-width="3.4"/>
+  </symbol>
+  <symbol id="eraser" viewBox="0 0 64 64">
+    <g transform="rotate(-24 32 32)">
+      <rect x="10" y="22" width="44" height="21" rx="5" fill="#eceef1"/>
+      <rect x="24" y="22" width="30" height="21" rx="4" fill="#5f82c4"/>
+    </g>
+  </symbol>
+  <symbol id="jar" viewBox="0 0 64 64">
+    <rect x="18" y="8" width="28" height="9" rx="3" fill="#e2b44f"/>
+    <rect x="14" y="16" width="36" height="40" rx="7" fill="#cfe0e4"/>
+    <path d="M14 32h36v17a7 7 0 0 1-7 7H21a7 7 0 0 1-7-7z" fill="#b0647c"/>
+    <rect x="20" y="36" width="24" height="12" rx="2" fill="#fff"/>
+  </symbol>
+  <symbol id="tweezers" viewBox="0 0 64 64">
+    <g transform="rotate(38 32 32)">
+      <path d="M32 8C22 24 24 40 31 55M32 8c10 16 8 32 1 47" fill="none" stroke="#8a919d" stroke-width="4"/>
+      <circle cx="32" cy="9" r="3.4" fill="#4a5160"/>
+    </g>
+  </symbol>
+  <symbol id="hook" viewBox="0 0 64 64">
+    <rect x="22" y="7" width="20" height="20" rx="3" fill="#8a919d"/>
+    <circle cx="32" cy="13" r="2" fill="#fff"/>
+    <path d="M32 24v14a9 9 0 0 1-18 0v-3" fill="none" stroke="#4a5160" stroke-width="5"/>
+  </symbol>
+  <symbol id="box" viewBox="0 0 64 64">
+    <path d="M32 8 54 19 32 30 10 19z" fill="#e0be86"/>
+    <path d="M10 19 32 30v26L10 45z" fill="#c99f5e"/>
+    <path d="M54 19 32 30v26l22-11z" fill="#b88c4b"/>
+  </symbol>
+</svg>
