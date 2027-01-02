@@ -13,6 +13,7 @@ workflow.
 | [OneRec full-split Recall](#weekly-full-split-recall) | Buildkite CUDA and NPU Weekly | Per-task SID and item Recall@32 in both catalog modes |
 | [Ascend five-task Recall](#ascend-five-task-recall) | NPU Ready, Merge and Nightly | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
+| [MiniOneRec Amazon accuracy](../../../benchmarks/minionerec/README.md#ci-accuracy-gate) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) nightly | HR@10 and NDCG@10 on two full public test splits, input identity and graph replay |
 
 Ready keeps a one-prompt offline/online parity check on each device.
 The [PR labels](pr_merge_loop.md#recall-on-pull-requests) select disjoint

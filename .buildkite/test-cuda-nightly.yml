@@ -108,6 +108,21 @@ steps:
         artifact_paths:
           - generated_data/benchmark_v1/onerec-results.*/**/*.json
 
+      - label: "MiniOneRec Amazon Accuracy Test"
+        key: l4-gpu-minionerec-accuracy
+        depends_on: upload-cuda-nightly-pipeline
+        timeout_in_minutes: 60
+        mirror_hardwares: l4_1
+        env:
+          MINIONEREC_ACCURACY_OUTPUT_DIR: minionerec_accuracy_results
+        command: >-
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and gpu_test'
+          tests/e2e/minionerec/test_accuracy_gpu.py
+        artifact_paths:
+          - "minionerec_accuracy_results/**/gate.json"
+          - "minionerec_accuracy_results/**/run_meta.json"
+
       - label: "GPU E2E Offline Benchmark Matrix"
         key: gpu-e2e-benchmark
         depends_on: upload-cuda-nightly-pipeline

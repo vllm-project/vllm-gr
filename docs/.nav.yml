@@ -10,6 +10,7 @@ nav:
         - AMD ROCm: getting_started/installation/rocm.md
         - Ascend NPU: getting_started/installation/npu.md
     - OneRec model: models/onerec.md
+    - MiniOneRec model: models/minionerec.md
     - Serving:
       - serving/README.md
     - Deployment & Operations:
