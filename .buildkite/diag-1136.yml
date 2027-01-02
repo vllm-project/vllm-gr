@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "L4 1136 Fixed vs Extensible KV %n/%t"
+    key: diag-1136-kv
+    depends_on: upload-diag-1136
+    parallelism: 4
+    timeout_in_minutes: 85
+    mirror_hardwares: l4_1
+    env:
+      V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
+      V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
+    command: >-
+      python3 tools/diag/issue1136/run_startup_loop.py
+      --compare-kv --attempts 8 --budget-minutes 65 --attempt-timeout-minutes 15
+    artifact_paths:
+      - "diag1136/**/*"

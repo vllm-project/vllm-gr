@@ -21,6 +21,7 @@ steps:
        (build.env("WEEKLY_GPU_RECALL") != "1" ||
         build.env("WEEKLY_NPU_RECALL") == "1")) ||
       (build.pull_request.id != null &&
+       build.pull_request.id != "1213" &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
        (build.pull_request.labels includes "ready" ||
@@ -60,10 +61,24 @@ steps:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/l1-parity.yml
 
+  # Temporary diagnostic PR only. Leave the shared Ready templates intact.
+  - label: "Upload L4 KV comparison for issue 1136"
+    key: upload-diag-1136
+    if: >-
+      build.pull_request.id == "1213" &&
+      build.pull_request.base_branch == "main" &&
+      build.pull_request.draft == false &&
+      build.pull_request.labels includes "ready"
+    depends_on: cuda-image-build
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/diag-1136.yml
+
   - label: "Upload CUDA ready pipeline"
     key: upload-ready-pipeline
     if: &ready_condition >-
       build.pull_request.id != null &&
+      build.pull_request.id != "1213" &&
       build.pull_request.base_branch == "main" &&
       build.pull_request.draft == false &&
       build.pull_request.labels includes "ready"
