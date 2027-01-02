@@ -246,6 +246,31 @@ def test_enforce_eager_rejects_capture_even_with_beam_graphs_enabled() -> None:
         readiness.validate_worker_readiness(value, [report], expected_workers=1)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "capture",
+    [{"prefill_shapes": [("TND", 128, 0)]}, {"piecewise_decode_shape": (1, 16)}],
+)
+def test_eager_rejects_ascend_capture_without_full_decode(
+    monkeypatch: pytest.MonkeyPatch, capture: dict[str, Any]
+) -> None:
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    value = config()
+    value.model_config.enforce_eager = False
+    runner = AscendModelRunner(value, torch.device("cpu"))
+    monkeypatch.setattr(runner, "graph_status", lambda: capture)
+    instance = worker(value)
+    instance.model_runner.gr_graph_status = runner.gr_graph_status
+    report = readiness.worker_backend_readiness(instance)
+    assert not report["graph"]["captured"]
+    assert report["graph"]["any_graph_captured"]
+    # FULL Decode is disabled, but the other modes are legal until eager is requested.
+    readiness.validate_worker_readiness(value, [report], expected_workers=1)
+    value.model_config.enforce_eager = True
+    with pytest.raises(RuntimeError, match="eager configuration"):
+        readiness.validate_worker_readiness(value, [report], expected_workers=1)
+
+
 def test_worker_rejects_malformed_decode_mode_before_sorting_layers() -> None:
     instance = worker(config())
     instance.model_runner._gr_attention_layers[0].impl.decode_mode = []

@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+"""Single-session Qwen3.5 text execution using the native vLLM decoder and loader."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention,
+)
+from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+
+from vllm_gr.models import get_beam_model_spec
+
+from ..soc import supports_qwen35_dense
+from .cann_conv import four_tap
+from .config import supports_dense
+from .gdn import gdn_prefill
+
+_QK_L2_EPS = 1e-6
+
+
+@GemmaRMSNorm.register_oot
+class AscendBeamGemmaNorm(GemmaRMSNorm):
+    """Keep native parameter construction and opt in only this Beam decoder."""
+
+    beam_enabled = False
+    _add_norm = None
+
+    def enable_beam(self, soc: int) -> None:
+        self.beam_enabled = True
+        if supports_qwen35_dense(soc):
+            from ..ops.gemma_norm import add_gemma_norm
+
+            self._add_norm = add_gemma_norm
+
+    def forward(self, x, residual=None):
+        if not self.beam_enabled:
+            return super().forward(x, residual)
+        import torch_npu
+
+        eps = self.variance_epsilon
+        if residual is None:
+            return torch_npu.npu_gemma_rms_norm(x.contiguous(), self.weight, eps)[0]
+        # CANN AddRmsNorm requires gamma in the input dtype. Gemma must add
+        # the weight offset in FP32 and round only after normalization.
+        if self._add_norm is not None:
+            result = self._add_norm(x, residual, self.weight, eps)
+            if result is not None:
+                return result
+        return super().forward_native(x, residual)
+
+
+@QwenGatedDeltaNetAttention.register_oot
+class AscendGDN(QwenGatedDeltaNetAttention):
+    """Reuse upstream projections and parameter loaders with session-owned state."""
+
+    beam_enabled = False
+    state: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def get_kv_cache_config(self, vllm_config):
+        # Beam owns the recurrent state, outside the paged GQA cache.
+        return None if self.beam_enabled else super().get_kv_cache_config(vllm_config)
+
+    def forward(self, hidden_states):
+        if not self.beam_enabled:
+            return super().forward(hidden_states)
+        x = hidden_states
+        n = x.shape[0]
+        key_dim, value_dim = self.key_dim, self.value_dim
+        conv_dim = 2 * key_dim + value_dim
+        packed, _ = self.in_proj_qkvz(x)
+        mixed, z = packed.split([conv_dim, value_dim], dim=-1)
+        b, a = self.in_proj_ba(x)[0].chunk(2, dim=-1)
+        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias.float())
+        beta = b.float().sigmoid().to(x.dtype)
+        conv = x.new_zeros((1, 3, conv_dim))
+        weight = self.conv1d.weight.reshape(conv_dim, 4).t().contiguous()
+        y, conv = four_tap(mixed, weight, conv, own_history=True)
+        self.native_conv_calls = getattr(self, "native_conv_calls", 0) + 1
+        import torch_npu
+
+        # L2(x, eps) = RMSNorm(x, gamma=1/sqrt(d), eps/d).
+        d = self.head_k_dim
+        gamma = x.new_full((d,), d**-0.5, dtype=torch.float32)
+        qk, v = y.split([2 * key_dim, value_dim], dim=-1)
+        qk, _ = torch_npu.npu_rms_norm(qk.contiguous().view(n, -1, d), gamma, _QK_L2_EPS / d)
+        q, k = qk.chunk(2, dim=1)
+        o, state = gdn_prefill(q, k, v.view(n, -1, d), g, beta)
+        self.state = (conv, state)
+        # Keep both branches in FP32 until the gated product is rounded once.
+        f = self.norm.forward_native(o, z.view_as(o))
+        return self.out_proj(f.reshape(n, -1))[0]
+
+
+class AscendQwen35ForCausalLM(Qwen3_5ForCausalLM):
+    """Keep the native Dense decoder, weight loader and tied embeddings."""
+
+    def __init__(self, *, vllm_config, prefix=""):
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise NotImplementedError("Qwen3.5 Beam requires a single NPU")
+        if not supports_dense(
+            vllm_config.model_config, get_beam_model_spec(vllm_config.model_config)
+        ):
+            raise NotImplementedError("Unsupported Qwen3.5 GDN or GQA geometry")
+        config = vllm_config.model_config.hf_text_config
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        soc = torch.npu.get_soc_version()
+        for module in self.modules():
+            if isinstance(module, AscendBeamGemmaNorm):
+                module.enable_beam(soc)
+
+        self.gdn_layers = tuple(m for m in self.modules() if isinstance(m, AscendGDN))
+        if len(self.gdn_layers) != config.layer_types.count("linear_attention"):
+            raise RuntimeError("Qwen3.5 requires the Ascend GDN implementation")
+
+        # Registration is process-wide. Activate only this model's flat GDN layers.
+        for layer in self.gdn_layers:
+            if layer.gqa_interleaved_layout:
+                raise NotImplementedError("Qwen3.5 Beam requires flat GDN projections")
+            layer.beam_enabled = True
+
+    def load_weights(self, weights):
+        text = ((k, v) for k, v in weights if not k.startswith("model.visual."))
+        return super().load_weights(text)
+
+    def reorder_gdn_state(self, parent_indices, *, step: int, decode_steps: int):
+        raise RuntimeError("Qwen3.5 Prefill supports only one generated token")
+
+    def clear_gdn_state(self):
+        for layer in self.gdn_layers:
+            layer.state = None

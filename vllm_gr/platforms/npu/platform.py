@@ -10,6 +10,7 @@ import torch
 from vllm.platforms.interface import Platform, PlatformEnum
 
 from . import require_v2_model_runner
+from .qwen35.config import is_qwen35_hybrid
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
@@ -133,7 +134,18 @@ class AscendPlatform(Platform):
         from vllm.config.utils import is_runtime_default
 
         compilation = vllm_config.compilation_config
-        eager = getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True)
+        model = getattr(vllm_config, "model_config", None)
+        eager = getattr(model, "enforce_eager", True)
+        if is_qwen35_hybrid(vllm_config):
+            # GR owns ACL capture. Reject explicit compilation before changing either field.
+            mode, graph = compilation.mode, compilation.cudagraph_mode
+            if (not is_runtime_default(mode) and mode != CompilationMode.NONE) or (
+                not is_runtime_default(graph) and graph != CUDAGraphMode.NONE
+            ):
+                raise ValueError("Qwen3.5 requires both compilation_config modes to be NONE")
+            compilation.mode = CompilationMode.NONE
+            compilation.cudagraph_mode = CUDAGraphMode.NONE
+            return
         if is_runtime_default(compilation.mode):
             compilation.mode = CompilationMode.NONE if eager else CompilationMode.VLLM_COMPILE
         if is_runtime_default(compilation.cudagraph_mode):
@@ -195,6 +207,14 @@ class AscendPlatform(Platform):
             and compilation.mode != CompilationMode.VLLM_COMPILE
         ):
             raise ValueError("Ascend Piecewise graphs require VLLM_COMPILE")
+
+    @classmethod
+    def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+        # Only full-attention layers allocate KV pages. GDN state belongs to
+        # the Beam session and does not require Mamba page alignment.
+        if is_qwen35_hybrid(vllm_config):
+            return
+        super().update_block_size_for_backend(vllm_config)
 
     @classmethod
     def get_attn_backend_cls(

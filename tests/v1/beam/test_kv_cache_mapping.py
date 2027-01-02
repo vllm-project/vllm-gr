@@ -45,6 +45,7 @@ def test_mapping_follows_decoder_depth_across_native_group_orders(
         )
         assert [layer.layer_idx for layer in mapping.layers] == list(range(num_layers))
         for layer in mapping.layers:
+            assert mapping.get_layer(layer.layer_idx) is layer
             group = ordered[layer.kv_cache_group_id]
             native = group.kv_cache_specs[layer.layer_name]
             if layer.layer_idx % 4 != 3:
@@ -148,3 +149,31 @@ def test_conv_axis_order_and_distinct_gdn_head_dimensions(
         states[name] = replace(states[name], shapes=shapes)
         with pytest.raises(ValueError, match="Unexpected KV cache spec"):
             get_beam_kv_cache_mapping(spec, config)
+
+
+def test_session_owned_gdn_maps_only_full_attention_pages() -> None:
+    spec = get_beam_model_spec(qwen35_model_config())
+    groups = qwen35_groups()
+    full = groups[1]
+    cache = _cache_config([full])
+    mapping = get_beam_kv_cache_mapping(spec, cache, gdn_state_owner="session")
+    indices = tuple(range(3, 24, 4))
+    assert mapping.groups[0].layer_indices == indices
+    assert tuple(layer.layer_idx for layer in mapping.layers) == indices
+    assert mapping.get_layer(3) is mapping.layers[0]
+    assert mapping.get_layer(0) is None
+    assert mapping.full_attention_layer_names == tuple(
+        f"model.layers.{i}.self_attn.attn" for i in indices
+    )
+    reordered = replace(full, kv_cache_specs=dict(reversed(full.kv_cache_specs.items())))
+    assert (
+        get_beam_kv_cache_mapping(spec, _cache_config([reordered]), gdn_state_owner="session")
+        == mapping
+    )
+    with pytest.raises(ValueError, match="Incomplete"):
+        get_beam_kv_cache_mapping(spec, cache)
+    with pytest.raises(ValueError, match="Unexpected Beam KV cache layer"):
+        get_beam_kv_cache_mapping(spec, _cache_config(groups), gdn_state_owner="session")
+    reordered.kv_cache_specs.pop(mapping.full_attention_layer_names[0])
+    with pytest.raises(ValueError, match="Incomplete"):
+        get_beam_kv_cache_mapping(spec, _cache_config([reordered]), gdn_state_owner="session")

@@ -69,10 +69,9 @@ class AscendRotaryEmbedding(RotaryEmbedding):
         query: torch.Tensor,
         key: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if self.rotary_dim != self.head_size:
-            raise NotImplementedError("Ascend requires full RoPE")
-        # Cross-layer KV sharing can omit K; the paired vendor op needs both.
-        if key is None:
+        # The paired vendor op needs full heads. Native RoPE preserves the
+        # unrotated suffix of each head and handles an omitted shared key.
+        if self.rotary_dim != self.head_size or key is None:
             return self.forward_native(positions, query, key)
 
         import torch_npu
