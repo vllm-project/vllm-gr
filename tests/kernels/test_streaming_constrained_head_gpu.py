@@ -36,11 +36,17 @@ def outputs(rows: int, width: int) -> tuple[torch.Tensor, ...]:
 
 
 def prepare(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, vocab: int, *, slice_cols: int = 16384
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    vocab: int,
+    *,
+    slice_cols: int = 16384,
+    degree: int = 64,
+    top_k: int = 16,
 ) -> tuple[Any, ...]:
-    inputs = _wide_window_inputs(dtype, 3, vocab, 64)
+    inputs = _wide_window_inputs(dtype, 3, vocab, degree)
     metadata = SimpleNamespace(
-        vocab_size=vocab, trie_count=1, max_prefix1_degree=64, max_prefix2_degree=64
+        vocab_size=vocab, trie_count=1, max_prefix1_degree=degree, max_prefix2_degree=degree
     )
     first_ids, first_offsets, first_values, pair_keys, second_offsets, second_values = inputs[2:8]
     backend = CUDAConstraintBackend(
@@ -55,7 +61,7 @@ def prepare(
     backend.mark_ready()
     weight = torch.empty((vocab, 1), dtype=dtype, device="cuda")
     head = StreamingConstrainedHead(
-        weight, backend, 16, min(slice_cols, vocab), ProjectionSliceWorkspace(weight.device)
+        weight, backend, top_k, min(slice_cols, vocab), ProjectionSliceWorkspace(weight.device)
     )
 
     def project(hidden: torch.Tensor, block: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
@@ -95,6 +101,38 @@ def test_streamed_candidates_match_identical_full_logits(
     head.select(hidden, inputs[1], inputs[-1], actual[:3], actual[3], None, current_step=step)
     for expected, value in zip(reference, actual):
         torch.testing.assert_close(value, expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("degree", [4096, 4097])
+def test_wide_top_k_preserves_streamed_normalization(
+    monkeypatch: pytest.MonkeyPatch, degree: int, dtype: torch.dtype
+) -> None:
+    vocab, top_k = 32768, 1024
+    inputs, head, hidden = prepare(monkeypatch, dtype, vocab, degree=degree, top_k=top_k)
+    # The two small terms together can change the FP32 denominator by one ULP.
+    # Crossing the 4096-candidate bucket must not change the reduction order.
+    inputs[0][0].fill_(-1000)
+    inputs[0][0, 64] = 0
+    inputs[0][0, 320:322] = -17
+    step = torch.tensor([2], dtype=torch.int32, device="cuda")
+    reference, actual = outputs(3, top_k), outputs(3, top_k)
+    _rec_constrained_topk_cuda_out_unchecked(
+        *inputs,
+        2,
+        top_k,
+        degree,
+        degree,
+        *reference,
+        vocab_offset=0,
+        table_vocab_size=vocab,
+        out_wire_logprobs=None,
+        device_step=step,
+        specialize_steps=True,
+    )
+    head.select(hidden, inputs[1], inputs[-1], actual[:3], actual[3], step)
+    for expected, value in zip(reference, actual):
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

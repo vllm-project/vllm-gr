@@ -440,6 +440,85 @@ def test_cuda_sliced_logits_keep_global_table_token_ids(dtype: torch.dtype) -> N
     assert torch.equal(valid_mask, expected_mask)
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("degree,k", [(1024, 127), (1025, 127), (1249, 256), (4093, 127)])
+def test_cuda_wide_row_radix_cutoff(dtype: torch.dtype, degree: int, k: int) -> None:
+    inputs = list(_wide_window_inputs(dtype, rows=4, vocab=4097, degree=degree))
+    logits = inputs[0]
+    # Exercise ties across the cutoff, non-unit scaling and rows where
+    # every legal score is -inf. Invalid lanes must still rank last.
+    logits[0, :degree] = -2
+    logits[0, degree - 1] = 1
+    logits[1, :degree] = -torch.inf
+    inputs[-1] = torch.tensor([1.0, 0.7, 0.7, 1.0], device="cuda")
+    tokens, scores, valid, counts = rec_constrained_topk_cuda(
+        *inputs, current_step=0, top_k=k, max_prefix1_degree=degree, max_prefix2_degree=degree
+    )
+    scaled = logits.float() / inputs[-1][:, None]
+    expected_ids = torch.argsort(scaled[:, :degree], descending=True, stable=True)[:, :k]
+    assert torch.equal(tokens, expected_ids)
+    assert valid.all() and (counts == degree).all()
+    expected = scaled.log_softmax(dim=1).gather(1, expected_ids)
+    torch.testing.assert_close(scores, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_cuda_packed_scores_preserve_overflow_ties() -> None:
+    inputs = list(_wide_window_inputs(torch.bfloat16, rows=2, vocab=4096, degree=4))
+    # Distinct finite inputs become two pairs of equal infinities. Ranking
+    # only the raw bits would reverse the table order within both pairs.
+    limit = torch.finfo(torch.bfloat16).max
+    inputs[0][:, :4] = torch.tensor(
+        [[0.75 * limit, limit, -limit, -0.75 * limit], [-0.0, 0.0, torch.nan, -torch.inf]],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    inputs[-1] = torch.tensor([0.5, 0.7], device="cuda")
+    tokens, scores, valid, counts = rec_constrained_topk_cuda(
+        *inputs, current_step=0, top_k=4, max_prefix1_degree=4, max_prefix2_degree=4
+    )
+    assert tokens.tolist() == [[0, 1, 2, 3]] * 2
+    assert valid.all() and (counts == 4).all()
+    assert torch.isnan(scores).all()
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("k", [4, 7])
+def test_cuda_mixed_temperature_keys_and_strided_tail(dtype: torch.dtype, k: int) -> None:
+    inputs = list(_wide_window_inputs(dtype, rows=3, vocab=4097, degree=6))
+    # Poison the gaps. The only value in the last chunk dominates the
+    # denominator but is outside the legal candidate set.
+    storage = torch.full((3, 8194), float("nan"), dtype=dtype, device="cuda")
+    logits = storage[:, ::2]
+    logits.fill_(-10)
+    # Dividing this pair by 0.7 and narrowing it again would produce a tie.
+    low = 1.40625 if dtype == torch.bfloat16 else 1.40234375
+    logits[:, :6] = torch.tensor(
+        [-0.0, 0.0, -2.0, -torch.inf, low, low + torch.finfo(dtype).eps],
+        dtype=dtype,
+        device="cuda",
+    )
+    logits[:, -1] = 8
+    inputs[0] = logits
+    inputs[-1] = torch.tensor([0.0, 1.0, 0.7], device="cuda")
+    # K=4 exercises low-precision ranking. K=7 takes the FP32 short-row
+    # path and pads the last slot.
+    tokens, scores, valid, counts = rec_constrained_topk_cuda(
+        *inputs, current_step=0, top_k=k, max_prefix1_degree=6, max_prefix2_degree=6
+    )
+    expected_ids = [5, 4, 0, 1, 2, 3, 0][:k]
+    assert tokens.tolist() == [expected_ids] * 3
+    assert counts.tolist() == [6] * 3
+    assert valid[:, :6].all() and not valid[:, 6:].any()
+    expected = _full_window_logprobs(inputs, tokens, valid, current_step=0)
+    torch.testing.assert_close(scores, expected, rtol=1e-5, atol=1e-5)
+
+
 def test_cuda_sliced_logits_exclude_table_tokens_outside_window() -> None:
     table = make_table()
     inputs = list(_inputs(torch.float16))
@@ -513,40 +592,34 @@ def test_cuda_invalid_prefix_returns_only_padding() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_cuda_step_zero_supports_top_k_256(dtype: torch.dtype) -> None:
-    device = torch.device("cuda")
-    vocab_size = 512
-    first = torch.arange(300, dtype=torch.int32, device=device)
-    logits = torch.randn((2, vocab_size), dtype=dtype, device=device)
-    prefixes = torch.zeros((2, 3), dtype=torch.int32, device=device)
-    empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-    empty_i64 = torch.empty(0, dtype=torch.int64, device=device)
-    offsets = torch.zeros(vocab_size + 1, dtype=torch.int32, device=device)
-    pair_offsets = torch.zeros(1, dtype=torch.int32, device=device)
-    inputs = (
-        logits,
-        prefixes,
-        first,
-        offsets,
-        empty_i32,
-        empty_i64,
-        pair_offsets,
-        empty_i32,
-        torch.ones(1, dtype=torch.float32, device=device),
+@pytest.mark.parametrize(
+    "step,degree,top_k",
+    [(0, 1025, 256), (0, 1025, 512), (0, 2049, 1024), (1, 2049, 257), (2, 2049, 1000)],
+)
+@pytest.mark.l2
+def test_cuda_wide_top_k(dtype: torch.dtype, step: int, degree: int, top_k: int) -> None:
+    inputs = _uniform_degree_inputs(dtype, rows=4, degree=degree)
+    logits = inputs[0]
+    # Force a cutoff tie, a winner at the very end and valid -inf scores.
+    logits[0].fill_(-1)
+    logits[0, degree - 1] = 1
+    logits[1, :degree].fill_(-torch.inf)
+    logits[1, 0] = -0.0
+    logits[1, 1] = 0.0
+    kwargs = dict(
+        current_step=step,
+        top_k=top_k,
+        max_prefix1_degree=degree,
+        max_prefix2_degree=degree,
     )
-    tokens, logprobs, valid_mask, counts = rec_constrained_topk_cuda(
-        *inputs, current_step=0, top_k=256
-    )
-    expected_tokens, _ = rec_constrained_topk_torch(*inputs, current_step=0, top_k=256)
+    tokens, logprobs, valid_mask, counts = rec_constrained_topk_cuda(*inputs, **kwargs)
+    expected_tokens, _ = rec_constrained_topk_torch(*inputs, **kwargs)
     expected_logprobs = _full_window_logprobs(
-        inputs,
-        expected_tokens,
-        valid_mask,
-        current_step=0,
+        inputs, expected_tokens, valid_mask, current_step=step
     )
     assert torch.equal(tokens, expected_tokens.to(torch.int32))
     torch.testing.assert_close(logprobs, expected_logprobs, rtol=2e-3, atol=2e-3)
-    assert counts.cpu().tolist() == [300, 300]
+    assert counts.cpu().tolist() == [degree] * 4
     assert valid_mask.all()
 
 

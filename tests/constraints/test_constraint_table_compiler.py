@@ -23,14 +23,11 @@ from vllm_gr.constraints.json_compiler import compile_relations_json
 def _make_tokenizer() -> MagicMock:
     """A tokenizer whose vocab maps ``str(i) -> i`` for the string-token tests.
 
-    The vocabulary covers 0..999 so every token the tests use (including the
-    degree test, which goes up to ``MAX_TOP_K + 1``) is a member; a wide enough
-    vocab keeps the ``get_vocab`` unknown-token check from firing before the
-    degree check.
+    Keep enough token IDs to test degrees above the runtime Top-K limit.
     """
     result = MagicMock()
     result.convert_tokens_to_ids.side_effect = lambda values: [int(value) for value in values]
-    result.get_vocab.return_value = {str(i): i for i in range(1000)}
+    result.get_vocab.return_value = {str(i): i for i in range(MAX_TOP_K + 10)}
     return result
 
 
@@ -147,10 +144,10 @@ def test_rejects_empty_triples(tokenizer: MagicMock) -> None:
 def test_compiles_wide_degree_over_top_k(tokenizer: MagicMock) -> None:
     """A prefix with more valid continuations than MAX_TOP_K must compile.
 
-    top_k (<= 256) is a runtime output limit; the candidate degree is not.  The
+    Top-K limits the output width independently of the candidate degree. The
     operator's bucketed top-k handles wide candidate sets.
     """
-    degree = 512
+    degree = MAX_TOP_K + 1
     wide = [["1", str(i), str(i)] for i in range(degree)]
     document = compile_relations_json(wide)
     resource = ConstraintTableCompiler(tokenizer, degree + 10).compile(document)

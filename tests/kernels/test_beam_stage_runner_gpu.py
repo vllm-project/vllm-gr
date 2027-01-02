@@ -270,6 +270,162 @@ def test_continuous_dispatch_snapshots_and_resource_isolation(dtype, n):
         assert pool.unshared_value[1:].eq(456).all()
 
 
+def _track_csr_states(monkeypatch, backend):
+    enabled = []
+    select = type(backend).select_out_unchecked
+
+    def record(self, *args, **kwargs):
+        enabled.append(kwargs.get("state_buffers") is not None)
+        return select(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(backend), "select_out_unchecked", record)
+    return enabled
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_csr_next_states_follow_current_session_budget(monkeypatch):
+    # Startup capture uses two tokens. A real request can reuse the adapter
+    # while replacing its Beam state and changing the generation budget.
+    worker = admission_worker(enable_next_states=True)
+    enabled = _track_csr_states(monkeypatch, current_backend(worker.constraint_backend))
+    first = None
+    for steps in (2, 3, 2):
+        scheduled = dispatch(metadata(n=steps))
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+        if first is None:
+            first = owner
+        assert owner is first
+        owner.admit(scheduled)
+        owner.temperatures.fill_(1)
+        owner.prefixes.fill_(-1)
+        owner.logits = torch.zeros((1, 6), dtype=torch.float16, device=worker.device)
+        owner.sample().get_output()
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+    assert enabled == [False, True, False]
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize(
+    ("versions", "expected"),
+    [
+        pytest.param(("A", "A", "A"), [True, True, True], id="unchanged"),
+        pytest.param(("A", "B", "B"), [True, False, False], id="reload-sid2"),
+        pytest.param(("A", "A", "B"), [True, True, False], id="reload-sid3"),
+        pytest.param(("A", "B", "A"), [True, False, False], id="rollback"),
+    ],
+)
+def test_csr_next_states_never_cross_table_publications(monkeypatch, versions, expected):
+    from tests.constraints.test_table import make_table
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+
+    def load(_path):
+        backend, _ = _upload_cuda_backend(
+            make_table(), device=torch.device("cuda"), max_top_k=4, max_rows=4
+        )
+        backend.mark_ready()
+        return backend
+
+    owner = runtime()
+    tables = VersionedConstraintTable(owner.backend, loader=load)
+    owner.backend = tables
+    tables.reload("A", "A")
+    # Pin A across reloads so even a slow run rolls back to the original backend.
+    version_a, backend_a = tables.acquire()
+    enabled = _track_csr_states(monkeypatch, backend_a)
+    try:
+        for stage, version in enumerate(versions):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            if version != tables.version:
+                tables.reload(version, version)
+            if version == version_a:
+                # Restoring A cannot restore the edges SID 2 skipped under B.
+                assert tables.current is backend_a
+            owner.logits = torch.zeros((4 if stage else 1, 6), dtype=torch.float16, device="cuda")
+            output = owner.sample().get_output()
+    finally:
+        tables.release(version_a)
+    assert enabled == expected
+    terminal = getattr(output, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+    assert terminal is not None and terminal.output is not None
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("radix", [False, True])
+def test_deferred_decode_sort_preserves_ranked_beam_results(radix):
+    def run(defer):
+        owner = runtime(allow_unstable_topk=defer, enable_radix_topk=radix)
+        rows = []
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            # Larger IDs win within a CSR row. Distinct positional weights
+            # also prevent ties between paths after summing parent scores.
+            logits = torch.arange(6, device="cuda", dtype=torch.float16) / (8**stage)
+            n = 4 if stage else 1
+            owner.logits = logits.repeat(n, 1)
+            result = owner.sample().get_output()
+            rows.append(owner.tokens[:n][owner.valid[:n]].tolist())
+        terminal = getattr(result, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+        sequences = terminal.output.items[0].sequences
+        return rows, [(seq.token_ids, seq.cumulative_logprob) for seq in sequences]
+
+    ordered, reference = run(False)
+    deferred, actual = run(True)
+    assert ordered[0] == deferred[0]
+    assert ordered[1] != deferred[1] and ordered[2] != deferred[2]
+    assert actual == reference
+    assert len(actual) > 1
+    assert all(a[1] > b[1] for a, b in zip(actual, actual[1:]))
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("radix", [False, True])
+def test_deferred_decode_sort_at_rounded_beam_cutoff(radix):
+    """Reproduce a different fourth beam when FP32 normalization creates a tie."""
+
+    def run(defer, delta):
+        owner = runtime(allow_unstable_topk=defer, enable_radix_topk=radix)
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            logits = torch.zeros((4 if stage else 1, 6), device="cuda", dtype=torch.float16)
+            if stage == 1:
+                # Parent (1, 2) ranks last. Only one of its two children fits.
+                logits[:, 4] = 1
+                logits[:, 5] = 2
+            if stage == 2:
+                # Token 5 is illegal here but dominates the full-window denominator.
+                logits[:, 5] = 4096
+                logits[:, 1] = delta
+            owner.logits = logits
+            result = owner.sample().get_output()
+        terminal = getattr(result, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+        sequences = terminal.output.items[0].sequences
+        return [(tuple(seq.token_ids), seq.cumulative_logprob) for seq in sequences]
+
+    # Subtracting 4096 rounds both siblings' logprobs to the same FP32 value.
+    # The first slot wins. It holds token 1 in score order and 0 in CSR order.
+    ordered = run(False, 2**-14)
+    deferred = run(True, 2**-14)
+    assert len(ordered) == len(deferred) == 4
+    assert ordered[:-1] == deferred[:-1]
+    assert ordered[-1][1] == deferred[-1][1]
+    assert ordered[-1][0] == (1, 2, 1)
+    assert deferred[-1][0] == (1, 2, 0)
+    # The same setup with a gap that survives rounding must agree exactly.
+    assert run(False, 2**-10) == run(True, 2**-10)
+
+
 @pytest.mark.parametrize("candidate_width", [2, 3, 6, 8])
 def test_decode_stages_sample_k_candidates_per_row_when_k_differs_from_w(
     candidate_width, monkeypatch

@@ -34,6 +34,7 @@ from benchmarks.beam_search.runtime_checks_npu import (
     verify_npu_workers,
 )
 from benchmarks.beam_search.sid_validation import validate_sid_text, validate_sid_tokens
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH
 
 os.environ.setdefault("USE_TF", "0")
 logger = logging.getLogger(__name__)
@@ -424,8 +425,9 @@ def parse_args():
         or args.prefill_token_buckets[0] <= 0
     ):
         parser.error("--prefill-token-buckets must be positive and strictly increasing")
-    if not 1 <= args.n <= 256:
-        parser.error("--n must be in [1, 256]")
+    max_width = 256 if args.device == "npu" else MAX_CONSTRAINT_CANDIDATE_WIDTH
+    if not 1 <= args.n <= max_width:
+        parser.error(f"--n must be in [1, {max_width}]")
     if args.max_model_len <= 5 or (
         args.gpu_memory_utilization is not None and not 0 < args.gpu_memory_utilization < 1
     ):

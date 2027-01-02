@@ -29,7 +29,7 @@ MAX_BEAM_WIDTH = 1024
 # Unconstrained Top-K supports the full Beam capacity. Constraint-table
 # operators have a separate output limit, checked when loading the backend.
 MAX_CANDIDATE_WIDTH = MAX_BEAM_WIDTH
-MAX_CONSTRAINT_CANDIDATE_WIDTH = 256
+MAX_CONSTRAINT_CANDIDATE_WIDTH = 1024
 # Conservative startup resource policy, including the implicit max-width bank.
 # This bounds retained width count; it is not a guarantee that graphs fit memory.
 MAX_NPU_BEAM_GRAPH_WIDTHS = 8
@@ -359,6 +359,17 @@ class ConstraintTableSpec:
         metadata={"gr": ConfigFieldSpec("validate_constraint_table_enabled")},
     )
     """Enable constraint-table filtering for generation."""
+
+    allow_unstable_topk: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_allow_unstable_topk",
+                canonical_path=("allow_unstable_topk",),
+            )
+        },
+    )
+    """Let CUDA V2 full-window Decode skip per-parent sorting before Beam ranking."""
 
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields

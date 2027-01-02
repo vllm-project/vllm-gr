@@ -106,6 +106,12 @@ def validate_constraint_table_enabled(value: object) -> bool:
     return value
 
 
+def validate_allow_unstable_topk(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("gr.constraint_table.allow_unstable_topk must be a boolean")
+    return value
+
+
 def validate_constraint_table_backend(
     value: object,
 ) -> ConstraintBackendKind:

@@ -122,6 +122,7 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
         max_decode_steps=3,
         device_memory_bytes=0,
         radix_scratch=object() if enable_radix_topk else None,
+        topk_next_states=None,
     )
     allocate = Mock(return_value=workspace)
     monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", allocate)
@@ -150,6 +151,7 @@ def test_postprocess_workspace_initializer_matches_v1_capacity_and_reuses_storag
         flash_logits_rows=0,
         flash_logits_vocab_size=0,
         enable_radix_topk=enable_radix_topk,
+        enable_next_states=False,
     )
     runner._beam_context = SimpleNamespace(max_batch=capacity)
     assert workspace_support.initialize_beam_postprocess_workspaces(runner) is pool
@@ -358,8 +360,15 @@ def test_shared_flash_workspace_skips_a_different_head_dtype(
     assert allocate.call_args.kwargs["flash_logits_rows"] == rows
 
 
+@pytest.mark.parametrize(
+    ("steps", "head_slice", "reserve_edges"),
+    [(3, "auto", True), (3, 0, True), (3, 8192, False), (2, 0, False)],
+)  # type: ignore[misc]
 def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
     monkeypatch: pytest.MonkeyPatch,
+    steps: int,
+    head_slice: int | str,
+    reserve_edges: bool,
 ) -> None:
     from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
         BeamPostprocessWorkspace,
@@ -369,14 +378,18 @@ def test_workspace_does_not_reserve_flash_logits_for_constrained_tables(
         return_value=SimpleNamespace(
             key=workspace_support.BeamPostprocessWorkspaceKey(64, 64, torch.bfloat16),
             max_batch=8,
-            max_decode_steps=3,
+            max_decode_steps=steps,
             device_memory_bytes=0,
+            topk_next_states=object() if reserve_edges else None,
+            radix_scratch=None,
         )
     )
     monkeypatch.setattr(BeamPostprocessWorkspace, "allocate", allocate)
-    runner = _flash_runner(constrained=True)
-    workspace_support.initialize_beam_postprocess_workspaces(runner)
+    runner = _flash_runner(constrained=True, max_decode_steps=steps, head_slice=head_slice)
+    pool = workspace_support.initialize_beam_postprocess_workspaces(runner)
     assert allocate.call_args.kwargs["flash_logits_rows"] == 0
+    assert allocate.call_args.kwargs["enable_next_states"] is reserve_edges
+    assert workspace_support.initialize_beam_postprocess_workspaces(runner) is pool
 
 
 @pytest.mark.l1  # type: ignore[misc]

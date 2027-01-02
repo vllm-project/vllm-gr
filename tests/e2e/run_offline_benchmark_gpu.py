@@ -27,12 +27,8 @@ from unittest import mock
 import torch
 
 from tests.e2e.gpu_offline_artifacts import write_raw
-
-# Mirrors vllm_gr.config.MAX_CANDIDATE_WIDTH / CONSTRAINT_TABLE_MAX_DECODE_STEPS.
-# The RecConstrainedTopK operator caps the per-row candidate count at 256, and a
-# constraint table serves at most three generated steps.
-MAX_CANDIDATE_WIDTH = 256
-MAX_DECODE_STEPS = 3
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS as MAX_DECODE_STEPS
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH as MAX_CANDIDATE_WIDTH
 
 
 def requested_model_runner() -> str:
@@ -138,10 +134,8 @@ def build_beam_schedule(
     width, and every later stage must be reachable from its predecessor:
     ``retained[i] <= retained[i-1] * per_parent[i]``.
 
-    The per-row candidate count is capped by the operator ceiling
-    (``MAX_CANDIDATE_WIDTH``), not by the beam width, which is what lets a beam
-    of 1024 run with decoupled per-parent widths. A wider beam is therefore only
-    accepted when the schedule states that candidate width explicitly.
+    The candidate count defaults to the retained width at each step.
+    A per-parent schedule may use a different width after the first step.
     """
     if not 1 <= generated_steps <= MAX_DECODE_STEPS:
         raise ValueError(
@@ -198,8 +192,7 @@ def build_beam_schedule(
     if candidate_width > MAX_CANDIDATE_WIDTH:
         raise ValueError(
             f"per-row candidate width {candidate_width} exceeds the "
-            f"{MAX_CANDIDATE_WIDTH} operator ceiling; pass "
-            "--per-parent-beam-widths to decouple candidates from the beam width"
+            f"{MAX_CANDIDATE_WIDTH} operator ceiling"
         )
     return {
         "generated_steps": generated_steps,
@@ -1153,7 +1146,7 @@ def main() -> int:
         metavar="K1[,K2,K3]",
         help=(
             "Candidates expanded per parent beam at each generated token (one "
-            "value per generated token, each <= 256). The first value must equal "
+            f"value per generated token, each <= {MAX_CANDIDATE_WIDTH}). The first value must equal "
             "the first retained width. This is what decouples the per-row "
             "candidate count from the beam width."
         ),

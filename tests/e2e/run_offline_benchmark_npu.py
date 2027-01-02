@@ -62,8 +62,7 @@ from benchmarks.beam_search.runtime_checks_npu import (
     verify_npu_workers as verify_npu_workers,
 )
 
-# Mirrors MAX_CONSTRAINT_CANDIDATE_WIDTH / CONSTRAINT_TABLE_MAX_DECODE_STEPS
-# in vllm_gr.config.models (the constrained NPU operator limits).
+# Ascend constraint tables have their own per-parent limit.
 MAX_CANDIDATE_WIDTH = 256
 MAX_DECODE_STEPS = 3
 
@@ -120,9 +119,7 @@ def build_beam_schedule(
 ) -> dict[str, Any]:
     """Validate a per-stage beam schedule and derive the engine knobs from it.
 
-    Mirrors the GPU benchmark's ``build_beam_schedule`` verbatim so the NPU
-    scenario matrix and the beam-width/candidate-width decoupling rules stay
-    identical across devices.
+    Apply the shared schedule rules with the Ascend candidate limit.
     """
     if not 1 <= generated_steps <= MAX_DECODE_STEPS:
         raise ValueError(

@@ -87,6 +87,10 @@ class BeamPostprocessWorkspace:
     # Caller-owned hierarchical selection ping-pong buffers.
     selection_scratch: Any
 
+    # Additional output for the second SID only. The selected beam order
+    # still comes from selected_flat_indices, never from these CSR edges.
+    topk_next_states: torch.Tensor | None = None
+
     # Optional persistent-runner scratch, allocated once when the runner binds.
     # Ordinary postprocess callers retain their existing allocations and ABI.
     state_scratch: BeamStateScratch | None = None
@@ -116,6 +120,7 @@ class BeamPostprocessWorkspace:
         flash_logits_rows: int = 0,
         flash_logits_vocab_size: int = 0,
         enable_radix_topk: bool = False,
+        enable_next_states: bool = False,
     ) -> BeamPostprocessWorkspace:
         """Allocate every tensor once; callers retain the returned object."""
 
@@ -169,6 +174,9 @@ class BeamPostprocessWorkspace:
             topk_scores=device_empty(candidate_shape, torch.float32),
             topk_valid_mask=device_empty(candidate_shape, torch.bool),
             topk_valid_counts=device_empty(beam_shape, torch.int32),
+            topk_next_states=(
+                device_empty(candidate_shape, torch.int32) if enable_next_states else None
+            ),
             prefix_token_ids=device_empty((max_batch, beam_width, 3), torch.int32),
             temperatures=device_empty(beam_shape, torch.float32),
             selected_token_ids=device_empty(beam_shape, torch.int32),
@@ -200,6 +208,8 @@ class BeamPostprocessWorkspace:
             scratch.merge_scores,
             scratch.merge_flat_indices,
         )
+        if self.topk_next_states is not None:
+            tensors += (self.topk_next_states,)
         if self.state_scratch is not None:
             tensors += self.state_scratch.device_tensors()
         if self.flash_logits is not None:
@@ -338,6 +348,11 @@ def initialize_beam_postprocess_workspaces(
             )
             flash_vocab_size = vocab if flash_rows else 0
 
+    enable_next_states = (
+        configured_constraint_mode(gr_cfg) is ConstraintMode.TABLE
+        and gr_cfg.beam_max_decode_steps == 3
+        and deployment.head_slice in (0, "auto")
+    )
     key = BeamPostprocessWorkspaceKey(int(width), int(candidate_width), dtype)
     existing = getattr(runner, "_beam_postprocess_workspaces", None)
     if existing is not None:
@@ -346,6 +361,7 @@ def initialize_beam_postprocess_workspaces(
             workspace.max_batch != resolved_max_batch
             or workspace.max_decode_steps != int(gr_cfg.beam_max_decode_steps)
             or (workspace.radix_scratch is not None) != enable_radix_topk
+            or (workspace.topk_next_states is not None) != enable_next_states
         ):
             raise RuntimeError(
                 "prewarmed Beam postprocess workspace geometry changed after "
@@ -363,6 +379,7 @@ def initialize_beam_postprocess_workspaces(
         flash_logits_rows=flash_rows,
         flash_logits_vocab_size=flash_vocab_size,
         enable_radix_topk=enable_radix_topk,
+        enable_next_states=enable_next_states,
     )
     pool = BeamPostprocessWorkspacePool()
     pool.add(workspace)

@@ -304,8 +304,8 @@ compiles a temporary artifact and fills in its path and digests.
 | --- | --- | --- |
 | `gr.constraint_mode` | `table` | The script enables the table when you pass `--catalog`. It selects `none` for full-vocabulary Beam Search. |
 | `backend` | `cuda` | Use `--constraint-backend npu` on Ascend. |
-| `max_top_k` | `128` | The script sets this capacity to the candidate width. In YAML, set it to at least that width. |
-| `candidate_width` | Omitted, resolves to `128` | Use `--candidate-width` to set the candidates per Beam row independently of `--beam-width`. The accepted range is 1 through 256. Set it explicitly when the Beam width exceeds 256. |
+| `max_top_k` | `128` | The script sets this capacity to the largest candidate width across all steps. In YAML, cover the largest K. |
+| `candidate_width` | Omitted, resolves to `128` | The first step uses `--beam-width`. Set `--candidate-width` for later steps. CUDA tables support 1 through 1024 candidates per parent and Ascend tables support 1 through 256. |
 | `path` | `/absolute/path/to/video_constraint_table.safetensors` | In YAML, use the absolute path to the compiled artifact. |
 | `format` | `constraint_table_v1` | Use this format for the three-layer table. |
 | `artifact_digest` | `sha256:REPLACE_WITH_ARTIFACT_DIGEST` | In YAML, substitute the artifact digest printed by `build_constraint_table.py`. |
@@ -338,7 +338,7 @@ These values apply to the single-request CUDA command in
 | `max_model_len` | `8192` | Set with `--max-model-len`. It must cover the prompt and generation budget. |
 | `max_num_batched_tokens` | `8192` | The script uses the larger of `max_model_len` and the batch's Prefill token budget. The full batch must fit when chunked Prefill is disabled. |
 | `max_num_seqs` | `128` | The script uses the larger of `--beam-width` and `--batch-size`. |
-| `max_logprobs` | `128` | The script uses `--candidate-width` when set and `--beam-width` otherwise. |
+| `max_logprobs` | `128` | The script uses the largest candidate width across all steps. For K=1024, set `max-logprobs` to at least 1024 in YAML. |
 | `enforce_eager` | `False` | The script sets it to `True` on Ascend with `--execution eager`. |
 
 ### Request parameters
@@ -670,7 +670,8 @@ by cumulative score across up to `64 * 64 = 4096` candidates.
 the engine's capacity. Changing only `dynamic_beam_widths` preserves a varying
 K schedule from [the deployment settings](../../../docs/configuration/README.md#beam-settings).
 Each parent contributes at most `min(K, W)` candidates. Unconstrained K can
-reach 1024. Constraint tables cap K at 256 and at the configured `max_top_k`.
+reach 1024. Constraint tables require K to fit the configured `max_top_k`,
+up to 1024 on CUDA or 256 on Ascend.
 On native Ascend V2, candidate selection runs outside the model graph.
 Decode input rows depend on batch size and the preceding retained width.
 Different selection paths can break ties differently at the cutoff.

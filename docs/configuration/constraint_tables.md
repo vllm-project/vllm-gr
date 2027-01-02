@@ -76,6 +76,7 @@ gr:
     backend: auto
     format: constraint_table_v1
     max_top_k: 128
+    allow_unstable_topk: false
     digests:
       artifact: "<artifact_digest>"
       tokenizer: "<tokenizer_digest>"
@@ -90,6 +91,20 @@ On Ascend, `auto` resolves to `platform`. The offline example's
 `--constraint-backend npu` selects the device. Use `auto` or `platform` in YAML.
 Vendor plugins can supply their own backend. The CPU implementation serves
 as a reference.
+
+### Tie handling
+
+By default CUDA V2 orders each parent's candidates by score and prefers
+earlier CSR entries on ties. Set `gr.constraint_table.allow_unstable_topk: true`
+in the startup YAML for `GRLLM` or `vllm serve --gr` to let full-window
+Decode skip per-parent sorting when Beam will rank the candidates again.
+The backend uses the same policy during warmup and CUDA graph replay.
+
+The local candidate set and each token's score stay the same. Beam still
+ranks the full request by cumulative score. When these scores tie, the
+changed slot order can affect which beams survive, later tokens and Recall.
+Measure Recall on the target catalog before enabling this option. Prefill,
+streaming, checked calls and other backends keep their existing ordering.
 
 ## Requests
 

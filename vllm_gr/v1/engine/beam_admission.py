@@ -9,6 +9,7 @@ from typing import Any
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.execution import require_beam_config, validate_gr_core_backend
+from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
     validate_gr_batch_size,
@@ -24,31 +25,28 @@ from vllm_gr.v1.beam.batch_contracts import (
 from vllm_gr.v1.beam.dispatch import validate_dispatch_request
 
 
-def _reject_candidate_width_below_dynamic_schedule(
-    gr_config: Any,
-    params: BeamBatchParams,
-) -> None:
-    """A configured K must cover every dynamic stage width.
-
-    An explicit request-level ``per_parent_beam_widths`` schedule takes
-    precedence over the configured scalar and is validated on its own.
-
-    K is forwarded to every stage, so each stage samples K candidates per
-    parent and keeps its own ``output_width``: ``K=4`` with ``(2, 2, 2)`` runs
-    TopK=4 and retains 2.  The one unsupported combination is a stage that
-    retains more beams than its parents supply candidates.  This reads the
-    *configured* K so the rejection is a request-level error at admission
-    instead of a contract failure deep in the worker.  Leaving K unset keeps
-    dynamic Beam widths working exactly as before.
-    """
-
-    if params.per_parent_beam_widths is not None:
-        return
+def _validate_candidate_widths(gr_config: GRConfig, params: BeamBatchParams) -> None:
+    """An explicit per-parent schedule overrides the configured scalar K."""
+    per_parent = params.per_parent_beam_widths
     widths = params.dynamic_beam_widths
-    if widths is None:
-        return
+    table = runtime_constraint_table(gr_config)
+    if table is not None:
+        # Check the declared K before the worker clamps it to the retained width.
+        if per_parent is not None:
+            required = max(per_parent)
+        elif params.candidate_width is not None:
+            required = params.candidate_width
+        else:
+            required = max(widths) if widths else params.beam_width
+        assert table.max_top_k is not None
+        if required > table.max_top_k:
+            raise ValueError(
+                f"candidate_width={required} exceeds constraint_table.max_top_k={table.max_top_k}"
+            )
+
+    # Without an override, the configured K must cover every stage width.
     configured = gr_config.beam_candidate_width
-    if configured is None:
+    if per_parent is not None or widths is None or configured is None:
         return
     for index, width in enumerate(widths):
         if width > configured:
@@ -82,7 +80,7 @@ def validate_gr_request(
         gr_config = GRConfig.from_vllm_config(config)
         validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
-        _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)
+        _validate_candidate_widths(gr_config, request.beam_params)
         validate_decode_token_budget(request, config)
 
 

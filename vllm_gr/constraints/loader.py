@@ -127,6 +127,7 @@ def _upload_cuda_backend(
     device: torch.device,
     max_top_k: int,
     max_rows: int,
+    allow_unstable_topk: bool = False,
 ) -> tuple[CUDAConstraintBackend, tuple[ReadinessCase, ...]]:
     from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
     from vllm_gr.ops.cuda.rec_constrained_topk import validate_cuda_sort_capacity
@@ -174,6 +175,7 @@ def _upload_cuda_backend(
             vocab_slice=window,
             first_token_offsets=device_tables.get("first_token_offsets"),
             max_first_degree=table.max_first_degree,
+            allow_unstable_topk=allow_unstable_topk,
         )
         return backend, cases
     except BaseException:
@@ -228,6 +230,7 @@ def _load_cuda_backend(
         device=device,
         max_top_k=max_top_k,
         max_rows=max_rows,
+        allow_unstable_topk=config.allow_unstable_topk,
     )
     del table
     try:

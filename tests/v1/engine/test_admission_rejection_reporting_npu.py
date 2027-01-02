@@ -251,13 +251,14 @@ def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, cata
 
 
 @pytest.mark.l1
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("path", ["queued", "socket", "inproc"])
 @pytest.mark.parametrize("capacity,overflow", [(4, 8), (8, 9)])
 @pytest.mark.parametrize("overflow_stages", ["middle", "last", "multiple"])
 def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recovers(
-    path: str, capacity: int, overflow: int, overflow_stages: str
+    device: str, path: str, capacity: int, overflow: int, overflow_stages: str
 ) -> None:
-    core = _core(_config(catalog=True, capacity=capacity), inproc=path == "inproc")
+    core = _core(_config(device=device, catalog=True, capacity=capacity), inproc=path == "inproc")
     # The first step must produce the initial retained width. Keep that
     # independent shared invariant valid while exceeding the table later.
     schedules = {
@@ -295,13 +296,15 @@ def test_constrained_per_parent_capacity_refusal_precedes_allocation_and_recover
 
 
 @pytest.mark.l1
-def test_npu_per_parent_capacity_refusal_does_not_change_cuda_admission() -> None:
-    core = _core(_config(device="cuda", catalog=True, capacity=4))
-    _dispatch(core, _request(None, None, per_parent=(4, 8, 1)), "socket")
-    core.preprocess_add_request.assert_called_once()
+def test_cuda_direct_submission_rejects_scalar_above_table_capacity() -> None:
+    core = _core(_config(device="cuda", catalog=True, capacity=256), inproc=True)
+    with pytest.raises(
+        GRAdmissionError, match="candidate_width=257 exceeds constraint_table.max_top_k=256"
+    ):
+        core.submit_gr_session(_request(257, None))
+    _assert_no_allocation(core)
+    core.submit_gr_session(_request(4, None))
     core.add_request.assert_called_once()
-    core._handle_request_preproc_error.assert_not_called()
-    assert core.input_queue.empty() and core.output_queue.empty()
 
 
 @pytest.mark.parametrize("path", ["queued", "socket"])

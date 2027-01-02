@@ -1048,15 +1048,18 @@ def test_npu_unconstrained_request_enforces_supported_generation_length(
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
 @pytest.mark.parametrize("online", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("capacity", [4, 8])  # type: ignore[misc]
-def test_npu_per_parent_capacity_is_checked_before_submission(online: bool, capacity: int) -> None:
-    canonical = _canonical_gr_config(backend="npu")
+def test_per_parent_capacity_is_checked_before_submission(
+    device: str, online: bool, capacity: int
+) -> None:
+    canonical = _canonical_gr_config(backend=device)
     canonical["gr"].update(beam_width=[4, 4, 4], candidate_width=[4, 4, 4], worker_decision=True)
     canonical["gr"]["constraint_table"].update(max_top_k=capacity)
     engine = _make_engine(additional_config={"vllm_gr": canonical})
-    engine.vllm_config.device_config = SimpleNamespace(device="npu")
-    publish_test_limits(engine.vllm_config, "npu")
+    engine.vllm_config.device_config = SimpleNamespace(device=device)
+    publish_test_limits(engine.vllm_config, device)
     params = BeamSearchParams(
         beam_width=4, per_parent_beam_widths=[4, 8, 1], max_tokens=3, ignore_eos=True
     )
@@ -1251,7 +1254,7 @@ pytestmark = pytest.mark.cpu_test
 def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() -> None:
     from vllm_gr.config import gr_config_from_mapping
     from vllm_gr.v1.engine.beam_admission import (
-        _reject_candidate_width_below_dynamic_schedule,
+        _validate_candidate_widths,
     )
 
     config = gr_config_from_mapping(
@@ -1266,7 +1269,7 @@ def test_enginecore_rejects_unconstrained_candidate_width_below_stage_width() ->
     )
     params = SimpleNamespace(dynamic_beam_widths=(2, 4, 4), per_parent_beam_widths=None)
     with pytest.raises(ValueError, match=r"dynamic_beam_widths\[1\]"):
-        _reject_candidate_width_below_dynamic_schedule(config, params)
+        _validate_candidate_widths(config, params)
 
 
 def _request_defaults_host(**settings: Any) -> Any:

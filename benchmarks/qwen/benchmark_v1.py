@@ -28,6 +28,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from benchmarks.metrics import linear_percentile_sorted
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH
 
 MAX_BEAM_STEPS = 3
 
@@ -799,8 +800,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--beam-steps must be in [1, {MAX_BEAM_STEPS}]")
     if not 0 <= args.token_id_start < args.token_id_end:
         raise ValueError("require 0 <= token-id-start < token-id-end")
-    if not 1 <= args.beam_width <= 256:
-        raise ValueError("--beam-width must be in [1, 256]")
+    if not 1 <= args.beam_width <= MAX_CONSTRAINT_CANDIDATE_WIDTH:
+        raise ValueError(f"--beam-width must be in [1, {MAX_CONSTRAINT_CANDIDATE_WIDTH}]")
     if args.context_len <= 0 or args.requests <= 0 or args.repeat <= 0:
         raise ValueError("context-len, requests, and repeat must be positive")
     if args.warmup_runs < 0:

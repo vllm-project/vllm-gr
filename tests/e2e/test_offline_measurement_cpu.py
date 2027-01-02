@@ -248,6 +248,20 @@ def test_v1_engine_kwargs_do_not_mix_canonical_and_legacy_config() -> None:
         assert legacy_key not in kwargs
 
 
+def test_cuda_constraint_candidate_width_limit() -> None:
+    schedule = load_module().build_beam_schedule
+    assert schedule(beam_width=1024, generated_steps=3)["candidate_width"] == 1024
+    dynamic = schedule(
+        beam_width=1024,
+        generated_steps=3,
+        dynamic_beam_widths=[1, 1024, 1024],
+        per_parent_beam_widths=[1, 1024, 257],
+    )
+    assert dynamic["candidate_width"] == 1024
+    with pytest.raises(ValueError, match="1024"):
+        schedule(beam_width=256, generated_steps=3, per_parent_beam_widths=[256, 1025, 257])
+
+
 def test_gr_customer_config_keeps_v2_native_capture_at_16384(monkeypatch: Any) -> None:
     module = load_module()
     monkeypatch.setenv("VLLM_GR_PREFILL_GRAPH_MAX_BUCKET", "8192")

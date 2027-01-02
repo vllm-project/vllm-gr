@@ -26,8 +26,9 @@ three SID token IDs.
 Pair keys are `int64` and the other tensors are `int32`. Offsets address the
 concatenated arrays. The Trie ID distinguishes identical token prefixes in
 different catalogs. For a single-Trie file, the loader derives the root interval
-`[0, len(first_token_ids)]`. The tensor payload is limited to 512 MiB, and the
-device operators reject `max_top_k > 256`. See the
+`[0, len(first_token_ids)]`. The tensor payload is limited to 512 MiB. The per-parent
+output limit (`max_top_k`) is 1024 on CUDA and 256 on Ascend. A prefix may
+have more legal continuations than this output limit. See the
 [table validation](../../../vllm_gr/constraints/table.py) and
 [safetensors reader and writer](../../../vllm_gr/constraints/artifact.py).
 
@@ -56,6 +57,43 @@ the computed window. Adding a catalog can widen that window and affect scores;
 this is documented intent rather than a tested invariant. The
 [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) implements
 selection.
+
+For fixed-width, three-token Decode, the V2 selector can reuse the CSR edge
+chosen for the second token. Each candidate's absolute index in
+`prefix1_values` addresses a row in `prefix2_value_offsets`. The third step
+uses the grouped Beam indices to read the winning edges, including multiple
+children from the same parent. The optional workspace uses four bytes per
+candidate across the configured batch capacity. Dynamic widths, streamed
+selection and a table change during a request fall back to token prefixes.
+
+The full-window selector normally loads adjacent 2048-column tiles as separate rows
+and masks the tail. It reduces both rows together, then combines the FP32
+sums in the original order. When the root capacity is exactly 2048, all
+three stages keep the one-dimensional scan. In that case Triton can share
+the root ID load's vector layout with the scan, and pairing the tiles
+would change FP32 rounding. For a root capacity of 4096, the selector
+prefetches two tile pairs before ranking candidates. Wide tables prewarm both
+register limits when the configured capacity spans small and large launches.
+At a sort capacity of 4096 or more, K values from 2 through 32 share one
+compiled output capacity. K=1 keeps a separate reduction. The requested
+K still controls the cutoff, row stride and output size.
+
+For wide FP32 rows the selector refines a radix cutoff only when the valid
+candidates exceed K. When a boundary bin needs one more winner, a single
+reduction can resolve up to 16 remaining score bits and the CSR offset.
+For short rows the ordered path can rank just eight lanes.
+For K above 256, the device-step kernel sizes each Decode stage from its
+maximum fanout, rounded up to a power of two with a minimum of 32 lanes.
+When that bucket is smaller than K, the kernel ranks only the bucket and
+masks the remaining output slots. The row stride and CSR edge storage still
+use K. Prefill keeps its original root layout.
+
+With `gr.constraint_table.allow_unstable_topk`, the worker can pass the
+compacted IDs, scores and matching CSR edges directly to request-level
+Beam ranking. A row that fits entirely in the window and in K can also
+pass through in CSR order. Only specialized Decode uses this shortcut.
+Prefill must supply ranked slots because dynamic Beam initialization can
+take a prefix of that row. See [tie handling](../../configuration/constraint_tables.md#tie-handling).
 
 Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
 via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and

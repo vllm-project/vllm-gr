@@ -885,7 +885,6 @@
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_sort_capacity_boundary": "l2",
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_step2_empty_pair_table_returns_padding": "l2",
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_step_zero_accepts_empty_prefix_extent": "l2",
-    "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_step_zero_supports_top_k_256": "l2",
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_supported_row_boundaries": "l2",
     "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_supported_specialization_matrix": {
       "default": "l4",

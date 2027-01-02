@@ -177,7 +177,7 @@ largest configured candidate width. In these server examples, set
 `--max-num-seqs` to at least the largest configured retained width.
 
 For a CUDA beam width of 256, change these fields in the generated YAML.
-CUDA Constraint Table sampling supports up to 256 candidates.
+CUDA Constraint Table sampling supports up to 1024 candidates per parent.
 
 ```yaml
 gr:

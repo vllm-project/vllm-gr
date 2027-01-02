@@ -225,7 +225,8 @@ setting.
 | `gr.beam_width` | Beams retained per prompt at each step (W). Set the request's `beam_width` (HTTP `n`) to the maximum of this list, including for a decreasing schedule such as `[8, 4, 2]`. |
 | `gr.candidate_width` | Maximum candidates per parent at each step (K). Supply one entry per retained width. |
 | `max-logprobs` | Native vLLM setting. Its effective limit must cover the largest configured candidate width. The packaged default is 128. |
-| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA and Ascend table operators support up to 256 candidates per parent. |
+| `gr.constraint_table.max_top_k` | In table mode, this capacity must cover the largest candidate width. CUDA supports up to 1024 candidates per parent and Ascend supports up to 256. |
+| `gr.constraint_table.allow_unstable_topk` | Defaults to `false`. When enabled, CUDA V2 full-window Decode can skip per-parent sorting even when local scores differ. Beam still ranks candidates by cumulative score. [Ties at the cutoff](constraint_tables.md#tie-handling) can change which beams survive. |
 | `gr.result_width` | Number of sequences to return, up to the final retained width. The default (`null`) uses the final retained width. |
 | `gr.worker_decision` | `true` enables worker-side Beam selection. `null` uses the platform default. |
 | `gr.enable_radix_topk` | `true` opts into Radix Top-K for fixed-width CUDA Beam Decode. Defaults to `false`. |

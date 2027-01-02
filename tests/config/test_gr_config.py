@@ -209,6 +209,35 @@ def test_canonical_mapping_defaults_constraint_backend_to_auto(tmp_path: Path) -
     assert table.backend is ConstraintBackendKind.AUTO
 
 
+def test_table_topk_tie_policy_round_trip_and_override(tmp_path: Path) -> None:
+    raw = stepped_table_mapping()
+    default = gr_config_from_mapping(raw)
+    table = default.constraint_config.table
+    assert table is not None and not table.allow_unstable_topk
+    raw["gr"]["constraint_table"]["allow_unstable_topk"] = True
+    path = tmp_path / "scenario.yaml"
+    path.write_text(json.dumps(raw))
+    config = load_gr_config(path)
+    worker = gr_config_from_mapping(gr_config_to_mapping(config))
+    table = worker.constraint_config.table
+    assert table is not None and table.allow_unstable_topk
+    overridden = load_gr_config(
+        path, overrides={"constraint_table": {"allow_unstable_topk": False}}
+    )
+    assert overridden.constraint_config == default.constraint_config
+    assert gr_config_to_mapping(overridden) == gr_config_to_mapping(
+        replace(config, constraint=default.constraint)
+    )
+
+
+@pytest.mark.parametrize("value", [1, "false", None])  # type: ignore[misc]
+def test_table_topk_rejects_non_boolean_tie_policy(value: object) -> None:
+    raw = stepped_table_mapping()
+    raw["gr"]["constraint_table"]["allow_unstable_topk"] = value
+    with pytest.raises(ValueError, match="allow_unstable_topk"):
+        gr_config_from_mapping(raw)
+
+
 @pytest.mark.parametrize("version", [True, 1.0, "1", None])  # type: ignore[misc]
 def test_mapping_rejects_schema_version_key(version: object, tmp_path: Path) -> None:
     raw = fixed_beam_mapping(str(tmp_path / "table.safetensors"))

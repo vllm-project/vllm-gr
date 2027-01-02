@@ -45,6 +45,26 @@ def test_workspace_reserves_batch_dimension_and_fixed_protocol_buffers() -> None
     assert workspace.next_sequence.shape == (2, 4, 3)
 
 
+@pytest.mark.l1
+@pytest.mark.cpu_test
+def test_workspace_accounts_for_optional_csr_edges() -> None:
+    plain = _workspace()
+    assert plain.topk_next_states is None
+    workspace = BeamPostprocessWorkspace.allocate(
+        max_batch=2,
+        beam_width=4,
+        top_k=4,
+        max_decode_steps=3,
+        device="cpu",
+        logits_dtype=torch.float16,
+        enable_next_states=True,
+    )
+    edges = workspace.topk_next_states
+    assert edges is not None and edges.is_contiguous()
+    assert edges.shape == (2, 4, 4) and edges.dtype == torch.int32
+    assert workspace.device_memory_bytes - plain.device_memory_bytes == edges.nbytes
+
+
 def test_workspace_batch_slots_do_not_overwrite_each_other() -> None:
     workspace = _workspace()
     workspace.topk_token_ids.fill_(-1)

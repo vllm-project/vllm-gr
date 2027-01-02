@@ -25,7 +25,7 @@ from vllm_gr.config.models import (
     configured_constraint_mode,
     deployment_for,
 )
-from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.constraints.backend import ConstraintBackendInfo, ConstraintMetadata
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.constraints.versioned_table import (
     VersionedConstraintTable,
@@ -622,6 +622,14 @@ class GPUBeamStageRunner:
         # the column count is the independent candidate width.
         candidate_width = w.key.top_k
         self.prefixes = w.prefix_token_ids[:batch_size].reshape(rows, -1)
+        # An edge index belongs to exactly one table. Keep only the immutable
+        # metadata here so a retired table's device buffers can be released.
+        self._csr_source: ConstraintBackendInfo | None = None
+        self._csr_states = (
+            (w.topk_next_states, w.selected_flat_indices)
+            if w.topk_next_states is not None and self.hooks.specialize_constraint_steps
+            else None
+        )
         self.temperatures = w.temperatures[:batch_size].reshape(rows)
         self.tokens = w.topk_token_ids[:batch_size].reshape(rows, candidate_width)
         self.scores = w.topk_scores[:batch_size].reshape(rows, candidate_width)
@@ -1077,6 +1085,8 @@ class GPUBeamStageRunner:
                     trie_ids = self.trie_ids_by_width.get(layout.input_width)
                     if head is not None:
                         assert hidden is not None
+                        # The streamed head does not emit a candidate edge map.
+                        self._csr_source = None
                         head.select(
                             hidden,
                             self.prefixes[:rows],
@@ -1090,7 +1100,23 @@ class GPUBeamStageRunner:
                         if m.kind is not GRStageKind.PREFILL:
                             self._head_buffers.release_slice()
                         logits = self._decode_logits(hidden) if hidden is not None else self.logits
-                        current_backend(self.backend).select_out_unchecked(
+                        table = current_backend(self.backend)
+                        # Startup capture binds a two-token session. The adapter
+                        # can outlive that session and its token budget.
+                        states = (
+                            self._csr_states
+                            if self.dynamic is None and m.beam_params.max_tokens == 3
+                            else None
+                        )
+                        if states is not None:
+                            if m.kind is GRStageKind.PREFILL:
+                                self._csr_source = table.info
+                            elif self._csr_source is not table.info:
+                                # A reload or a switch from streaming invalidates
+                                # the map for the rest of this session, even on rollback.
+                                self._csr_source = None
+                                states = None
+                        table.select_out_unchecked(
                             logits,
                             ConstraintMetadata(
                                 self.prefixes[:rows],
@@ -1105,6 +1131,7 @@ class GPUBeamStageRunner:
                             out_valid_counts=self.counts[:rows],
                             device_step=self.constraint_steps,
                             specialize_steps=self.hooks.specialize_constraint_steps,
+                            state_buffers=states,
                         )
                 else:
                     sliced = self.hidden is not None
@@ -1696,6 +1723,7 @@ def get_stage_runner(
         adapter.beam, adapter.bindings, adapter.backend = beam, binding_tuple, backend
         adapter.binding, adapter.batch_view = binding_tuple[0], view
         adapter.previous, adapter.pending = None, None
+        adapter._csr_source = None
         adapter._dispatch_session, adapter._validated_dispatch = None, None
         adapter.closed, adapter.cancelled = False, False
         adapter.terminal_release_requested = False

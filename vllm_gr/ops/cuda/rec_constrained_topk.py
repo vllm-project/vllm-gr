@@ -21,6 +21,21 @@ from vllm_gr.constraints.scoring import INVALID_LOGIT
 MAX_TOP_K = MAX_CONSTRAINT_CANDIDATE_WIDTH
 MAX_SORT_BLOCK = 65536
 CONSTRAINED_SLICE_ALIGNMENT = 2048
+_OCCUPANCY_MIN_ROWS = 65
+
+
+def _stage_register_limit(rows: int, block: int) -> int | None:
+    # A wide root sets register demand for all three device branches. Let
+    # small launches keep it in registers. At higher row counts allow three
+    # 256-thread blocks per 64K-register SM to overlap the Decode reductions.
+    return 80 if block >= 4096 and rows >= _OCCUPANCY_MIN_ROWS else None
+
+
+def stage_topk_warmup_rows(max_rows: int, block: int) -> tuple[int, ...]:
+    """Cover each reachable register limit without allocating a full Decode batch."""
+    if _stage_register_limit(max_rows, block) is not None:
+        return (1, _OCCUPANCY_MIN_ROWS)
+    return (1,)
 
 
 def validate_cuda_sort_capacity(
@@ -71,6 +86,10 @@ def _lookup_constraint_tokens(
     step,
     TRIE_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
+    PAIR_BLOCK: tl.constexpr = 0,
+    state_buffers=None,
+    state_width=0,
+    top_k=0,
 ):
     offsets = tl.arange(0, BLOCK)
     begin = tl.full((), 0, tl.int64)
@@ -92,31 +111,58 @@ def _lookup_constraint_tokens(
         end = tl.load(prefix1_offsets + safe_first + 1).to(tl.int64)
         degree = tl.where(prefix_valid, end - begin, 0)
     elif step == 2:
-        first = tl.load(prefixes + row * prefix_stride).to(tl.int64)
-        second = tl.load(prefixes + row * prefix_stride + 1).to(tl.int64)
-        prefix_valid = (
-            (first >= 0) & (first < table_vocab_size) & (second >= 0) & (second < table_vocab_size)
-        )
-        query = first * table_vocab_size + second
-        if TRIE_COUNT > 1:
-            query += root * table_vocab_size * table_vocab_size
-        low = 0
-        high = pair_count
-        for _ in tl.static_range(0, 32):
-            active = low < high
-            mid = (low + high) // 2
-            safe_mid = tl.maximum(0, tl.minimum(mid, pair_count - 1))
-            key = tl.load(pair_keys + safe_mid, mask=active & (pair_count > 0), other=0)
-            take_right = active & (key < query)
-            low = tl.where(take_right, mid + 1, low)
-            high = tl.where(active & ~take_right, mid, high)
-        found_pos = tl.maximum(0, tl.minimum(low, pair_count - 1))
-        found_key = tl.load(
-            pair_keys + found_pos,
-            mask=(pair_count > 0) & (low < pair_count),
-            other=-1,
-        )
-        found = prefix_valid & (pair_count > 0) & (low < pair_count) & (found_key == query)
+        if state_buffers is not None and state_width > 0:
+            # Grouped flat indices are request-local, even when multiple
+            # children survive from the same parent. Only step 1 writes
+            # next_states, so this gather cannot race with another CTA.
+            next_states, grouped = state_buffers
+            flat = tl.load(grouped + row)
+            stride = state_width * top_k
+            slot = (row // state_width) * stride + flat
+            found_pos = tl.load(next_states + slot, mask=(flat >= 0) & (flat < stride), other=-1)
+            found = (found_pos >= 0) & (found_pos < pair_count)
+        else:
+            first = tl.load(prefixes + row * prefix_stride).to(tl.int64)
+            second = tl.load(prefixes + row * prefix_stride + 1).to(tl.int64)
+            prefix_valid = (
+                (first >= 0)
+                & (first < table_vocab_size)
+                & (second >= 0)
+                & (second < table_vocab_size)
+            )
+            if PAIR_BLOCK > 0 and PAIR_BLOCK <= 1024:
+                # The validated CSR row and pair_keys use the same edge order.
+                # V2 knows the full row capacity, so all lanes can probe together.
+                first_row = root * table_vocab_size + first
+                lo = tl.load(prefix1_offsets + first_row, mask=prefix_valid, other=0)
+                hi = tl.load(prefix1_offsets + first_row + 1, mask=prefix_valid, other=0)
+                pos = lo + tl.arange(0, PAIR_BLOCK)
+                values = tl.load(
+                    prefix1_values + pos, mask=(pos < hi) & (pos < pair_count), other=-1
+                )
+                found_pos = tl.min(tl.where(values == second, pos, pair_count), axis=0)
+                found = prefix_valid & (found_pos < pair_count)
+            else:
+                query = first * table_vocab_size + second
+                if TRIE_COUNT > 1:
+                    query += root * table_vocab_size * table_vocab_size
+                low = 0
+                high = pair_count
+                for _ in tl.static_range(0, 32):
+                    active = low < high
+                    mid = (low + high) // 2
+                    safe_mid = tl.maximum(0, tl.minimum(mid, pair_count - 1))
+                    key = tl.load(pair_keys + safe_mid, mask=active & (pair_count > 0), other=0)
+                    take_right = active & (key < query)
+                    low = tl.where(take_right, mid + 1, low)
+                    high = tl.where(active & ~take_right, mid, high)
+                found_pos = tl.maximum(0, tl.minimum(low, pair_count - 1))
+                found_key = tl.load(
+                    pair_keys + found_pos,
+                    mask=(pair_count > 0) & (low < pair_count),
+                    other=-1,
+                )
+                found = prefix_valid & (pair_count > 0) & (low < pair_count) & (found_key == query)
         safe_pos = tl.where(found, found_pos, 0)
         begin = tl.load(prefix2_offsets + safe_pos, mask=found, other=0).to(tl.int64)
         end = tl.load(prefix2_offsets + safe_pos + 1, mask=found, other=0).to(tl.int64)
@@ -142,6 +188,66 @@ def _accumulate_window_lse(value, valid, maximum, total):
     reference = tl.where(updated == -float("inf"), 0.0, updated)
     old = total * tl.where(maximum == -float("inf"), 0.0, tl.exp(maximum - reference))
     return updated, old + tl.sum(tl.where(valid, tl.exp(value - reference), 0.0), axis=0)
+
+
+@triton.jit
+def _scan_window(row_logits, size, stride, temperature, maximum, total, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    for tile in tl.range(0, tl.cdiv(size, BLOCK)):
+        idx = tile * BLOCK + offsets
+        valid = idx < size
+        values = tl.load(row_logits + idx * stride, mask=valid, other=-float("inf"))
+        scaled = values.to(tl.float32) / temperature
+        maximum, total = _accumulate_window_lse(scaled, valid, maximum, total)
+    return maximum, total
+
+
+@triton.jit
+def _accumulate_window_pair(values, temperature, maximum, total):
+    # Each row of the 2-D reduction is one original normalization tile.
+    # Reduce both rows together, but apply their running maxima and rescale
+    # their sums in order. Combining the tiles into one sum changes rounding.
+    matrix = values.to(tl.float32) / temperature
+    left, right = tl.split(tl.max(matrix, axis=1))
+    first = tl.maximum(maximum, left)
+    second = tl.maximum(first, right)
+    a = tl.where(first == -float("inf"), 0.0, first)
+    b = tl.where(second == -float("inf"), 0.0, second)
+    refs = tl.join(a, b)
+    sums = tl.sum(tl.exp(matrix - refs[:, None]), axis=1)
+    sum_a, sum_b = tl.split(sums)
+    total = total * tl.where(maximum == -float("inf"), 0.0, tl.exp(maximum - a)) + sum_a
+    total = total * tl.where(first == -float("inf"), 0.0, tl.exp(first - b)) + sum_b
+    return second, total
+
+
+@triton.jit
+def _load_window_pair(row_logits, size, stride, tile, BLOCK: tl.constexpr):
+    # Each row is one original tile. Flattening 4096 elements before
+    # reshaping can pick up the candidate block's layout and change FP32
+    # rounding. Masked columns contribute exp(-inf) = 0.
+    offsets = tl.arange(0, 2)[:, None] * BLOCK + tl.arange(0, BLOCK)[None, :]
+    idx = tile * BLOCK + offsets
+    return tl.load(row_logits + idx * stride, mask=idx < size, other=-float("inf"))
+
+
+@triton.jit
+def _window_denominator(row_logits, size, stride, temperature, leading, BLOCK: tl.constexpr):
+    maximum = tl.full((), -float("inf"), tl.float32)
+    total = tl.zeros((), tl.float32)
+    start: tl.constexpr = 2 if leading is None else 4
+    if leading is None:
+        pair = _load_window_pair(row_logits, size, stride, 0, BLOCK)
+    else:
+        first, pair = leading
+        maximum, total = _accumulate_window_pair(first, temperature, maximum, total)
+    for tile in tl.range(start, tl.cdiv(size, BLOCK), 2):
+        upcoming = _load_window_pair(row_logits, size, stride, tile, BLOCK)
+        maximum, total = _accumulate_window_pair(pair, temperature, maximum, total)
+        pair = upcoming
+    maximum, total = _accumulate_window_pair(pair, temperature, maximum, total)
+    # Preserve NaNs in the denominator to surface beam_device_error.
+    return tl.where(maximum != -float("inf"), maximum + tl.log(total), 0.0)
 
 
 @triton.jit(
@@ -219,17 +325,135 @@ def _stream_constraint_logits_kernel(
     maximum = tl.load(denominator_stats + row * 2, mask=start > 0, other=-float("inf"))
     total = tl.load(denominator_stats + row * 2 + 1, mask=start > 0, other=0.0)
     if tl.sum(candidate_mask.to(tl.int32), axis=0) > 0:
-        window_offsets = tl.arange(0, WINDOW_BLOCK)
-        for chunk in tl.range(0, tl.cdiv(cols, WINDOW_BLOCK)):
-            index = chunk * WINDOW_BLOCK + window_offsets
-            valid = index < cols
-            value = tl.load(logits + row * cols + index, mask=valid, other=-float("inf")).to(
-                tl.float32
-            )
-            value = value / temperature
-            maximum, total = _accumulate_window_lse(value, valid, maximum, total)
+        maximum, total = _scan_window(
+            logits + row * cols, cols, 1, temperature, maximum, total, WINDOW_BLOCK
+        )
     tl.store(denominator_stats + row * 2, maximum)
     tl.store(denominator_stats + row * 2 + 1, total)
+
+
+@triton.jit
+def _radix_step(part, prefix, rank, K: tl.constexpr):
+    # The suffix straddles the requested rank at exactly one bin. Pack its
+    # index and number of higher keys into one reduction. At that bin the
+    # latter is strictly below rank <= K, so the fields cannot overlap.
+    bins = tl.arange(0, 256)
+    digit = (part & 255).to(tl.int32)
+    hist = tl.histogram(digit, 256, mask=(part >> 8) == prefix)
+    suffix = tl.cumsum(hist, 0, reverse=True)
+    higher = suffix - hist
+    cutoff = (higher < rank) & (suffix >= rank)
+    result = tl.max(tl.where(cutoff, bins * K + higher, 0), 0)
+    return (prefix << 8) | (result // K).to(tl.uint32), rank - result % K
+
+
+@triton.jit
+def _take_last(ordered, offsets, prefix, SHIFT: tl.constexpr):
+    # At most 16 score bits remain. Higher bits within the bin are
+    # constant, so one unsigned max resolves both the score and CSR tie.
+    part = ordered >> SHIFT
+    in_bin = part == prefix
+    tail = (ordered << 16) | (65535 - offsets).to(tl.uint32)
+    best = tl.max(tl.where(in_bin, tail, 0), 0)
+    winner = offsets == 65535 - (best & 65535).to(tl.int32)
+    take = (part > prefix) | (in_bin & winner)
+    return take, tl.cumsum(take.to(tl.int32), 0) - 1
+
+
+@triton.jit
+def _take_cutoff(ordered, prefix, rank, count, K: tl.constexpr):
+    threshold, needed = _radix_step(ordered, prefix, rank, K)
+    higher = ordered > threshold
+    tied = (ordered == threshold) & (count > 0)
+    # Give greater keys the first slots and fill the tail with the first
+    # needed ties. One scan counts both. There can be 65536 ties but at
+    # most K-1 strictly greater keys, so the two fields cannot overlap.
+    counts = tl.cumsum((higher.to(tl.int32) << 17) | tied.to(tl.int32), 0)
+    ordinal = counts & ((1 << 17) - 1)
+    take = higher | (tied & (ordinal <= needed))
+    dst = tl.where(higher, counts >> 17, count - needed + ordinal).to(tl.int32) - 1
+    return take, dst
+
+
+@triton.jit
+def _compact_topk(key, offsets, count, valid, ids, keys, BITS: tl.constexpr, K: tl.constexpr):
+    # Skip the longer FP32 radix search if every valid candidate fits.
+    if BITS == 32 and count == tl.sum(valid, 0):
+        take = valid
+        dst = tl.cumsum(take.to(tl.int32), 0) - 1
+    else:
+        # Bias signed scores into unsigned order. Refine the cutoff one byte
+        # at a time, considering only keys that matched the preceding digits.
+        rank = tl.maximum(count, 1)
+        ordered = key.to(tl.uint32) + (1 << (BITS - 1))
+        prefix = tl.full((), 0, tl.uint32)
+        # Start with the high half of the key. Once the boundary bin
+        # needs only one key, the low bits and its offset fit in 32 bits.
+        for i in tl.static_range(BITS // 16):
+            part = ordered >> (BITS - 8 - 8 * i)
+            prefix, rank = _radix_step(part, prefix, rank, K)
+
+        if BITS == 32 and rank == 1:
+            take, dst = _take_last(ordered, offsets, prefix, 16)
+        else:
+            if BITS == 32:
+                prefix, rank = _radix_step(ordered >> 8, prefix, rank, K)
+            if BITS == 32 and rank == 1:
+                take, dst = _take_last(ordered, offsets, prefix, 8)
+            else:
+                take, dst = _take_cutoff(ordered, prefix, rank, count, K)
+
+    # Reuse this row's output slots until all warps have read the survivors.
+    tl.store(ids + dst, offsets, mask=take)
+    tl.store(keys + dst, key, mask=take)
+    tl.debug_barrier()
+    idx = tl.arange(0, K)
+    compact_offsets = tl.load(ids + idx, mask=idx < count, other=0)
+    compact_key = tl.load(keys + idx, mask=idx < count, other=-1 << (BITS - 1))
+    tl.debug_barrier()
+    return compact_key, compact_offsets
+
+
+@triton.jit
+def _rank_candidates(
+    score,
+    valid,
+    offsets,
+    count,
+    ids,
+    keys,
+    DTYPE: tl.constexpr,
+    K: tl.constexpr,
+    DEFER_SORT: tl.constexpr = False,
+):
+    # Descending signed order: score first, then the smaller CSR offset.
+    # MAX_SORT_BLOCK bounds offsets by 65535, including the widest row.
+    WIDE: tl.constexpr = DTYPE == tl.float32
+    BITS: tl.constexpr = 32 if WIDE else 16
+    INT: tl.constexpr = tl.int32 if WIDE else tl.int16
+    PACKED: tl.constexpr = tl.int64 if WIDE else tl.int32
+    bits = score.to(DTYPE).to(INT, bitcast=True).to(tl.int32)
+    MAGNITUDE: tl.constexpr = (1 << (BITS - 1)) - 1
+    key = tl.where(bits < 0, bits ^ MAGNITUDE, bits)
+    # NaNs have already become -inf, so the minimum key is free for padding.
+    key = tl.where(valid, key, -1 - MAGNITUDE)
+    # On wide rows, sort only the survivors. Top-1 needs just a reduction.
+    MIN_COMPACT: tl.constexpr = 128 if DEFER_SORT else 2048
+    COMPACT: tl.constexpr = offsets.shape[0] >= MIN_COMPACT and K > 1
+    if COMPACT:
+        key, offsets = _compact_topk(key, offsets, count, valid, ids, keys, BITS, K)
+    if DEFER_SORT and COMPACT:
+        indices, selected = offsets, key
+    else:
+        packed = (key.to(PACKED) << BITS) | (65535 - offsets).to(PACKED)
+        if K == 1:
+            winners = tl.max(packed, axis=0).expand_dims(0)
+        else:
+            winners = tl.topk(packed, K)
+        indices = 65535 - (winners & 65535).to(tl.int32)
+        selected = (winners >> BITS).to(tl.int32)
+    original = tl.where(selected < 0, selected ^ MAGNITUDE, selected)
+    return indices.to(tl.int64), original.to(INT).to(DTYPE, bitcast=True).to(tl.float32)
 
 
 @triton.jit(
@@ -292,10 +516,25 @@ def _fused_topk_kernel(
     BLOCK: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
     WINDOW_BLOCK: tl.constexpr,
+    PAIR_BLOCK: tl.constexpr = 0,
+    state_buffers=None,
+    state_width=0,
+    DEFER_SORT: tl.constexpr = False,
+    PREFETCH_ROOT: tl.constexpr = False,
+    SHARED_ROOT_LAYOUT: tl.constexpr = False,
 ):
     if DEVICE_STEP:
         step = tl.minimum(tl.maximum(tl.load(device_step), 0), 2)
     row = tl.program_id(0)
+    # On a wide root, overlap the first window loads with candidate
+    # lookup and radix selection. Keep Decode's register footprint small.
+    leading = None
+    if PREFETCH_ROOT:
+        ptr = logits + row * logits_row_stride
+        leading = (
+            _load_window_pair(ptr, logits_vocab_size, logits_vocab_stride, 0, WINDOW_BLOCK),
+            _load_window_pair(ptr, logits_vocab_size, logits_vocab_stride, 2, WINDOW_BLOCK),
+        )
     offsets, begin, degree, token, candidate_mask = _lookup_constraint_tokens(
         prefixes,
         trie_ids,
@@ -314,6 +553,10 @@ def _fused_topk_kernel(
         step,
         TRIE_COUNT,
         BLOCK,
+        PAIR_BLOCK,
+        state_buffers,
+        state_width,
+        top_k,
     )
     local_token = token.to(tl.int64) - vocab_offset
     token_in_window = (local_token >= 0) & (local_token < logits_vocab_size)
@@ -338,16 +581,66 @@ def _fused_topk_kernel(
         other=1.0,
     )
     temperature = tl.where(temperature == 0.0, 1.0, temperature)
+    raw = score
     score = score / temperature
     score = tl.where(score == score, score, -float("inf"))
     row_max = tl.max(score, axis=0)
     normalizable = (valid_degree > 0) & (row_max != -float("inf"))
 
-    # Full-window logsumexp over the complete logits window so candidate
-    # scores are comparable across parent rows (the scoring contract).  The
-    # kernel walks the window once per row with a numerically stable online
-    # reduction: a running max rescales the running exp-sum, so every window
-    # element is loaded and divided exactly once instead of once per pass.
+    # Finish ranking before the denominator loop so wide rows need only
+    # keep their K survivors live across the reductions.
+    score = tl.where(score == 0.0, 0.0, score)
+    count = tl.minimum(top_k, valid_degree)
+    ids = output_ids + row * top_k
+    keys = (output_logprobs + row * top_k).to(tl.pointer_type(tl.int32))
+    # A stage can have fewer legal edges than output slots. Rank only its
+    # own bucket and expand the result under the output mask below.
+    RANK_BLOCK: tl.constexpr = min(BLOCK, OUTPUT_BLOCK)
+    # A request-level Beam selection will rank these candidates. If
+    # every edge fits and is in the window, CSR order already suffices.
+    if DEFER_SORT and BLOCK <= 1024 and RANK_BLOCK > 1 and degree == count:
+        lanes = tl.arange(0, RANK_BLOCK)
+        selected_offsets = lanes.to(tl.int64)
+        selected_scores = tl.gather(score, lanes, axis=0)
+    # Decode often has only a few legal children, even for a large
+    # catalog. Rank a small prefix and let valid_output mask the tail.
+    elif not DEFER_SORT and RANK_BLOCK >= 8 and BLOCK <= 1024 and degree <= 8:
+        lanes = tl.arange(0, 8)
+        short_scores = tl.gather(score, lanes, axis=0)
+        short_mask = tl.gather(candidate_mask.to(tl.int32), lanes, axis=0) != 0
+        best_offsets, best_scores = _rank_candidates(
+            short_scores, short_mask, lanes, count, ids, keys, tl.float32, 8
+        )
+        ranks = tl.arange(0, RANK_BLOCK) % 8
+        selected_offsets = tl.gather(best_offsets, ranks, axis=0)
+        selected_scores = tl.gather(best_scores, ranks, axis=0)
+    # Scaling up distinct FP16/BF16 values by a normal positive divisor
+    # preserves their order in FP32, except at overflow. Rank the original
+    # bits with zeros and nonfinite results canonicalized, then scale only
+    # the survivors back to their exact FP32 scores. Other cases can tie.
+    elif logits.dtype.element_ty != tl.float32 and (temperature >= 2.0**-126) & (
+        temperature <= 1.0
+    ):
+        ranking = tl.where(tl.abs(score) == float("inf"), score, raw)
+        ranking = tl.where(score == 0.0, 0.0, ranking)
+        selected_offsets, selected_scores = _rank_candidates(
+            ranking,
+            candidate_mask,
+            offsets,
+            count,
+            ids,
+            keys,
+            logits.dtype.element_ty,
+            RANK_BLOCK,
+            DEFER_SORT,
+        )
+        selected_scores = selected_scores / temperature
+    else:
+        selected_offsets, selected_scores = _rank_candidates(
+            score, candidate_mask, offsets, count, ids, keys, tl.float32, RANK_BLOCK, DEFER_SORT
+        )
+
+    # The full-window denominator keeps scores comparable across parents.
     full_denominator = 0.0
     if PRECOMPUTED:
         window_max = tl.load(denominator_stats + row * 2)
@@ -358,66 +651,45 @@ def _fused_topk_kernel(
             0.0,
         )
     elif valid_degree > 0:
-        window_offsets = tl.arange(0, WINDOW_BLOCK)
-        n_chunks = tl.cdiv(logits_vocab_size, WINDOW_BLOCK)
-        window_max = tl.full((), -float("inf"), tl.float32)
-        window_sum = tl.zeros((), tl.float32)
-        for c in tl.range(0, n_chunks):
-            idx = c * WINDOW_BLOCK + window_offsets
-            mask = idx < logits_vocab_size
-            v = tl.load(
-                logits + row * logits_row_stride + idx * logits_vocab_stride,
-                mask=mask,
-                other=-float("inf"),
-            ).to(tl.float32)
-            v = v / temperature
-            # NaN logits intentionally stay NaN: they propagate through the
-            # running exp-sum into a NaN logsumexp, surfacing the engine's
-            # protocol error (beam_device_error) exactly as +inf logits do.
-            window_max, window_sum = _accumulate_window_lse(v, mask, window_max, window_sum)
-        full_denominator = tl.where(
-            window_max != -float("inf"),
-            window_max + tl.log(window_sum),
-            0.0,
-        )
-
-    denominator = tl.where(
-        normalizable,
-        full_denominator,
-        0.0,
-    )
-
-    # Pack the exact fp32 ordering and the table offset into one sortable i64.
-    # Ascending signed-i64 order is (score DESC, candidate offset ASC).
-    min_i32: tl.constexpr = -2147483648
-    canonical_score = tl.where(score == 0.0, 0.0, score)
-    score_bits = canonical_score.to(tl.int32, bitcast=True)
-    sign = score_bits >> 31
-    sort_key = tl.where(sign == 0, score_bits ^ -1, score_bits ^ min_i32)
-    sort_key = tl.where(candidate_mask, sort_key, 0x7F800000)
-    key64 = sort_key.to(tl.int64) & 0x00000000FFFFFFFF
-    # Triton 3.6 rejects 0xFFFFFFFF when ``where`` first infers an i32 result;
-    # promote the table offset before selecting the i64 sentinel.
-    tie_key = tl.where(candidate_mask, offsets.to(tl.int64), 0x00000000FFFFFFFF)
-    packed = (key64 << 32) | tie_key
-    # Complement reverses signed-i64 order, retaining the exact score/tie key.
-    # Select only the output bucket instead of sorting the entire candidate row.
-    if OUTPUT_BLOCK == 1:
-        sorted_pairs = tl.min(packed, axis=0).expand_dims(0)
-    else:
-        sorted_pairs = ~tl.topk(~packed, OUTPUT_BLOCK)
+        ptr = logits + row * logits_row_stride
+        # With equal root and window sizes, Triton can share the root ID
+        # load's vector layout across all three scans. A 2-D reduction
+        # breaks that sharing and changes the FP32 addition order.
+        if SHARED_ROOT_LAYOUT:
+            maximum = tl.full((), -float("inf"), tl.float32)
+            total = tl.zeros((), tl.float32)
+            maximum, total = _scan_window(
+                ptr,
+                logits_vocab_size,
+                logits_vocab_stride,
+                temperature,
+                maximum,
+                total,
+                WINDOW_BLOCK,
+            )
+            full_denominator = tl.where(maximum != -float("inf"), maximum + tl.log(total), 0.0)
+        # The runtime stride is intentionally not a launch specialization.
+        # Let the common contiguous scan use unit-stride address arithmetic.
+        elif not PREFETCH_ROOT and logits_vocab_stride == 1:
+            full_denominator = _window_denominator(
+                ptr, logits_vocab_size, 1, temperature, leading, WINDOW_BLOCK
+            )
+        else:
+            full_denominator = _window_denominator(
+                ptr, logits_vocab_size, logits_vocab_stride, temperature, leading, WINDOW_BLOCK
+            )
+    denominator = tl.where(normalizable, full_denominator, 0.0)
     offsets = tl.arange(0, OUTPUT_BLOCK)
-    selected_offsets = (sorted_pairs & 0x00000000FFFFFFFF).to(tl.int64)
-    sorted_keys = ((sorted_pairs >> 32) & 0x00000000FFFFFFFF).to(tl.int32)
-    sorted_sign = sorted_keys >> 31
-    sorted_bits = tl.where(
-        sorted_sign < 0,
-        sorted_keys ^ -1,
-        sorted_keys ^ min_i32,
-    )
-    selected_scores = sorted_bits.to(tl.float32, bitcast=True)
     output_mask = offsets < top_k
     valid_output = output_mask & (offsets < valid_degree)
+    if RANK_BLOCK < OUTPUT_BLOCK:
+        shape: tl.constexpr = (OUTPUT_BLOCK // RANK_BLOCK, RANK_BLOCK)
+        selected_offsets = tl.reshape(
+            tl.broadcast_to(selected_offsets[None, :], shape), (OUTPUT_BLOCK,)
+        )
+        selected_scores = tl.reshape(
+            tl.broadcast_to(selected_scores[None, :], shape), (OUTPUT_BLOCK,)
+        )
     if step == 0:
         default_token = tl.load(first_ids, mask=first_count > 0, other=0)
         first_begin = begin if TRIE_COUNT > 1 else 0
@@ -427,6 +699,14 @@ def _fused_topk_kernel(
             other=default_token,
         )
     elif step == 1:
+        if state_buffers is not None and state_width > 0:
+            # The same absolute edge indexes prefix1_values and the
+            # next level's row offsets across all roots in the artifact.
+            tl.store(
+                state_buffers[0] + row * top_k + offsets,
+                tl.where(valid_output, begin + selected_offsets, -1),
+                mask=output_mask,
+            )
         default_token = tl.load(prefix1_values, mask=prefix1_value_count > 0, other=0)
         selected_tokens = tl.load(
             prefix1_values + begin + selected_offsets,
@@ -690,6 +970,7 @@ def _validate_nonoverlapping_outputs(outputs: tuple[tuple[str, torch.Tensor], ..
         "prefix_stride",
         "temperature_count",
         "top_k",
+        "state_width",
     ]
 )
 def _stage_topk_kernel(
@@ -707,9 +988,12 @@ def _stage_topk_kernel(
     temperature_count,
     top_k,
     device_step,
+    state_buffers,
+    state_width,
     WRITE_WIRE_LOGPROBS: tl.constexpr,
     PACK_PREFILL_RESULT: tl.constexpr,
     TRIE_COUNT: tl.constexpr,
+    DEFER_DECODE_SORT: tl.constexpr,
     BLOCKS: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
     WINDOW_BLOCK: tl.constexpr,
@@ -744,6 +1028,10 @@ def _stage_topk_kernel(
             DEVICE_STEP=False,
             PRECOMPUTED=False,
             BLOCK=BLOCKS[0],
+            # A 4096-wide root has enough ranking work to hide the loads.
+            # Larger roots need those registers for the candidate keys.
+            PREFETCH_ROOT=BLOCKS[0] == 4096,
+            SHARED_ROOT_LAYOUT=BLOCKS[0] == WINDOW_BLOCK,
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
         )
@@ -771,6 +1059,10 @@ def _stage_topk_kernel(
             DEVICE_STEP=False,
             PRECOMPUTED=False,
             BLOCK=BLOCKS[1],
+            DEFER_SORT=DEFER_DECODE_SORT,
+            SHARED_ROOT_LAYOUT=BLOCKS[0] == WINDOW_BLOCK,
+            state_buffers=state_buffers,
+            state_width=state_width,
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
         )
@@ -798,6 +1090,11 @@ def _stage_topk_kernel(
             DEVICE_STEP=False,
             PRECOMPUTED=False,
             BLOCK=BLOCKS[2],
+            DEFER_SORT=DEFER_DECODE_SORT,
+            SHARED_ROOT_LAYOUT=BLOCKS[0] == WINDOW_BLOCK,
+            state_buffers=state_buffers,
+            state_width=state_width,
+            PAIR_BLOCK=BLOCKS[1],
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
         )
@@ -825,6 +1122,8 @@ def _launch_rec_constrained_topk_cuda_out(
     *,
     device_step: torch.Tensor | None = None,
     stage_blocks: tuple[int, ...] | None = None,
+    defer_decode_sort: bool = False,
+    state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     rows: int,
     block: int,
     flat_prefixes: torch.Tensor,
@@ -840,6 +1139,13 @@ def _launch_rec_constrained_topk_cuda_out(
     if stage_blocks is not None:
         if candidate_logits is not None:
             raise ValueError("streamed candidates cannot use stage-specialized full logits")
+        output_block = triton.next_power_of_2(top_k)
+        if block >= 4096 and 1 < output_block < 32:
+            # Each width compiles all three SID branches for both register
+            # limits. Share a warp-sized bucket for small non-greedy widths.
+            # The row stride, cutoff rank and store masks still use top_k.
+            output_block = 32
+            stage_blocks = tuple(max(size, output_block) for size in stage_blocks)
         _stage_topk_kernel[(rows,)](
             (
                 logits,
@@ -876,13 +1182,17 @@ def _launch_rec_constrained_topk_cuda_out(
             temperatures.numel(),
             top_k,
             device_step,
+            state_buffers if state_buffers is not None else (out_token_ids, out_valid_counts),
+            state_buffers[1].shape[1] if state_buffers is not None else 0,
             WRITE_WIRE_LOGPROBS=out_wire_logprobs is not None,
             PACK_PREFILL_RESULT=out_prefill_status is not None and out_prefill_payload is not None,
             TRIE_COUNT=1 if first_token_offsets is None else first_token_offsets.numel() - 1,
+            DEFER_DECODE_SORT=defer_decode_sort,
             BLOCKS=stage_blocks,
-            OUTPUT_BLOCK=triton.next_power_of_2(top_k),
+            OUTPUT_BLOCK=output_block,
             WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
             num_warps=8 if block >= 2048 else 4,
+            maxnreg=_stage_register_limit(rows, block),
         )
         return out_token_ids, out_logprobs, out_valid_mask, out_valid_counts
     _fused_topk_kernel[(rows,)](
@@ -929,6 +1239,7 @@ def _launch_rec_constrained_topk_cuda_out(
         DEVICE_STEP=device_step is not None,
         PRECOMPUTED=candidate_logits is not None and denominator_stats is not None,
         BLOCK=block,
+        SHARED_ROOT_LAYOUT=block == CONSTRAINED_SLICE_ALIGNMENT,
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
         WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
         num_warps=8 if block >= 2048 else 4,
@@ -1041,7 +1352,11 @@ def rec_constrained_topk_cuda_out(
     first_token_offsets: torch.Tensor | None = None,
     max_first_degree: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Write constrained Top-K results into caller-owned CUDA tensors."""
+    """Write constrained Top-K results into caller-owned CUDA tensors.
+
+    Outputs must be disjoint from the input tensors. Wide rows reuse their
+    output slots during selection, before the final token table reads.
+    """
 
     rows, block, flat_prefixes, resolved_table_vocab_size = _validate_inputs(
         logits,
@@ -1146,11 +1461,17 @@ def _rec_constrained_topk_cuda_out_unchecked(
     device_step: torch.Tensor | None = None,
     specialize_steps: bool = False,
     *,
+    defer_decode_sort: bool = False,
+    state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     trie_ids: torch.Tensor | None = None,
     first_token_offsets: torch.Tensor | None = None,
     max_first_degree: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch on startup-validated CUDA prefill tensors (Worker-internal)."""
+    """Launch on startup-validated CUDA tensors (Worker-internal).
+
+    Only the Beam worker can defer per-parent Decode sorting. It ranks the
+    entire request before exposing a result. Prefill always stays ordered.
+    """
 
     rows = int(logits.shape[0])
     first_count = (
@@ -1168,9 +1489,13 @@ def _rec_constrained_topk_cuda_out_unchecked(
     block = triton.next_power_of_2(max(top_k, candidate_count, 1))
     stage_blocks = None
     if specialize_steps and device_step is not None:
-        stage_blocks = tuple(
-            triton.next_power_of_2(max(top_k, degree, 1))
-            for degree in (first_count, max_prefix1_degree, max_prefix2_degree)
+        # Preserve the root layout and small-K launches. Decode can have
+        # hundreds of parents but only a few legal edges per parent.
+        decode_floor = top_k if top_k <= 256 else 32
+        stage_blocks = (
+            triton.next_power_of_2(max(top_k, first_count)),
+            triton.next_power_of_2(max(decode_floor, max_prefix1_degree)),
+            triton.next_power_of_2(max(decode_floor, max_prefix2_degree)),
         )
     flat_prefixes = sequence_group.view(rows, sequence_group.shape[-1])
     return _launch_rec_constrained_topk_cuda_out(
@@ -1194,6 +1519,8 @@ def _rec_constrained_topk_cuda_out_unchecked(
         out_prefill_payload,
         device_step=device_step,
         stage_blocks=stage_blocks,
+        defer_decode_sort=defer_decode_sort,
+        state_buffers=state_buffers,
         rows=rows,
         block=block,
         flat_prefixes=flat_prefixes,
