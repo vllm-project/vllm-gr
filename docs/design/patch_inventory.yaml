@@ -289,6 +289,20 @@ patches:
   risk: high
   contract: ascend-jit-before-backend-init
   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+- id: GR-PATCH-027
+  scope: backend
+  backend_id: cuda
+  owner: vllm_gr/models/model/hstu.py
+  installer: vllm_gr.models.model.hstu._install_hstu_warmup_hooks
+  activation: HSTURankingModelState initialization in the CUDA worker.
+  validator_or_test:
+  - tests/contract/test_upstream_patch_contracts.py::test_hstu_warmup_lifecycle
+  process_roles:
+  - worker
+  target: vllm.v1.worker.gpu.warmup._warmup_kernels, run_mixed_prefill_decode_warmup and run_context_prefill_warmup
+  risk: medium
+  contract: hstu-warmup-lifecycle
+  removal_condition: vLLM exposes a trusted warmup signal to model state input preparation.
 retired_patches:
 - id: GR-PATCH-003
   historical_target: vllm.logprobs.FlatLogprobs.append_fast

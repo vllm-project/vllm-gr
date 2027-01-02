@@ -342,6 +342,23 @@ hook once vLLM offers an equivalent backend option before initialization.
 
 Risk: `high`; process roles: `worker`
 
+### GR-PATCH-027 - HSTU warmup detection
+
+Scope: `backend`; backend ID: `cuda`
+
+Owner: `vllm_gr/models/model/hstu.py`
+
+Installer: `vllm_gr.models.model.hstu._install_hstu_warmup_hooks`
+
+HSTU ranking state initialization wraps `_warmup_kernels`,
+`run_mixed_prefill_decode_warmup` and `run_context_prefill_warmup` in
+`vllm.v1.worker.gpu.warmup`. Each helper marks its execution context for
+the duration of the call. A real request can reuse a warmup ID and still
+requires ranking data. Remove the wrappers when vLLM provides a trusted
+warmup signal to model state input preparation.
+
+Risk: `medium`; process roles: `worker`
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
