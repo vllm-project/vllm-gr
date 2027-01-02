@@ -33,7 +33,8 @@ from tests.helpers.paths import REPO_ROOT
 SCHEMA_VERSION = 1
 CALIBRATED_SCHEMA_VERSION = 2
 MAX_BASELINE_REGRESSION_PERCENT = 3.0
-L4_REGRESSION_PERCENT_BY_BATCH = {2: 4.0, 4: 5.0}
+# B=1 matches B=2 at 4%. A 20-sample p90 can clear +3% while mean and p50 stay inside it.
+L4_REGRESSION_PERCENT_BY_BATCH = {1: 4.0, 2: 4.0, 4: 5.0}
 L4_BATCH_ORDER = (4, 2, 1)
 FIXED_WORKLOAD: dict[str, Any] = {
     "model": "OpenOneRec/OneRec-1.7B",

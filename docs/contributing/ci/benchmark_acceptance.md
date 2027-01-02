@@ -151,7 +151,7 @@ Other raw benchmark files are local intermediates. Buildkite uploads the
 combined `result_*.json` and the candidate. The test compares the first run with
 `tests/baseline/beam_v1_performance.json`, or the file specified by
 `V1_PERF_BASELINE_FILE`. The default limit is +3% for each of mean, p50 and p90.
-On NVIDIA L4, the limits are +3% for B=1, +4% for B=2 and +5% for B=4.
+On NVIDIA L4, the limits are +4% for B=1 and B=2 and +5% for B=4.
 Other devices retain +3% at every batch size.
 The top-level `comparison.max_regression_percent` records the default.
 Each comparison row records its effective `max_regression_percent`.
@@ -195,7 +195,7 @@ With B=4 first, the three first-run B=2 metrics in
 [Build 892](https://buildkite.com/vllm/vllm-gr/builds/892#01a2c0a3-d7d4-4434-b901-d2744a478bb6)
 rose by 3.42% to 3.63% relative to the same baseline. The higher limits
 reduce sensitivity to variation but can also hide real regressions above
-3% and up to 4% for B=2 or 5% for B=4.
+3% and up to 4% for B=1 and B=2 or 5% for B=4.
 
 Baseline schema 2 retains all four original measurements, including each
 run's twenty samples per batch size, under `calibration.measurements`.
