@@ -1,0 +1,29 @@
+{
+  "pr": 1052,
+  "base": "b014b82703a96483493d48a086d8f2ca17fe291b",
+  "head": "faedeb992610b23d9e395b1cbea9a12b3f66b6df",
+  "cutoff_utc": "2026-12-06T11:50:09Z",
+  "changed_files": 2,
+  "scope": "Count successful Ascend TND and BSND Prefill graph replays by request count in the public Beam runtime statistics.",
+  "static_check": {
+    "url": "https://github.com/vllm-project/vllm-gr/actions/runs/47645599552/job/146069690349",
+    "conclusion": "success",
+    "tested_merge": "8a30635aff20e55f89f569f8d1a3e3ffe70d0899"
+  },
+  "other_ci": "Archive job 146069690918 succeeded. Build job 146069723472 was skipped.",
+  "artifacts": "No raw device logs, digest values or compiled constraint table are bundled.",
+  "author_evidence": [
+    {
+      "source": "description",
+      "updated_utc": "2026-12-06T11:46:45Z",
+      "revision": "Test SHA unspecified",
+      "observation": "The author reports 389 passes and 18 warnings from python -m pytest -q -rs --strict-test-levels -m 'not gpu_test' tests/v1/worker/test_prefill_update_failure_npu.py tests/v1/worker/test_prefill_bsnd_npu.py tests/v1/worker/test_model_runner_patch_npu.py, covering fallback and injected failure. Ruff, isort, mypy for Python 3.11-3.13, SPDX and git diff --check passed."
+    },
+    {
+      "source": "description",
+      "updated_utc": "2026-12-06T11:46:45Z",
+      "revision": "b014b827 vs faedeb9",
+      "observation": "OneRec-1.7B on one Ascend 910B4 used width 128, compiled constraints and WARNING logging. The author reports one replay per revision for TND (B=1/128 tokens, B=4/256) and BSND (B=4/128). Only the patch incremented the matching public counter. Neither revision replayed Prefill for B=1/1152 tokens. All four workloads returned 128 sequences per request with matching ordered SID and cumulative-score digests. Both revisions recorded two FULL Decode dispatches for the over-bucket request."
+    }
+  ]
+}
