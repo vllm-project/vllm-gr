@@ -50,7 +50,10 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
             compilation.inductor_compile_config.setdefault("emulate_precision_casts", True)
             if getattr(model.hf_config, "head_dtype", None) is None:
                 model.hf_config.head_dtype = "float32"
-        elif gr.constraint_config.mode is ConstraintMode.NONE:
+        elif (
+            gr.constraint_config.mode is ConstraintMode.NONE
+            and model_features(model.hf_text_config.model_type).qk_norm
+        ):
             # Persistent tiling changes the Q/K RMSNorm reduction order.
             compilation.inductor_compile_config.setdefault("triton.persistent_reductions", False)
     if compilation.mode is not CompilationMode.NONE and compilation.backend == "inductor":
