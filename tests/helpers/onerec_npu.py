@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from itertools import product
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, cast
 
 import pytest
@@ -17,6 +19,40 @@ from tests.helpers.paths import TESTS_DIR
 BEAM_WIDTH = 8
 BEGIN_TOKEN = "<|sid_begin|>"
 END_TOKEN = "<|sid_end|>"
+
+
+def assert_mooncake_generation_cleanup(
+    get_generations: Callable[[], set[str]],
+    before_v1: set[str],
+    v1_generations: set[str],
+    lease_ms: int,
+) -> None:
+    remaining = get_generations()
+    v2_generations = remaining - before_v1 - v1_generations
+    assert len(v2_generations) == 1, "expected a single retained Mooncake v2 generation"
+    # Allow two lease waits or the 1 s and 2 s RPC backoffs, plus scheduling margin.
+    lease_delay = (lease_ms + 100) / 1000
+    deadline = monotonic() + max(3.0, 2 * lease_delay) + 2
+    while not v1_generations.isdisjoint(remaining):
+        delay = deadline - monotonic()
+        assert delay > 0, "Mooncake must finish deleting v1 while retaining v2"
+        sleep(min(delay, 0.25))
+        remaining = get_generations()
+        assert v2_generations <= remaining, "Mooncake must finish deleting v1 while retaining v2"
+
+
+def assert_mooncake_object_cleanup(
+    v1_keys: tuple[str, ...],
+    v1_statuses: tuple[int, ...],
+    v2_keys: tuple[str, ...],
+    retained_keys: tuple[str, ...],
+) -> None:
+    """Check backend absence and the full ordered inventory after lease-neutral polling."""
+    assert v1_keys and len(v1_keys) == len(v1_statuses)
+    assert all(type(status) is int and status == -704 for status in v1_statuses), (
+        "Expected OBJECT_NOT_FOUND for every v1 object"
+    )
+    assert v2_keys and v2_keys == retained_keys, "Incomplete retained v2 snapshot"
 
 
 def prompt_tokens(tokenizer: Any, length: int) -> list[int]:
