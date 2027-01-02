@@ -85,8 +85,13 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
         # Managed histories live in native cache blocks and need their recurrent states.
         if not config.cache_config.enable_prefix_caching:
             raise ValueError("Hybrid Beam User KV requires enable_prefix_caching=True")
-    elif config.cache_config.enable_prefix_caching:
-        raise ValueError("Hybrid Beam supports prefix caching only with gr.user_kv.enabled=True")
+    elif config.cache_config.enable_prefix_caching and (
+        mode is not ConstraintMode.NONE or getattr(config.model_config, "is_moe", False)
+    ):
+        raise ValueError(
+            "Hybrid Beam prefix caching requires a dense model and constraint_mode='none'. "
+            "Set enable_prefix_caching=False (--no-enable-prefix-caching)"
+        )
 
 
 def validate_gr_execution_runtime(

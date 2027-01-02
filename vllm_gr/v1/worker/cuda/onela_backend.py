@@ -315,7 +315,7 @@ class OneLABatch:
         # Native rows may have been reordered. Decode uses the same logical
         # request order as the restored Prefill logits and full-attention KV.
         requests = [by_id[req_id] for req_id in stage.request_ids]
-        cached = stage.user_kv_cached_tokens or 0
+        cached = stage.user_kv_cached_tokens or stage.prefix_cached_tokens
         for request in requests:
             if (
                 request.num_computed_tokens != cached

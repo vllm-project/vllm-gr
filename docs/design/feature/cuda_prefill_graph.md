@@ -71,7 +71,9 @@ state land in the request's own slots for [OneLA Decode](async_scheduling.md#hyb
 FULL requires fused GDN convolution and FlashInfer on every GDN layer.
 Shapes that could use FlashInfer context parallelism skip FULL. On SM90,
 FULL also requires an exact token count because the FlashInfer K/V tail
-loads can read padding left unwritten by the convolution. The token grid
+loads can read padding left unwritten by the convolution. A Prefill that
+saves GDN states for the prefix cache also skips FULL, because the capture
+does not record the save. The token grid
 stays intact. A miss tries Breakable PIECEWISE at the same
 bucket, where GDN uses the current batch metadata, then falls back to
 the unpadded native forward.

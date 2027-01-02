@@ -887,7 +887,17 @@ def test_prefix_cache_hit_reuses_only_full_prompt_blocks(scheduler):
     assert len(scheduler.kv_cache_manager.get_blocks("B").blocks[0]) == 3
 
 
-def _hybrid_checkpoint_scheduler(tmp_path, *, usable=19, alignment=8, max_blocks=8, max_len=64):
+def _hybrid_checkpoint_scheduler(
+    tmp_path,
+    *,
+    usable=19,
+    alignment=8,
+    max_blocks=8,
+    max_len=64,
+    user_kv=True,
+    prefix_caching=True,
+    hash_block_size=None,
+):
     """Bind the native host scheduler to the Qwen3.5 cache layout."""
     from tests.helpers.qwen35_kv import (
         checkpointed_groups,
@@ -897,15 +907,16 @@ def _hybrid_checkpoint_scheduler(tmp_path, *, usable=19, alignment=8, max_blocks
     from vllm_gr.config import GRConfig
     from vllm_gr.models import get_beam_model_spec
     from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
-    from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
+    from vllm_gr.v1.engine.user_kv_init import init_hybrid_prefix_cache, init_user_kv_cache
 
-    config, kv, structured = _scheduler_inputs(tmp_path, prefix_caching=True)
-    config.additional_config["vllm_gr"]["gr"]["user_kv"] = {
-        "enabled": True,
-        "namespace": "test",
-        "max_users": 2,
-        "max_blocks": max_blocks,
-    }
+    config, kv, structured = _scheduler_inputs(tmp_path, prefix_caching=prefix_caching)
+    if user_kv:
+        config.additional_config["vllm_gr"]["gr"]["user_kv"] = {
+            "enabled": True,
+            "namespace": "test",
+            "max_users": 2,
+            "max_blocks": max_blocks,
+        }
     config.model_config.max_model_len = max_len
     config.scheduler_config.max_num_batched_tokens = max_len
     config.scheduler_config.max_num_scheduled_tokens = max_len
@@ -913,11 +924,24 @@ def _hybrid_checkpoint_scheduler(tmp_path, *, usable=19, alignment=8, max_blocks
     config.attention_config.use_non_causal = False
     config.cache_config.num_gpu_blocks = kv.num_blocks = usable + 1
     model = qwen35_model_config()
-    kv.kv_cache_groups = checkpointed_groups(qwen35_groups(model), alignment=alignment)
+    kv.kv_cache_groups = qwen35_groups(model)
+    kv.prefix_cache_retention_interval = 0  # The server default, unlike KVCacheConfig.
+    if prefix_caching:
+        kv.kv_cache_groups = checkpointed_groups(kv.kv_cache_groups, alignment=alignment)
     select_gr_scheduler(config)
-    scheduler = config.scheduler_config.get_scheduler_cls()(config, kv, structured, block_size=16)
+    scheduler = config.scheduler_config.get_scheduler_cls()(
+        config,
+        kv,
+        structured,
+        block_size=max(group.block_size for group in kv.kv_cache_groups),
+        hash_block_size=hash_block_size,
+    )
     scheduler.beam_kv_cache_mapping = get_beam_kv_cache_mapping(get_beam_model_spec(model), kv)
     engine = SimpleNamespace(scheduler=scheduler, vllm_config=config, model_executor=Mock())
+    if not user_kv:
+        if prefix_caching:
+            init_hybrid_prefix_cache(engine)
+        return scheduler
     with patch("vllm_gr.platforms.get_current_gr_platform", return_value=test_platform("cuda")):
         init_user_kv_cache(engine, GRConfig.from_vllm_config(config))
     return scheduler

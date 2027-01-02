@@ -209,6 +209,8 @@ patches:
     Before managed Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
     and the scheduler drains the failed session without staging history.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    Without User KV, single-prompt hybrid Beam requests use the same hooks to read the native prefix cache.
+    Their pages and states are published only after a successful Prefill.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
   validator_or_test:
   - tests/config/test_scheduler_selection.py
@@ -220,6 +222,7 @@ patches:
   - tools/mlu/probe_gr_startup.py
   - tests/contract/test_upstream_patch_contracts.py::test_native_kv_adapter_contracts
   - tests/v1/core/test_user_kv_cache.py
+  - tests/v1/engine/test_hybrid_prefix_cache.py
   - tests/v1/core/test_native_kv_adapter.py::test_hybrid_user_kv_restores_native_hooks_on_failure
   - tests/v1/core/test_native_kv_adapter.py::test_native_checkpoint_registration_contract
   - tests/v1/core/test_native_kv_adapter.py::test_native_checkpoint_pin_recovery

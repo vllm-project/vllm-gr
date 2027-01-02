@@ -42,6 +42,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageMetadata,
     GRWorkerResult,
 )
+from vllm_gr.v1.core.hybrid_prefix_cache import PrefixCacheSession, get_hybrid_prefix_cache
 from vllm_gr.v1.core.native_kv_adapter import (
     NativeKVAdapter,
     guard_checkpoint_dispatch,
@@ -270,6 +271,7 @@ def _plan_first_prefill(
     if scheduler.kv_holding_waiting:
         holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
     request_ids = owner.request_ids
+    prefix_cache = get_hybrid_prefix_cache(scheduler) if owner.prefix is not None else None
     batch = PrefillBatch(
         planner.for_request(
             scheduler.requests[request_id],
@@ -277,6 +279,7 @@ def _plan_first_prefill(
             held=request_id in holding_ids,
             cache=cache,
             selection=selection,
+            prefix_cache=prefix_cache,
         )
         for request_id in request_ids
     )
@@ -284,9 +287,10 @@ def _plan_first_prefill(
     usable = pool.num_gpu_blocks - 1  # Exclude the null block.
     waiting = sum(request_id not in running_ids for request_id in request_ids)
     source = selection.source if selection is not None else None
-    while True:
-        decision = decide_prefill(
-            batch,
+
+    def decide(candidate: PrefillBatch) -> PrefillDecision:
+        return decide_prefill(
+            candidate,
             token_budget=budget,
             usable_blocks=usable,
             free_blocks=pool.get_num_free_blocks(),
@@ -295,11 +299,26 @@ def _plan_first_prefill(
             waiting=waiting,
             max_active=scheduler.max_num_active_reqs,
         )
+
+    while True:
+        decision = decide(batch)
         if decision is not PrefillDecision.NEED_BLOCKS:
             break
         # Eviction can also free a page in this plan. Recheck its live pin cost.
         if cache is None or not cache.evict_idle(source):
             break
+
+    if prefix_cache is not None:
+        # Saving and reusing states takes extra blocks. Give both up before making a
+        # request wait, or rejecting one that fits without the cache.
+        for plan in prefix_cache.smaller_plans(planner, batch.plans[request_ids[0]]):
+            if decision not in (PrefillDecision.NEED_BLOCKS, PrefillDecision.REJECT_CAPACITY):
+                break
+            smaller = PrefillBatch((plan,))
+            outcome = decide(smaller)
+            # Without the hit, the prompt may exceed the token budget.
+            if outcome is not PrefillDecision.REJECT_BUDGET:
+                batch, decision = smaller, outcome
 
     if decision is PrefillDecision.ADMIT:
         return batch
@@ -425,6 +444,7 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
         cache,
         hybrid=getattr(scheduler, "beam_kv_cache_mapping", None) is not None,
         plans=batch.plans if batch is not None else None,
+        prefix_cache=get_hybrid_prefix_cache(scheduler),
     )
     owner_id_set = adapter.owner_ids
     with adapter.allocation():
@@ -513,6 +533,10 @@ def _release_owner(scheduler: Any, session: GRSessionState) -> None:
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
         cache.release(session.user_kv)
+    if session.prefix is not None:
+        prefix_cache = get_hybrid_prefix_cache(scheduler)
+        assert prefix_cache is not None
+        prefix_cache.release(session.prefix)
     session.resource_status = GRResourceStatus.CLOSED
     _sessions(scheduler).pop(session.session_id, None)
     request_sessions = _request_sessions(scheduler)
@@ -596,6 +620,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     config = getattr(scheduler, "vllm_config", None)
     user_kv = None
+    prefix = None
     try:
         for item in request.items:
             extra = getattr(item.request.sampling_params, "extra_args", None)
@@ -640,7 +665,11 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
     if manager is not None:
         mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
         if mapping is not None and manager.enable_caching and get_user_kv_cache(scheduler) is None:
-            raise GRAdmissionError("Hybrid Beam Prefill requires prefix caching disabled")
+            if get_hybrid_prefix_cache(scheduler) is None:
+                raise GRAdmissionError("Hybrid Beam prefix caching was not initialized")
+            # Batches with several prompts run without reading or filling the cache.
+            if len(engine_requests) == 1:
+                prefix = PrefixCacheSession()
         pool = manager.block_pool
         planner = PrefillPlanner(
             manager, scheduler.cache_config.block_size, hybrid=mapping is not None
@@ -687,6 +716,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         request=request,
         max_decode_steps=decode_steps,
         user_kv=user_kv,
+        prefix=prefix,
     )
 
 
@@ -817,6 +847,13 @@ def attach_gr_stage_metadata(
         checkpoint_error = guard_checkpoint_dispatch(scheduler_output, request_ids[0], user_kv)
         if checkpoint_error is None:
             cache.record_hit(user_kv)
+    prefix = session.prefix
+    if prefix is not None and kind is GRStageKind.PREFILL:
+        if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
+            native_requests[0].num_prompt_tokens - prefix.computed_tokens
+        ):
+            raise RuntimeError("native Scheduler changed the cached Prefill token count")
+        checkpoint_error = guard_checkpoint_dispatch(scheduler_output, request_ids[0], prefix)
     output_state = GRDeviceStateRef(session.session_id, stage_index)
     prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
     manager = getattr(scheduler, "kv_cache_manager", None)
@@ -878,6 +915,7 @@ def attach_gr_stage_metadata(
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
+        prefix_cached_tokens=prefix.computed_tokens if prefix is not None else 0,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1
@@ -889,8 +927,14 @@ def attach_gr_stage_metadata(
     else:
         # Native scheduling already advanced the request. Drain this Prefill
         # without exports so its receipt releases leases but cannot stage history.
+        logger.error("GR session %s: %s", session.session_id, checkpoint_error)
         _begin_terminal_drain(
-            session, _make_failure_result(session, "user_kv_checkpoint", checkpoint_error)
+            session,
+            _make_failure_result(
+                session,
+                "user_kv_checkpoint" if user_kv is not None else "prefix_cache_checkpoint",
+                checkpoint_error,
+            ),
         )
     return metadata
 
@@ -1026,12 +1070,16 @@ def update_gr_from_output(
         return _stage_completion(session, metadata.stage_index, model_output)
 
     user_kv = session.user_kv
-    if (
-        user_kv is not None
-        and metadata.kind is GRStageKind.PREFILL
+    prefill_succeeded = (
+        metadata.kind is GRStageKind.PREFILL
         and produced == 1
         and (terminal_result is None or terminal_result.failure is None)
-    ):
+    )
+    if prefill_succeeded and session.prefix is not None:
+        prefix_cache = get_hybrid_prefix_cache(scheduler)
+        assert prefix_cache is not None
+        prefix_cache.publish(session.prefix, scheduler.requests[session.request_ids[0]])
+    if prefill_succeeded and user_kv is not None:
         try:
             cache = get_user_kv_cache(scheduler)
             assert cache is not None

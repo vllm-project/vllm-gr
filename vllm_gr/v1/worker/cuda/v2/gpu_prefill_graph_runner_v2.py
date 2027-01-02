@@ -371,6 +371,8 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, bucket, None)
                 if (
                     in_prefill
+                    # FULL capture does not record the export of GDN states.
+                    and not getattr(self._prefill_scope, "mamba_prefill_checkpoints", None)
                     and (self._allow_full_padding or bucket == num_tokens)
                     and is_prefill_phase_batch_v2(
                         self.runner,

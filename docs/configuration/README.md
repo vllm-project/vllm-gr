@@ -190,8 +190,11 @@ length, from 1 to 8 tokens. The first token comes from Prefill. A request
 with `max_tokens=1` ends there. Longer requests use
 [OneLA Decode](../design/feature/async_scheduling.md#hybrid-beam-prefill-and-decode)
 with a four-tap GDN convolution.
-Keep the hybrid cache manager enabled and disable prefix caching explicitly,
-unless you enable [user-history reuse](#user-history-reuse-for-qwen35-on-cuda).
+Keep the hybrid cache manager enabled. vLLM turns prefix caching on unless you
+set `enable_prefix_caching=False`. Dense models without constraint tables can
+use [the prefix cache](#prefix-caching-for-qwen35-on-cuda) or
+[user-history reuse](#user-history-reuse-for-qwen35-on-cuda). All other Qwen3.5
+deployments must turn it off explicitly.
 Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
 the Top-K workspace during model loading.
 Prefill runs the entire batch in one scheduling iteration. A Prefill-only
@@ -551,6 +554,38 @@ namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 
+#### Prefix caching for Qwen3.5 on CUDA
+
+Dense Qwen3.5 models can use the native vLLM prefix cache when a Beam call holds
+one prompt. Later calls that start with the same tokens skip the shared part of
+Prefill, and callers do not pass a user ID or version. Start from the
+[Qwen3.5 configuration](#qwen35-text-beam-search-on-cuda), then set
+`enable_prefix_caching=True` and keep `constraint_mode="none"`. Also raise
+`max_model_len` and `max_num_batched_tokens`: the example allows 512 tokens, less
+than one block. Startup logs the shortest prompt that can be saved, and warns if
+these limits rule out every save. It does not check the KV cache size.
+
+- Attention pages can be reused at any page boundary, but a GDN state only at the
+  position where it was saved. A Prefill saves its states at most once, at the last
+  native block boundary that leaves at least two tokens. A later prompt hits only
+  if it contains all tokens up to a saved position.
+- The block size sets the shortest useful prefix. The FlashInfer GDN backend on
+  H100 uses 576 tokens for Qwen3.5-0.8B. Beam requests save and reuse whole blocks
+  only, so a smaller `prefix_match_unit` does not add hits for them yet.
+- Two prompts that share only their first part do not hit, unless a state was
+  saved inside that part.
+- Ordinary requests to the same engine share the cache with Beam calls.
+- Calls with several prompts run as before. They neither read nor fill the cache.
+- A Prefill that saves or reuses states never replays a FULL graph, because FULL
+  capture neither records the save nor starts from a saved state. Use
+  `"FULL_AND_PIECEWISE"` or `"PIECEWISE"`. With `"FULL"` alone it runs eagerly.
+- Saving takes one block per GDN group, and a hit keeps the older states during
+  the request. If the KV cache has no room, the request runs without saving, or
+  without the hit.
+- By default, a hit and a full Prefill can return slightly different scores,
+  because the kernels round differently for different lengths. Set
+  `VLLM_BATCH_INVARIANT=1` if they must be equal.
+
 #### User-history reuse for Qwen3.5 on CUDA
 
 Dense Qwen3.5 models can keep a user history together with its GDN states.
@@ -586,8 +621,8 @@ unless you set `prefix_match_unit`. `reuse` restarts Prefill exactly there and
 computes all later tokens. It runs a full Prefill if fewer than two tokens
 remain. Each history uses its attention pages plus one block per GDN group from
 `max_blocks`. Startup fails if `max_blocks`, `max_model_len` or the native KV
-cache is too small to save and reuse the shortest possible history. Beam
-requests do not read or fill the native prefix cache.
+cache is too small to save and reuse the shortest possible history. With
+`gr.user_kv` enabled, Beam requests do not read or fill the native prefix cache.
 
 Repeating `populate` still computes the full prompt. The scheduler budgets
 space for a new export and evicts idle histories in the usual LRU order.

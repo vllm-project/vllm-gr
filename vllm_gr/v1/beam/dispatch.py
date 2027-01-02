@@ -183,6 +183,8 @@ class GRStageMetadata:
     # Number of history tokens adopted by Prefill, including zero on a managed miss.
     user_kv_cached_tokens: int | None = None
     user_kv_managed: bool = False
+    # Prompt tokens that a hybrid Prefill reads from the native prefix cache.
+    prefix_cached_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +229,7 @@ SESSION_FIELDS = (
     "num_prompt_tokens_by_request",
     "user_kv_cached_tokens",
     "user_kv_managed",
+    "prefix_cached_tokens",
 )
 STAGE_FIELDS = (
     "dispatch_id",
@@ -301,6 +304,12 @@ def validate_dispatch_session(
         m.user_kv_cached_tokens is not None
     ):
         raise ValueError("GR user KV managed flag disagrees with cached token metadata")
+    if (
+        type(m.prefix_cached_tokens) is not int
+        or not 0 <= m.prefix_cached_tokens < max(1, m.num_prompt_tokens)
+        or (m.prefix_cached_tokens and (m.user_kv_managed or len(m.request_ids) != 1))
+    ):
+        raise ValueError("invalid GR prefix cache token count")
     view = BeamBatchExecutionView.from_stage_metadata(m)
     if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(

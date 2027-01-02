@@ -173,6 +173,13 @@ class GREngineCore(EngineCore):
             from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
 
             init_user_kv_cache(self, config)
+        elif (
+            getattr(self.scheduler, "beam_kv_cache_mapping", None) is not None
+            and self.scheduler.kv_cache_manager.enable_caching
+        ):
+            from vllm_gr.v1.engine.user_kv_init import init_hybrid_prefix_cache
+
+            init_hybrid_prefix_cache(self)
         if config.beam_max_width is not None:
             self.scheduler.bind_gr_trie_count(trie_count)
 

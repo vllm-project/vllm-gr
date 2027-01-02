@@ -251,7 +251,7 @@ The adapter scopes each hook to the caller that needs it.
   pass. Inside `gr_admission`, the adapter overrides `allocate_slots` and,
   when needed, `get_computed_blocks`. Each scope restores its original methods
   on success or failure.
-- During hybrid estimation and allocation with User KV, the adapter temporarily
+- During hybrid estimation and allocation with prefix caching, the adapter temporarily
   clears `MambaManager.has_prefill_checkpoint_blocks` to avoid counting the
   same checkpoint twice. It registers detached destinations in
   `MambaManager._pending_prefill_checkpoints` after successful allocation.
@@ -262,6 +262,10 @@ The adapter scopes each hook to the caller that needs it.
   it removes stale registrations for that request, rejects the export and
   returns each outstanding step pin once to the native release path. A
   rollback leaves just the session pin. Copy-on-write pins stay separate.
+  Single-prompt hybrid Beam requests on the native prefix cache use the same
+  lookup, allocation and collection hooks, and the dispatch check below. After
+  a successful Prefill, `HybridPrefixCache.publish` registers their pages and
+  saved states in the block pool.
 - Before dispatching a managed Prefill, `guard_checkpoint_dispatch`
   checks `SchedulerOutput.mamba_prefill_checkpoints` against the reserved
   groups, request ID, token offset and block IDs. A mismatch suppresses all
@@ -269,7 +273,7 @@ The adapter scopes each hook to the caller that needs it.
   releases its own pins through normal cleanup.
 - Beam session registration installs a manager guard that persists through
   async output. Dense Beam can publish only prompt tokens. Hybrid Beam with
-  User KV bypasses native publication, including `cache_blocks_on_free` on
+  prefix caching bypasses native publication, including `cache_blocks_on_free` on
   each group. Ordinary requests retain native behavior.
 
 The [Prefill planner](../../vllm_gr/v1/core/prefill_planner.py) uses the native

@@ -59,7 +59,7 @@ def adapter() -> NativeKVAdapter:
         selection=cache.plan_prefill(state, 40),
         checkpoint_groups=cache.layout.state_group_ids,
     )
-    owner = Mock(request_ids=("r",), user_kv=state)
+    owner = Mock(request_ids=("r",), user_kv=state, prefix=None)
     return NativeKVAdapter(manager, owner, cache, hybrid=True, plans={"r": plan})
 
 

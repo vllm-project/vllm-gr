@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
+    from vllm_gr.v1.core.hybrid_prefix_cache import HybridPrefixCache, PrefixCacheSession
     from vllm_gr.v1.core.prefill_planner import PrefillPlan
     from vllm_gr.v1.core.sched.beam_session import GRSessionState
     from vllm_gr.v1.core.user_kv_cache import (
@@ -119,9 +120,12 @@ def history_blocks(
 
 
 def reserve_checkpoints(
-    manager: KVCacheManager, request_id: str, state_group_ids: tuple[int, ...], saved_tokens: int
+    manager: KVCacheManager, request_id: str, state_group_ids: tuple[int, ...], offset: int
 ) -> tuple[KVCacheBlock, ...]:
-    """Register detached GDN destinations and retain a reference for the history."""
+    """Register detached GDN destinations and retain a reference for the caller.
+
+    The offset counts from the first token that this Prefill computes.
+    """
     pool = manager.block_pool
     blocks = tuple(pool.get_new_blocks(len(state_group_ids)))
     # The native Scheduler drops its own reference after the exporting step.
@@ -129,26 +133,26 @@ def reserve_checkpoints(
     for group_id, block in zip(state_group_ids, blocks, strict=True):
         native = manager.coordinator.single_type_managers[group_id]
         assert isinstance(native, MambaManager)
-        native._pending_prefill_checkpoints[request_id] = (saved_tokens, block)
+        native._pending_prefill_checkpoints[request_id] = (offset, block)
     return blocks
 
 
 def _checkpoint_dispatch_error(
     exports: object,
     request_id: str,
-    state: UserKVSessionState,
+    state: UserKVSessionState | PrefixCacheSession,
 ) -> str | None:
     # A managed Prefill owns the whole step. Even an extra export could
     # overwrite a block that belongs to another history.
     plan = state.checkpoint_plan
     if plan is None or plan.request_id != request_id:
-        return "Missing or mismatched user_kv checkpoint plan"
+        return "Missing or mismatched GDN checkpoint plan"
     if state.retention_error:
         return "Native retained blocks do not match GDN checkpoint reservations"
     if plan.action != "export":
         if exports is None or (isinstance(exports, dict) and not exports):
             return None
-        return f"Unexpected GDN checkpoint export on user_kv {plan.action}"
+        return f"Unexpected GDN checkpoint export on {plan.action}"
     if not plan.destinations or len(state.checkpoints) != len(plan.destinations):
         return "Missing GDN checkpoint reservations"
     if (
@@ -182,7 +186,7 @@ def _checkpoint_dispatch_error(
 def guard_checkpoint_dispatch(
     output: SchedulerOutput,
     request_id: str,
-    state: UserKVSessionState,
+    state: UserKVSessionState | PrefixCacheSession,
 ) -> str | None:
     """Suppress mismatched checkpoint writes without changing block ownership."""
     error = _checkpoint_dispatch_error(
@@ -260,6 +264,7 @@ class NativeKVAdapter:
         *,
         hybrid: bool,
         plans: Mapping[str, PrefillPlan] | None = None,
+        prefix_cache: HybridPrefixCache | None = None,
     ) -> None:
         self.manager = manager
         self.owner = owner
@@ -269,7 +274,12 @@ class NativeKVAdapter:
         self.user_kv = owner.user_kv if owner is not None else None
         assert self.user_kv is None or cache is not None
         self.managed_id = request_ids[0] if self.user_kv is not None else None
-        self.hybrid_caching = hybrid and cache is not None and owner is not None
+        self.prefix = owner.prefix if owner is not None else None
+        assert self.prefix is None or prefix_cache is not None
+        self.prefix_cache = prefix_cache
+        self.checkpoint_state = self.user_kv if self.user_kv is not None else self.prefix
+        # Every hybrid Beam owner needs these guards, even if it neither reads nor saves.
+        self.hybrid_caching = hybrid and manager.enable_caching and owner is not None
         self.plans = plans
         plan = plans[self.managed_id] if plans is not None and self.managed_id is not None else None
         self.user_plan = plan if plan is not None and plan.mode != "held" else None
@@ -287,7 +297,10 @@ class NativeKVAdapter:
         )
         self._take = (
             manager.take_mamba_prefill_checkpoints
-            if self.user_plan is not None and self.hybrid_caching
+            if self.hybrid_caching
+            and self.checkpoint_state is not None
+            and self.plans is not None
+            and all(plan.mode != "held" for plan in self.plans.values())
             else None
         )
         try:
@@ -308,7 +321,7 @@ class NativeKVAdapter:
         self,
     ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
         """Reconcile step pins before the native scheduler queues their release."""
-        state = self.user_kv
+        state = self.checkpoint_state
         assert self._take is not None and state is not None
         plan = state.checkpoint_plan
         if plan is None:
@@ -364,6 +377,10 @@ class NativeKVAdapter:
                 return self.manager.empty_kv_cache_blocks, 0, 0
             return KVCacheBlocks(plan.hit_blocks), plan.computed_tokens, 0
         if self.hybrid_caching and request.request_id in self.owner_ids:
+            hit = self.plans.get(request.request_id) if self.plans is not None else None
+            if self.prefix is not None and hit is not None and hit.mode == "hit":
+                # Admission pinned these blocks for this scheduling pass.
+                return KVCacheBlocks(hit.hit_blocks), hit.computed_tokens, 0
             return self.manager.empty_kv_cache_blocks, 0, 0
         assert self._lookup is not None
         return self._lookup(request, max_cache_hit_length)
@@ -387,7 +404,9 @@ class NativeKVAdapter:
             )
             kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
 
-        if self.cache is None:
+        if self.hybrid_caching and self.cache is None:
+            result = self._allocate_with_prefix(request, num_new_tokens, *args, **kwargs)
+        elif self.cache is None:
             result = self._allocate(request, num_new_tokens, *args, **kwargs)
         else:
             result = self._allocate_with_history(request, num_new_tokens, *args, **kwargs)
@@ -395,6 +414,20 @@ class NativeKVAdapter:
             raise RuntimeError(
                 "Asynchronous scheduling lost reserved KV capacity after Beam generation"
             )
+        return result
+
+    def _allocate_with_prefix(
+        self, request: Request, num_new_tokens: int, *args: Any, **kwargs: Any
+    ) -> KVCacheBlocks | None:
+        """Allocate without publishing. A failed Prefill must not leave cache entries."""
+        plan = self.plans[request.request_id] if self.plans is not None else None
+        kwargs["delay_cache_blocks"] = True
+        with _without_native_checkpoints(self.manager):
+            result = self._allocate(request, num_new_tokens, *args, **kwargs)
+        if result is not None and self.prefix is not None and plan is not None:
+            assert self.prefix_cache is not None
+            # Admission has already counted the blocks for the saved states.
+            self.prefix_cache.commit_prefill(self.prefix, plan)
         return result
 
     def _allocate_with_history(

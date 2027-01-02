@@ -658,6 +658,12 @@ def test_gdn_prefill_uses_the_shared_grid(
         assert manager.dispatch(1, 1, 1).cg_mode == Mode.PIECEWISE
         runner.req_states.num_computed_tokens_np[0] = 0
         assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
+        # FULL capture does not record the export of GDN states.
+        exporting = scheduled()
+        exporting.mamba_prefill_checkpoints = {0: {"r0": (64, 7)}}
+        with manager.prefill_scope(exporting):
+            assert manager.dispatch(1, 1, 1).cg_mode == Mode.PIECEWISE
+        assert manager.dispatch(1, 1, 1).cg_mode == Mode.FULL
         expected = Mode.PIECEWISE if sm == 90 else Mode.FULL
         assert manager.dispatch(1, threshold - 2, None).cg_mode == expected
         assert manager.dispatch(1, threshold - 1, None).cg_mode == Mode.FULL

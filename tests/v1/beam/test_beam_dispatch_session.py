@@ -93,6 +93,21 @@ def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int
         validate_dispatch_step(dispatch(replace(decode, user_kv_managed=not managed)), session)
 
 
+def test_prefix_cache_hit_is_part_of_the_session_record() -> None:
+    first = replace(metadata(), prefix_cached_tokens=4)
+    session = validate_dispatch_session(dispatch(first, count=3))
+    with pytest.raises(ValueError, match="logical Beam batch identity changed across stages"):
+        validate_dispatch_step(dispatch(metadata(1)), session)
+    for invalid in (-1, 7, True, 4.0):
+        with pytest.raises(ValueError, match="prefix cache token count"):
+            validate_dispatch_session(dispatch(replace(first, prefix_cached_tokens=invalid)))
+    managed = replace(first, user_kv_cached_tokens=0, user_kv_managed=True)
+    batch = metadata(request_ids=("session-0", "session-0:1"), prompt_counts=(7, 7))
+    for mixed in (managed, replace(batch, prefix_cached_tokens=4)):
+        with pytest.raises(ValueError, match="prefix cache token count"):
+            validate_dispatch_session(dispatch(mixed))
+
+
 def test_step_rejects_a_record_from_another_logical_batch() -> None:
     session = validate_dispatch_session(dispatch(metadata()))
     other = metadata(request_ids=("session-0:1",))

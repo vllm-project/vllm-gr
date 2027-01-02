@@ -201,7 +201,6 @@ def test_cuda_hybrid_requires_worker_decision(monkeypatch: pytest.MonkeyPatch, m
         ("cache_config", "mamba_cache_dtype", "float16", "BF16"),
         ("cache_config", "mamba_ssm_cache_dtype", "bfloat16", "FP32 SSM"),
         ("cache_config", "use_replayssm", True, "ReplaySSM"),
-        ("cache_config", "enable_prefix_caching", True, "prefix caching"),
     ],
 )
 def test_reject_unsupported_runtime(
@@ -465,6 +464,34 @@ def test_hybrid_rejects_user_kv_before_registration(
     validate_gr_request(
         request, config=_user_kv_config(monkeypatch, deployment={"max_decode_steps": max_steps})
     )
+
+
+@pytest.mark.parametrize("steps", [1, 3])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("moe", "constraint"), [(False, False), (True, False), (False, True)]
+)
+def test_prefix_caching_requires_dense_unconstrained_search(
+    monkeypatch: pytest.MonkeyPatch, steps: int, moe: bool, constraint: bool
+) -> None:
+    deployment: dict[str, object] = {"max_decode_steps": steps}
+    if constraint:
+        steps = deployment["max_decode_steps"] = 3
+        table = fixed_beam_mapping("/tmp/table.safetensors")["gr"]["constraint_table"]
+        deployment |= {
+            "beam_width": [4] * 3,
+            "candidate_width": [4] * 3,
+            "constraint_mode": "table",
+            "constraint_table": {**table, "backend": "cuda"},
+        }
+    config = _config(monkeypatch, moe=moe, deployment=deployment)
+    mode = "prefill_only" if steps == 1 else "hybrid_decode"
+    validate_gr_execution_config(config, execution_mode=mode)
+    config.cache_config.enable_prefix_caching = True
+    if moe or constraint:
+        with pytest.raises(ValueError, match="dense model and constraint_mode='none'"):
+            validate_gr_execution_config(config, execution_mode=mode)
+    else:
+        validate_gr_execution_config(config, execution_mode=mode)
 
 
 def _user_kv_config(

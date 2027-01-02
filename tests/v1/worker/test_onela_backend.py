@@ -176,6 +176,7 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
         request_ids=tuple(r.req_id for r in requests),
         beam_params=SimpleNamespace(beam_width=3, max_tokens=3),
         user_kv_cached_tokens=None,
+        prefix_cached_tokens=0,
     )
     # Startup and a live step bind the same capacity-strided path prefix.
     active = torch.zeros(size, 2, dtype=torch.bool)
@@ -239,3 +240,36 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
         output.scheduled_new_reqs = scheduled
         with pytest.raises(ValueError, match="native Prefill"):
             OneLABatch.from_prefill(worker, output, stage)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "computed, announced, scheduled, valid",
+    [(4, 4, 3, True), (0, 0, 7, True), (4, 0, 3, False), (0, 4, 7, False), (4, 4, 7, False)],
+)
+@pytest.mark.parametrize("field", ["user_kv_cached_tokens", "prefix_cached_tokens"])  # type: ignore[misc]
+def test_prefill_accepts_only_the_announced_hit(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    computed: int,
+    announced: int,
+    scheduled: int,
+    valid: bool,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from vllm_gr.v1.worker.cuda.onela_backend import OneLABatch
+
+    monkeypatch.setattr(OneLABatch, "__init__", lambda self, *args: None)
+    worker = SimpleNamespace(_gr_beam_kv_cache_mapping=SimpleNamespace(groups=(0, 1, 2)))
+    request = SimpleNamespace(
+        req_id="r", prompt_len=7, num_computed_tokens=computed, block_ids=([1], [2], [3])
+    )
+    output = SimpleNamespace(scheduled_new_reqs=[request], num_scheduled_tokens={"r": scheduled})
+    stage = SimpleNamespace(
+        request_ids=("r",),
+        beam_params=SimpleNamespace(beam_width=3, max_tokens=3),
+        **{"user_kv_cached_tokens": None, "prefix_cached_tokens": 0, field: announced},
+    )
+    with nullcontext() if valid else pytest.raises(ValueError, match="complete prompt"):
+        OneLABatch.from_prefill(worker, output, stage)

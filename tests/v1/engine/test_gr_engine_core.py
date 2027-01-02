@@ -198,7 +198,7 @@ def test_readiness_failure_closes_core_once(tmp_path: Path) -> None:
             executor.collective_rpc.side_effect = RuntimeError("rpc")
         elif fault == "invalid":
             executor.collective_rpc.return_value = []
-        scheduler = Mock()
+        scheduler = Mock(beam_kv_cache_mapping=None)
         scheduler.bind_gr_trie_count.side_effect = RuntimeError("bind")
 
         def native(core: Any, value: Any, *args: Any) -> None:

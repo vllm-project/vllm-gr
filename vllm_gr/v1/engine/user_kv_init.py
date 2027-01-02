@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Bind the opt-in User KV directory to the ready EngineCore."""
+"""Bind the User KV directory or the hybrid prefix cache to the ready EngineCore."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_gr.v1.core.hybrid_prefix_cache import HybridPrefixCache
 from vllm_gr.v1.core.prefill_planner import PrefillPlanner
 from vllm_gr.v1.core.user_kv_cache import HistoryLayout, UserKVCache
 
@@ -18,6 +20,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_gr.config.models import GRConfig
+
+logger = init_logger(__name__)
 
 
 def _hybrid_history_layout(
@@ -38,10 +42,17 @@ def _hybrid_history_layout(
             or group.host_resident
             or group.block_size != block_size
         ):
-            raise ValueError("gr.user_kv requires recurrent groups with native state checkpoints")
+            raise ValueError(
+                "Hybrid Beam state reuse requires a GDN backend with native state checkpoints. "
+                "Use another GDN backend, or turn off gr.user_kv and prefix caching "
+                "(--no-enable-prefix-caching)"
+            )
         alignments.add(params.prefill_checkpoint_alignment)
     if len(alignments) != 1:
-        raise ValueError("gr.user_kv requires one state checkpoint alignment for all groups")
+        raise ValueError(
+            "Hybrid Beam state reuse requires one state checkpoint alignment for all groups. "
+            "Turn off gr.user_kv and prefix caching (--no-enable-prefix-caching)"
+        )
     return HistoryLayout(attention_group_id, state_group_ids, alignments.pop())
 
 
@@ -119,3 +130,43 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     engine.scheduler._gr_user_kv_cache = UserKVCache(
         manager, config.user_kv, block_size, policy, layout
     )
+
+
+def init_hybrid_prefix_cache(engine: Any) -> None:
+    """Let hybrid Beam requests use the native prefix cache, once its groups are validated."""
+    from vllm_gr.v1.core.sched.beam_async_scheduler import _prefill_token_budget
+
+    scheduler = engine.scheduler
+    manager = scheduler.kv_cache_manager
+    groups = manager.kv_cache_config.kv_cache_groups
+    block_size = scheduler.cache_config.block_size
+    attention_group_id = scheduler.beam_kv_cache_mapping.full_attention_group_id
+    group = groups[attention_group_id]
+    if (
+        group.manager_cls is not FullAttentionManager
+        or group.host_resident
+        or group.block_size != block_size
+    ):
+        raise ValueError(
+            "Hybrid Beam prefix caching requires one dense attention KV group. "
+            "Set enable_prefix_caching=False (--no-enable-prefix-caching)"
+        )
+    layout = _hybrid_history_layout(groups, attention_group_id, block_size)
+    cache = HybridPrefixCache(manager, layout, block_size)
+    scheduler._gr_hybrid_prefix_cache = cache
+    # Beam admission keeps every prompt below max_model_len, with at least one output token.
+    longest = min(manager.max_model_len - 1, _prefill_token_budget(scheduler))
+    if longest < cache.min_prompt_tokens:
+        logger.warning(
+            "Hybrid Beam prefix caching cannot save any prefix: it needs prompts of at least %d "
+            "tokens, but max_model_len and the scheduler token limits allow %d.",
+            cache.min_prompt_tokens,
+            longest,
+        )
+    else:
+        logger.info(
+            "Hybrid Beam prefix caching saves states every %d tokens, for prompts of at least "
+            "%d tokens.",
+            block_size,
+            cache.min_prompt_tokens,
+        )

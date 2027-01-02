@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
 
+    from vllm_gr.v1.core.hybrid_prefix_cache import HybridPrefixCache
     from vllm_gr.v1.core.user_kv_cache import (
         HistoryLayout,
         UserKVCache,
@@ -37,6 +38,8 @@ class PrefillPlan(NamedTuple):
     hit_blocks: tuple[tuple[KVCacheBlock, ...], ...] = ()
     selection: UserKVSelection | None = None
     checkpoint_groups: tuple[int, ...] = ()
+    # Prompt position of the exported states. User KV keeps it in the selection.
+    checkpoint_tokens: int = 0
 
     @property
     def query_tokens(self) -> int:
@@ -107,6 +110,7 @@ class PrefillPlanner:
         held: bool = False,
         selection: UserKVSelection | None = None,
         checkpoint_groups: tuple[int, ...] = (),
+        checkpoint_tokens: int = 0,
     ) -> PrefillPlan:
         """Estimate a cold, cached or already allocated request without acquiring pins."""
         held_ids: tuple[int, ...] = ()
@@ -126,6 +130,10 @@ class PrefillPlanner:
                 lookahead=lookahead,
                 computed_blocks=hit_blocks or None,
             )
+            # PrefillBatch counts idle hits through its pins.
+            native_blocks -= sum(
+                block.ref_cnt == 0 and not block.is_null for group in hit_blocks for block in group
+            )
         else:
             pages = cdiv(prompt_tokens + lookahead, self.block_size)
             if held:
@@ -143,6 +151,7 @@ class PrefillPlanner:
             mode="held" if held else "hit" if hit_blocks else "cold",
             selection=selection,
             checkpoint_groups=checkpoint_groups,
+            checkpoint_tokens=checkpoint_tokens,
         )
 
     def for_request(
@@ -153,6 +162,7 @@ class PrefillPlanner:
         held: bool,
         cache: UserKVCache | None,
         selection: UserKVSelection | None,
+        prefix_cache: HybridPrefixCache | None = None,
     ) -> PrefillPlan:
         """Use the selected history only for a fresh managed allocation."""
         request_id = request.request_id
@@ -177,6 +187,18 @@ class PrefillPlanner:
                 checkpoint_groups=cache.layout.state_group_ids
                 if selection.checkpoint_tokens
                 else (),
+            )
+        if prefix_cache is not None:
+            hit_blocks, computed = prefix_cache.lookup(request)
+            saved = prefix_cache.tokens_to_save(prompt_tokens, computed)
+            return self.plan(
+                request_id,
+                prompt_tokens,
+                lookahead,
+                computed_tokens=computed,
+                hit_blocks=hit_blocks,
+                checkpoint_groups=prefix_cache.layout.state_group_ids if saved else (),
+                checkpoint_tokens=saved,
             )
         if self.hybrid:
             return self.plan(

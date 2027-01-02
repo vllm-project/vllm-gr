@@ -215,6 +215,7 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
         request_ids=("r", "s"),
         beam_params=SimpleNamespace(beam_width=4, max_tokens=3),
         user_kv_cached_tokens=None,
+        prefix_cached_tokens=0,
     )
 
     def bind_cache(runner: Any) -> None:
