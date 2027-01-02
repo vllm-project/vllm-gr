@@ -31,6 +31,7 @@ class LoadConfig:
 
 @pytest.fixture  # type: ignore[misc]
 def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    before_imports = set(sys.modules)
     events = []
     state = SimpleNamespace(distributed=False, workspace=False)
     # Image build settings must not leak into host contract tests; the cases
@@ -309,6 +310,15 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         os.environ.pop("OPS_REC_FORCE_BUILD_VER", None)
     else:
         os.environ["OPS_REC_FORCE_BUILD_VER"] = forced_before
+    # A first import in the worker can bind the Torch double in shared
+    # constraint scoring. Leave pre-existing modules for real-tensor tests.
+    for key in sys.modules.keys() - before_imports:
+        if key == "vllm_gr.constraints" or key.startswith("vllm_gr.constraints."):
+            loaded = sys.modules.pop(key)
+            owner, _, attr = key.rpartition(".")
+            package_owner = sys.modules.get(owner)
+            if package_owner is not None and vars(package_owner).get(attr) is loaded:
+                delattr(package_owner, attr)
     for module_path in native_modules:
         parent, _, name = module_path.rpartition(".")
         package = importlib.import_module(parent)
