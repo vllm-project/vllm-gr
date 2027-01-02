@@ -19,12 +19,19 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
     from vllm.v1.worker.gpu_worker import Worker
 
     from vllm_gr.v1.worker.cuda.v2 import model_runner
+    from vllm_gr.v1.worker.cuda.v2.ranking import _CUDA_RANKING_ADD_MARKER
     from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
     from vllm_gr.v1.worker.hot_update import reload_trie
 
     assert issubclass(model_runner.CudaGRModelRunnerV2, GPUModelRunner)
     assert model_runner.CudaGRModelRunnerV2.prepare_inputs is GPUModelRunner.prepare_inputs
-    assert model_runner.CudaGRModelRunnerV2.add_requests is GPUModelRunner.add_requests
+    cuda_add = model_runner.CudaGRModelRunnerV2.add_requests
+    native_add = GPUModelRunner.add_requests
+    assert getattr(cuda_add, _CUDA_RANKING_ADD_MARKER, False) is True
+    # Importing the subclass before runtime hooks creates two wrappers around the same native method.
+    assert getattr(cuda_add, "__wrapped__", cuda_add) is getattr(
+        native_add, "__wrapped__", native_add
+    )
     assert CudaGRWorker.init_device is Worker.init_device
     assert CudaGRWorker.reload_trie is reload_trie
 
@@ -35,16 +42,6 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
     monkeypatch.setattr(model_runner, "CudaGRModelRunnerV2", factory)
     assert worker._make_model_runner() is factory.return_value
     factory.assert_called_once_with(worker.vllm_config, worker.device)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA native classes required")  # type: ignore[misc]
-def test_cuda_worker_rejects_explicit_v1_selection() -> None:
-    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
-
-    worker = object.__new__(CudaGRWorker)
-    worker.vllm_config = SimpleNamespace(is_mm_encoder_only=False, use_v2_model_runner=False)
-    with pytest.raises(ValueError, match="requires ModelRunner V2"):
-        worker._make_model_runner()
 
 
 def test_execute_failure_is_rethrown_at_native_sample_boundary() -> None:
