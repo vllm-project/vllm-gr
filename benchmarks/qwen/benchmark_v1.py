@@ -24,11 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Direct script invocation also needs the source checkout's shared statistics.
+# Direct script invocation also needs the source checkout's benchmark helpers.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from benchmarks.metrics import linear_percentile_sorted
+from benchmarks.qwen.make_workload import text_vocab_size
 
 MAX_BEAM_STEPS = 3
 
@@ -169,17 +170,14 @@ def _load_workload(
 
 
 def _load_model_assets(args: argparse.Namespace) -> tuple[Any, int]:
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoTokenizer, PretrainedConfig
 
-    load_kwargs = {
-        "trust_remote_code": args.trust_remote_code,
-        "local_files_only": args.local_files_only,
-    }
-    tokenizer = AutoTokenizer.from_pretrained(args.model, **load_kwargs)
-    model_config = AutoConfig.from_pretrained(args.model, **load_kwargs)
-    vocab_size = getattr(model_config.get_text_config(), "vocab_size", None)
-    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size <= 0:
-        raise ValueError(f"model {args.model!r} does not expose a positive integer vocab_size")
+    # AutoConfig fills in missing Qwen3.5 text settings, masking incomplete checkpoints.
+    config, _ = PretrainedConfig.get_config_dict(args.model, local_files_only=args.local_files_only)
+    vocab_size = text_vocab_size(config)
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model, trust_remote_code=args.trust_remote_code, local_files_only=args.local_files_only
+    )
     return tokenizer, vocab_size
 
 

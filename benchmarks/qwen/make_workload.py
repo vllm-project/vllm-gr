@@ -10,15 +10,22 @@ import random
 from pathlib import Path
 
 
-def build_workload(args: argparse.Namespace) -> list[dict]:
-    """Sample input IDs with replacement; the interval is [start, end)."""
-    config = json.loads((Path(args.model_dir) / "config.json").read_text(encoding="utf-8"))
+def text_vocab_size(config: dict[str, object]) -> int:
+    """Read the explicit vocabulary bound before model defaults are applied."""
     text_config = config.get("text_config")
-    if text_config is None:
+    if text_config is None and config.get("model_type") not in ("qwen3_5", "qwen3_5_moe"):
         text_config = config
     vocab_size = text_config.get("vocab_size") if isinstance(text_config, dict) else None
     if type(vocab_size) is not int or vocab_size <= 0:
-        raise ValueError("model config.json must define a positive integer vocab_size")
+        field = "vocab_size" if text_config is config else "text_config.vocab_size"
+        raise ValueError(f"model config.json must define a positive integer {field}")
+    return vocab_size
+
+
+def build_workload(args: argparse.Namespace) -> list[dict]:
+    """Sample input IDs with replacement; the interval is [start, end)."""
+    config = json.loads((Path(args.model_dir) / "config.json").read_text(encoding="utf-8"))
+    vocab_size = text_vocab_size(config)
     if not 0 <= args.token_id_start < args.token_id_end <= vocab_size:
         raise ValueError(
             f"require 0 <= token-id-start < token-id-end <= model vocab_size ({vocab_size})"

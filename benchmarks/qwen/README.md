@@ -24,8 +24,10 @@ existing environment that imports this checkout or `INSTALL_MODE=always`
 to reinstall it.
 
 Automatic workload generation reads the text vocabulary size from the local
-`MODEL/config.json`. Both the generator and the benchmark use
-`text_config.vocab_size` for Qwen3.5 and top-level `vocab_size` for Qwen3.
+`MODEL/config.json`. For Qwen3.5 Dense and MoE, both the generator and the
+benchmark require an explicit positive integer `text_config.vocab_size`,
+even if a top-level `vocab_size` is present. For Qwen3, both use the top-level
+`vocab_size` when `text_config` is absent or `null`.
 Set `WORKLOAD_JSONL` to reuse existing input IDs with either a local
 checkpoint or a model ID.
 
