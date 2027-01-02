@@ -36,6 +36,7 @@ from vllm_gr.ops.cuda.beam_kv_cache import (
     cache_unshared_kv_graph,
     copy_suffix_kv_graph,
 )
+from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE
 from vllm_gr.v1.beam.dispatch import (
     GR_STAGE_OUTPUT_ATTR,
     GR_WORKER_RESULT_ATTR,
@@ -44,7 +45,6 @@ from vllm_gr.v1.beam.dispatch import (
 from vllm_gr.v1.worker import gr_context as _gr_context
 from vllm_gr.v1.worker.cuda.beam_search_runner import BeamSearchRunner
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
-    LOCAL_TILE_SIZE,
     SLICE_AUTO,
     GPUBeamStageRunner,
     _batch_finished,
@@ -855,7 +855,7 @@ def test_transposed_head_allocation_requires_slicing(monkeypatch, slice_setting)
 
 def _assert_sliced_head_non_divisible_vocab_peak_allocation():
     """Measure only allocations made by this projection in a fresh process."""
-    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stage_runner
+    from vllm_gr.v1.worker.cuda import decode_selection
 
     rows, hidden_size, vocab_size = 2048, 16, 176256
     budget = 128 * 2**20
@@ -873,12 +873,14 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
     )
 
     # Measure the production projection path independently of Top-K scratch.
+    scratch = SimpleNamespace(top_k=1)
+
     def run():
-        GPUBeamStageRunner._select_from_hidden_slices(owner, hidden, rows, 1, None, (), None)
+        GPUBeamStageRunner._select_from_hidden_slices(owner, hidden, rows, 1, scratch, (), None)
 
     with (
-        patch.object(stage_runner, "stream_slice", lambda *args, **kwargs: None),
-        patch.object(stage_runner, "repair_emit", lambda *args, **kwargs: None),
+        patch.object(decode_selection, "stream_slice", lambda *args, **kwargs: None),
+        patch.object(decode_selection, "repair_emit", lambda *args, **kwargs: None),
     ):
         run()  # Warm up GEMM, including the tail shape, before measuring allocations.
         torch.accelerator.synchronize()

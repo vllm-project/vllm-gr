@@ -377,6 +377,28 @@ cluster in one slice. Neither mode guarantees lower latency across workloads.
 See the [selection implementation](../../vllm_gr/ops/cuda/unconstrained_topk_mcap.py)
 and [postprocess workspace](../../vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py).
 
+### Check exact vocabulary selection
+
+For full logits, compare results against the i64 selector on identical
+inputs. Check token IDs, valid masks, counts and FP32 score bits. A different
+local retention limit can change which rows require repair. The CUDA operator
+can rescore those rows using the original retention limit when both calls
+use the same vocabulary tiles. The ordinary merge uses eight warps and
+the repair path uses four.
+
+With unit temperatures (0 or 1), eligible interleaved FP16 and BF16 tiles
+can store the lane number in the low bits of the widened score during
+selection. The kernel restores the full ordering key before merging.
+This optimization preserves token-ID tie breaking. The explicit i32
+selector keeps its own collision checks.
+
+The [projection helper](../../vllm_gr/v1/worker/cuda/decode_selection.py)
+can also select over a caller-provided buffer assembled from compact GEMM
+outputs. Keep the tile destination separate from the assembled logits.
+This mode requires unit temperatures and restores the streaming reduction
+order after selection. The manual worker settings and their memory limits
+remain unchanged.
+
 ### Calculate merge and scratch dimensions
 
 For the full-projection MCAP path, use these estimates for the tile and merge

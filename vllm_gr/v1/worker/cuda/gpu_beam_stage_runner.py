@@ -38,17 +38,12 @@ from vllm_gr.ops.cuda.gr_stage_ops import (
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     FLASH_WIDE_MIN_ROWS,
-    LOCAL_TILE_SIZE,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     MCarryTopKScratch as UnconstrainedTopKScratch,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     allocate_mcap_topk_scratch as allocate_unconstrained_topk_scratch,
-)
-from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
-    repair_emit,
-    stream_slice,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
@@ -84,6 +79,7 @@ from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamSearchRunner,
 )
 from vllm_gr.v1.worker.cuda.beam_state import BeamSearchState
+from vllm_gr.v1.worker.cuda.decode_selection import select_projected_tiles
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import BeamPostprocessWorkspaceKey
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import (
     CudaStageHooks,
@@ -100,7 +96,6 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     ProjectionSliceWorkspace,
     head_slice_order,
     head_slice_plan,
-    project_slices,
     projection_accepts,
     unconstrained_head_weight,
     worker_slice_workspace,
@@ -920,19 +915,17 @@ class GPUBeamStageRunner:
                 self.worker.model.lm_head, decode_step, rows, top_k, transposed.shape[1], cols
             )
         order = plan.order() if plan is not None else None
-        slices = project_slices(hidden, transposed, buffer, order=order)
-        for index, (start, logits) in enumerate(slices):
-            stream_slice(
-                logits,
-                temperatures,
-                top_k,
-                scratch,
-                rows,
-                tile_offset=start // LOCAL_TILE_SIZE,
-                first=index == 0,
-                allow_inplace_flash=plan is not None and self._flash_temperature_ok,
-            )
-        repair_emit(rows, top_k, scratch, *candidates, counts)
+        select_projected_tiles(
+            hidden,
+            transposed,
+            buffer,
+            temperatures,
+            scratch,
+            candidates,
+            counts,
+            order=order,
+            allow_inplace_flash=plan is not None and self._flash_temperature_ok,
+        )
         if plan is not None and order is None:
             plan.observe(candidates[0], candidates[2])
 

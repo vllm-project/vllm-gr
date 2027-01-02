@@ -24,6 +24,20 @@ def test_flash_wide_capacity() -> None:
     assert mcap.flash_wide_logits_rows(176384, (), range(1, 257)) == 0
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_flash_kernel_index_bounds() -> None:
+    assert mcap.flash_shape_supported(512, 176384, 256)
+    assert mcap.flash_shape_supported(4096, 176384, 1024)
+    assert mcap.flash_shape_supported(8192, 262144, 2048)
+    assert not mcap.flash_shape_supported(8192, 262145, 2048)
+    assert not mcap.flash_shape_supported(0, 176384, 128)
+    assert not mcap.flash_shape_supported(65536, 16384, 128)
+    assert not mcap.flash_shape_supported(1024, 512, 1024)
+    assert mcap.flash_slice_supported(128, 1024)
+    assert not mcap.flash_slice_supported(128, 513)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.gpu_test  # type: ignore[misc]
