@@ -23,11 +23,14 @@ cover recurring batches where TND padding would exceed the KV bound.
 
 ### Example
 
-Save this example as `scenario.yaml`. It retains eight beams at the first
-step, four at the second and two at the third, and returns one result.
+Save this example as `scenario.yaml`. The native `attention-config` selects the
+`CUSTOM` Beam attention backend. The GR settings retain eight beams at the
+first step, four at the second and two at the third, and return one result.
 
 ```yaml
 max-model-len: 4096
+attention-config:
+  backend: CUSTOM
 gr:
   beam_width: [8, 4, 2]
   candidate_width: [8, 4, 2]
