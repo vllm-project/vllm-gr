@@ -25,7 +25,10 @@ if TYPE_CHECKING:
     from vllm.sampling_params import BeamSearchParams
     from vllm.v1.engine.llm_engine import LLMEngine
 
-    from vllm_gr.entrypoints.beam_search.protocol import BeamSearchFrontend
+    from vllm_gr.entrypoints.beam_search.protocol import (
+        BeamSearchFrontend,
+        ExcludedSids,
+    )
     from vllm_gr.outputs import CompactBeamSearchOutput
     from vllm_gr.user_kv import UserKVRef
 
@@ -154,6 +157,7 @@ class GRLLM(LLM):
         *,
         output_mode: Literal["full"] = "full",
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
+        excluded_sids: "ExcludedSids | None" = None,
     ) -> list["BeamSearchOutput"]: ...
 
     @overload
@@ -168,6 +172,7 @@ class GRLLM(LLM):
         *,
         output_mode: Literal["compact"],
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
+        excluded_sids: "ExcludedSids | None" = None,
     ) -> list["CompactBeamSearchOutput"]: ...
 
     def beam_search(
@@ -181,6 +186,7 @@ class GRLLM(LLM):
         *,
         output_mode: Literal["full", "compact"] = "full",
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
+        excluded_sids: "ExcludedSids | None" = None,
     ) -> list["BeamSearchOutput"] | list["CompactBeamSearchOutput"]:
         """Run persistent Beam Search, keeping upstream ``full`` output by default.
 
@@ -194,6 +200,9 @@ class GRLLM(LLM):
 
         With opt-in Ascend user-history residency, each entry in
         user_kv_refs belongs to the prompt at that index.
+
+        excluded_sids carries, per prompt, the SIDs (as token IDs) that must not be
+        returned for it; a missing or empty entry means no exclusions.
         """
         from vllm_gr.config.execution import require_beam_config
 
@@ -210,6 +219,7 @@ class GRLLM(LLM):
             output_mode=output_mode,
             trie_ids=trie_ids,
             user_kv_refs=user_kv_refs,
+            excluded_sids=excluded_sids,
         )
         return cast(
             list["BeamSearchOutput"] | list["CompactBeamSearchOutput"],
