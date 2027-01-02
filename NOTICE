@@ -91,6 +91,22 @@ is not changed by a source header:
 These notices concern the imported code and template; they do not
 grant rights to external evaluation datasets referenced by that code.
 
+MiniOneRec prompt and metric code
+--------------------------------------
+Upstream: https://github.com/AkaliKong/MiniOneRec
+Revision: 0cbd94de9ea58c59a6b05d4d1dbda7edf8d5b3b1
+Copyright contributors to the MiniOneRec project
+License: Apache License, Version 2.0 (see LICENSE)
+
+Local files adapted from MiniOneRec. Paths on the left are under
+benchmarks/minionerec/; paths on the right are upstream:
+  prompts.py          data.py (BaseDataset.generate_prompt,
+                      EvalSidDataset.get_history and pre, Tokenizer.encode)
+  ranking_metrics.py  calc.py
+
+These notices concern the adapted code; they do not grant rights to the
+Amazon review data or to model checkpoints used with that code.
+
 SMG gRPC schemas and generated bindings
 --------------------------------------
 Schema package: smg-grpc-proto==0.4.6
