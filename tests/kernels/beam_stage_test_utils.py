@@ -4,16 +4,26 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import torch
 
+from tests.constraints.test_multi_catalog import SIDS, make_tries
 from tests.constraints.test_table import make_table
-from tests.helpers.beam_requests import make_batch_request
-from tests.helpers.gr_config import engine_config, table_constraint, worker_config
+from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
+from tests.helpers.gr_config import (
+    engine_config,
+    table_constraint,
+    update_worker_config,
+    worker_config,
+)
 from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES, GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT
 from vllm_gr.constraints.loader import _upload_cuda_backend
@@ -192,14 +202,18 @@ def admission_worker(
     dtype: torch.dtype = torch.float16,
     *,
     max_rows: int = 4,
+    beam_width: int = 4,
+    top_k: int = 4,
+    table: Any = None,
 ) -> SimpleNamespace:
     device = torch.device("cuda", torch.accelerator.current_device_index())
-    backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=max_rows)
+    table = make_table() if table is None else table
+    backend, _ = _upload_cuda_backend(table, device=device, max_top_k=top_k, max_rows=max_rows)
     backend.mark_ready()
     workspace = BeamPostprocessWorkspace.allocate(
         max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
-        beam_width=4,
-        top_k=4,
+        beam_width=beam_width,
+        top_k=top_k,
         max_decode_steps=3,
         device=device,
         logits_dtype=dtype,
@@ -242,10 +256,10 @@ def admission_worker(
         vllm_config=worker_config(
             GRConfig(
                 deployment=DEFAULT_DEPLOYMENT,
-                beam_max_width=4,
+                beam_max_width=beam_width,
                 beam_max_decode_steps=3,
                 enable_short_suffix_attention=False,
-                beam_candidate_width=None,
+                beam_candidate_width=None if top_k == beam_width else top_k,
                 constraint=table_constraint(),
             ),
             SimpleNamespace(
@@ -290,3 +304,106 @@ def install_decode_model(
     worker._model_forward = lambda **kw: worker.model(
         input_ids=kw["input_ids"], positions=kw["positions"]
     )
+
+
+def root_dispatch(stage, roots, widths=None, factors=None, *, excludes=None, returns=2, **beam):
+    """One stage of a two-prompt session; ``beam`` overrides further Beam parameters."""
+    m = metadata(stage)
+    request = make_multi_batch_request()
+    params = msgspec.structs.replace(
+        m.beam_params, dynamic_beam_widths=widths, per_parent_beam_widths=factors, **beam
+    )
+    options = msgspec.structs.replace(m.output_options, num_return_sequences=returns)
+    lists = excludes or (None,) * len(roots)
+    items = tuple(
+        msgspec.structs.replace(
+            item, trie_id=root, excluded_sids=None if sids is None else np.array(sids, np.int32)
+        )
+        for item, root, sids in zip(request.items, roots, lists)
+    )
+    request = msgspec.structs.replace(
+        request, beam_params=params, output_options=options, items=items
+    )
+    lengths = tuple(len(item.request.prompt_token_ids) for item in request.items)
+    m = replace(
+        m,
+        beam_params=params,
+        output_options=options,
+        kv_blocks=((1,), (2,)),
+        request_ids=tuple(item.request.request_id for item in request.items),
+        num_prompt_tokens=sum(lengths),
+        num_prompt_tokens_by_request=lengths,
+        session_init=request if stage == 0 else None,
+    )
+    scheduled = dispatch(m)
+    scheduled.num_scheduled_tokens = {
+        req: lengths[i] if stage == 0 else 1 for i, req in enumerate(m.request_ids)
+    }
+    return scheduled
+
+
+def catalog_worker(base, *, graph=False, capture=False, table=None, beam_width=4, top_k=4):
+    """A two-prompt Beam worker over ``table`` (both toy catalogs) whose model emits ``base``."""
+    from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+        capture_multibatch_forward,
+    )
+
+    # Retire cyclic graph owners before a new capture can allocate and trigger GC.
+    # Destroying a previous CUDAGraph during capture invalidates the active stream.
+    gc.collect()
+    worker = admission_worker(
+        max_rows=2 * beam_width,
+        beam_width=beam_width,
+        top_k=top_k,
+        table=make_tries() if table is None else table,
+    )
+    worker.model_config.enforce_eager = not graph
+    update_worker_config(worker, beam_graph_enabled=graph)
+    base = base.to(worker.device)
+    install_decode_model(worker, lambda ids, positions: base.expand(ids.numel(), -1).contiguous())
+    if capture:
+        # V2 publishes fixed-width Decode graphs only through startup capture,
+        # which must fit the backend capacity: B * W <= max_rows.
+        deployment = GRConfig.from_vllm_config(worker.vllm_config).deployment
+        update_worker_config(worker, deployment=replace(deployment, beam_batch_sizes=(2,)))
+        update_worker_config(worker, beam_worker_decision=True)
+        assert capture_multibatch_forward(worker, allow_eager_fallback=False)
+    return worker
+
+
+def expected_beams(
+    roots, base, widths=None, factors=None, *, excludes=None, catalogs=SIDS, width=4, offset=0
+):
+    """Beam over each prompt's catalog from full-window log-probabilities of ``base``.
+
+    A prompt's banned SIDs never enter step 2, and nothing pads a short result.
+    """
+    scores = base.float().log_softmax(-1).cpu().tolist()
+    expected = []
+    for root, banned in zip(roots, excludes or (None,) * len(roots)):
+        beams: list[tuple[tuple[int, ...], float]] = [((), 0.0)]
+        for stage in range(3):
+            choices = []
+            for prefix, score in beams:
+                children = {
+                    sid[stage]
+                    for sid in catalogs[root]
+                    if sid[:stage] == prefix and (stage < 2 or sid not in (banned or ()))
+                }
+                ranked = sorted(children, key=lambda token: scores[token - offset], reverse=True)
+                for token in ranked[: None if factors is None else factors[stage]]:
+                    total = torch.tensor(score, dtype=torch.float32) + scores[token - offset]
+                    choices.append((prefix + (token,), float(total)))
+            kept = width if widths is None else widths[stage]
+            beams = sorted(choices, key=lambda entry: -entry[1])[:kept]
+        expected.append(beams)
+    return expected
+
+
+def prefill_with(base):
+    """The native Prefill forward of a model that emits ``base`` for both prompts."""
+
+    def prefill(worker, scheduled):
+        worker.execute_model_state = v2_prefill_state(scheduled, base.repeat(2, 1))
+
+    return prefill

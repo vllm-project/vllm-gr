@@ -19,7 +19,9 @@ from vllm.exceptions import (
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_gr.config.execution import require_beam_config
+from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
 from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
+from vllm_gr.entrypoints.beam_search.input_processor import normalize_excluded_sids
 from vllm_gr.entrypoints.beam_search.request_params import apply_beam_request_defaults
 from vllm_gr.sampling_params import BeamSearchParams
 from vllm_gr.v1.beam.admission import (
@@ -30,6 +32,7 @@ from vllm_gr.v1.beam.admission import (
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     BEAM_BATCH_PROTOCOL_VERSION,
+    EMPTIED_PROMPT_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchItem,
     BeamBatchParams,
@@ -74,6 +77,37 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             # This still copies into NumPy-owned storage, unlike the binary view.
             tokens = np.asarray(tokenized.input_ids, dtype=np.int64)
         return tokens
+
+    async def GetServerInfo(self, request, context):
+        """Add the SID length of ``excluded_sids``, or 0, to the upstream server info."""
+        info = pb.GetServerInfoResponse.FromString(
+            (await super().GetServerInfo(request, context)).SerializeToString()
+        )
+        # Only the published limits count, so a server without GR still answers.
+        config = self.engine.vllm_config
+        additional = getattr(config, "additional_config", None)
+        if isinstance(additional, dict) and "vllm_gr_limits" in additional:
+            if beam_limits(config).supports_sid_exclusions:
+                info.excluded_sid_length = CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        return info
+
+    def decode_excluded_sids(self, message, index, config):
+        """Read one prompt's SIDs, then check them the way HTTP and offline requests are."""
+        raw = message.excluded_sids_i32_le
+        if not raw:
+            return None
+        sid_length = CONSTRAINT_TABLE_MAX_DECODE_STEPS
+        if len(raw) % (4 * sid_length):
+            raise ValueError(
+                f"excluded_sids_i32_le of prompt {index} has {len(raw)} bytes; "
+                f"each SID needs {4 * sid_length} ({sid_length} int32 tokens)"
+            )
+        return normalize_excluded_sids(
+            np.frombuffer(raw, dtype="<i4").reshape(-1, sid_length),
+            prompt_index=index,
+            supported=beam_limits(config).supports_sid_exclusions,
+            vocab_size=self.engine.model_config.get_vocab_size(),
+        )
 
     def build_batch(self, messages):
         if not messages:
@@ -188,6 +222,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
                 BeamBatchItem(
                     item_index=index,
                     trie_id=message.trie_id,
+                    excluded_sids=self.decode_excluded_sids(message, index, config),
                     request=BeamEngineCoreRequest(
                         request_id=batch_id if index == 0 else f"{batch_id}-{index}",
                         external_req_id=identity,
@@ -330,6 +365,7 @@ class BeamVllmEngineServicer(VllmEngineServicer):
             if result.failure is not None:
                 status = {
                     ADMISSION_REJECTED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
+                    EMPTIED_PROMPT_CODE: grpc.StatusCode.INVALID_ARGUMENT,
                     PREFILL_BUDGET_EXCEEDED_CODE: grpc.StatusCode.INVALID_ARGUMENT,
                     "engine_paused": grpc.StatusCode.UNAVAILABLE,
                 }.get(result.failure.code, grpc.StatusCode.INTERNAL)

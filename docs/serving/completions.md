@@ -40,10 +40,38 @@ curl --fail-with-body http://127.0.0.1:8000/v1/completions \
 | `max_tokens` | Token budget. For this catalog, five covers the two boundary markers and three generated SID components. |
 | `vllm_xargs.begin_token`, `vllm_xargs.end_token` | SID boundary markers used for this request |
 | `vllm_xargs.result_width` | Optional number of candidates to return, up to the final retained width |
+| `vllm_xargs.excluded_sids` | Optional SIDs to keep out of the results: one list of three-token SIDs per prompt |
 
 See [Beam settings](../configuration/README.md#beam-settings) for deployment
 capacity, dynamic width schedules, and the relationship between request
 width and returned candidates.
+
+To keep SIDs out of the results, add `excluded_sids` to `vllm_xargs` with one
+list per prompt, also for a single prompt. Each SID is three global token IDs.
+The server needs CUDA, a constraint table and `gr.enable_sid_exclusions: true`;
+otherwise the request is refused with a 400.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "onerec",
+    "prompt": "Recommend the next video.",
+    "use_beam_search": true,
+    "n": 128,
+    "temperature": 0.0,
+    "max_tokens": 5,
+    "ignore_eos": true,
+    "vllm_xargs": {
+      "begin_token": "<|sid_begin|>",
+      "end_token": "<|sid_end|>",
+      "excluded_sids": [[[152015, 166427, 173656], [152015, 166427, 168070]]]
+    }
+  }'
+```
+
+See [Excluding SIDs per prompt](../configuration/constraint_tables.md#excluding-sids-per-prompt)
+for the rules and errors.
 
 ## Response
 
@@ -130,8 +158,9 @@ Here choices 0 and 1 belong to the first prompt, and 2 and 3 to the second.
 The default JSON does not expose a per-candidate cumulative Beam score.
 
 The returned count can be smaller than the requested result width, for
-example with a small catalog. The response provides neither a `prompt_index`
-field nor per-prompt candidate counts. Do not split choices by HTTP `n`:
+example with a small catalog or with `excluded_sids`. The response provides
+neither a `prompt_index` field nor per-prompt candidate counts. Do not split
+choices by HTTP `n`:
 it is the Beam search width, and even `result_width` is only an upper bound.
 When counts can vary and input attribution is required, send one prompt per
 HTTP request and retain its application ID, or use the
