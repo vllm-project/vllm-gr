@@ -34,7 +34,7 @@ steps:
       VLLM_GR_NPU_PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
     command: bash .buildkite/common/scripts/build-ci-image.sh npu
 
-  # Collect a candidate separately until the pool's exact GPU profile is reviewed.
+  # Collect a candidate without running the required Ready comparison.
   - label: "Beam Search H100 calibration"
     key: beam-h100-calibration
     if: 'build.env("VLLM_GR_CALIBRATE_H100") == "1"'

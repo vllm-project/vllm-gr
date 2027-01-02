@@ -196,7 +196,7 @@ def test_cuda_ready_keeps_latency_and_one_prompt_parity() -> None:
     beam = jobs["beam-v1-performance"]
     assert "test_beam_v1_performance_gpu.py" in beam["command"]
     assert beam["command"].endswith("::test_beam_v1_performance")
-    assert beam["mirror_hardwares"] == "l4_1"
+    assert beam["mirror_hardwares"] == "h100_1"
     assert not beam.get("soft_fail")
     assert "V1_PERF_BASELINE_FILE" not in beam["env"]
     assert jobs["l2-decode-benchmark"]["mirror_hardwares"] == "l4_1"

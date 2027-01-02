@@ -319,15 +319,20 @@ def test_driver_version_is_provenance_and_gpu_model_remains_blocking(tmp_path: P
 
 def test_checked_in_beam_profiles_compare_all_nine_metrics(tmp_path: Path) -> None:
     path = baseline_helpers.get_baseline_path("beam_v1_performance.json")
-    # NPU workload preparation always needs L4, including after H100 acceptance.
-    devices = {"NVIDIA L4", *read_json(path).get("hardware_baselines", {})}
+    # CUDA Ready runs on H100. NPU workload preparation still reads the L4 profile.
+    devices = read_json(path)["hardware_baselines"]
+    assert {"NVIDIA L4", "NVIDIA H100 80GB HBM3"} <= devices.keys()
     result = tmp_path / "measured.json"
     for device in devices:
         profile = load_baseline(path, accelerator=device)
-        write_json(result, make_baseline(profile["calibration"]["measurements"][0]))
-        report = compare_performance_baseline(path, result)
-        assert report["complete"] and report["baseline_hardware"] == device
-        assert len(report["rows"]) == 9
+        for measurement in profile["calibration"]["measurements"]:
+            write_json(result, make_baseline(measurement))
+            report = compare_performance_baseline(path, result)
+            assert report["complete"] and report["baseline_hardware"] == device
+            assert len(report["rows"]) == 9
+            assert not report["failures"]
+            if device == "NVIDIA H100 80GB HBM3":
+                assert all(row["max_regression_percent"] == 3.0 for row in report["rows"])
 
 
 def test_h100_calibration_publishes_only_a_candidate(
@@ -345,7 +350,7 @@ def test_h100_calibration_publishes_only_a_candidate(
     (recording / "gpu.csv").write_text(f"name\n{device}\n", encoding="utf-8")
     output = tmp_path / "calibration"
     monkeypatch.setenv("V1_PERF_H100_OUTPUT_DIR", str(output))
-    compare = Mock(side_effect=AssertionError("Calibration must not compare against L4"))
+    compare = Mock(side_effect=AssertionError("Calibration must skip baseline comparison"))
     monkeypatch.setattr(benchmark, "compare_performance_baseline", compare)
     benchmark.test_beam_h100_calibration(tmp_path)
     compare.assert_not_called()
@@ -354,7 +359,7 @@ def test_h100_calibration_publishes_only_a_candidate(
     assert len(candidate["calibration"]["measurements"]) == 4
     assert candidate["reference"]["settings"]["batch_sizes"] == [1, 2, 4]
 
-    # Exercise future profile selection without accepting synthetic H100 timings.
+    # Exercise profile selection with a temporary H100 candidate.
     l4 = load_baseline(
         baseline_helpers.get_baseline_path(benchmark.BASELINE_FILENAME), accelerator="NVIDIA L4"
     )
