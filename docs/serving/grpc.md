@@ -6,6 +6,10 @@ and cumulative scores directly. The server skips tokenizer text decoding.
 For text prompts and server-side completion text, use
 [`POST /v1/completions`](completions.md).
 
+To exclude SIDs per prompt, pass
+[`excluded_sids`](../configuration/constraint_tables.md#excluding-sids-per-prompt)
+to HTTP completions or offline `beam_search`. The gRPC API does not accept this field.
+
 ## Where Beam text is decoded
 
 | Path | Output handling |

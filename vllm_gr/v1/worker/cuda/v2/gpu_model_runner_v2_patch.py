@@ -17,6 +17,8 @@ from typing import Any
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.constraints.sid_lookup import AbsentSidLog
+from vllm_gr.v1.beam.admission import beam_limits
 from vllm_gr.v1.worker import gr_execution, gr_gc
 from vllm_gr.v1.worker.cuda.v2 import gpu_model_runner_v2_resources as v2_resources
 from vllm_gr.v1.worker.gr_context import (
@@ -75,6 +77,19 @@ def _warmup_constraint_backend(runner: Any, backend: Any) -> None:
         head_dtype = getattr(runner.model_config, "head_dtype", None)
         if head_dtype is not None and head_dtype != runner.model_config.dtype:
             backend.warmup_stage_topk(head_dtype)
+        if beam_limits(runner.vllm_config).supports_sid_exclusions:
+            backend.absent_sids = _absent_sid_log(backend)
+
+
+def _absent_sid_log(backend: Any) -> AbsentSidLog | None:
+    """Read the step-2 table back once per load or reload: 8 host bytes per catalog SID."""
+    _, _, _, pair_keys, offsets, children = backend.tables()
+    metadata = backend.info.table_metadata
+    return AbsentSidLog.build(
+        *(tensor.cpu().numpy() for tensor in (pair_keys, offsets, children)),
+        vocab_size=metadata.vocab_size,
+        trie_count=metadata.trie_count,
+    )
 
 
 def make_patched_execute_model_v2(

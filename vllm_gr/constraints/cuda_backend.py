@@ -23,6 +23,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.readiness import ReadinessCase, run_device_readiness
+from vllm_gr.constraints.sid_lookup import AbsentSidLog
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
@@ -59,6 +60,7 @@ class CUDAConstraintBackend:
         "_prefix2_value_offsets",
         "_prefix2_values",
         "_state",
+        "absent_sids",
         "vocab_slice",
     )
 
@@ -95,6 +97,8 @@ class CUDAConstraintBackend:
         self._prefix2_values: torch.Tensor | None = prefix2_values
         self._info = info
         self.vocab_slice = vocab_slice
+        #: Set by the runner when requests may carry ``excluded_sids``.
+        self.absent_sids: AbsentSidLog | None = None
         self._state = _BackendState.INITIALIZING
 
     @property
@@ -127,6 +131,21 @@ class CUDAConstraintBackend:
     @property
     def projected_vocab_window(self) -> tuple[int, int]:
         return self.vocab_slice or (0, self.info.table_metadata.vocab_size)
+
+    def logits_vocab_offset(self, cols: int) -> int:
+        """Global token ID of logits column 0: full-table logits or the configured slice."""
+        table_vocab_size = self._info.table_metadata.vocab_size
+        if cols == table_vocab_size:
+            return 0
+        offset, slice_size = self.vocab_slice or (None, None)
+        if offset is None or slice_size is None or cols != slice_size:
+            raise ValueError(
+                f"CUDA constraint logits vocab {cols} does not match "
+                f"table vocab_size {table_vocab_size} or the configured vocabulary slice"
+            )
+        if offset < 0 or offset + slice_size > table_vocab_size:
+            raise ValueError("configured CUDA vocabulary slice is outside table vocabulary")
+        return offset
 
     def candidate_capacity(self, top_k: int) -> int:
         """Power-of-two capacity covering each row's maximum legal fanout."""
@@ -163,25 +182,13 @@ class CUDAConstraintBackend:
         build_output: bool = True,
     ) -> ConstraintOutput | None:
         table_vocab_size = self._info.table_metadata.vocab_size
-        vocab_offset = 0
-        expected_logits_vocab_size = table_vocab_size
-        if logits.shape[1] != table_vocab_size:
-            offset, slice_size = self.vocab_slice or (None, None)
-            if offset is None or slice_size is None or logits.shape[1] != slice_size:
-                raise ValueError(
-                    f"CUDA constraint logits vocab {logits.shape[1]} does not match "
-                    f"table vocab_size {table_vocab_size} or the configured vocabulary slice"
-                )
-            if offset < 0 or offset + slice_size > table_vocab_size:
-                raise ValueError("configured CUDA vocabulary slice is outside table vocabulary")
-            vocab_offset = offset
-            expected_logits_vocab_size = slice_size
+        vocab_offset = self.logits_vocab_offset(logits.shape[1])
         if validate:
             validate_select_inputs(
                 logits,
                 metadata,
                 self._info,
-                expected_logits_vocab_size=expected_logits_vocab_size,
+                expected_logits_vocab_size=logits.shape[1],
             )
             if logits.device.type != "cuda":
                 raise ValueError(
@@ -460,6 +467,7 @@ class CUDAConstraintBackend:
         self._prefix1_pair_keys = None
         self._prefix2_value_offsets = None
         self._prefix2_values = None
+        self.absent_sids = None
         self._state = _BackendState.CLOSED
 
 
