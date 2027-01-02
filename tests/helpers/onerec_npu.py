@@ -21,7 +21,7 @@ END_TOKEN = "<|sid_end|>"
 
 def prompt_tokens(tokenizer: Any, length: int) -> list[int]:
     source_path = TESTS_DIR / "resources/single_one_rec_prompt.txt"
-    source = tokenizer.encode(source_path.read_text(), add_special_tokens=False)
+    source = tokenizer.encode(source_path.read_text(encoding="utf-8"), add_special_tokens=False)
     newline = tokenizer.encode("\n", add_special_tokens=False)
     assert len(newline) == 1
     if len(source) >= length:
@@ -72,6 +72,8 @@ def assert_public_outputs(
     outputs: list[Any],
     legal: set[tuple[int, int, int]],
     steps: int,
+    *,
+    beam_width: int = BEAM_WIDTH,
 ) -> None:
     begin = int(tokenizer.convert_tokens_to_ids(BEGIN_TOKEN))
     end = int(tokenizer.convert_tokens_to_ids(END_TOKEN))
@@ -79,7 +81,7 @@ def assert_public_outputs(
 
     assert len(outputs) == len(prompts)
     for prompt, output in zip(prompts, outputs, strict=True):
-        assert len(output.sequences) == BEAM_WIDTH
+        assert len(output.sequences) == beam_width
         scores = []
         generated = []
         for sequence in output.sequences:
@@ -99,7 +101,7 @@ def assert_public_outputs(
             scores.append(float(sequence.cum_logprob))
             generated.append(semantic)
         assert all(left >= right for left, right in zip(scores, scores[1:]))
-        assert len(set(generated)) == BEAM_WIDTH
+        assert len(set(generated)) == beam_width
 
 
 def assert_batch_equal(reference: list[Any], candidate: list[Any], label: str) -> None:

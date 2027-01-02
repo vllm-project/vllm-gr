@@ -19,15 +19,26 @@ def read_execution_options(config):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
-    if not isinstance(options, Mapping) or options.keys() - {
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    supported = {"enable_static_kernel", "enable_super_kernel", "enable_bsnd_last_row"}
+    if not isinstance(options, Mapping) or options.keys() - supported:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in options:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     return options
+
+
+def use_bsnd_last_row(gr, options, *, constrained, offline) -> bool:
+    """Admit only the offline Beam workload validated for this projection."""
+    return bool(
+        options.get("enable_bsnd_last_row")
+        and constrained
+        and offline
+        and not gr.user_kv.enabled
+        and gr.deployment.prefix_policy == "off"
+        and gr.beam_max_width == 128
+        and gr.beam_max_decode_steps == 3
+    )
 
 
 def validate_constraint_backend(*, device, dtype, max_top_k):

@@ -15,7 +15,8 @@ import torch
 from ..attention.metadata import AscendAttentionMetadata, BeamDecodeMetadata
 from ..beam.state import PackedSuffixKV
 from ..ops import use_offline_prefill
-from . import _cleanup_on_graph_error
+from . import SelectedRows, _cleanup_on_graph_error
+from .bsnd_last_row import BSND_KEY, LAST_ROW_KEY, exact_last_row
 from .decode import DecodeGraph, DecodeGraphMixin, PiecewiseDecode
 from .prefill import PrefillGraph, PrefillGraphMixin, parse_bsnd_specs
 
@@ -63,6 +64,7 @@ class GraphSettings:
     user_kv_max_blocks: int
     prefix_caching: bool
     piecewise_supported: Callable[[], bool]
+    bsnd_last_row: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +123,14 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         else:
             self.buckets = ()
             self.bsnd_specs = ()
+        self.last_row_enabled = bool(
+            settings.bsnd_last_row
+            and options.get("enable_bsnd_last_row")
+            and BSND_KEY[1:] in self.bsnd_specs
+            and not options.get("enable_static_kernel")
+            and not options.get("enable_super_kernel")
+        )
+        self.last_row_replays = 0
         self.cols = (max_context + 127) // 128
         self.cached_specs = self._cached_prefill_shapes(config)
         # Native ScatterPaKvCache needs a unique, nonnegative slot per row.
@@ -330,6 +340,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         if getattr(self.runner, "offline_prefill", False):
             factors["offline_prefill"] = "a2_tnd_v2"
             factors["offline_gmm"] = getattr(self.runner, "offline_gmm", False)
+        if self.last_row_enabled:
+            factors["bsnd_last_row"] = True
         return factors
 
     def _has_graph_resources(self) -> bool:
@@ -394,6 +406,11 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
     def repeat_groups(self):
         return {shape: route.anchor for shape, route in self.repeat_routes.items()}
 
+    @property
+    def last_row_ready(self) -> bool:
+        entry = self.prefill.get(LAST_ROW_KEY)
+        return entry is not None and entry.ready
+
     @torch.inference_mode()
     def capture_startup(self, *, startup_routes=None):
         if self.captured:
@@ -419,6 +436,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self._capture_piecewise_decode()
         for total, batch in self.bsnd_specs:
             self._capture_prefill("BSND", total, batch)
+        if self.last_row_enabled:
+            self._capture_last_row()
         # TND replays are serialized on the serving stream. Capture the largest
         # bucket first so smaller graphs can reuse its fixed-address FIA scratch.
         shared_workspaces: list[torch.Tensor] = []
@@ -533,7 +552,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
     def _capture(self, entry, metadata: AscendAttentionMetadata | BeamDecodeMetadata):
         assert self.capture_stream is not None
 
-        def forward():
+        def run():
             # Use optimized FX fragments for warmup and FULL capture, except
             # for BNSD which must preserve the eager fallback's model path.
             compiled = not (isinstance(entry, PrefillGraph) and entry.layout == "BNSD")
@@ -548,6 +567,12 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
                 )
             finally:
                 use_offline_prefill.reset(token)
+
+        def forward():
+            if isinstance(entry, PrefillGraph) and entry.last_row is not None:
+                with entry.last_row.activate():
+                    return run()
+            return run()
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
@@ -623,7 +648,16 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             forward()
 
     @torch.inference_mode()
-    def replay(self, ids, positions, metadata, *, user_kv_prefill=None, require_full_decode=False):
+    def replay(
+        self,
+        ids,
+        positions,
+        metadata,
+        *,
+        user_kv_prefill=None,
+        require_full_decode=False,
+        logits_indices=None,
+    ):
         if self._task_update_error is not None:
             raise RuntimeError(
                 "ACL Graph task update failed; restart the worker"
@@ -646,6 +680,18 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             if hidden is None and not require_full_decode:
                 self.decode_fallbacks += 1
             return hidden
+        if (
+            logits_indices is not None
+            and self.last_row_enabled
+            and user_kv_prefill is None
+            and not require_full_decode
+            and exact_last_row(ids, positions, metadata, logits_indices)
+            and self.last_row_ready
+        ):
+            compact = self.prefill[LAST_ROW_KEY]
+            hidden = self._replay_bsnd(compact, ids, positions, metadata, [compact.capacity])
+            self.last_row_replays += 1
+            return SelectedRows(hidden)
         return self._replay_prefill(ids, positions, metadata, user_kv_prefill=user_kv_prefill)
 
     def status(self):
@@ -665,7 +711,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         prefill_shapes = sorted(
             ("BNSD", entry.capacity, entry.batch) if shape[0] == "BNSD" else shape
             for shape, entry in self.prefill.items()
-            if entry.ready
+            if entry.ready and shape != LAST_ROW_KEY
         )
         status = {
             "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
@@ -694,6 +740,14 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if getattr(self, "options", {}).get("enable_bsnd_last_row"):
+            entry = self.prefill.get(LAST_ROW_KEY)
+            plan = entry.last_row if entry is not None else None
+            status.update(
+                bsnd_last_row_ready=self.last_row_ready,
+                bsnd_last_row_qualified=plan.qualified if plan is not None else 0,
+                bsnd_last_row_replays=self.last_row_replays,
+            )
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise import piecewise_capture_count, piecewise_fragment_replays
 

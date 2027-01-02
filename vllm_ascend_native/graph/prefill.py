@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,13 @@ import torch
 
 from ..attention.metadata import AscendMetadataBuilder
 from . import _cleanup_on_graph_error
+from .bsnd_last_row import (
+    BSND_KEY,
+    LAST_ROW_KEY,
+    LastRowCapture,
+    plan_last_row,
+    qualify_last_row,
+)
 from .tensor_binding import graph_tensor_binding
 
 if TYPE_CHECKING:
@@ -19,6 +27,9 @@ if TYPE_CHECKING:
     from ..attention.kv_cache import PagedKVCache
     from ..worker.model_runner import AscendModelRunner
     from .manager import RepeatRoute
+
+
+logger = logging.getLogger(__name__)
 
 
 def padded_tnd_lengths(query_starts, seq_lens, bucket):
@@ -66,6 +77,7 @@ class PrefillGraph:
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
     zero_cache: PagedKVCache | None = field(default=None, repr=False)
+    last_row: LastRowCapture | None = None
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -73,7 +85,11 @@ class PrefillGraph:
         return (
             self.graph is not None
             and self.output is not None
-            and (self.layout != "BSND" or self.compact is not None)
+            and (
+                self.layout != "BSND"
+                or self.compact is not None
+                or (self.last_row is not None and self.last_row.ready)
+            )
         )
 
     def fia(self, kwargs, output):
@@ -133,6 +149,8 @@ class PrefillGraph:
             self._last_update_signature = None
         else:
             operation(**args)
+        if self.last_row is not None:
+            self.last_row.note_attention(output)
 
     def update(self, stream, q_ends, kv_lens, block_table):
         import torch_npu
@@ -186,7 +204,31 @@ class PrefillGraphMixin:
 
         def _capture(self, entry, metadata): ...
 
-    def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None, repeat_full=None):
+    def _capture_last_row(self):
+        full = self.prefill[BSND_KEY]
+        if (
+            not full.ready
+            or not isinstance(full.output, torch.Tensor)
+            or full.output.shape != (1024, 2048)
+            or full.output.dtype != torch.bfloat16
+        ):
+            return
+        plan = plan_last_row(self.runner)
+        if plan is None:
+            return
+        self._capture_prefill(*BSND_KEY, last_row=plan)
+        compact = self.prefill[LAST_ROW_KEY]
+        vocab = self.runner.vllm_config.model_config.get_vocab_size()
+        if not qualify_last_row(full, compact, vocab):
+            self.runner.synchronize()
+            assert compact.graph is not None
+            compact.graph.reset()
+            del self.prefill[LAST_ROW_KEY]
+            logger.warning("BSND last-row qualification failed, keeping the full Prefill graph")
+
+    def _capture_prefill(
+        self, layout, total, batch, *, shared_workspaces=None, repeat_full=None, last_row=None
+    ):
         cache = self.runner.kv_cache
         assert cache is not None
         if self.use_zero_page:
@@ -212,6 +254,7 @@ class PrefillGraphMixin:
             table,
             self.max_kvlen,
             shared_workspaces=shared_workspaces,
+            last_row=last_row,
         )
         lengths = [total // batch + (i < total % batch) for i in range(batch)]
         starts = [0]
@@ -247,9 +290,11 @@ class PrefillGraphMixin:
             if repeat_full
             else (layout, total, batch if layout == "BSND" else 0)
         )
+        if last_row is not None:
+            key = LAST_ROW_KEY
         self.prefill[key] = entry
         self._capture(entry, metadata)
-        if layout == "BSND":
+        if layout == "BSND" and last_row is None:
             entry.compact = torch.empty_like(entry.output)
 
     def _capture_cached_prefill(self, starts, lengths):

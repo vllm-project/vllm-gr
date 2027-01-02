@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from ..attention.kv_cache import PagedKVCache
+from ..graph import SelectedRows
 from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
 from ..models import is_qwen2_causal_lm
 from .input_batch import (
@@ -337,6 +338,7 @@ class AscendModelRunner:
             # Projection plans are qualified against real weights at capture.
             if not (
                 qualified
+                or getattr(graphs, "last_row_ready", False)
                 or options.get("enable_static_kernel")
                 or options.get("enable_super_kernel")
             ):
@@ -565,7 +567,10 @@ class AscendModelRunner:
                     metadata,
                     user_kv_prefill=user_kv_prefill,
                     require_full_decode=require_full_decode,
+                    logits_indices=logits_indices,
                 )
+                if isinstance(hidden, SelectedRows):
+                    hidden, indices = hidden.hidden, None
             if hidden is None:
                 if user_kv_prefill is not None:
                     raise self._replay_error("user_kv requires a live exact TND Prefill graph")

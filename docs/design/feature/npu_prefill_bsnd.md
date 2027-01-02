@@ -84,6 +84,32 @@ or an absent key disables BSND; YAML `null` is rejected. Shapes are parsed and
 validated when the Ascend V2 graph manager initializes, so invalid shapes fail
 initialization only when `gr.prefill_graph_enabled` is true.
 
+## Last-row projection
+
+The [Ascend 950 opt-in](../../configuration/README.md#last-row-bsnd-prefill-on-ascend-950)
+retains the complete BSND graph. Immediately after ordinary BSND capture,
+the worker attempts a second capture for one prompt of 1,024 tokens. It narrows
+the last attention output and residual only when the terminal dynamic
+compiler fragment accepts both row counts and matches the loaded weights.
+It leaves all KV writes intact. TND capture order and workspace reuse are
+unchanged.
+
+Qualification replays both graphs on private scratch pages with the same
+nonuniform token IDs and increasing positions, then changes the final ID
+and repeats. The full graph must distinguish the first and last rows and
+produce a different final row on the second input. Both compact outputs
+must be finite and match the respective final rows bit for bit. A failed
+comparison discards the candidate. Device and capture errors propagate.
+The memory probe includes the extra capture, and the resolved opt-in is
+part of the startup plan fingerprint. A retained graph needs fresh
+qualification after weight reload, even when parameter addresses are stable.
+
+With the option enabled, graph status reports `bsnd_last_row_ready`,
+`bsnd_last_row_qualified` (two successful probes for the retained graph)
+and `bsnd_last_row_replays`. The last counter is a subset of BSND replays
+and excludes startup probes. The graph manager marks an already selected
+result so the runner applies logits indices exactly once.
+
 ## Exact graphs for cached suffixes
 
 For frequent Prefix Cache hits that fall back to eager execution, native

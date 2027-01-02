@@ -349,6 +349,33 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Last-row BSND Prefill on Ascend 950
+
+For offline, table-constrained Beam Search on Ascend 950 (A5), the engine
+can capture a second BSND graph that computes the final attention output
+projection, feed-forward network and normalization for the last row only.
+All attention layers still process the full prompt and populate the Decode KV
+cache. The boolean `additional_config.ascend_gr.enable_bsnd_last_row` defaults
+to `false`. To opt in, add these settings to a compatible configuration:
+
+```yaml
+enable_prefix_caching: false
+additional_config:
+  ascend_gr:
+    enable_bsnd_last_row: true
+gr:
+  prefill_graph_enabled: true
+  npu_bsnd_capture_specs: "1024,1"
+```
+
+Include 1,024 in the Prefill token buckets and 1 in the Beam batch sizes.
+The validated workload uses a single-rank BF16 Qwen3 decoder with 28 layers,
+hidden size 2,048, maximum Beam width 128 and three decision stages. Prefix
+caching, User-history KV, LoRA, speculative decoding, Static Kernel and
+SuperKernel must be off. Only a complete, single 1,024-token prompt requesting
+the final logits row can use the extra graph. Other requests retain the normal
+[Prefill dispatch](../design/feature/npu_prefill_bsnd.md#last-row-projection).
+
 ### xLLM fixed-width Beam decision
 
 Ascend Beam Decode always uses ops-rec XAttention. After the forward pass,

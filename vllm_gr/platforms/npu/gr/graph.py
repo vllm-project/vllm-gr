@@ -14,7 +14,7 @@ from vllm_gr.engine.startup import building_offline_llm
 from vllm_gr.models import projection_capabilities
 from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
-from .options import beam_capacity
+from .options import beam_capacity, use_bsnd_last_row
 from .runtime import use_offline_beam_kernels
 
 
@@ -22,6 +22,7 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
+    offline = building_offline_llm()
     settings = GraphSettings(
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
         batch_sizes=deployment.beam_batch_sizes,
@@ -39,12 +40,13 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
             map(parse_cached_prefill_spec, deployment.npu_cached_prefill_specs or ())
         ),
         generation=CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1,
-        offline=building_offline_llm(),
+        offline=offline,
         offline_beam=use_offline_beam_kernels(config),
         user_kv=gr.user_kv.enabled,
         repeat_prefill_shapes=gr.user_kv.repeat_prefill_shapes,
         user_kv_max_blocks=gr.user_kv.max_blocks or 0,
         prefix_caching=deployment.prefix_policy != "off",
         piecewise_supported=lambda: projection_capabilities(runner.get_model()).piecewise_capture,
+        bsnd_last_row=use_bsnd_last_row(gr, options, constrained=constrained, offline=offline),
     )
     return AscendGraphManager(runner, settings, options, constrained=constrained)

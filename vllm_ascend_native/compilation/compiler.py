@@ -168,6 +168,11 @@ class AscendCompiler(CompilerInterface):
             )
         }
         self._options = compiler_options(vllm_config)
+        options = (getattr(vllm_config, "additional_config", None) or {}).get("ascend_gr", {})
+        self._bsnd_last_row = options.get("enable_bsnd_last_row", False)
+        if self._bsnd_last_row:
+            source = Path(__file__).parents[1] / "graph/bsnd_last_row.py"
+            fusion_sources[source.name] = hashlib.sha256(source.read_bytes()).hexdigest()
         return {
             "torch_npu": torch_npu.__version__,
             "triton_ascend": _triton_ascend_version(),
@@ -194,4 +199,9 @@ class AscendCompiler(CompilerInterface):
         graph.meta = original.meta.copy()
         example_inputs = _normalize_inputs(example_inputs, compile_range)
         backend = npugraph_ex.get_npu_backend(compiler_config=config)
-        return _tuple_backend(graph, example_inputs, backend), None
+        runnable = _tuple_backend(graph, example_inputs, backend)
+        if getattr(self, "_bsnd_last_row", False):
+            from ..graph.bsnd_last_row import wrap_last_row
+
+            runnable = wrap_last_row(runnable, example_inputs, compile_range)
+        return runnable, None
