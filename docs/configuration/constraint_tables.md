@@ -128,6 +128,51 @@ Both `full` and `compact` return results in prompt order. Keep the input ID
 list if the caller needs the catalog for each result. The public output has
 no `trie_id` field.
 
+### Per-request OneRec allowlists (experimental, local CUDA only)
+
+Use the Python offline Beam API with one nonempty group per prompt.
+Each triple contains **ordinary component numbers** in `[0, 8192)`.
+For example, `(3, 7, 9)` selects the tokenizer symbols `<s_a_3>`,
+`<s_b_7>`, `<s_c_9>`. Do not pass tokenizer IDs. Duplicates are harmless.
+
+```python
+# llm has the worker extension and table configuration described below.
+outputs = llm.beam_search(
+    [prompt_a, prompt_b],
+    params,
+    allowed_sids=[[(3, 7, 9), (3, 7, 9)], [(3, 7, 10)]],
+)
+```
+
+Alternatively, pass `vllm_gr.constraints.sid_allowlist.PackedSIDs(values, offsets)`.
+Use contiguous host NumPy int32 arrays shaped `[N, 3]` and `[B + 1]`.
+Offsets start at zero, strictly increase and end at N. Keep the arrays
+unchanged during the call. The batch limits are 32 prompts and 1,048,576
+rows before deduplication. Empty groups are rejected. Omit `trie_ids`.
+
+Configure one local CUDA worker with
+`worker_extension_cls="vllm_gr.constraints.async_sid.PackedSIDWorkerExtension"`,
+`head_slice=0`, eager Prefill and exactly three semantic decode steps.
+The startup multi-Trie must cover all OneRec component token IDs in its
+projected window, have at least two roots and cover the batch size. The
+model vocabulary must fit in 18 bits. Keep the startup table fixed.
+Use matching frontend and worker builds.
+
+The worker builds a temporary multi-Trie on device and uses it at each
+constrained selection before Top-K. It reuses the startup scoring window.
+The session releases its view after the last consumer. Two capacity buckets
+can retain device storage, pinned input buffers and optional build graphs.
+Other calls still use the configured artifact. No per-request file, catalog
+update or HTTP field is required.
+
+Run the example with a local OneRec checkpoint. It creates a startup
+artifact, checks the ranked results against four static catalogs, then
+submits triples absent from those catalogs.
+
+```bash
+python -m examples.offline_inference.beam_search.onerec_sid_allowlist --model "$ONEREC_MODEL"
+```
+
 ### HTTP completions
 
 Load the two-Trie configuration when you

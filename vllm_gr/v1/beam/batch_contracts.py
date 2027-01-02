@@ -174,6 +174,38 @@ class BeamOutputOptions(
     include_parent_beam_indices: bool
 
 
+class PackedSIDPayload(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    frozen=True,
+    forbid_unknown_fields=True,
+):  # type: ignore[call-arg]
+    """Compact OneRec input for a single request-major Beam session."""
+
+    values: np.ndarray  # type: ignore[type-arg]
+    offsets: tuple[int, ...]
+
+    def validate(self, size: int) -> None:
+        if (
+            not 1 <= size <= 32
+            or not isinstance(self.offsets, tuple)
+            or len(self.offsets) != size + 1
+            or any(type(x) is not int for x in self.offsets)
+            or self.offsets[0] != 0
+            or self.offsets[-1] > 1 << 20
+            or any(a >= b for a, b in zip(self.offsets, self.offsets[1:]))
+        ):
+            raise BeamContractError("invalid packed SID offsets")
+        if (
+            not isinstance(self.values, np.ndarray)
+            or self.values.dtype != np.uint16
+            or not self.values.flags.c_contiguous
+            or self.values.shape != (self.offsets[-1], 3)
+            or self.values.max() >= 8192
+        ):
+            raise BeamContractError("invalid packed OneRec SID values")
+
+
 class BeamBatchRequest(
     msgspec.Struct,
     array_like=True,  # type: ignore[call-arg]
@@ -186,6 +218,7 @@ class BeamBatchRequest(
     items: tuple[BeamBatchItem, ...]
     beam_params: BeamBatchParams
     output_options: BeamOutputOptions
+    packed_sids: PackedSIDPayload | None = None
 
 
 class BeamOutputSequence(
@@ -499,10 +532,18 @@ def validate_beam_batch_request(request: BeamBatchRequest) -> None:
     if not request.items:
         _fail("items must contain at least one BeamBatchItem")
 
+    if request.packed_sids is not None:
+        if not isinstance(request.packed_sids, PackedSIDPayload):
+            _fail("expected a packed SID payload")
+        request.packed_sids.validate(len(request.items))
+        if request.beam_params.max_tokens != 3:
+            _fail("OneRec allowlists require exactly three effective decode steps")
     request_ids: set[str] = set()
     for expected_index, item in enumerate(request.items):
         if not isinstance(item, BeamBatchItem):
             _fail("items must contain BeamBatchItem values")
+        if request.packed_sids is not None and item.trie_id != expected_index:
+            _fail("packed SID roots must follow request order")
         if item.item_index != expected_index:
             _fail(
                 "items must be ordered with contiguous item_index values from zero; "

@@ -39,6 +39,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchParams,
     BeamBatchRequest,
     BeamOutputOptions,
+    PackedSIDPayload,
     to_int64_tokens,
 )
 
@@ -229,6 +230,7 @@ def _create_batch_request(
     params: Any,
     vllm_config: Any,
     trie_ids: list[int] | tuple[int, ...] | None = None,
+    packed_sids: PackedSIDPayload | None = None,
 ) -> BeamBatchRequest:
     if trie_ids is None:
         trie_ids = (0,) * len(engine_requests)
@@ -315,6 +317,7 @@ def _create_batch_request(
         ),
         beam_params=batch_params,
         output_options=output_options,
+        packed_sids=packed_sids,
     )
     _validate_request(request, vllm_config)
     return request
@@ -389,6 +392,7 @@ class BeamSearchInputProcessor:
             params=params,
             vllm_config=self.engine.vllm_config,
             trie_ids=call.trie_ids,
+            packed_sids=call.packed_sids,
         )
         self.boundary_token_ids = (begin_token_id, end_token_id)
         self.original_prompt_token_ids = (

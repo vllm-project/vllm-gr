@@ -80,6 +80,24 @@ def validate_gr_request(
     validate_gr_batch_routing(request, parallel_config=getattr(config, "parallel_config", None))
     if config is not None:
         gr_config = GRConfig.from_vllm_config(config)
+        if request.packed_sids is not None:
+            from vllm_gr.config.models import runtime_constraint_table
+
+            table = runtime_constraint_table(gr_config)
+            parallel = getattr(config, "parallel_config", None)
+            if (
+                getattr(parallel, "worker_extension_cls", None)
+                != "vllm_gr.constraints.async_sid.PackedSIDWorkerExtension"
+                or table is None
+                or not table.enabled
+                or table.backend.value != "cuda"
+                or gr_config.deployment.head_slice != 0
+                or gr_config.deployment.prefill_graph_enabled
+                or (trie_count is not None and trie_count < 2)
+            ):
+                raise ValueError(
+                    "packed SID requests need PackedSIDWorkerExtension and a CUDA multi-Trie with eager Prefill and head_slice=0"
+                )
         validate_gr_batch_size(gr_config, len(request.items))
         validate_gr_generation_budget(gr_config, request.beam_params.max_tokens)
         _reject_candidate_width_below_dynamic_schedule(gr_config, request.beam_params)

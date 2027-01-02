@@ -401,6 +401,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.constraints.async_sid import SessionTable
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -628,6 +629,7 @@ class GPUBeamStageRunner:
         self.valid = w.topk_valid_mask[:batch_size].reshape(rows, candidate_width)
         self.counts = w.topk_valid_counts[:batch_size].reshape(rows)
         self.trie_ids_by_width: dict[int, torch.Tensor] = {}
+        self._sid_table: SessionTable | None = None
         self.configure_trie_ids(trie_ids)
         context._gr_execution_owner = self
         beam.workspace.execution_owner = self
@@ -1090,7 +1092,12 @@ class GPUBeamStageRunner:
                         if m.kind is not GRStageKind.PREFILL:
                             self._head_buffers.release_slice()
                         logits = self._decode_logits(hidden) if hidden is not None else self.logits
-                        current_backend(self.backend).select_out_unchecked(
+                        table = (
+                            current_backend(self.backend)
+                            if self._sid_table is None
+                            else self._sid_table.resolve()
+                        )
+                        table.select_out_unchecked(
                             logits,
                             ConstraintMetadata(
                                 self.prefixes[:rows],
@@ -1297,6 +1304,9 @@ class GPUBeamStageRunner:
         if not self.last_work.query():
             torch.cuda.current_stream(self.beam.state.device).wait_event(self.last_work)
         self.beam.end_session(consumer_done=consumer_done)
+        if self._sid_table is not None:
+            self._sid_table.close()
+            self._sid_table = None
         # Keep fixed-address graph storage for compatible, fully drained reuse.
         self.closed = True
         self.beam.session.context._gr_execution_owner = None
@@ -1651,75 +1661,90 @@ def get_stage_runner(
         and (existing_dynamic is not None or dynamic_requested)
     ):
         discard_dynamic_graphs(worker, context)
-    sessions = []
-    bindings = []
-    for item_index, (request_id, prompt_tokens) in enumerate(
-        zip(view.request_ids, view.num_prompt_tokens_by_request)
-    ):
-        slot = context.registry.allocate(request_id, m.beam_params.beam_width, prompt_tokens)
-        if slot != item_index:
-            raise RuntimeError("GR batch requires contiguous request-major KV slots")
-        session = BeamSearchSession(request_id, slot, context)
-        session.begin_session(
-            m.beam_params.beam_width,
-            prompt_tokens,
-            decision_index=item_index,
-            reset_decision=not reuse_beam,
-        )
-        sessions.append(session)
-        bindings.append(
-            BeamRequestBinding(m.session_id, item_index, request_id, item_index, slot, item_index)
-        )
-    session_tuple = tuple(sessions)
-    binding_tuple = tuple(bindings)
-    if reuse_beam:
-        assert existing is not None
-        for runner, session in zip(existing.beam.runners, session_tuple):
-            runner.rebind_session(session)
-        beam = existing.beam
-        beam.layout = view
-    else:
-        runners = tuple(
-            BeamSearchRunner(
-                session,
-                state,
-                workspace,
-                state_index=index,
-                workspace_index=index,
+    # Resolve descriptors and build the table before reserving any KV slots.
+    # The adapter owns the lease only after it has been initialized.
+    table = None
+    if m.session_init is not None and m.session_init.packed_sids is not None:
+        from vllm_gr.constraints.async_sid import SessionTable
+
+        table = SessionTable(worker, m.session_init.packed_sids, current)
+    try:
+        sessions = []
+        bindings = []
+        for item_index, (request_id, prompt_tokens) in enumerate(
+            zip(view.request_ids, view.num_prompt_tokens_by_request)
+        ):
+            slot = context.registry.allocate(request_id, m.beam_params.beam_width, prompt_tokens)
+            if slot != item_index:
+                raise RuntimeError("GR batch requires contiguous request-major KV slots")
+            session = BeamSearchSession(request_id, slot, context)
+            session.begin_session(
+                m.beam_params.beam_width,
+                prompt_tokens,
+                decision_index=item_index,
+                reset_decision=not reuse_beam,
             )
-            for index, session in enumerate(session_tuple)
-        )
-        beam = BeamBatchSearchRunner(runners, view)
-    if reuse_adapter:
-        assert existing is not None
-        adapter = existing
-        adapter.beam, adapter.bindings, adapter.backend = beam, binding_tuple, backend
-        adapter.binding, adapter.batch_view = binding_tuple[0], view
-        adapter.previous, adapter.pending = None, None
-        adapter._dispatch_session, adapter._validated_dispatch = None, None
-        adapter.closed, adapter.cancelled = False, False
-        adapter.terminal_release_requested = False
-        adapter.terminal_cleanup_pending = False
-        adapter.execution_error = None
-        adapter.prepared = None
-        adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]
-        adapter.configure_trie_ids(trie_ids)
-        context._gr_execution_owner = adapter
-        workspace.execution_owner = adapter
-    else:
-        assert hooks is not None
-        hooks.prepare_new_adapter(view)
-        adapter = GPUBeamStageRunner(
-            worker, beam, binding_tuple, backend, hooks=hooks, trie_ids=trie_ids
-        )
-    if dynamic_requested:
-        if adapter.dynamic is None:
-            adapter.dynamic = GPUDynamicBeam(adapter)
+            sessions.append(session)
+            bindings.append(
+                BeamRequestBinding(
+                    m.session_id, item_index, request_id, item_index, slot, item_index
+                )
+            )
+        session_tuple = tuple(sessions)
+        binding_tuple = tuple(bindings)
+        if reuse_beam:
+            assert existing is not None
+            for runner, session in zip(existing.beam.runners, session_tuple):
+                runner.rebind_session(session)
+            beam = existing.beam
+            beam.layout = view
         else:
-            adapter.dynamic.reset()
-        adapter.prefixes = workspace.prefix_token_ids[: view.batch_size].reshape(
-            view.batch_size * view.beam_width, -1
-        )
+            runners = tuple(
+                BeamSearchRunner(
+                    session,
+                    state,
+                    workspace,
+                    state_index=index,
+                    workspace_index=index,
+                )
+                for index, session in enumerate(session_tuple)
+            )
+            beam = BeamBatchSearchRunner(runners, view)
+        if reuse_adapter:
+            assert existing is not None
+            adapter = existing
+            adapter.beam, adapter.bindings, adapter.backend = beam, binding_tuple, backend
+            adapter.binding, adapter.batch_view = binding_tuple[0], view
+            adapter.previous, adapter.pending = None, None
+            adapter._dispatch_session, adapter._validated_dispatch = None, None
+            adapter.closed, adapter.cancelled = False, False
+            adapter.terminal_release_requested = False
+            adapter.terminal_cleanup_pending = False
+            adapter.execution_error = None
+            adapter.prepared = None
+            adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]
+            adapter.configure_trie_ids(trie_ids)
+            context._gr_execution_owner = adapter
+            workspace.execution_owner = adapter
+        else:
+            assert hooks is not None
+            hooks.prepare_new_adapter(view)
+            adapter = GPUBeamStageRunner(
+                worker, beam, binding_tuple, backend, hooks=hooks, trie_ids=trie_ids
+            )
+        if dynamic_requested:
+            if adapter.dynamic is None:
+                adapter.dynamic = GPUDynamicBeam(adapter)
+            else:
+                adapter.dynamic.reset()
+            adapter.prefixes = workspace.prefix_token_ids[: view.batch_size].reshape(
+                view.batch_size * view.beam_width, -1
+            )
+    except BaseException:
+        if table is not None:
+            table.close()
+        raise
+    adapter._sid_table = table
     worker._beam_sessions = {
         binding.native_request_id: session for binding, session in zip(binding_tuple, session_tuple)
     }

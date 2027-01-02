@@ -113,8 +113,9 @@ def test_live_borrower_prevents_all_teardown(borrower: str, operation: str) -> N
 
 
 @pytest.mark.parametrize("native_fails", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("with_sid_table", [False, True])  # type: ignore[misc]
 def test_terminal_native_cleanup_must_finish_before_teardown(
-    monkeypatch: pytest.MonkeyPatch, native_fails: bool
+    monkeypatch: pytest.MonkeyPatch, native_fails: bool, with_sid_table: bool
 ) -> None:
     worker = _worker()
     graph = worker._beam_decode_graph
@@ -124,6 +125,9 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
     selection_graph = object()
     workspace = SimpleNamespace(execution_owner=owner, radix_graphs={0: selection_graph})
     owner.worker = worker
+    # This fixture bypasses __init__. Exercise both session ownership modes.
+    table = Mock() if with_sid_table else None
+    owner._sid_table = table
     owner.bindings = (binding,)
     owner.binding = binding
     owner.beam = SimpleNamespace(
@@ -163,6 +167,9 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
         try:
             assert entered.wait(10), "terminal consumer did not enter native cleanup"
             assert owner.closed
+            assert owner._sid_table is None
+            if table is not None:
+                table.close.assert_called_once_with()
             assert context._gr_execution_owner is None
             assert workspace.execution_owner is None
             with pytest.raises(RuntimeError, match="terminal native cleanup"):
@@ -187,6 +194,8 @@ def test_terminal_native_cleanup_must_finish_before_teardown(
         close_v2_runtime(worker)
         graph.clear.assert_called_once_with()
         assert workspace.radix_graphs == {}
+    if table is not None:
+        table.close.assert_called_once_with()
 
 
 def test_cleanup_releases_generation_and_receipt_without_releasing_model_resources() -> None:

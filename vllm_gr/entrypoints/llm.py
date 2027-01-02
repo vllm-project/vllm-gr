@@ -15,6 +15,7 @@ from vllm.entrypoints.llm import LLM
 from vllm.inputs import TokensPrompt
 
 from vllm_gr.config import GRConfig
+from vllm_gr.constraints.sid_allowlist import PackedSIDs
 from vllm_gr.logger import init_logger
 from vllm_gr.utils.accelerator import release_accelerator_memory
 
@@ -152,6 +153,7 @@ class GRLLM(LLM):
         concurrency_limit: int | None = None,
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
+        allowed_sids: Sequence[Sequence[tuple[int, int, int]]] | PackedSIDs | None = None,
         output_mode: Literal["full"] = "full",
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["BeamSearchOutput"]: ...
@@ -166,6 +168,7 @@ class GRLLM(LLM):
         concurrency_limit: int | None = None,
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
+        allowed_sids: Sequence[Sequence[tuple[int, int, int]]] | PackedSIDs | None = None,
         output_mode: Literal["compact"],
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["CompactBeamSearchOutput"]: ...
@@ -179,6 +182,7 @@ class GRLLM(LLM):
         concurrency_limit: int | None = None,
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
+        allowed_sids: Sequence[Sequence[tuple[int, int, int]]] | PackedSIDs | None = None,
         output_mode: Literal["full", "compact"] = "full",
         user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["BeamSearchOutput"] | list["CompactBeamSearchOutput"]:
@@ -192,6 +196,10 @@ class GRLLM(LLM):
         tokens or text; callers decode the tail if needed. Search, ranking and
         configured begin/end/stop boundaries are identical.
 
+        The CUDA PackedSIDWorkerExtension accepts one nonempty list of OneRec
+        component triples per prompt or PackedSIDs via allowed_sids. Use either allowed_sids
+        or trie_ids. The startup table fixes root capacity and scoring window.
+
         With opt-in Ascend user-history residency, each entry in
         user_kv_refs belongs to the prompt at that index.
         """
@@ -201,6 +209,28 @@ class GRLLM(LLM):
         from vllm_gr.entrypoints.beam_search import run_beam_search
         from vllm_gr.entrypoints.beam_search.protocol import OfflineBeamSearchRequest
 
+        payload = None
+        if allowed_sids is not None:
+            if trie_ids is not None or len(allowed_sids) != len(prompts):
+                raise ValueError("allowed_sids requires one list per prompt and no trie_ids")
+            packed = (
+                allowed_sids
+                if isinstance(allowed_sids, PackedSIDs)
+                else PackedSIDs.from_lists(allowed_sids)
+            )
+            payload = packed.snapshot()
+            if getattr(
+                self.llm_engine.vllm_config.parallel_config, "worker_extension_cls", None
+            ) != ("vllm_gr.constraints.async_sid.PackedSIDWorkerExtension"):
+                raise ValueError("allowed_sids requires PackedSIDWorkerExtension")
+            if not hasattr(self, "_sid_root_capacity"):
+                capacities = self.llm_engine.collective_rpc("prepare_sid_builder")
+                if len(capacities) != 1:
+                    raise ValueError("allowed_sids requires one local CUDA worker")
+                self._sid_root_capacity = int(capacities[0])
+            if len(prompts) > self._sid_root_capacity:
+                raise ValueError("allowed_sids exceeds the startup table's root capacity")
+            trie_ids = tuple(range(len(prompts)))
         call = OfflineBeamSearchRequest(
             prompts=prompts,
             params=params,
@@ -210,6 +240,7 @@ class GRLLM(LLM):
             output_mode=output_mode,
             trie_ids=trie_ids,
             user_kv_refs=user_kv_refs,
+            packed_sids=payload,
         )
         return cast(
             list["BeamSearchOutput"] | list["CompactBeamSearchOutput"],
