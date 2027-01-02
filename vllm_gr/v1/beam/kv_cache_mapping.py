@@ -16,6 +16,8 @@ from vllm_gr.models.beam_model_spec import (
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpecKind
 
+    from vllm_gr.v1.beam.admission import GDNStateOwner
+
 
 @dataclass(frozen=True, slots=True)
 class BeamKVCacheLayer:
@@ -33,9 +35,19 @@ class BeamKVCacheGroup:
 
 @dataclass(frozen=True, slots=True)
 class BeamKVCacheMapping:
+    """Native pages in decoder order.
+
+    ``layers`` is compact and omits session-owned GDN layers. Use ``get_layer``
+    to look up a decoder index, including the indices in each cache group.
+    """
+
     full_attention_group_id: int
     groups: tuple[BeamKVCacheGroup, ...]
     layers: tuple[BeamKVCacheLayer, ...]
+
+    def get_layer(self, layer_idx: int) -> BeamKVCacheLayer | None:
+        """Return the native entry for a decoder layer, or None if it has no page."""
+        return next((layer for layer in self.layers if layer.layer_idx == layer_idx), None)
 
     @property
     def full_attention_block_size(self) -> int:
@@ -44,19 +56,32 @@ class BeamKVCacheMapping:
     @property
     def full_attention_layer_names(self) -> tuple[str, ...]:
         """Pool order follows decoder depth, independent of cache group order."""
-        group = self.groups[self.full_attention_group_id]
-        return tuple(self.layers[i].layer_name for i in group.layer_indices)
+        return tuple(
+            layer.layer_name
+            for layer in self.layers
+            if layer.kv_cache_group_id == self.full_attention_group_id
+        )
 
 
 def get_beam_kv_cache_mapping(
-    model_spec: BeamModelSpec, kv_cache_config: KVCacheConfig
+    model_spec: BeamModelSpec,
+    kv_cache_config: KVCacheConfig,
+    *,
+    gdn_state_owner: GDNStateOwner = "native",
 ) -> BeamKVCacheMapping:
-    """Validate the single-rank cache mapping. Beam publishes one block table."""
+    """Require native pages for all attention layers and any native-owned GDN layers."""
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpecKind, MambaSpec
 
+    if gdn_state_owner not in ("native", "session"):
+        raise ValueError(f"Unknown GDN state owner: {gdn_state_owner}")
+    expected = {
+        layer.layer_idx
+        for layer in model_spec.layers
+        if gdn_state_owner == "native" or isinstance(layer, FullAttentionLayerSpec)
+    }
     groups: list[BeamKVCacheGroup] = []
     full_attention_group_id = None
     layers: dict[int, BeamKVCacheLayer] = {}
@@ -72,6 +97,8 @@ def get_beam_kv_cache_mapping(
         layer_indices = []
         for layer_name, kv_cache_spec in kv_cache_specs.items():
             layer = model_spec.get_layer(layer_name)
+            if layer.layer_idx not in expected:
+                raise ValueError(f"Unexpected Beam KV cache layer: {layer_name}")
             if kv_cache_spec.block_size != group.block_size:
                 raise ValueError(f"Inconsistent KV cache block size for {layer_name}")
             if layer.layer_idx in layers:
@@ -109,10 +136,10 @@ def get_beam_kv_cache_mapping(
         # can differ between the Scheduler and Worker.
         groups.append(BeamKVCacheGroup(cache_kind, group.block_size, tuple(sorted(layer_indices))))
 
-    if full_attention_group_id is None or len(layers) != len(model_spec.layers):
+    if full_attention_group_id is None or len(layers) != len(expected):
         raise ValueError("Incomplete Beam KV cache mapping")
     return BeamKVCacheMapping(
         full_attention_group_id=full_attention_group_id,
         groups=tuple(groups),
-        layers=tuple(layers[i] for i in range(len(layers))),
+        layers=tuple(layers[i] for i in sorted(layers)),
     )

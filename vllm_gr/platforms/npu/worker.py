@@ -34,6 +34,7 @@ from . import require_v2_model_runner
 from .memory import npu_memory_snapshot, profile_non_kv_memory
 from .model_runner import AscendModelRunner
 from .platform import require_single_rank
+from .qwen35.projection import use_fp32_head
 from .runtime import check_device, check_runtime, install_npu_allocator_compat
 
 if TYPE_CHECKING:
@@ -211,6 +212,8 @@ class AscendWorker(WorkerBase):
             "workspace_bytes": runner.postprocessing_memory_bytes(),
             "graph": graph.startup_plan_factors() if graph is not None else None,
         }
+        if use_fp32_head(self.vllm_config):
+            self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]["fp32_head"] = True
         maybe_apply_startup_plan(self)
         self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None
 
@@ -281,6 +284,10 @@ class AscendWorker(WorkerBase):
         return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:
+        # Fence before ExitStack detaches the runner and tears down the workspace.
+        # A failed fence leaves the entire stack available for a shutdown retry.
+        if self.model_runner is not None:
+            self.model_runner.drain_failed_profile()
         try:
             self._resources.close()
         finally:

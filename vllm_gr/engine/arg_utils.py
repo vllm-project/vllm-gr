@@ -166,7 +166,7 @@ def create_engine_config(self, usage_context=None, headless=False):
     from vllm_gr.v1.beam.admission import get_local_beam_limits
 
     limits = get_local_beam_limits(config, service)
-    select_gr_scheduler(config, execution_mode=limits.execution_mode)
+    select_gr_scheduler(config, limits=limits)
     config.additional_config["vllm_gr_limits"] = asdict(limits)
 
     logger.info(
