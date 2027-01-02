@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.slow, pytest.mark.l3]
 
-_MODEL_ENV = "VLLM_GR_QWEN35_MODEL"
 _LEVEL_TOKENS = (range(15, 35), range(15, 19), range(19, 23))
 
 
@@ -56,7 +55,7 @@ def _table_reference(
     return beams
 
 
-def _check_table(work: Path, graph: bool) -> None:
+def _check_table(work: Path, model_env: str, graph: bool) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     from vllm_gr.constraints.artifact import save_constraint_table_artifact
@@ -66,7 +65,7 @@ def _check_table(work: Path, graph: bool) -> None:
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
 
-    model = os.environ[_MODEL_ENV]
+    model = os.environ[model_env]
     tokenizer = AutoTokenizer.from_pretrained(model)
     config = AutoConfig.from_pretrained(model)
     vocab = getattr(config, "text_config", config).vocab_size
@@ -83,7 +82,7 @@ def _check_table(work: Path, graph: bool) -> None:
         list(range(start, start + length))
         for start, length in ((1000, 577), (2000, 2), (3000, 128), (4000, 31))
     )
-    args = _engine_args(_MODEL_ENV)
+    args = _engine_args(model_env)
     args["max_num_seqs"] = len(prompts)
     if graph:
         args.update(enforce_eager=False, compilation_config={"mode": 0, "cudagraph_mode": "NONE"})
@@ -170,11 +169,14 @@ def _check_table(work: Path, graph: bool) -> None:
         )
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "model_env", ["VLLM_GR_QWEN35_MODEL", "VLLM_GR_QWEN35_MOE_MODEL"]
+)
 @pytest.mark.parametrize("graph", [False, True])  # type: ignore[misc]
 @pytest.mark.timeout(900)  # type: ignore[misc]
-def test_qwen35_hybrid_fp32_table(tmp_path: Path, graph: bool) -> None:
-    if not os.environ.get(_MODEL_ENV):
-        pytest.skip(f"Set {_MODEL_ENV} to the local Qwen3.5 checkpoint")
+def test_qwen35_hybrid_fp32_table(tmp_path: Path, model_env: str, graph: bool) -> None:
+    if not os.environ.get(model_env):
+        pytest.skip(f"Set {model_env} to the local Qwen3.5 checkpoint")
     import torch
 
     if not torch.cuda.is_available():
@@ -186,6 +188,7 @@ def test_qwen35_hybrid_fp32_table(tmp_path: Path, graph: bool) -> None:
             "-m",
             "tests.e2e.test_qwen35_hybrid_table_gpu",
             str(tmp_path),
+            model_env,
             str(int(graph)),
         ],
         env={**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"},
@@ -195,4 +198,4 @@ def test_qwen35_hybrid_fp32_table(tmp_path: Path, graph: bool) -> None:
 
 
 if __name__ == "__main__":
-    _check_table(Path(sys.argv[1]), bool(int(sys.argv[2])))
+    _check_table(Path(sys.argv[1]), sys.argv[2], bool(int(sys.argv[3])))
