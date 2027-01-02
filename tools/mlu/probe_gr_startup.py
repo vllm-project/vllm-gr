@@ -52,6 +52,19 @@ def installed_origin(module, distribution: str) -> str:
     return str(origin)
 
 
+def check_installed_origins() -> dict[str, str]:
+    import vllm_gr
+
+    # Reject a checkout import before loading its platform or vendor runtime.
+    package = installed_origin(vllm_gr, "vllm-gr")
+    from vllm_gr.platforms.mlu import platform as gr_mlu_platform
+
+    return {
+        "vllm-gr": package,
+        "mlu_platform": installed_origin(gr_mlu_platform, "vllm-gr"),
+    }
+
+
 def engine_options(model: Path) -> dict:
     return {
         "model": str(model),
@@ -284,17 +297,12 @@ def run(model: Path, prompt: str, image_digest: str | None) -> dict:
     from vllm.plugins import load_general_plugins
     from vllm_mlu.platforms.mlu import MLUPlatform
 
-    import vllm_gr
     from vllm_gr.platforms import get_current_gr_platform
-    from vllm_gr.platforms.mlu import platform as gr_mlu_platform
     from vllm_gr.platforms.mlu.platform import MLUGRPlatform
     from vllm_gr.plugin import initialize_runtime
 
     require((model / "config.json").is_file(), f"Expected a local model snapshot at {model}")
-    origins = {
-        "vllm-gr": installed_origin(vllm_gr, "vllm-gr"),
-        "mlu_platform": installed_origin(gr_mlu_platform, "vllm-gr"),
-    }
+    origins = check_installed_origins()
     # GRLLM may initialize GR before vLLM enumerates the general plugins.
     initialize_runtime()
     load_general_plugins()
@@ -337,18 +345,28 @@ def run(model: Path, prompt: str, image_digest: str | None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True, help="Verified local model snapshot")
+    parser.add_argument("--model", type=Path, help="Verified local model snapshot")
+    parser.add_argument(
+        "--installed-origin-only",
+        action="store_true",
+        help="Verify wheel imports without starting an engine",
+    )
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--image-digest")
     parser.add_argument("--device-ops", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--device-index", type=int, choices=[0], default=0, help=argparse.SUPPRESS)
     inputs = parser.parse_args()
+    if inputs.model is None and not inputs.installed_origin_only:
+        parser.error("--model is required unless --installed-origin-only is set")
     stdout_fd = sys.stdout.fileno()
     sys.stdout.flush()
     with os.fdopen(os.dup(stdout_fd), "w", encoding="utf-8") as report_stream:
         # Keep native import, Worker, and exit diagnostics away from the report.
         os.dup2(sys.stderr.fileno(), stdout_fd)
-        report = run(inputs.model.resolve(), inputs.prompt, inputs.image_digest)
+        if inputs.installed_origin_only:
+            report = {"status": "passed", "package_origins": check_installed_origins()}
+        else:
+            report = run(inputs.model.resolve(), inputs.prompt, inputs.image_digest)
         print(json.dumps(report, allow_nan=False), file=report_stream)
 
 

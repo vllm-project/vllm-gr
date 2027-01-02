@@ -87,11 +87,11 @@ def test_explicit_core_requires_resolved_configuration() -> None:
 def test_custom_attention_uses_one_readiness_rpc_without_beam() -> None:
     value = config()
     GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(value)
-    worker = worker_with_attention(value, BeamAttentionBackend)
     executor = Mock()
-    executor.collective_rpc.side_effect = lambda method: [method(worker)]
 
     def native(core: Any, runtime: Any, *args: Any) -> None:
+        worker = worker_with_attention(runtime, BeamAttentionBackend)
+        executor.collective_rpc.side_effect = lambda method: [method(worker)]
         core.vllm_config = runtime
         core.model_executor = executor
         core.scheduler = SimpleNamespace()

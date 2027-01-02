@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ from tests.helpers.gr_config import (
     prepared_engine_args,
     test_platform,
 )
+from tests.helpers.mlu_platform import mlu_gr_platform
 from vllm_gr.config import (
     ConstraintMode,
     GRAttentionBackend,
@@ -374,6 +376,103 @@ def test_beam_graph_flags_preserve_native_eager(
     assert config.deployment.prefill_graph_enabled is settings.get("prefill_graph_enabled", True)
 
 
+@pytest.mark.parametrize(
+    ("device", "default_graphs"), [("cuda", True), ("npu", True), ("mlu", False)]
+)  # type: ignore[misc]
+@pytest.mark.parametrize(
+    ("decode", "prefill"), [(None, None), (False, None), (None, False), (False, False)]
+)  # type: ignore[misc]
+def test_graph_defaults_agree_at_engine_args_and_direct_core_startup(
+    monkeypatch: pytest.MonkeyPatch,
+    device: str,
+    default_graphs: bool,
+    decode: bool | None,
+    prefill: bool | None,
+) -> None:
+    from vllm.v1.engine.core import EngineCore
+
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.engine import arg_utils
+    from vllm_gr.v1.engine.core import GREngineCore
+
+    service = mlu_gr_platform(monkeypatch) if device == "mlu" else test_platform(device)
+    monkeypatch.setattr(arg_utils, "get_current_gr_platform", lambda: service)
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **_: service)
+
+    # Ascend's Beam-only normalization requires a configured Beam width.
+    width = (4, 4, 4) if device == "npu" else None
+    settings = GRConfig(
+        beam_graph_enabled=decode,
+        deployment=DeploymentOptions(
+            beam_width=width, candidate_width=width, prefill_graph_enabled=prefill
+        ),
+    )
+    args = SimpleNamespace(additional_config={GR_CONFIG_KEY: gr_config_to_mapping(settings)})
+    monkeypatch.setattr(
+        arg_utils, "origin_create_engine_config", lambda *_: config_host(device=device)
+    )
+    configured = parse_gr_config(arg_utils.create_engine_config(args))
+    if device == "npu":
+        assert configured.deployment.beam_only is True
+    expected_decode = default_graphs if decode is None else decode
+    expected_prefill = default_graphs if prefill is None else prefill
+    assert configured.beam_graph_enabled is expected_decode
+    assert configured.deployment.prefill_graph_enabled is expected_prefill
+
+    direct = config_host(device=device)
+    settings.write_to_vllm_config(direct)
+    observed: list[GRConfig] = []
+
+    def capture_at_native_init(_core: EngineCore, runtime: object, *_: Any) -> None:
+        observed.append(parse_gr_config(runtime))
+
+    with (
+        mock.patch.object(EngineCore, "__init__", capture_at_native_init),
+        mock.patch.object(GREngineCore, "_bind_gr_runtime"),
+    ):
+        GREngineCore(direct, mock.Mock(), False)
+    assert len(observed) == 1
+    assert observed[0].beam_graph_enabled is configured.beam_graph_enabled
+    assert (
+        observed[0].deployment.prefill_graph_enabled is configured.deployment.prefill_graph_enabled
+    )
+    assert GRConfig.from_vllm_config(direct).deployment.prefill_graph_enabled is expected_prefill
+
+
+@pytest.mark.parametrize("graphs", [None, False, True])  # type: ignore[misc]
+def test_engine_args_and_direct_core_reject_foreign_backend_options(
+    monkeypatch: pytest.MonkeyPatch, graphs: bool | None
+) -> None:
+    from vllm.v1.engine.core import EngineCore
+
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.engine import arg_utils
+    from vllm_gr.v1.engine.core import GREngineCore
+
+    service = test_platform("cuda")
+    monkeypatch.setattr(arg_utils, "get_current_gr_platform", lambda: service)
+    monkeypatch.setattr("vllm_gr.platforms.get_current_gr_platform", lambda **_: service)
+    settings = GRConfig(
+        beam_graph_enabled=graphs,
+        deployment=DeploymentOptions(prefill_graph_enabled=graphs),
+        backend_options={"mlu": {"paged_decode": True}},
+    )
+    args = SimpleNamespace(additional_config={GR_CONFIG_KEY: gr_config_to_mapping(settings)})
+    direct = config_host()
+    settings.write_to_vllm_config(direct)
+    expected_error = r"gr.backend_options .*mlu.* cannot be used on the 'cuda' backend"
+    with (
+        mock.patch.object(arg_utils, "origin_create_engine_config") as native_args,
+        mock.patch.object(EngineCore, "__init__", return_value=None) as native_core,
+    ):
+        with pytest.raises(ValueError, match=expected_error):
+            arg_utils.create_engine_config(args)
+        with pytest.raises(ValueError, match=expected_error):
+            GREngineCore(direct, mock.Mock(), False)
+        native_args.assert_not_called()
+        native_core.assert_not_called()
+
+
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "external"])  # type: ignore[misc]
 @pytest.mark.parametrize("worker_decision", [None, False, True])  # type: ignore[misc]
 def test_engine_config_preserves_explicit_decision_controls(
@@ -557,9 +656,13 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
         },
         "attention-config": {"backend": "CUSTOM"},
     }
-    expected = gr_config_from_mapping(raw)
+    unresolved = gr_config_from_mapping(raw)
+    canonical_input = gr_config_to_mapping(unresolved)
     if explicit_defaults:
-        raw = gr_config_to_mapping(expected)
+        raw = canonical_input
+    expected = replace(
+        unresolved, deployment=replace(unresolved.deployment, prefill_graph_enabled=True)
+    )
     original_raw = deepcopy(raw)
     unrelated = {"enabled": True}
 
@@ -577,7 +680,7 @@ def test_canonical_input_paths_share_serialization_and_compile_hash(
     monkeypatch.setattr(arg_utils_gr, "get_current_gr_platform", lambda: test_platform(None))
     for host, engine_args in (
         (offline, engine_args_from_file(tmp_path, raw)),
-        (online, engine_args_from_file(tmp_path, gr_config_to_mapping(expected))),
+        (online, engine_args_from_file(tmp_path, canonical_input)),
     ):
         # Replace platform defaults after VllmConfig initialization so hashing
         # needs only native IR providers, without loading device kernels/models.

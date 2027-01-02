@@ -86,6 +86,7 @@ platform class before loading the GR MLU platform.
 | `prepare_gr_engine()` | Install necessary process compatibility hooks, such as Ascend spawn protection. |
 | `prepare_gr_engine_child()` | Prepare vendor hooks and return the exact vendor callable that GR can replace. Default to `None` for native vLLM. |
 | `prepare_gr_core_config(config)` | Apply any required vendor initialization before GR constructs the local single-rank Core. |
+| `resolve_gr_config(gr)` | Validate backend-owned options and apply platform defaults before native configuration. |
 | `check_and_update_gr_config(config)` | Validate and finalize GR device settings after native configuration. |
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
@@ -129,6 +130,11 @@ vocabulary support is an explicit capability; a device name does not grant it.
 EngineCore validates the
 selected platform's device-specific request rules before allocating work.
 Admission reads the published `vllm_gr_limits` snapshot on remote frontends.
+When a provider omits `supports_result_width`, admission inherits its final
+`supports_dynamic_width` capability after any `get_beam_limits()` overrides.
+An explicit result-width capability lets a provider enable or disable
+truncation independently. New snapshots carry the resolved boolean, and older
+snapshots that omit it use the same dynamic-width fallback.
 Before publication, local callers ask the selected platform for its limits.
 Missing snapshots never grant capabilities from a device name or default to
 CUDA; a local caller without a supported integration fails discovery. Vendor
@@ -163,29 +169,24 @@ constraints for each optimization.
 
 MLU selects [MLUGRModelRunner](../../../vllm_gr/v1/worker/mlu/model_runner.py)
 through the vendor ModelRunner V2 factory. The built-in Beam path in this
-integration is eager BF16, with one request, a single Trie, three generated
-tokens, and width four. Leave `gr.result_width` unset: this configuration
-returns up to four sequences and does not support a separate result width.
-Set `enforce_eager=True`, `gr.worker_decision: true`, and `gr.head_slice: 0`.
-Disable both graphs with `gr.beam_graph_enabled: false` and
-`gr.prefill_graph_enabled: false`. The MLU build uses the prepared
-[vendor runtime](../../getting_started/installation.md#mlu-runtime).
+integration uses BF16, one request, a single Trie and three generated tokens.
+Choose a fixed Beam and candidate width of 1, 4, 32 or 128. Set
+`gr.result_width` to a positive limit within that width to compact the output.
+Set `enforce_eager=True`, `gr.worker_decision: true` and `gr.head_slice: 0`.
+See the [MLU installation guide](../../getting_started/installation/mlu.md)
+for the paired vendor runtime and the opt-in paged Decode and graph profiles.
 
 In an MLU child, `prepare_gr_engine_child()` imports `vllm_mlu.mlu_hijack`
 and installs the [GR key filter](../../../vllm_gr/platforms/mlu/config_patch.py)
-on `MluConfig.from_vllm_config` before routing the process entry. Ordinary
-engines still call the vendor entry. A single-rank GR engine constructs
-`GREngineCoreProc` directly. MLU inherits the no-op `prepare_gr_core_config`
-because the integration needs the filter whenever the vendor parses the
-configuration. Calling the parser eagerly would run it an extra time and
-can change the attention configuration.
+on `MluConfig.from_vllm_config` before the process selects its entry point.
+Ordinary engines call the existing vendor entry, which loads general plugins
+and constructs the native Core. For a single-rank GR engine that bypasses the
+pinned vendor entry, `MLUGRPlatform.prepare_gr_core_config()` loads general
+plugins before GR constructs `GREngineCoreProc`. The configuration filter
+applies when the vendor parses the configuration during startup.
 
-This relies on the pinned vendor entry having no additional single-rank
-initialization before Core construction. The host tests cover import order
-and routing only. Verify that assumption against the installed
-`vllm-mlu` wrapper and smoke-test both an ordinary and a GR child on MLU.
-If the wrapper performs required initialization, reproduce that step in
-`MLUGRPlatform.prepare_gr_core_config` before bypassing it.
+When updating the vendor runtime, inspect its process wrapper for additional
+required initialization and smoke-test both an ordinary and a GR child on MLU.
 
 [MLUGRAsyncScheduler](../../../vllm_gr/v1/core/sched/mlu_scheduler.py) composes
 the GR scheduler mixin with the vendor's asynchronous scheduler. GR selects

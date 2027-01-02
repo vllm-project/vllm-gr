@@ -559,7 +559,8 @@ def test_external_eager_engine_serves_a_frontend_without_the_wheel(
         configure_model_runner_default()
         assert "VLLM_USE_V2_MODEL_RUNNER" not in os.environ
         from dataclasses import asdict
-        native.additional_config["vllm_gr_limits"] = asdict(table.get_current_gr_platform().get_beam_limits(native))
+        limits = table.get_current_gr_platform().get_beam_limits(native).resolve_result_width()
+        native.additional_config["vllm_gr_limits"] = asdict(limits)
         check = engine_request_validator(native)
         assert check is not None
         from msgspec.structs import replace

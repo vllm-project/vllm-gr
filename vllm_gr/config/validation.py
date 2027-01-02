@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import fields, replace
-from typing import cast
+import math
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, fields, replace
+from typing import TypeVar, cast
 
 import regex as re
 
@@ -42,6 +43,66 @@ def validate_deployment(value: object) -> DeploymentOptions:
     if not isinstance(value, DeploymentOptions):
         raise ValueError("vllm-gr deployment must be DeploymentOptions")
     return value
+
+
+_Value = TypeVar("_Value")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _FrozenOptions(Mapping[str, _Value]):
+    """Keep mapping equality and hash consistently regardless of insertion order."""
+
+    entries: tuple[tuple[str, _Value], ...]
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for key, _ in self.entries)
+
+    def __getitem__(self, key: str) -> _Value:
+        for name, value in self.entries:
+            if name == key:
+                return value
+        raise KeyError(key)
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self.entries))
+
+
+def _freeze_backend_value(value: object, path: str) -> object:
+    if isinstance(value, Mapping):
+        return _freeze_backend_mapping(value, path)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_backend_value(item, f"{path}[{i}]") for i, item in enumerate(value))
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    raise ValueError(f"{path} requires a JSON-compatible value")
+
+
+def _freeze_backend_mapping(options: Mapping[object, object], path: str) -> Mapping[str, object]:
+    entries = []
+    for key, value in options.items():
+        if not isinstance(key, str):
+            raise ValueError(f"{path} requires a mapping with string keys")
+        entries.append((key, _freeze_backend_value(value, f"{path}.{key}")))
+    return _FrozenOptions(tuple(entries))
+
+
+def validate_backend_options(value: object) -> Mapping[str, Mapping[str, object]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("gr.backend_options requires a mapping by backend")
+    entries = []
+    for backend, options in value.items():
+        if not isinstance(backend, str) or not backend.strip():
+            raise ValueError("gr.backend_options requires nonempty backend names")
+        path = f"gr.backend_options.{backend}"
+        if not isinstance(options, Mapping):
+            raise ValueError(f"{path} requires a mapping with string keys")
+        entries.append((backend, _freeze_backend_mapping(options, path)))
+    return _FrozenOptions(tuple(entries))
 
 
 def validate_user_kv(value: object) -> UserKVConfig:
@@ -220,9 +281,9 @@ def validate_beam_sid_stage_vocab(value: object) -> bool:
     return value
 
 
-def validate_beam_graph_enabled(value: object) -> bool:
+def validate_beam_graph_enabled(value: object) -> bool | None:
     if value is None:
-        return cast(bool, config_default(GRConfig, "beam_graph_enabled"))
+        return None
     if isinstance(value, bool):
         return value
     if isinstance(value, str):

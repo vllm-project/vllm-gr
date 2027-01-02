@@ -22,7 +22,13 @@ from vllm_gr.logger import init_logger
 from vllm_gr.platforms.attention import collect_legacy_attention_by_kind
 from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform, _building_gr_attention_engine
-from vllm_gr.platforms.mlu.profile import MLU_BEAM_STEPS, MLU_BEAM_WIDTH
+from vllm_gr.platforms.mlu.config import MLUOptions
+from vllm_gr.platforms.mlu.profile import (
+    MLU_BEAM_STEPS,
+    MLU_BEAM_WIDTHS,
+    MLU_GRAPH_MAX_MODEL_LEN,
+    MLU_GRAPH_WIDTH,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -45,6 +51,7 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         "vllm_gr.v1.attention.backends.beam_attn_mlu.MLUBeamAttentionBackend"
     )
     default_worker_decision = True
+    supports_result_width = True
     enable_sliced_logits_patch = False
 
     collect_attention_by_kind = staticmethod(collect_legacy_attention_by_kind)
@@ -88,6 +95,13 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             return entry
         return None
 
+    def prepare_gr_core_config(self, vllm_config: VllmConfig) -> None:
+        from vllm.plugins import load_general_plugins
+
+        # Cambricon vLLM 0.34 loads general plugins in the vendor process
+        # entrypoint. A local GR Core skips that entrypoint and loads them here.
+        load_general_plugins()
+
     def release_frontend_accelerator_memory(self, *, in_process: bool) -> None:
         if not in_process:
             return
@@ -98,30 +112,56 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
         except Exception:
             logger.debug("MLU frontend empty_cache failed during cleanup", exc_info=True)
 
+    default_gr_graphs = False
+
+    def validate_gr_backend_options(self, gr: GRConfig) -> None:
+        MLUOptions.from_gr_config(gr)
+
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         gr = GRConfig.from_vllm_config(config)
+        width = gr.beam_max_width
+        deployment = gr.deployment
+        if MLUOptions.from_gr_config(gr).paged_decode and (
+            width != MLU_GRAPH_WIDTH or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            raise ValueError(
+                "gr.backend_options.mlu.paged_decode requires a Qwen3 Beam profile with W=K=4"
+            )
         table = runtime_constraint_table(gr)
         if (
-            gr.beam_max_width is None
+            width is None
             and gr.attention_backend is not GRAttentionBackend.CUSTOM
             and table is None
         ):
             return
+        if width is None or width not in MLU_BEAM_WIDTHS:
+            raise ValueError(f"MLU GR requires a fixed Beam width in {MLU_BEAM_WIDTHS}")
         if (
             table is None
             or not table.enabled
             or table.backend is not ConstraintBackendKind.PLATFORM
             or table.format != CONSTRAINT_TABLE_FORMAT
-            or table.max_top_k != MLU_BEAM_WIDTH
+            or table.max_top_k != width
         ):
             raise ValueError(
-                "MLU GR requires an enabled single-Trie platform table "
-                f"with max_top_k={MLU_BEAM_WIDTH}"
+                f"MLU GR requires an enabled single-Trie platform table with max_top_k={width}"
             )
-        deployment = gr.deployment
-        if deployment.result_width is not None:
-            raise ValueError("MLU GR requires gr.result_width to be unset for fixed-width Beam")
-        widths = (MLU_BEAM_WIDTH,) * MLU_BEAM_STEPS
+        result_width = deployment.result_width
+        if result_width is not None and (
+            type(result_width) is not int or not 1 <= result_width <= width
+        ):
+            raise ValueError(f"MLU GR requires a static result_width between 1 and {width}")
+        if deployment.prefill_graph_enabled and not gr.beam_graph_enabled:
+            raise ValueError("MLU GR Prefill graphs require GR Decode graphs")
+        if gr.beam_graph_enabled and (
+            width != MLU_GRAPH_WIDTH
+            or config.model_config.max_model_len > MLU_GRAPH_MAX_MODEL_LEN
+            or config.model_config.hf_config.model_type != "qwen3"
+        ):
+            raise ValueError(
+                "MLU GR graphs require a Qwen3 profile with W=K=4 and max-model-len <= 256"
+            )
+        widths = (width,) * MLU_BEAM_STEPS
         options = (
             ("gr.beam_batch_sizes", deployment.beam_batch_sizes, (1,)),
             ("gr.beam_width", deployment.beam_width, widths),
@@ -131,8 +171,6 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             ("gr.attention_backend", gr.attention_backend, GRAttentionBackend.CUSTOM.value),
             ("enforce_eager", config.model_config.enforce_eager, True),
             ("dtype", str(config.model_config.dtype), "torch.bfloat16"),
-            ("gr.beam_graph_enabled", gr.beam_graph_enabled, False),
-            ("gr.prefill_graph_enabled", deployment.prefill_graph_enabled, False),
             ("gr.sid_stage_vocab", gr.beam_sid_stage_vocab, False),
             ("gr.head_slice", deployment.head_slice, 0),
         )
@@ -146,17 +184,16 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             mismatches.append(f"kv_cache_dtype={cache_dtype!r} (requires 'auto' or 'bfloat16')")
         if mismatches:
             raise ValueError("MLU GR incompatible Beam startup options: " + "; ".join(mismatches))
-        if config.scheduler_config.max_num_batched_tokens < MLU_BEAM_WIDTH:
-            raise ValueError(
-                f"MLU GR requires a token budget for {MLU_BEAM_WIDTH} physical Decode rows"
-            )
+        if config.scheduler_config.max_num_batched_tokens < width:
+            raise ValueError(f"MLU GR requires a token budget for {width} physical Decode rows")
         native_scheduler = config.scheduler_config.get_scheduler_cls()
         if self.get_gr_scheduler_cls(native_scheduler) is None:
             raise ValueError("MLU GR Beam requires the vendor AsyncScheduler")
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
         limits = super().get_beam_limits(config)
-        if GRConfig.from_vllm_config(config).beam_max_width is None:
+        width = GRConfig.from_vllm_config(config).beam_max_width
+        if width is None:
             return limits
         model = config.model_config
         kv_heads = model.get_num_kv_heads(config.parallel_config)
@@ -165,9 +202,9 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
             raise ValueError("MLU Beam requires positive integer KV-head geometry")
         return replace(
             limits,
-            runner_generation="v2",
-            max_decode_rows=MLU_BEAM_WIDTH,
+            max_decode_rows=width,
             retain_candidate_widths=True,
+            runner_generation="v2",
             local_kv_heads=kv_heads,
             head_size=head_size,
         )
@@ -175,24 +212,25 @@ class MLUGRPlatform(GRPlatform, MLUPlatform):
     def validate_gr_request(self, config: VllmConfig, request: BeamBatchRequest | None) -> None:
         if request is None:
             return
+        width = GRConfig.from_vllm_config(config).beam_max_width
         params = request.beam_params
         if (
-            GRConfig.from_vllm_config(config).beam_max_width != MLU_BEAM_WIDTH
+            width is None
+            or width not in MLU_BEAM_WIDTHS
             or len(request.items) != 1
             or request.items[0].trie_id != 0
-            or params.beam_width != MLU_BEAM_WIDTH
-            or params.candidate_width not in (None, MLU_BEAM_WIDTH)
+            or params.beam_width != width
+            or params.candidate_width not in (None, width)
             or params.dynamic_beam_widths is not None
             or params.per_parent_beam_widths is not None
             or params.max_tokens != MLU_BEAM_STEPS
-            or request.output_options.num_return_sequences != MLU_BEAM_WIDTH
+            or not 1 <= request.output_options.num_return_sequences <= width
         ):
             raise GRDeviceRequestError(
-                "MLU GR requires one prompt, Trie 0 and "
-                f"{MLU_BEAM_STEPS} stages with W=K={MLU_BEAM_WIDTH}"
+                f"MLU GR requires one prompt, Trie 0 and {MLU_BEAM_STEPS} stages with W=K={width}"
             )
         sampling_params = request.items[0].request.sampling_params
-        grammar = sampling_params.structured_outputs if sampling_params is not None else None
+        grammar = getattr(sampling_params, "structured_outputs", None)
         if grammar is not None and not grammar.all_constraints_none():
             raise GRDeviceRequestError("MLU GR Beam does not support native structured outputs")
 

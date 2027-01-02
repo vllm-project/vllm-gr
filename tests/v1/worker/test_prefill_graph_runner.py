@@ -170,22 +170,19 @@ def test_is_prefill_phase_batch() -> None:
 def test_is_prefill_graph_enabled() -> None:
     from vllm_gr.v1.worker.prefill_graph_runner import is_prefill_graph_enabled
 
-    assert is_prefill_graph_enabled(MockModelRunner())
+    assert is_prefill_graph_enabled()
+    assert not is_prefill_graph_enabled(SimpleNamespace())
+    assert not is_prefill_graph_enabled(MockModelRunner())
     assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
+    assert is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=True))
 
 
 def test_prefill_phase_uses_batch_metadata() -> None:
     from types import SimpleNamespace
 
-    from vllm_gr.v1.worker.prefill_graph_runner import (
-        is_prefill_graph_enabled,
-        is_prefill_phase_batch,
-    )
-
-    assert is_prefill_graph_enabled(MockModelRunner())
-    assert not is_prefill_graph_enabled(MockModelRunner(prefill_graph_enabled=False))
-
     import numpy as np
+
+    from vllm_gr.v1.worker.prefill_graph_runner import is_prefill_phase_batch
 
     input_batch = SimpleNamespace(
         num_computed_tokens_cpu=np.array([0]),

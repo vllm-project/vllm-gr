@@ -235,7 +235,7 @@ def test_readiness_rejects_different_resolved_modes_across_ranks() -> None:
 
 def test_enforce_eager_rejects_capture_even_with_beam_graphs_enabled() -> None:
     value = config()
-    GRConfig(beam_max_width=16).write_to_vllm_config(value)
+    GRConfig(beam_max_width=16, beam_graph_enabled=True).write_to_vllm_config(value)
     report = readiness.worker_backend_readiness(worker(value))
     report["graph"]["captured"] = [[1, 16, 1024]]
     value.model_config.enforce_eager = False

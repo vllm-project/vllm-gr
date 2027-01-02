@@ -62,7 +62,9 @@ def test_native_capture_replay_fixed_output_and_piecewise_recovery(
     config.scheduler_config.max_num_batched_tokens = 256
     config.compilation_config.prefill_cudagraph_capture_token_sizes = [1, 16, 128, 256]
     # This test exercises the native capture budget, including 1 and 16.
-    GRConfig(deployment=DeploymentOptions(prefill_token_buckets=None)).write_to_vllm_config(config)
+    GRConfig(
+        deployment=DeploymentOptions(prefill_token_buckets=None, prefill_graph_enabled=True)
+    ).write_to_vllm_config(config)
     device = torch.device("cuda:0")
     monkeypatch.setattr(
         native, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)

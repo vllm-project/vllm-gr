@@ -45,7 +45,9 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=2048, enforce_eager=False),
-        additional_config={"vllm_gr": {"gr": {"prefill_token_buckets": None}}},
+        additional_config={
+            "vllm_gr": {"gr": {"prefill_token_buckets": None, "prefill_graph_enabled": True}}
+        },
         parallel_config=parallel,
         compilation_config=compilation,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),

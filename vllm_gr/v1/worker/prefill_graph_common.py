@@ -114,7 +114,10 @@ def _get_block_table_cols(runner: Any) -> int | None:
 
 
 def is_prefill_graph_enabled(runner: Any = None) -> bool:
-    return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled
+    """Return the resolved worker flag, with the legacy default when called without a runner."""
+    if runner is None:
+        return True
+    return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled is True
 
 
 def is_prefill_phase_batch(runner: Any, scheduler_output: Any) -> bool:

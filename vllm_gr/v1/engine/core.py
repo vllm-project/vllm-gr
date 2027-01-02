@@ -17,7 +17,7 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import Request
 from vllm.version import __version_tuple__
 
-from vllm_gr.config import GRConfig
+from vllm_gr.config import GRConfig, write_canonical_gr_config
 from vllm_gr.config.parser import GR_CONFIG_KEY
 from vllm_gr.config.scheduler import select_gr_scheduler
 from vllm_gr.v1.beam.batch_contracts import (
@@ -125,14 +125,20 @@ class GREngineCore(EngineCore):
         executor_fail_callback=None,
         include_finished_set=False,
     ):
+        from vllm_gr.platforms import get_current_gr_platform
+
         if not has_gr_config(vllm_config):
             raise ValueError("GREngineCore requires a resolved GR configuration")
         self._gr_shutdown_started = False
-        if GRConfig.from_vllm_config(vllm_config).user_kv.enabled:
+        platform = get_current_gr_platform(required=False)
+        gr = GRConfig.from_vllm_config(vllm_config)
+        resolved = platform.resolve_gr_config(gr)
+        if resolved is not gr:
+            write_canonical_gr_config(vllm_config, resolved)
+        if resolved.user_kv.enabled:
             from vllm_gr.config.execution import validate_user_kv_startup
-            from vllm_gr.platforms import get_current_gr_platform
 
-            validate_user_kv_startup(vllm_config, get_current_gr_platform(required=False))
+            validate_user_kv_startup(vllm_config, platform)
         select_gr_scheduler(vllm_config)
         self._gr_owns_startup_cleanup = True
 

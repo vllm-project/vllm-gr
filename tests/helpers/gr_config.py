@@ -91,7 +91,7 @@ def publish_test_limits(config: Any, device: str) -> None:
     limits = test_platform(device).get_beam_limits(limits_config)
     if device not in ("cuda", "npu"):
         limits = replace(limits, constraint_backend=None)
-    config.additional_config["vllm_gr_limits"] = asdict(limits)
+    config.additional_config["vllm_gr_limits"] = asdict(limits.resolve_result_width())
 
 
 class SchedulerConfigStub(SimpleNamespace):

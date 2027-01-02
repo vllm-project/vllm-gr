@@ -32,6 +32,7 @@ def _dispatch(
     params: Any = "params",
     session_id: str | None = None,
     *,
+    priority: int = 0,
     data_parallel_rank: int | None = None,
     trie_ids: list[int] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
@@ -54,6 +55,7 @@ def _dispatch(
                 {"trace": "id"},
                 session_id=session_id,
                 data_parallel_rank=data_parallel_rank,
+                priority=priority,
                 trie_ids=trie_ids,
             )
         ]
@@ -84,6 +86,14 @@ def test_v1_dispatch_preserves_upstream_arguments(monkeypatch: Any, rank: int | 
             },
         )
     ]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_dispatch_preserves_explicit_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {"vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}}
+    calls = _dispatch(config, monkeypatch, priority=-3)
+    assert calls[0][1]["priority"] == -3
 
 
 def test_unconfigured_engine_rejects_beam(monkeypatch: Any) -> None:
