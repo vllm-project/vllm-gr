@@ -32,7 +32,7 @@ python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MOD
 ```bash
 export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
 python examples/offline_inference/beam_search/quickstart.py \
-  --model "$ONEREC_MODEL" --constraint-backend npu --execution eager
+  --model "$ONEREC_MODEL" --constraint-backend npu
 ```
 
 ### Expected output
