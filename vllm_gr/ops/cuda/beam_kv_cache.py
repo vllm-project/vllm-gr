@@ -268,7 +268,6 @@ def _cache_unshared_kv_pair_kernel(
     pool_v_ptr,
     curr_k_ptr,
     curr_v_ptr,
-    W: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
     max_steps: tl.constexpr,
@@ -283,10 +282,6 @@ def _cache_unshared_kv_pair_kernel(
 ):
     """Fused K+V unshared KV write: halves per-layer launches in Decode."""
     pid = tl.program_id(0)
-    total = W * H
-    if pid >= total:
-        return
-
     beam = pid // H
     head = pid % H
 
@@ -327,6 +322,8 @@ def cache_unshared_kv_graph(
     """
     W, H, D = curr_key.shape
 
+    # The paired kernel has no bounds check on pid. Launch exactly one program
+    # per (beam, head) pair, without rounding up the grid.
     grid = (W * H,)
 
     if (
@@ -340,7 +337,6 @@ def cache_unshared_kv_graph(
             pool_value,
             curr_key,
             curr_value,
-            W=W,
             H=H,
             D=D,
             max_steps=pool_key.shape[3],
