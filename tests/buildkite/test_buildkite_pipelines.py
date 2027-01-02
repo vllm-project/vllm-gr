@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from tests.helpers.paths import REPO_ROOT
+from tools.pre_commit.check_buildkite_references import check_repository
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -207,6 +208,130 @@ def test_cuda_ready_keeps_latency_and_one_prompt_parity() -> None:
     assert "find-beam" not in jobs["beam-v1-performance"]["command"]
     merge = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-merge.yml").read_text())
     assert "tests/e2e/test_beam_v1_performance_gpu.py" not in yaml.safe_dump(merge)
+
+
+def test_all_buildkite_references_exist() -> None:
+    assert check_repository(REPO_ROOT) == []
+
+
+def _write(root: Path, relative: str, contents: str = "") -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents, encoding="utf-8")
+
+
+def test_buildkite_reference_check_finds_missing_paths(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".buildkite/pipeline.yml",
+        """
+steps:
+  - group: nested
+    steps:
+      - command: >-
+          pytest tests/missing.py::test_missing
+      - command: pytest tests/test_ok.py; echo done
+      - command: pytest 'tests/test;quoted.py' && echo done
+      - commands:
+          - python -u tools/missing.py&& echo done
+          - bash -e tools/missing.sh
+          - python3 .buildkite/upload.py --upload .buildkite/missing.yml
+      - command: pytest tests/test_missing_baseline.py
+        artifact_paths: generated/results/*.json
+""",
+    )
+    _write(
+        tmp_path,
+        "tests/test_missing_baseline.py",
+        'get_baseline_path(filename="missing.json")\n',
+    )
+    _write(tmp_path, "tests/test_ok.py")
+    _write(tmp_path, "tests/test;quoted.py")
+
+    errors = check_repository(tmp_path)
+
+    assert any("tests/missing.py" in error for error in errors)
+    assert any("tools/missing.py" in error for error in errors)
+    assert any(".buildkite/upload.py" in error for error in errors)
+    assert any(".buildkite/missing.yml" in error for error in errors)
+    assert any("baseline file does not exist" in error for error in errors)
+    assert not any("tests/test_ok.py" in error for error in errors)
+    assert not any("tests/test;quoted.py" in error for error in errors)
+    assert not any("generated/results" in error for error in errors)
+
+
+def test_buildkite_reference_check_accepts_nested_commands_and_baselines(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        ".buildkite/pipeline.yml",
+        """
+steps:
+  - group: outer
+    steps:
+      - group: inner
+        steps:
+          - command: python -m pytest -m l1 tests/test_example.py::test_example
+          - commands:
+              - bash -e -o pipefail tools/check.sh
+              - python3 -X utf8 -u .buildkite/upload.py --upload .buildkite/tests.yml
+              - python -c 'print("tools/not-a-script.py")'
+              - bash -c 'echo tools/not-a-script.sh'
+          - command: pytest tests/e2e
+            artifact_paths: generated/results/*.json
+""",
+    )
+    _write(tmp_path, "tests/test_example.py")
+    _write(
+        tmp_path,
+        "tests/e2e/test_benchmark.py",
+        "from tests.e2e import baseline_source as gate\n"
+        "from tests.e2e.baseline_source import BASELINE as imported_baseline\n"
+        "from tests.e2e.baseline_source import MISSING as missing_baseline\n"
+        'get_baseline_path(filename="bench.json")\n'
+        "get_baseline_path(gate.BASELINE)\n"
+        "get_baseline_path(imported_baseline)\n"
+        "get_baseline_path(missing_baseline)\n",
+    )
+    _write(
+        tmp_path,
+        "tests/e2e/baseline_source.py",
+        'BASELINE = "bench.json"\nMISSING = "missing.json"\n',
+    )
+    _write(tmp_path, "tests/baseline/bench.json", "{}\n")
+    _write(tmp_path, "tools/check.sh")
+    _write(tmp_path, ".buildkite/upload.py")
+    _write(tmp_path, ".buildkite/tests.yml", "steps: []\n")
+
+    errors = check_repository(tmp_path)
+    assert len(errors) == 1
+    assert "missing.json" in errors[0]
+
+
+def test_buildkite_reference_check_finds_targets_in_shell_runners(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".buildkite/test-npu-nightly.yml",
+        "steps:\n  - command: bash tools/ci/run_native_npu_tests.sh nightly\n",
+    )
+    _write(
+        tmp_path,
+        "tools/ci/run_native_npu_tests.sh",
+        "e2e=(tests/e2e/test_npu_dynamic_beam_st.py tests/e2e/test_onerec_v1_npu_e2e.py)\n"
+        "exec bash tools/ci/run_npu_wheel_tests.sh -v\n",
+    )
+    _write(
+        tmp_path,
+        "tools/ci/run_npu_wheel_tests.sh",
+        "python3 -m pytest tests/e2e/test_missing_from_nested_runner.py\n",
+    )
+
+    errors = check_repository(tmp_path)
+
+    assert any("test_npu_dynamic_beam_st.py" in error for error in errors)
+    assert any("test_onerec_v1_npu_e2e.py" in error for error in errors)
+    assert any("test_missing_from_nested_runner.py" in error for error in errors)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
