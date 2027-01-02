@@ -53,6 +53,7 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
+from vllm_gr.platforms.cuda.beam_routing import uses_dynamic_beam
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -105,6 +106,7 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     unconstrained_head_weight,
     worker_slice_workspace,
 )
+from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
@@ -154,10 +156,12 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
         execution: BeamDispatchExecution,
         slot: int,
         terminal_payload: bool,
+        rejected: tuple[int, str] | None = None,
     ):
         self.owner = owner
         self.execution = execution
         self.slot = slot
+        self.rejected = rejected
         self.terminal_payload = terminal_payload
         self._output: ModelRunnerOutput | None = None
         self._lock = Lock()
@@ -172,6 +176,37 @@ class AsyncGPUBeamOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
             # CUDA/D2H failures are fatal and must reach the native Executor
             # failure channel. Never publish a successful release after one.
             try:
+                if self.rejected is not None:
+                    # No device control or D2H event was produced for this slot.
+                    # Explicit scheduler retirement fences the last real work.
+                    if len(self.execution.entries) != 1:
+                        raise RuntimeError("user_kv rejection requires a single-entry dispatch")
+                    m = self.execution.entries[0].metadata
+                    failed_dispatch, reason = self.rejected
+                    terminal = None
+                    # An earlier in-flight receipt gets first claim on the terminal result.
+                    if m.dispatch_id == failed_dispatch:
+                        failure = BeamBatchResult(
+                            BEAM_BATCH_PROTOCOL_VERSION,
+                            m.session_id,
+                            None,
+                            BeamBatchFailure("user_kv_replay_rejected", reason, None),
+                        )
+                        terminal = self.owner.final_output.failure(self.owner, failure)
+                    out = GRModelRunnerOutput.logical(m.request_ids, rejected=True)
+                    receipt = GRWorkerResult(
+                        m.session_id,
+                        m.dispatch_id,
+                        m.stage_index,
+                        0,
+                        m.output_device_state,
+                        True,
+                        terminal,
+                        owner_generation=m.owner_generation,
+                    )
+                    setattr(out, GR_WORKER_RESULT_ATTR, {m.session_id: receipt})
+                    self._output = out
+                    return out
                 if self.terminal_payload:
                     controls = [self.owner.final_output.wait_embedded_control()]
                 else:
@@ -565,6 +600,7 @@ class GPUBeamStageRunner:
         self.cancelled = False
         self.terminal_release_requested = False
         self.terminal_cleanup_pending = False
+        self._rejected_stage: tuple[int, str] | None = None
         self.execution_error: Exception | None = None
         self.dynamic: Any = None
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
@@ -735,6 +771,8 @@ class GPUBeamStageRunner:
         execution = BeamDispatchExecution(tuple(entries), offset)
         self.pending = execution, slot
         self.previous = stages[0]
+        if self._rejected_stage is not None:
+            return execution
         if (
             torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
         ) or not self.last_work.query():
@@ -800,7 +838,7 @@ class GPUBeamStageRunner:
         views = self.inputs.upload(self.prepared)
         self.device_positions = views["positions"]
         self.metadata = build_async(
-            prefix_policy=self.gr_settings.prefix_policy,
+            prefix_policy="off" if m.user_kv_plan is not None else self.gr_settings.prefix_policy,
             prefix_min_chain_us=self.gr_settings.prefix_min_chain_us,
             explicit_fa_version=self.explicit_fa_version,
             prefix_calibrations=getattr(self.worker, "_gr_prefix_calibrations", None),
@@ -964,6 +1002,8 @@ class GPUBeamStageRunner:
     ) -> Any:
         previous_kind = self.previous.kind if self.previous is not None else None
         execution = self.admit(scheduler_output, _defer_prefill_control=True)
+        if self._rejected_stage is not None:
+            return None
         deferred_prefill_control = (
             len(execution.entries) == 1
             and execution.entries[0].metadata.kind is GRStageKind.PREFILL
@@ -982,44 +1022,55 @@ class GPUBeamStageRunner:
         worker._current_beam_info = None
         for entry in execution.entries:
             m = entry.metadata
-            if m.kind is GRStageKind.PREFILL:
-                assert self.pending is not None
-                slot = self.pending[1]
-                batch_size = len(self.bindings)
-                if not (
-                    deferred_prefill_control
-                    and prepare_prefill_stage_cuda(
-                        num_generated=self.beam.state.num_generated_tokens,
-                        control=self.device_control[slot, 0],
-                        temperatures=self.temperatures,
-                        prefixes=self.prefixes,
-                        batch_size=batch_size,
-                        temperature=float(m.beam_params.temperature),
-                    )
-                ):
-                    if deferred_prefill_control:
-                        self.device_control[slot, 0, :1].copy_(
-                            self.beam.state.num_generated_tokens[:batch_size].amax().reshape(1)
+            try:
+                if m.kind is GRStageKind.PREFILL:
+                    assert self.pending is not None
+                    slot = self.pending[1]
+                    batch_size = len(self.bindings)
+                    if not (
+                        deferred_prefill_control
+                        and prepare_prefill_stage_cuda(
+                            num_generated=self.beam.state.num_generated_tokens,
+                            control=self.device_control[slot, 0],
+                            temperatures=self.temperatures,
+                            prefixes=self.prefixes,
+                            batch_size=batch_size,
+                            temperature=float(m.beam_params.temperature),
                         )
-                    self.temperatures.fill_(m.beam_params.temperature)
-                    self.prefixes.fill_(-1)
-                self.hidden = None
-                self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
-            else:
-                # Pure CPU work can run before the native Prefill staging fence.
-                assert self.pending is not None
-                self.prepared = self.prepare_cpu(m, self.pending[1])
-                if previous_kind is GRStageKind.PREFILL:
-                    # Native Prefill may asynchronously read reused CPU input
-                    # buffers that the native state update mutates.  The
-                    # runner-specific fence orders those Host writes.
-                    self.hooks.prefill_stage_fence()
-                # Decode does not upload these native input buffers again, so
-                # subsequent Decode dispatches need no Host input-prep wait.
-                self.hooks.consume_native_state(scheduler_output)
-                self._bind_attention(m)
-                self.prepare_decode(entry)
-                self.logits = self.hooks.decode_logits(self)
+                    ):
+                        if deferred_prefill_control:
+                            self.device_control[slot, 0, :1].copy_(
+                                self.beam.state.num_generated_tokens[:batch_size].amax().reshape(1)
+                            )
+                        self.temperatures.fill_(m.beam_params.temperature)
+                        self.prefixes.fill_(-1)
+                    self.hidden = None
+                    self.logits = self.hooks.prefill_logits(
+                        original, scheduler_output, *args, **kwargs
+                    )
+                else:
+                    # Pure CPU work can run before the native Prefill staging fence.
+                    assert self.pending is not None
+                    self.prepared = self.prepare_cpu(m, self.pending[1])
+                    if previous_kind is GRStageKind.PREFILL:
+                        # Native Prefill may asynchronously read reused CPU input
+                        # buffers that the native state update mutates.  The
+                        # runner-specific fence orders those Host writes.
+                        self.hooks.prefill_stage_fence()
+                    # Decode does not upload these native input buffers again, so
+                    # subsequent Decode dispatches need no Host input-prep wait.
+                    self.hooks.consume_native_state(scheduler_output)
+                    self._bind_attention(m)
+                    self.prepare_decode(entry)
+                    self.logits = self.hooks.decode_logits(self)
+            except UserKVGraphReplayRejected as error:
+                if m.user_kv_plan is None:
+                    raise
+                # Rejection skips sample's event, but input writes may still be pending.
+                self.last_work.record(torch.cuda.current_stream(self.beam.state.device))
+                self._rejected_stage = (m.dispatch_id, str(error))
+                self.cancelled = True
+                return None
         return None
 
     def sample(self, grammar_output: Any = None) -> AsyncGPUBeamOutput:
@@ -1030,6 +1081,10 @@ class GPUBeamStageRunner:
         if grammar_output is not None or self.pending is None:
             raise RuntimeError("GR sample requires a pending dispatch and no grammar output")
         execution, slot = self.pending
+        if self._rejected_stage is not None:
+            self.hooks.finish_native_output()
+            self.pending = None
+            return AsyncGPUBeamOutput(self, execution, slot, False, rejected=self._rejected_stage)
         terminal_payload = False
         for entry in execution.entries:
             m = entry.metadata
@@ -1550,7 +1605,6 @@ def get_stage_runner(
     from vllm_gr.v1.worker.cuda.gpu_dynamic_beam import (
         GPUDynamicBeam,
         discard_dynamic_graphs,
-        uses_dynamic_beam,
     )
 
     dynamic_requested = uses_dynamic_beam(m.beam_params)
@@ -1700,6 +1754,7 @@ def get_stage_runner(
         adapter.closed, adapter.cancelled = False, False
         adapter.terminal_release_requested = False
         adapter.terminal_cleanup_pending = False
+        adapter._rejected_stage = None
         adapter.execution_error = None
         adapter.prepared = None
         adapter.constraint_steps = beam.state.num_generated_tokens[: view.batch_size]

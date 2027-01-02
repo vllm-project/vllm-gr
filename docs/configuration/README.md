@@ -414,11 +414,19 @@ the selected family. Set it to `false` to use the full LM head as a reference
 while preserving the same family mask and scoring semantics. Setting it to
 `true` alone does not enable `gr.sid_stage_vocab` or override model eligibility.
 
-### User-history KV residency
+## User-history KV residency
 
-Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
-The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
-dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
+Retain per-user history KV pages in device memory across offline Beam requests so
+follow-up requests for the same user skip recomputing complete history pages.
+
+To enable it, set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`,
+and `max_blocks`. Managed requests require native prefix caching, graph replay, one rank,
+one dense KV group, and one prompt at a fixed Beam width.
+
+- **Ascend NPU**: Requires exact TND Prefill and xllm Beam Decode FULL captures.
+- **CUDA**: Uses CUDA ModelRunner V2 with `gr.dense_prefill: "off"` (the default) at a fixed
+  engine Beam width (omit `per_parent_beam_widths` on managed requests). Requires a FULL Prefill
+  CUDA graph capture, and a Beam Decode CUDA graph capture when `gr.max_decode_steps > 1`.
 
 Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
 Use `history_token_digest` on all `history_length` leading tokens of the full
@@ -472,6 +480,21 @@ cache before writing weights. If either cannot be reset, the RPC fails.
 Check `user_kv_repeat_shapes` and the `repeat` counter within `replays`.
 The latter counts a subset of TND replays. Qualify the target checkpoint,
 hardware and input distribution against full Prefill before enabling it.
+
+### CUDA Prefill bucket tuning
+
+For a managed request, CUDA selects the smallest successfully captured
+`B=1` FULL Prefill bucket that fits the uncached query tokens. Choose
+`gr.prefill_token_buckets` to cover both full prompts and common suffix lengths.
+
+For example, a 143-token prompt with 128 cached tokens leaves 15 query tokens.
+With captures at `[16, 256]`, a hit uses bucket 16 and a cold request uses
+bucket 256. The default GR grid uses bucket 128 for the hit. If only bucket
+256 was captured, both requests use the same graph size.
+
+Smaller buckets can reduce padding on hits. Additional captures can increase
+startup time and device memory use. Measure latency with representative
+prompt lengths and cache hit rates.
 
 ## Constraint table
 
