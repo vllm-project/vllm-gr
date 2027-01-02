@@ -1038,6 +1038,8 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
 def test_only_offline_tnd_capture_enables_prefill_kernels(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm_ascend_native.ops import final_mlp
+
     manager = _multi_batch_graph_manager(graph_module)
     runner = manager.runner
     runner.vllm_config.compilation_config = SimpleNamespace()
@@ -1066,10 +1068,22 @@ def test_only_offline_tnd_capture_enables_prefill_kernels(
         assert seen == [expected] * 3
         assert not flag.get()
 
+    # The final layer can compact sampled rows while other layers use offline kernels.
+    runner.offline_prefill = True
+    prefill.layout = "TND"
+    prefill.final_rows = final_mlp.FinalRows(prefill.capacity, "cpu")
+    active = Mock()
+    runner._forward_hidden = lambda *a, **kw: active(flag.get(), final_mlp._active.get())
+    manager._capture(prefill, None)
+    assert [call.args for call in active.call_args_list] == [(True, prefill.final_rows)] * 3
+    assert not flag.get()
+    assert final_mlp._active.get() is None
+
     runner._forward_hidden = Mock(side_effect=RuntimeError("warmup failed"))
     with pytest.raises(RuntimeError, match="warmup failed"):
         manager._capture(prefill, None)
     assert not flag.get()
+    assert final_mlp._active.get() is None
 
 
 def test_piecewise_decode_positions_fit_short_context(
