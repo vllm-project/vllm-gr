@@ -299,9 +299,10 @@ def test_native_kv_adapter_contracts() -> None:
         SingleTypeKVCacheManager,
     )
 
-    # The adapter suppresses invalid exports using the native no-export value.
+    # The adapter collects native step pins separately from copy-on-write pins.
     assert SchedulerOutput.make_empty().mamba_prefill_checkpoints is None
     assert _parameter_names(KVCacheManager.take_mamba_prefill_checkpoints) == ["self"]
+    assert _parameter_names(MambaManager.take_pending_prefill_checkpoints) == ["self"]
 
     # These instance replacements must accept the native caller's arguments.
     lookup = inspect.signature(KVCacheManager.get_computed_blocks)

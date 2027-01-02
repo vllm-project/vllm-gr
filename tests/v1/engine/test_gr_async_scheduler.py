@@ -17,7 +17,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    KVCacheBlock,
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.sched.interface import PauseState
@@ -96,8 +95,9 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
 )
 from vllm_gr.v1.core.user_kv_cache import (
     CheckpointPlan,
+    ReservedCheckpoints,
+    RetainedHistory,
     UserKVCache,
-    UserKVSessionState,
 )
 from vllm_gr.v1.engine.beam_session_client import (
     SyncGRSessionHandle,
@@ -617,36 +617,6 @@ def _save_hybrid_history(scheduler, prompt, history, **options):
 
 @pytest.mark.l1
 @pytest.mark.parametrize(
-    "exports",
-    [
-        pytest.param(None, id="absent"),
-        pytest.param({0: {"r": (24, 5)}}, id="missing-group"),
-        pytest.param({0: {"r": (24, 5)}, 1: {"r": (24, 6)}}, id="wrong-group"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24, 6)}, 3: {}}, id="extra-group"),
-        pytest.param({0: {"x": (24, 5)}, 2: {"r": (24, 6)}}, id="wrong-request"),
-        pytest.param({0: {"r": (24, 5), "x": (24, 7)}, 2: {"r": (24, 6)}}, id="extra-request"),
-        pytest.param({0: {"r": (24, 6)}, 2: {"r": (24, 5)}}, id="swapped-destinations"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24,)}}, id="malformed-target"),
-        pytest.param({0: {"r": (24, 5)}, 2: {"r": (24.0, 6)}}, id="float-offset"),
-        pytest.param({False: {"r": (24, 5)}, 2: {"r": (24, 6)}}, id="bool-group"),
-    ],
-)
-def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -> None:
-    ref = UserKVRef("a", "v1", 30, history_token_digest(range(30)), "populate")
-    blocks = (KVCacheBlock(5, ref_cnt=1), KVCacheBlock(6, ref_cnt=1))
-    plan = CheckpointPlan("export", "r", 24, ((0, 5), (2, 6)))
-    state = UserKVSessionState(
-        ref, ("test", None, "a"), saved_tokens=24, checkpoint_plan=plan, checkpoints=blocks
-    )
-    output = SchedulerOutput.make_empty()
-    output.mamba_prefill_checkpoints = exports
-    assert guard_checkpoint_dispatch(output, "r", state) is not None
-    assert output.mamba_prefill_checkpoints is None
-    assert state.checkpoints == blocks and all(block.ref_cnt == 1 for block in blocks)
-
-
-@pytest.mark.l1
-@pytest.mark.parametrize(
     "operation, cached", [("populate", True), ("reuse", True), ("reuse", False)]
 )
 def test_zero_export_action_rejects_writes(operation: str, cached: bool) -> None:
@@ -695,7 +665,7 @@ def test_checkpoint_plan_binds_dispatch_and_staging_to_allocated_request() -> No
     pages = tuple(manager.get_block_ids(native.request_id)[1])
     with pytest.raises(ValueError, match="committed request"):
         cache.stage(state, "other", pages)
-    state.checkpoints = state.checkpoints[::-1]
+    state.pins = ReservedCheckpoints(state.checkpoints[::-1])
     with pytest.raises(ValueError, match="live history pages"):
         cache.stage(state, native.request_id, pages)
     assert state.pending is None
@@ -893,6 +863,8 @@ def test_repeated_populate_waits_for_busy_history() -> None:
     pool.free_blocks(saved.blocks)
     assert _allocate_submitted_prefill(scheduler, session, native) == 0
     assert all(b.ref_cnt == 2 for b in saved.blocks)
+    assert isinstance(session.user_kv.pins, RetainedHistory)
+    assert session.user_kv.pins.history is saved and session.user_kv.pending is None
     assert session.user_kv.retained is saved
     assert session.user_kv.checkpoint_plan == CheckpointPlan("retain", native.request_id, 64)
     assert pool.get_num_free_blocks() == 2
@@ -952,33 +924,6 @@ def test_hybrid_user_kv_counts_each_state_checkpoint_once(other_history: bool) -
         with gr_admission(scheduler):
             assert scheduler.max_num_scheduled_tokens == 0
         assert session.terminal_result_pending
-
-
-@pytest.mark.l1
-@pytest.mark.parametrize("failure", ["estimate", "allocate"])
-def test_hybrid_user_kv_restores_native_hooks_on_failure(failure: str) -> None:
-    scheduler, _ = _hybrid_user_kv(20)
-    manager = scheduler.kv_cache_manager
-    first, _, last = manager.coordinator.single_type_managers
-    last.has_prefill_checkpoint_blocks = False
-
-    def fail(*args, **kwargs):
-        assert not first.has_prefill_checkpoint_blocks
-        assert not last.has_prefill_checkpoint_blocks
-        raise RuntimeError("native KV failure")
-
-    if failure == "estimate":
-        manager.coordinator.get_num_blocks_to_allocate = fail
-    else:
-        manager.allocate_slots = fail
-    allocate = manager.allocate_slots
-    lookup = manager.get_computed_blocks
-    with pytest.raises(RuntimeError, match="native KV failure"):
-        _allocate_hybrid_prefill(scheduler, "populate", list(range(18)), list(range(16)))
-    assert manager.allocate_slots == allocate
-    assert manager.get_computed_blocks == lookup
-    assert first.has_prefill_checkpoint_blocks
-    assert not last.has_prefill_checkpoint_blocks
 
 
 @pytest.mark.l1

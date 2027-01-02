@@ -143,6 +143,8 @@ def _checkpoint_dispatch_error(
     plan = state.checkpoint_plan
     if plan is None or plan.request_id != request_id:
         return "Missing or mismatched user_kv checkpoint plan"
+    if state.retention_error:
+        return "Native retained blocks do not match GDN checkpoint reservations"
     if plan.action != "export":
         if exports is None or (isinstance(exports, dict) and not exports):
             return None
@@ -283,15 +285,72 @@ class NativeKVAdapter:
             if self.user_plan is not None or self.hybrid_caching
             else None
         )
+        self._take = (
+            manager.take_mamba_prefill_checkpoints
+            if self.user_plan is not None and self.hybrid_caching
+            else None
+        )
         try:
             if self._lookup is not None:
                 manager.get_computed_blocks = self._computed_blocks
+            if self._take is not None:
+                manager.take_mamba_prefill_checkpoints = self._take_checkpoints
             manager.allocate_slots = self._allocate_slots
             yield
         finally:
             manager.allocate_slots = self._allocate
             if self._lookup is not None:
                 manager.get_computed_blocks = self._lookup
+            if self._take is not None:
+                manager.take_mamba_prefill_checkpoints = self._take
+
+    def _take_checkpoints(
+        self,
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+        """Reconcile step pins before the native scheduler queues their release."""
+        state = self.user_kv
+        assert self._take is not None and state is not None
+        plan = state.checkpoint_plan
+        if plan is None:
+            return self._take()
+
+        groups = [
+            group
+            for group in self.manager.coordinator.single_type_managers
+            if isinstance(group, MambaManager)
+        ]
+        reserved = state.checkpoints
+        pending = [
+            block for group in groups for _, block in group._pending_prefill_checkpoints.values()
+        ]
+        exports, retained = self._take()
+        # A partial drain would let new_step_starts() release the same pin
+        # again. Remove only this request's leftovers, even on a zero-export step.
+        stale = False
+        for group in groups:
+            if group._pending_prefill_checkpoints.pop(plan.request_id, None) is not None:
+                stale = True
+        if not stale and not reserved and not pending and retained == []:
+            return exports, retained
+
+        # Detached destinations belong exclusively to this step and the
+        # session until collection. Native rollback drops just the step pin.
+        expected = {id(block): block for block in reserved}
+        if (
+            stale
+            or not isinstance(retained, list)
+            or len(expected) != len(reserved)
+            or len(pending) != len(expected)
+            or len(retained) != len(expected)
+            or {id(block) for block in pending} != expected.keys()
+            or {id(block) for block in retained} != expected.keys()
+            or any(block.ref_cnt != 2 for block in reserved)
+        ):
+            state.retention_error = True
+            # Neither list is authoritative on failure. Queue each live step
+            # pin once at the native fence, leaving the session pin untouched.
+            return {}, [block for block in expected.values() if block.ref_cnt > 1]
+        return exports, retained
 
     def _computed_blocks(
         self, request: Request, max_cache_hit_length: int | None = None

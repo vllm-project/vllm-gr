@@ -203,7 +203,10 @@ patches:
     If unused pages of a hit prevent a first Prefill allocation, the scheduler can replan once for cold Prefill.
     Repeated hybrid populate budgets all exports through allocation and normal LRU eviction.
     If a matching equal or longer checkpoint survives, the adapter skips the export and pins it through retirement.
-    Before managed hybrid Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
+    For a managed hybrid Prefill the adapter checks the returned native pins against pending registrations
+    and session reservations. It removes registrations left behind for the managed request.
+    On mismatch only outstanding step pins follow the native release fence, once per destination.
+    Before managed Prefill dispatch, guard_checkpoint_dispatch suppresses mismatched exports
     and the scheduler drains the failed session without staging history.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
     The per-engine MLU Beam scheduler composes the shared GR lifecycle with the Cambricon scheduling policy.
@@ -217,7 +220,9 @@ patches:
   - tools/mlu/probe_gr_startup.py
   - tests/contract/test_upstream_patch_contracts.py::test_native_kv_adapter_contracts
   - tests/v1/core/test_user_kv_cache.py
-  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_restores_native_hooks_on_failure
+  - tests/v1/core/test_native_kv_adapter.py::test_hybrid_user_kv_restores_native_hooks_on_failure
+  - tests/v1/core/test_native_kv_adapter.py::test_native_checkpoint_registration_contract
+  - tests/v1/core/test_native_kv_adapter.py::test_native_checkpoint_pin_recovery
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_cache_guards_only_skip_beam_during_async_output_and_free
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_native_prefill_admission_restores_methods_on_failure
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_idle_eviction_retries_native_allocation_without_owner
@@ -229,8 +234,9 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_waits_for_capacity_and_reuses_planned_hit
   - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_replans_after_stale_lookup
   - tests/v1/engine/test_gr_async_scheduler.py::test_user_kv_commits_only_a_successful_current_allocation
-  - tests/v1/engine/test_gr_async_scheduler.py::test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch
+  - tests/v1/core/test_native_kv_adapter.py::test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_native_hybrid_checkpoint_dispatch
+  - tests/v1/engine/test_async_scheduling_scheduler.py::test_native_checkpoint_pins_through_retirement
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_cancel_invalid_checkpoint_dispatch
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_repeated_populate_protects_checkpoint_until_retirement
   - tests/v1/engine/test_async_scheduling_scheduler.py::test_repeated_populate_preserves_history_selection
@@ -241,7 +247,8 @@ patches:
   - tests/v1/engine/test_gr_async_scheduler.py::test_repeated_populate_waits_for_busy_history
   process_roles:
   - engine_core
-  target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks,
+  target: KVCacheManager.allocate_slots, get_computed_blocks, take_mamba_prefill_checkpoints and cache_blocks,
+    coordinator.cache_blocks,
     SingleTypeKVCacheManager.cache_blocks_on_free, MambaManager.has_prefill_checkpoint_blocks,
     MambaManager._pending_prefill_checkpoints and SchedulerOutput.mamba_prefill_checkpoints for hybrid models
   risk: critical

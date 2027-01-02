@@ -255,7 +255,14 @@ The adapter scopes each hook to the caller that needs it.
   clears `MambaManager.has_prefill_checkpoint_blocks` to avoid counting the
   same checkpoint twice. It registers detached destinations in
   `MambaManager._pending_prefill_checkpoints` after successful allocation.
-- Before dispatching a managed hybrid Prefill, `guard_checkpoint_dispatch`
+- During a managed hybrid Prefill the adapter also wraps the manager's
+  `take_mamba_prefill_checkpoints` for the scheduling pass. It compares the
+  session's reservations, pending native registrations and returned pins by
+  object identity and checks that collection drains the request. On mismatch
+  it removes stale registrations for that request, rejects the export and
+  returns each outstanding step pin once to the native release path. A
+  rollback leaves just the session pin. Copy-on-write pins stay separate.
+- Before dispatching a managed Prefill, `guard_checkpoint_dispatch`
   checks `SchedulerOutput.mamba_prefill_checkpoints` against the reserved
   groups, request ID, token offset and block IDs. A mismatch suppresses all
   exports for the isolated step. The session drains without publishing and

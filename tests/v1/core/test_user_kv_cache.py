@@ -17,7 +17,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.config.models import UserKVConfig
 from vllm_gr.user_kv import UserKVRef, history_token_digest
-from vllm_gr.v1.core.user_kv_cache import UserKVAdmissionPolicy, UserKVCache
+from vllm_gr.v1.core.user_kv_cache import StagedHistory, UserKVAdmissionPolicy, UserKVCache
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -61,6 +61,8 @@ def _stage_history(
     cache.commit_prefill(state, selection, request.request_id, ())
     assert state.checkpoint_plan is not None and state.checkpoint_plan.action == "pages"
     cache.stage(state, request.request_id, tuple(block.block_id for block in blocks))
+    assert isinstance(state.pins, StagedHistory)
+    assert state.pending is state.pins.history and state.retained is None
     return state
 
 
@@ -78,8 +80,12 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
 
     populate = UserKVRef("a", "v1", 3, digest, "populate")
     state = _stage_history(cache, manager, request, populate, [history, tail])
+    with pytest.raises(ValueError, match="live history pages"):
+        cache.stage(state, request.request_id, (history.block_id, tail.block_id))
+    assert (history.ref_cnt, tail.ref_cnt) == (2, 1)
     cache.release(state)
-    assert state.pending is None
+    cache.release(state)
+    assert state.pins is None and state.pending is None
     with pytest.raises(ValueError, match="committed request"):
         cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     assert (history.ref_cnt, tail.ref_cnt) == (1, 1)
@@ -93,6 +99,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     pool.free_blocks((history, tail))
     assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
     assert cache.publish(state)
+    assert state.pins is None
     cache.release(state)
     selection = cache.plan_prefill(query, 3)
     assert selection.computed_tokens == 2

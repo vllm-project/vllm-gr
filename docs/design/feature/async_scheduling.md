@@ -167,6 +167,24 @@ The export plan fixes the request ID, aligned token offset and destination
 block ID for each GDN group. Dispatch checks the native writes against that
 plan. Staging uses the same plan even as the pins move to the pending history.
 Both `reuse` and a `populate` that keeps the saved snapshot expect no exports.
+
+Each new GDN destination has two references. The native scheduler owns one
+for the step. Before it schedules the release, the adapter verifies that
+the native pending entries and returned `retained_blocks` contain each
+reserved block exactly once, in any order. Collection must consume the
+request's registrations. The adapter removes any leftovers so the next
+step cannot free them again. On mismatch, only fresh detached destinations
+with a live step reference go to the native release fence. A destination
+already rolled back has only its session reference. These blocks are
+private until collection. Copy-on-write references are independent.
+
+The session owns the other reference through `ReservedCheckpoints`.
+A successful Prefill receipt moves it into `StagedHistory` along with the
+attention pages. Publication transfers that snapshot to the directory after
+Worker retirement. A repeated write can instead hold `RetainedHistory`, a
+temporary pin on an existing directory entry. Cleanup releases only the
+references the session still owns, including on failure or cancellation.
+
 On a mismatch, the Scheduler removes all checkpoint writes from this
 single-request step and fails the session with `user_kv_checkpoint`. The
 already scheduled Prefill runs without exports so native token accounting

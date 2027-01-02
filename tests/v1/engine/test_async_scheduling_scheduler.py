@@ -52,6 +52,7 @@ from vllm_gr.v1.beam.dispatch import (
 from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 from vllm_gr.v1.core.sched.beam_session import GRResourceStatus
 from vllm_gr.v1.core.sched.gr_scheduler import GRSchedulerMixin
+from vllm_gr.v1.core.user_kv_cache import ReservedCheckpoints, StagedHistory
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
 pytestmark = pytest.mark.cpu_test
@@ -936,7 +937,17 @@ def _submit_checkpoint_request(
 
 @pytest.mark.l2
 @pytest.mark.parametrize("steps", [1, 3], ids=["fused-release", "retirement"])
-@pytest.mark.parametrize("fault", ["offset", "changed-offset", "changed-groups", "changed-blocks"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "offset",
+        "changed-offset",
+        "changed-groups",
+        "changed-blocks",
+        "missing-pin",
+        "missing-both",
+    ],
+)
 def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     """A bad GDN export must fail only its owner and preserve the previous history."""
     from tests.v1.engine.test_gr_admission_queue import worker_receipt
@@ -973,9 +984,14 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
         elif fault == "changed-groups":
             patch.setattr(cache, "layout", replace(cache.layout, state_group_ids=(0, 1)))
             checkpoints[1] = checkpoints.pop(2)
-        else:
-            session.user_kv.checkpoints = session.user_kv.checkpoints[::-1]
+        elif fault == "changed-blocks":
+            session.user_kv.pins = ReservedCheckpoints(session.user_kv.checkpoints[::-1])
             checkpoints[0], checkpoints[2] = checkpoints[2], checkpoints[0]
+        elif fault in ("missing-pin", "missing-both"):
+            # Reproduce #1451, including a missing pin with otherwise valid exports.
+            assert retained.pop().block_id == destination
+            if fault == "missing-both":
+                del checkpoints[2]
         return checkpoints, retained
 
     session = _submit_checkpoint_request(scheduler, "bad", "v2", "populate", steps)
@@ -988,9 +1004,13 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert scheduler.schedule().total_num_scheduled_tokens == 0
     reserved = session.user_kv.checkpoints
     assert len(reserved) == 2
+    assert all(block.ref_cnt > 0 for block in reserved)
+    assert all(block.ref_cnt == 1 for block in original.blocks)
     final = scheduler.update_from_output(bad, worker_receipt(scheduler, bad))
     assert session.user_kv.pending is None
     if steps > 1:
+        assert all(block.ref_cnt == 1 for block in reserved)
+        assert not scheduler.reset_prefix_cache()
         retirement = scheduler.schedule()
         assert retirement.total_num_scheduled_tokens == 0
         final = scheduler.update_from_output(retirement, release_receipt(retirement))
@@ -1000,6 +1020,8 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert failure.code == "user_kv_checkpoint"
     if fault == "offset":
         assert "offset" in failure.message and "group 2" in failure.message
+    if fault in ("missing-pin", "missing-both"):
+        assert "retained blocks" in failure.message
     assert session.resource_status is GRResourceStatus.CLOSED
     assert not session._kv_dispatch_leases and not session.user_kv.checkpoints
     assert all(block.ref_cnt == 0 for block in reserved)
@@ -1014,6 +1036,61 @@ def test_native_hybrid_checkpoint_dispatch(tmp_path, monkeypatch, steps, fault):
     assert not scheduler.has_requests()
     assert cache.evict_idle()
     assert pool.get_num_free_blocks() == initial_free
+    assert scheduler.reset_prefix_cache()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("outcome", ["publish", "cancel", "missing-pin"])
+def test_native_checkpoint_pins_through_retirement(tmp_path, monkeypatch, outcome):
+    """The step releases one pin at its fence. The session owns the other until retirement."""
+    scheduler = _hybrid_checkpoint_scheduler(tmp_path)
+    scheduler.defer_block_free = True
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    cache = scheduler._gr_user_kv_cache
+    free = pool.get_num_free_blocks()
+    take = manager.take_mamba_prefill_checkpoints
+
+    def collect():
+        exports, retained = take()
+        # Retained pins have no group order. Swapping them must not change the writes.
+        return exports, retained[:1] if outcome == "missing-pin" else retained[::-1]
+
+    # Cancel after staging, while the native request is still live.
+    steps = 3 if outcome == "cancel" else 1
+    session = _submit_checkpoint_request(scheduler, "write", "v1", "populate", steps)
+    state = session.user_kv
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "take_mamba_prefill_checkpoints", collect)
+        step = scheduler.schedule()
+        assert manager.take_mamba_prefill_checkpoints is collect
+    assert isinstance(state.pins, ReservedCheckpoints)
+    reserved = state.pins.blocks
+    assert len(reserved) == 2 and all(block.ref_cnt == 2 for block in reserved)
+    assert (step.mamba_prefill_checkpoints is None) == (outcome == "missing-pin")
+    result = receipt(step) if outcome == "cancel" else _successful_stage_receipt(step)
+    scheduler.update_from_output(step, result)
+    assert all(block.ref_cnt == 1 for block in reserved)
+    assert not cache._entries and not scheduler.reset_prefix_cache()
+    if outcome == "missing-pin":
+        assert state.pending is None and state.checkpoints is reserved
+    else:
+        assert isinstance(state.pins, StagedHistory)
+        assert state.pins.history.states is reserved and state.retained is None
+    if outcome == "cancel":
+        assert "write" in scheduler.requests
+        scheduler.finish_requests("write", RequestStatus.FINISHED_ABORTED)
+    retirement = scheduler.schedule()
+    assert all(block.ref_cnt == 1 for block in reserved)
+    scheduler.update_from_output(retirement, release_receipt(retirement))
+    assert state.pins is None and not scheduler.has_requests()
+    if outcome == "publish":
+        assert cache._entries[state.key].states is reserved
+        assert all(block.ref_cnt == 1 for block in reserved)
+        assert cache.evict_idle()
+    assert not cache._entries and all(block.ref_cnt == 0 for block in reserved)
+    assert pool.get_num_free_blocks() == free
+    assert scheduler.reset_prefix_cache()
 
 
 @pytest.mark.l2
@@ -1055,7 +1132,7 @@ def test_repeated_populate_preserves_history_selection(tmp_path, usable, probe):
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("outcome", ["success", "cancel", "unexpected-export"])
+@pytest.mark.parametrize("outcome", ["success", "cancel", "unexpected-export", "unexpected-pin"])
 def test_repeated_populate_protects_checkpoint_until_retirement(tmp_path, monkeypatch, outcome):
     from tests.v1.engine.test_gr_admission_queue import worker_receipt
 
@@ -1077,6 +1154,8 @@ def test_repeated_populate_protects_checkpoint_until_retirement(tmp_path, monkey
         assert not exports and not retained
         if outcome == "unexpected-export":
             exports[0] = {"again": (24, original.states[0].block_id)}
+        elif outcome == "unexpected-pin":
+            retained.append(original.states[0])
         return exports, retained
 
     session = _submit_checkpoint_request(scheduler, "again", "v1", "populate")
@@ -1118,8 +1197,10 @@ def test_repeated_populate_protects_checkpoint_until_retirement(tmp_path, monkey
 
 
 @pytest.mark.l2
-@pytest.mark.parametrize("operation", ["populate", "reuse"])
-def test_cancel_invalid_checkpoint_dispatch(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize(
+    "operation,missing_pin", [("populate", False), ("reuse", False), ("populate", True)]
+)
+def test_cancel_invalid_checkpoint_dispatch(tmp_path, monkeypatch, operation, missing_pin):
     scheduler = _hybrid_checkpoint_scheduler(tmp_path)
     manager = scheduler.kv_cache_manager
     free = manager.block_pool.get_num_free_blocks()
@@ -1127,6 +1208,8 @@ def test_cancel_invalid_checkpoint_dispatch(tmp_path, monkeypatch, operation):
 
     def invalid_exports():
         exports, retained = take()
+        if missing_pin:
+            return exports, retained[:-1]
         if operation == "populate":
             assert len(retained) == 2
             return {}, retained
@@ -1143,6 +1226,7 @@ def test_cancel_invalid_checkpoint_dispatch(tmp_path, monkeypatch, operation):
     scheduler.finish_requests("cancel", RequestStatus.FINISHED_ABORTED)
     assert not scheduler.reset_prefix_cache()
     scheduler.update_from_output(scheduled, receipt(scheduled))
+    assert all(block.ref_cnt == 1 for block in reserved)
     retirement = scheduler.schedule()
     final = scheduler.update_from_output(retirement, release_receipt(retirement))
     assert not any(client.outputs for client in final.values())
