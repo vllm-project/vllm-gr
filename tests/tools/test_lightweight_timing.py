@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.paths import REPO_ROOT
+
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
-INSTRUMENTATION = Path(__file__).resolve().parents[2] / "tools" / "AB_Tests" / "instrumentation"
+INSTRUMENTATION = REPO_ROOT / "tools" / "AB_Tests" / "instrumentation"
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
