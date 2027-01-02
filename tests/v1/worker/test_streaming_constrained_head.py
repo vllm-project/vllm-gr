@@ -75,6 +75,79 @@ def test_workspace_reuses_capacity_until_a_larger_trie_would_exceed_budget() -> 
     assert workspace.workspace_bytes == 4 * ((8 + 16) * 2 + 8) < budget
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "window, head_dtype, columns",
+    [
+        ((128, 65536), None, 65536),
+        ((128, 65536), torch.float32, 65536),
+        ((1, 65536), None, 65664),
+        (None, None, 65792),
+    ],
+)
+def test_dynamic_decode_checks_native_projection_before_allocation(
+    window: tuple[int, int] | None, head_dtype: torch.dtype | None, columns: int
+) -> None:
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+        GPUBeamStageRunner,
+        _hidden_logits,
+    )
+
+    weight = torch.empty((65792, 8), dtype=torch.bfloat16)
+    hidden = weight.new_empty((128, 8))
+    processor = SimpleNamespace(org_vocab_size=65665, head_dtype=head_dtype, _gr_vocab_slice=window)
+    model = SimpleNamespace(
+        logits_processor=processor, lm_head=SimpleNamespace(weight=weight), compute_logits=Mock()
+    )
+    pool = SimpleNamespace(constrained_budget=None)
+    owner: Any = GPUBeamStageRunner.__new__(GPUBeamStageRunner)
+    owner.worker = SimpleNamespace(model=model, _beam_postprocess_workspaces=pool)
+    owner.gr_settings = SimpleNamespace(head_slice="auto")
+    owner.backend = Mock(spec=CUDAConstraintBackend)
+    owner.dynamic = object()
+    owner._head_slice_request = 0
+    owner._head_layout = None
+    owner._head_buffers = Mock()
+
+    required = 128 * columns * (head_dtype or weight.dtype).itemsize
+    for budget in (8 << 20, required - 1):
+        pool.constrained_budget = budget
+        with pytest.raises(ValueError, match=f"at least {required} bytes"):
+            _hidden_logits(owner, hidden)
+    model.compute_logits.assert_not_called()
+    pool.constrained_budget = required
+    assert _hidden_logits(owner, hidden) is model.compute_logits.return_value
+    model.compute_logits.assert_called_once_with(hidden)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "slice_mb, projection_mb, retained_rows",
+    [(70, 128, 1024), (128, 70, 1024), (0, 128, 2048), (0, 70, 1024)],
+)
+def test_trie_switch_limits_retained_rows_by_both_budgets(
+    monkeypatch: pytest.MonkeyPatch, slice_mb: int, projection_mb: int, retained_rows: int
+) -> None:
+    from vllm_gr.v1.worker.cuda import streaming_constrained_head as streaming
+
+    vocab = 65536
+    processor = SimpleNamespace(org_vocab_size=vocab, head_dtype=None)
+    weight = torch.empty((vocab, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(streaming, "eligible_head", lambda *a, **kw: (weight, processor))
+    worker = SimpleNamespace(
+        vllm_config=engine_config(head_slice="auto", head_slice_max_mb=slice_mb),
+        _beam_postprocess_workspaces=SimpleNamespace(constrained_budget=projection_mb << 20),
+    )
+    # The second Trie fits at 1024 rows but retaining 2048 now takes over 80 MiB.
+    for rows, candidates, capacity in ((2048, 1024, 2048), (1024, 4096, retained_rows)):
+        backend = Mock(spec=CUDAConstraintBackend, projected_vocab_window=(0, vocab))
+        backend.candidate_capacity.return_value = candidates
+        head = StreamingConstrainedHead.for_worker(worker, backend, rows, 128)
+        assert head is not None and head.cols == 16384
+        head.workspace.acquire_constrained(
+            rows, head.cols, head.candidate_columns, head.logits_dtype, head.max_bytes
+        )
+        assert head.workspace.workspace_bytes == capacity * ((head.cols + candidates) * 2 + 8)
+
+
 def test_projection_workspace_cleanup_is_independent_of_constraints() -> None:
     from vllm_gr.v1.worker.model_runner_patch import close_constraint_backend
 
@@ -170,6 +243,33 @@ def test_streaming_uses_shared_native_projection_guard(
         assert (head is not None) == streaming
         if head is not None:
             assert head.logits_dtype == (head_dtype or torch.bfloat16)
+
+
+def test_automatic_window_budget_preserves_reference_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.worker.cuda import streaming_constrained_head as streaming
+
+    vocab = 24576
+    backend = Mock(spec=CUDAConstraintBackend, projected_vocab_window=(0, vocab))
+    backend.candidate_capacity.return_value = 4
+    processor = SimpleNamespace(org_vocab_size=vocab, head_dtype=None)
+    weight = torch.empty((vocab, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(streaming, "eligible_head", lambda *a, **kw: (weight, processor))
+    monkeypatch.setattr(streaming, "get_vocab_slice", lambda processor: None)
+    pool = SimpleNamespace(constrained_budget=None)
+    worker = SimpleNamespace(
+        vllm_config=engine_config(head_slice="auto"), _beam_postprocess_workspaces=pool
+    )
+    for rows, cols in ((4, 0), (1024, 16384)):
+        minimum = rows * (cols * 2 + 16 if cols else vocab * 2)
+        for budget in (minimum, 2**30):
+            pool.constrained_budget = budget
+            head = StreamingConstrainedHead.for_worker(worker, backend, rows, 4)
+            assert (head.cols if head else 0) == cols
+        pool.constrained_budget = minimum - 1
+        with pytest.raises(ValueError, match=f"at least {minimum} bytes"):
+            StreamingConstrainedHead.for_worker(worker, backend, rows, 4)
 
 
 def test_direct_projection_requires_native_qwen3_method() -> None:

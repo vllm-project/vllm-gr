@@ -17,6 +17,25 @@ from vllm.logger import init_logger
 logger = init_logger("vllm.ops.sliced_logits")
 
 
+_DEFAULT_QUANT_GROUP_SIZE = 128
+
+
+def _aligned_bounds(start: int, end: int, group_size: int) -> tuple[int, int]:
+    return start // group_size * group_size, -(-end // group_size) * group_size
+
+
+def projection_row_bytes(processor: Any, weight: torch.Tensor) -> int:
+    """Size the single-rank native projection before removing vocabulary padding."""
+    columns = weight.shape[0]
+    window = get_vocab_slice(processor)
+    if window is not None:
+        offset, size = window
+        start, end = _aligned_bounds(offset, offset + size, _DEFAULT_QUANT_GROUP_SIZE)
+        columns = min(end, columns) - start
+    dtype: torch.dtype = processor.head_dtype or weight.dtype
+    return columns * dtype.itemsize
+
+
 def get_vocab_slice(processor: Any) -> tuple[int, int] | None:
     """Read the active native projection window, if GR bound one."""
     return cast(tuple[int, int] | None, getattr(processor, "_gr_vocab_slice", None))
@@ -99,8 +118,7 @@ def _get_sliced_head(
     local_start = inter_start - rank_start
     local_end = inter_end - rank_start
     local_sz = local_end - local_start
-    offset_aligned = (local_start // quant_group_size) * quant_group_size
-    end_idx = ((local_end + quant_group_size - 1) // quant_group_size) * quant_group_size
+    offset_aligned, end_idx = _aligned_bounds(local_start, local_end, quant_group_size)
     aligned_slice_size = end_idx - offset_aligned
 
     sliced_w = (
@@ -149,7 +167,7 @@ def compute_sliced_logits(
     *,
     offset: int,
     slice_size: int,
-    quant_group_size: int = 128,
+    quant_group_size: int = _DEFAULT_QUANT_GROUP_SIZE,
     logits_processor: Optional[Any] = None,
     orig_get_logits: Optional[Any] = None,
     skip_gather: bool = False,

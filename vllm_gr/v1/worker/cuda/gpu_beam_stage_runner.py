@@ -312,7 +312,10 @@ def _get_unconstrained_head_layout(
     weight = unconstrained_head_weight(worker)
     if weight is None:
         return None
-    head = worker.model.lm_head
+    return _prepare_head_layout(worker.model.lm_head, weight)
+
+
+def _prepare_head_layout(head: Any, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Event]:
     # Weight-only reload preserves shape/dtype. Refresh the head-owned cache in
     # the post-load hooks installed at model load instead of a tensor-version key:
     # existing stage runners retain this storage and must see the new weights.
@@ -330,11 +333,7 @@ def _get_unconstrained_head_layout(
 
 
 class _HeadLogits:
-    """LM-head logits buffers, allocated only for the mode in use.
-
-    A stage switch releases the inactive mode, so an ``auto`` session never
-    keeps the full-vocabulary buffer alive beside the slice buffer.
-    """
+    """Use shared Decode storage when available, otherwise allocate on demand."""
 
     def __init__(
         self,
@@ -343,9 +342,11 @@ class _HeadLogits:
         workspace: ProjectionSliceWorkspace | None = None,
         *,
         wide_logits: torch.Tensor | None = None,
+        decode_logits: torch.Tensor | None = None,
     ) -> None:
         self._layout = layout
         self._wide_logits = wide_logits
+        self.decode_logits = decode_logits
         self._device = device
         self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
@@ -376,6 +377,9 @@ class _HeadLogits:
             # No other reader needs the raw logits after Top-K.
             self.release_full()
             return self._wide_logits[:rows]
+        if self.decode_logits is not None:
+            vocab = self._layout[0].shape[1]
+            return self.decode_logits.view(-1)[: rows * vocab].view(rows, vocab)
         if self.full is None or self.full.shape[0] < rows:
             self.full = torch.empty(
                 (rows, self._layout[0].shape[1]),
@@ -389,6 +393,9 @@ class _HeadLogits:
 
         if self._layout is None or rows <= 0 or cols <= 0:
             return None
+        if self.decode_logits is not None:
+            # Keep the original contiguous tile stride even for a partial tail.
+            return self.decode_logits.view(-1)[: rows * cols].view(rows, cols)
         return self._workspace.acquire_tile(rows, cols, self._layout[0].dtype)
 
     def release_full(self) -> None:
@@ -590,17 +597,13 @@ class GPUBeamStageRunner:
         # The transposed copy is only consumed by the opt-in sliced-head path.
         # Gate before creating it: the worker cache retains this allocation.
         self._head_layout = _get_unconstrained_head_layout(worker) if slice_request else None
-        # Opt-in vocabulary slicing: drive the LM head one column block at a time
-        # and reduce each block before moving on.  ``auto`` slices only the
-        # stages whose row count makes it pay; switching modes releases the
-        # inactive logits buffer, so a mixed session keeps at most one of the
-        # full and slice allocations at a time.
         self.hidden: torch.Tensor | None = None
         self._hidden_staging: torch.Tensor | None = None
         self._head_buffers = _HeadLogits(
             self._head_layout,
             beam.state.device,
             worker_slice_workspace(worker, beam.state.device),
+            decode_logits=beam.workspace.decode_logits,
             wide_logits=(
                 beam.workspace.flash_logits
                 if slice_request == SLICE_AUTO and settings.topk_select == "flash_wide"
@@ -876,6 +879,20 @@ class GPUBeamStageRunner:
         logits = self._try_transposed_head_logits(hidden)
         if logits is not None:
             return logits
+        if getattr(self, "backend", None) is not None:
+            # Dynamic widths and unsupported streaming inputs reach this
+            # projection without a slice plan. Check before allocating logits.
+            pool = getattr(self.worker, "_beam_postprocess_workspaces", None)
+            budget = getattr(pool, "constrained_budget", None)
+            if budget is not None:
+                from vllm_gr.ops.sliced_logits import projection_row_bytes
+                from vllm_gr.v1.worker.cuda.postprocess_policy import (
+                    check_projection_budget,
+                )
+
+                model = self.worker.model
+                row_bytes = projection_row_bytes(model.logits_processor, model.lm_head.weight)
+                check_projection_budget(hidden.shape[0] * row_bytes, budget)
         with gr_vocab_slice():
             return self.worker.model.compute_logits(hidden)
 

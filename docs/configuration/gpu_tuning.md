@@ -199,6 +199,30 @@ See the [CUDA stage runner](../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.p
 and [V2 Prefill projection](../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py)
 for the projection eligibility and planning logic.
 
+### Budget Decode projection storage
+
+For eligible unconstrained CUDA heads with automatic slicing, model load
+prepares the contiguous transpose and one reusable logits buffer before KV
+cache sizing. The worker sizes the buffer across admitted batches and all
+reachable input widths. A full projection just below the slicing threshold
+can need more memory than the largest sliced batch. When an existing
+Flash-wide buffer fits, the worker reuses it and counts it once.
+
+Set `gr.decode_projection_budget_mb` to a positive number of MiB to cap the
+projection buffer per worker. With automatic KV sizing, the worker uses
+vLLM's resolved GPU memory utilization to calculate the available memory.
+With a fixed `kv_cache_memory_bytes` reservation, the worker deducts those
+bytes from free memory without also reserving utilization headroom.
+The default `auto` and zero apply no additional cap in either mode.
+The transpose and other model weights are accounted separately.
+For constrained heads the worker checks the active projection window,
+including candidate and normalization storage for a sliced projection.
+
+The existing `gr.head_slice_max_mb` still controls tile geometry. A smaller
+projection budget cannot change the GEMM shape or its rounding. If the
+required buffer exceeds the budget, the error reports the minimum size.
+Raise the cap or reduce the admitted shapes.
+
 ### Calculate the buffer cost
 
 ```text

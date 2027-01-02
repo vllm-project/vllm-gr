@@ -93,6 +93,7 @@ gr:
   head_slice_min_rows: 1024                # Minimum logits rows for automatic slicing; nonnegative.
   head_slice_max_mb: 128                   # Slice budget in MiB; 0 disables budget-based shrinking.
                                            # Constrained slicing also budgets candidate and normalization storage.
+  decode_projection_budget_mb: auto       # Cap the shared CUDA Decode projection buffer in MiB.
   topk_keep: 8                             # Local candidates per vocabulary block in CUDA unconstrained Top-K; 1..256.
                                            # Smaller values reduce merging; exact repair preserves the requested result count.
   topk_select: i64                         # i64, i32, flash, flash_wide or flash_sliced. See the GPU tuning guide.

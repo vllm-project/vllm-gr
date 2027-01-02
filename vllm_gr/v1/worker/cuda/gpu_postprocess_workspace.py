@@ -92,6 +92,10 @@ class BeamPostprocessWorkspace:
     state_scratch: BeamStateScratch | None = None
     execution_owner: Any = None
 
+    # Sized once for all admitted Decode shapes before native KV profiling.
+    decode_logits: torch.Tensor | None = None
+    transposed_head: torch.Tensor | None = None
+
     # Optional FlashInfer Top-K input shared by every batch adapter of this
     # worker. It is allocated with the workspace, during model load, so KV-cache
     # sizing already counts it. None for non-Flash selectors, unsupported
@@ -202,6 +206,10 @@ class BeamPostprocessWorkspace:
         )
         if self.state_scratch is not None:
             tensors += self.state_scratch.device_tensors()
+        if self.transposed_head is not None:
+            tensors += (self.transposed_head,)
+        if self.decode_logits is not None and self.decode_logits is not self.flash_logits:
+            tensors += (self.decode_logits,)
         if self.flash_logits is not None:
             tensors += (self.flash_logits,)
         if self.radix_scratch is not None:
@@ -218,6 +226,7 @@ class BeamPostprocessWorkspacePool:
 
     def __init__(self) -> None:
         self._buckets: dict[BeamPostprocessWorkspaceKey, BeamPostprocessWorkspace] = {}
+        self.constrained_budget: int | None = None
 
     def add(self, workspace: BeamPostprocessWorkspace) -> None:
         if workspace.key in self._buckets:
@@ -365,6 +374,53 @@ def initialize_beam_postprocess_workspaces(
         enable_radix_topk=enable_radix_topk,
     )
     pool = BeamPostprocessWorkspacePool()
+    if (
+        gr_cfg.beam_max_decode_steps > 1
+        and deployment.head_slice == "auto"
+        and torch.version.hip is None
+    ):
+        from vllm_gr.v1.worker.cuda.head_projection import (
+            eligible_head,
+            unconstrained_head_weight,
+        )
+        from vllm_gr.v1.worker.cuda.postprocess_policy import (
+            projection_budget,
+            reserve_decode_logits,
+        )
+
+        if configured_constraint_mode(gr_cfg) is not ConstraintMode.NONE:
+            if eligible_head(runner, allow_fp32_output=True) is not None:
+                pool.constrained_budget = projection_budget(runner, device, deployment)
+        elif logits_dtype_matches and dtype in (torch.bfloat16, torch.float16):
+            weight = unconstrained_head_weight(runner)
+            if weight is not None and weight.dtype == dtype:
+                batch_sizes = admitted_decode_batch_sizes(
+                    gr_cfg, runner.vllm_config.scheduler_config, max_batch=resolved_max_batch
+                )
+                if batch_sizes:
+                    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+                        _prepare_head_layout,
+                    )
+
+                    head = runner.model.lm_head
+                    cached = getattr(head, "_gr_unconstrained_head_layout", None)
+                    transposed, _ = _prepare_head_layout(head, weight)
+                    if cached is None:
+                        workspace.transposed_head = transposed
+                    budget = projection_budget(runner, weight.device, deployment)
+                    workspace.decode_logits = reserve_decode_logits(
+                        weight,
+                        batch_sizes,
+                        int(width),
+                        deployment,
+                        budget,
+                        wide_logits=workspace.flash_logits
+                        if deployment.topk_select == "flash_wide"
+                        else None,
+                    )
+                    logger.info(
+                        "CUDA Beam Decode projection: %d bytes", workspace.decode_logits.nbytes
+                    )
     pool.add(workspace)
     runner._beam_postprocess_workspaces = pool
     logger.info(

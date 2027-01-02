@@ -51,9 +51,12 @@ class StreamingConstrainedHead:
             return None
         settings = deployment_for(getattr(worker, "vllm_config", None))
         request = SLICE_AUTO if settings.head_slice == "auto" else int(settings.head_slice)
-        if not request or (
-            request == SLICE_AUTO and not prewarm and rows < settings.head_slice_min_rows
-        ):
+        if not request:
+            return None
+        pool = getattr(worker, "_beam_postprocess_workspaces", None)
+        budget = getattr(pool, "constrained_budget", None)
+        min_rows = settings.head_slice_min_rows
+        if request == SLICE_AUTO and budget is None and not prewarm and rows < min_rows:
             return None
         projection = eligible_head(worker, allow_fp32_output=True)
         if projection is None:
@@ -69,18 +72,26 @@ class StreamingConstrainedHead:
             return None
         logits_dtype = processor.head_dtype or weight.dtype
         itemsize = logits_dtype.itemsize
+        from vllm_gr.v1.worker.cuda.postprocess_policy import check_projection_budget
+
         max_bytes = int(settings.head_slice_max_mb * 2**20)
+        extra = backend.candidate_capacity(top_k) * itemsize + 8
         sliced, cols = head_slice_plan(
             rows,
             size,
             itemsize,
             request,
-            0 if prewarm else settings.head_slice_min_rows,
+            0 if prewarm else min_rows,
             max_bytes,
             alignment=CONSTRAINED_SLICE_ALIGNMENT,
             min_cols=HEAD_SLICE_MIN_COLS if request == SLICE_AUTO else CONSTRAINED_SLICE_ALIGNMENT,
-            extra_bytes_per_row=backend.candidate_capacity(top_k) * itemsize + 8,
+            extra_bytes_per_row=extra,
         )
+        if budget is not None and not prewarm:
+            required = rows * (cols * itemsize + extra if sliced else size * itemsize)
+            check_projection_budget(required, budget)
+            # A different Trie can grow the candidates for all retained rows.
+            max_bytes = min(max_bytes, budget) if max_bytes else budget
         if not sliced:
             return None
         workspace = (

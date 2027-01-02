@@ -127,6 +127,7 @@ class DeploymentOptions:
     head_slice: int | str = "auto"
     head_slice_min_rows: int = 1024
     head_slice_max_mb: float = 128
+    decode_projection_budget_mb: float | str = "auto"
     unconstrained_head_layout: str | None = "transposed"
     topk_keep: int = 8
     topk_select: str = "i64"
@@ -135,6 +136,14 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+
+    @property
+    def projection_limit_bytes(self) -> int | None:
+        mb = self.decode_projection_budget_mb
+        if isinstance(mb, str):
+            return None
+        numerator, denominator = mb.as_integer_ratio()
+        return (numerator << 20) // denominator
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -203,8 +212,15 @@ class DeploymentOptions:
             raise ValueError("gr.head_slice requires auto or a nonnegative integer")
         if type(self.head_slice_min_rows) is not int or self.head_slice_min_rows < 0:
             raise ValueError("gr.head_slice_min_rows requires a nonnegative integer")
-        for name in ("head_slice_max_mb", "trie_retention_seconds", "prefix_min_chain_us"):
+        for name in (
+            "head_slice_max_mb",
+            "decode_projection_budget_mb",
+            "trie_retention_seconds",
+            "prefix_min_chain_us",
+        ):
             value = getattr(self, name)
+            if name == "decode_projection_budget_mb" and value == "auto":
+                continue
             if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"gr.{name} requires a finite nonnegative number")
         if self.prefix_policy not in (

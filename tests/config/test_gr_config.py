@@ -447,6 +447,20 @@ def test_topk_selection_config_round_trip(tmp_path: Path) -> None:
             load_gr_config(path, overrides={"topk_select": invalid})
 
 
+def test_projection_budget_overrides_and_validation(tmp_path: Path) -> None:
+    path = tmp_path / "budget.yaml"
+    path.write_text("gr:\n  decode_projection_budget_mb: 128\n")
+    assert load_gr_config().deployment.decode_projection_budget_mb == "auto"
+    assert load_gr_config(path).deployment.decode_projection_budget_mb == 128
+    for value in ("auto", 0, 128.5, 4096):
+        config = load_gr_config(path, overrides={"decode_projection_budget_mb": value})
+        assert config.deployment.decode_projection_budget_mb == value
+        assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    for invalid in (True, -1, None, float("nan"), float("inf"), "128"):
+        with pytest.raises(ValueError, match="decode_projection_budget_mb"):
+            load_gr_config(path, overrides={"decode_projection_budget_mb": invalid})
+
+
 def test_driver_rejects_mapping_in_place_of_file() -> None:
     with pytest.raises(TypeError, match="file path"):
         load_gr_config(stepped_table_mapping())

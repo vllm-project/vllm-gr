@@ -14,6 +14,7 @@ import torch
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
 from vllm_gr.v1.worker.cuda.stage_capture import CaptureRefusal
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import (
+    close_v2_model_runtime,
     close_v2_runtime,
     get_v2_runtime,
 )
@@ -110,6 +111,39 @@ def test_live_borrower_prevents_all_teardown(borrower: str, operation: str) -> N
     backend.close.assert_not_called()
     worker.model.modules.assert_not_called()
     native.assert_not_called()
+
+
+def test_model_replacement_releases_projection_after_graph_teardown() -> None:
+    import weakref
+
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        BeamPostprocessWorkspace,
+    )
+
+    worker = _worker()
+    head = worker.model.lm_head = SimpleNamespace()
+    old = torch.empty((8, 64))
+    old_ref = weakref.ref(old)
+    head._gr_unconstrained_head_layout = (old, object())
+    bucket = BeamPostprocessWorkspace.allocate(
+        max_batch=1,
+        beam_width=4,
+        top_k=4,
+        max_decode_steps=3,
+        device="cpu",
+        logits_dtype=old.dtype,
+    )
+    bucket.transposed_head = old
+    bucket.decode_logits = torch.empty((4, 64))
+    worker._beam_postprocess_workspaces = SimpleNamespace(keys=(1,), require=lambda _: bucket)
+    del old
+    close_v2_runtime(worker)
+    assert old_ref() is not None
+    close_v2_model_runtime(worker)
+    close_v2_model_runtime(worker)
+    assert old_ref() is None
+    assert bucket.decode_logits is None
+    assert not hasattr(worker, "_beam_postprocess_workspaces")
 
 
 @pytest.mark.parametrize("native_fails", [False, True])  # type: ignore[misc]

@@ -768,3 +768,143 @@ def test_slice_cache_prunes_stale_digest_directories(
 
     assert not stale.exists()
     assert recent.is_dir() and manual.is_dir() and current_dir.is_dir()
+
+
+def test_decode_budget_resolves_default_utilization(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    from vllm.config.cache import CacheConfig
+
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.v1.worker.cuda.postprocess_policy import projection_budget
+
+    cache = CacheConfig()
+    runner = SimpleNamespace(vllm_config=SimpleNamespace(cache_config=cache))
+    device = torch.device("cuda")
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda device: (768, 1024))
+    assert cache.gpu_memory_utilization is None
+    expected = math.ceil(1024 * cache.resolved_gpu_memory_utilization) - 256
+    assert projection_budget(runner, device, DeploymentOptions()) == expected
+
+    runner.vllm_config.cache_config = CacheConfig(gpu_memory_utilization=0.75)
+    assert projection_budget(runner, device, DeploymentOptions()) == 512
+
+
+def test_decode_budget_reserves_fixed_kv_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.config.cache import CacheConfig
+
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.v1.worker.cuda.postprocess_policy import projection_budget
+
+    cache = CacheConfig(gpu_memory_utilization=0.75, kv_cache_memory_bytes=128)
+    runner = SimpleNamespace(vllm_config=SimpleNamespace(cache_config=cache))
+    device = torch.device("cuda")
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda device: (768, 1024))
+    assert projection_budget(runner, device, DeploymentOptions()) == 640
+    for limit, expected in ((0, 640), (1e300, 640), (1e-10, 0), (400 / 2**20, 400)):
+        settings = DeploymentOptions(decode_projection_budget_mb=limit)
+        assert projection_budget(runner, device, settings) == expected
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda device: (64, 1024))
+    assert projection_budget(runner, device, DeploymentOptions()) == 0
+
+
+def test_decode_budget_preserves_geometry_under_memory_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.v1.worker.cuda.postprocess_policy import reserve_decode_logits
+
+    options = DeploymentOptions()
+    weight = torch.empty((176384, 8), dtype=torch.bfloat16, device="meta")
+    required = 512 * 176384 * 2
+    for cap in ("auto", 172.25, 512):
+        settings = DeploymentOptions(decode_projection_budget_mb=cap)
+        logits = reserve_decode_logits(weight, (1, 4), 128, settings, required)
+        assert logits.shape == (512, 176384)
+        assert settings.head_slice_max_mb == 128
+    with pytest.raises(ValueError, match=f"at least {required} bytes"):
+        reserve_decode_logits(weight, (1, 4), 128, options, required - 1)
+    alloc = Mock(side_effect=torch.OutOfMemoryError("allocation failed"))
+    monkeypatch.setattr(weight, "new_empty", alloc)
+    with pytest.raises(torch.OutOfMemoryError, match="allocation failed"):
+        reserve_decode_logits(weight, (1, 4), 128, options, required)
+    alloc.assert_called_once_with((512, 176384))
+
+    head = torch.empty((176384, 2048), dtype=torch.bfloat16, device="meta")
+    minimum = 1023 * head.shape[0]
+    for cap in (minimum * 2, 2**32):
+        buf = reserve_decode_logits(head, (1, 2, 4), 1024, options, cap)
+        assert buf.numel() == minimum
+    with pytest.raises(ValueError, match="345 whole MiB"):
+        reserve_decode_logits(head, (1, 2, 4), 1024, options, 2 * minimum - 1)
+
+
+@pytest.mark.parametrize("wide", [True, False])  # type: ignore[misc]
+def test_load_accounts_shared_projection_once(monkeypatch: pytest.MonkeyPatch, wide: bool) -> None:
+    from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner as stages
+    from vllm_gr.v1.worker.cuda import head_projection
+
+    runner = _flash_runner(
+        beam_width=512,
+        beam_batch_sizes=(1, 2) if wide else (1,),
+        topk_select="flash_wide" if wide else "i64",
+    )
+    runner.model = SimpleNamespace(lm_head=SimpleNamespace())
+    weight = torch.empty((176384, 2048), dtype=torch.bfloat16, device="meta")
+    runner.model_config.get_vocab_size = lambda: weight.shape[0]
+    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda worker: weight)
+    monkeypatch.setattr(stages, "unconstrained_head_weight", lambda worker: weight)
+    event = Mock()
+    monkeypatch.setattr(stages, "CUDAEvent", event)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    cls = workspace_support.BeamPostprocessWorkspace
+    workspace = cls.allocate(
+        max_batch=8,
+        beam_width=512,
+        top_k=512,
+        max_decode_steps=3,
+        device="meta",
+        logits_dtype=weight.dtype,
+    )
+    base_bytes = workspace.device_memory_bytes
+    if wide:
+        workspace.flash_logits = weight.new_empty((1024, weight.shape[0]))
+    monkeypatch.setattr(cls, "allocate", Mock(return_value=workspace))
+
+    def memory_info(device: torch.device) -> tuple[int, int]:
+        assert workspace.transposed_head is runner.model.lm_head._gr_unconstrained_head_layout[0]
+        assert workspace.transposed_head is not None and workspace.transposed_head.is_contiguous()
+        return 2**32, 2**32
+
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", memory_info)
+    load = workspace_support.make_load_model_with_beam_postprocess_workspace(lambda worker: None)
+    load(runner)
+    layout = stages._get_unconstrained_head_layout(runner)
+    assert layout is not None and layout[0] is workspace.transposed_head
+    event.assert_called_once_with(external=True)
+    logits = workspace.decode_logits
+    assert logits is not None
+    if wide:
+        assert logits is workspace.flash_logits
+    assert logits.numel() == (1024 if wide else 512) * weight.shape[0]
+    assert runner.model_memory_usage == base_bytes + weight.nbytes + logits.nbytes
+    assert (
+        workspace_support.initialize_beam_postprocess_workspaces(runner)
+        is runner._beam_postprocess_workspaces
+    )
+
+
+def test_decode_views_share_storage_across_batches() -> None:
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import _HeadLogits
+
+    weight = torch.empty((8, 64))
+    storage = weight.new_empty(256)
+    first = _HeadLogits((weight, Mock()), weight.device, decode_logits=storage)
+    second = _HeadLogits((weight, Mock()), weight.device, decode_logits=storage)
+    full = first.full_buffer(4)
+    tile = second.slice_buffer(8, 16)
+    assert full is not None and tile is not None
+    assert full.shape == (4, 64) and tile.shape == (8, 16)
+    assert full.data_ptr() == storage.data_ptr() == tile.data_ptr()
+    assert full.is_contiguous() and tile.is_contiguous()
+    assert first.full is None and second.slice is None

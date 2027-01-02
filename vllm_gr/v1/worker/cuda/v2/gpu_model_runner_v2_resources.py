@@ -171,6 +171,18 @@ def _require_released_v2_runtime(runner: Any) -> None:
 def close_v2_model_runtime(runner: Any) -> None:
     """Release model bindings only on reload, failed model load or shutdown."""
     close_v2_runtime(runner)
+    # Graph profiling reuses this pool, but even a same-shape model load
+    # must allocate and account for its own projection buffers.
+    pool = getattr(runner, "_beam_postprocess_workspaces", None)
+    if pool is not None:
+        for key in pool.keys:
+            workspace = pool.require(key)
+            workspace.transposed_head = None
+            workspace.decode_logits = None
+        del runner._beam_postprocess_workspaces
+    head = getattr(getattr(runner, "model", None), "lm_head", None)
+    if head is not None and hasattr(head, "_gr_unconstrained_head_layout"):
+        del head._gr_unconstrained_head_layout
     for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
         processor._gr_vocab_slice = None
     setattr(runner, "_gr_vocab_slice_processors", ())

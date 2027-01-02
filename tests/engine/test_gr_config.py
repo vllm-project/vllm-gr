@@ -790,12 +790,19 @@ def test_native_yaml_types_match_cli_and_python(
 def test_topk_selection_reaches_cli_and_python_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
-    settings = {"constraint_mode": "none", "topk_select": selector}
+    settings = {
+        "constraint_mode": "none",
+        "topk_select": selector,
+        "decode_projection_budget_mb": 256,
+    }
     cli = _parser().parse_args(["serve", str(tmp_path), "--gr-config", json.dumps(settings)])
     cli_args = _serve_engine_args(monkeypatch, cli)
     python_args = prepared_engine_args(model=str(tmp_path), gr=settings)
     for args in (cli_args, python_args):
-        assert GRConfig.from_vllm_config(args).deployment.topk_select == selector
+        deployment = GRConfig.from_vllm_config(args).deployment
+        assert deployment.topk_select == selector
+        assert deployment.decode_projection_budget_mb == 256
+        assert deployment.head_slice_max_mb == 128
 
 
 def test_import_null_clears_value_and_invalid_native_value_names_field(tmp_path: Path) -> None:
