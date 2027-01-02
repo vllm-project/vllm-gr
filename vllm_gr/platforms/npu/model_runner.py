@@ -20,6 +20,9 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .qwen35.attention import GQA_HEAD_DIM
+from .qwen35.config import is_qwen35_hybrid, require_operator_bindings, validate_state_dtypes
+from .soc import supports_qwen35_dense
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -72,6 +75,7 @@ class AscendModelRunner:
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
         self.graph_manager: AscendGraphManager | None = None
         self._weights_valid = False
+        self._failed_gdn_profile = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
         self._gr_attention_layers: tuple[Any, ...] = ()
@@ -81,17 +85,26 @@ class AscendModelRunner:
     def model_config(self) -> ModelConfig:
         return self.vllm_config.model_config
 
-    def _validate_model(self) -> None:
+    def _validate_model(self) -> bool:
+        """Validate the native model and report whether it needs the hybrid loader."""
         config = self.vllm_config.model_config
-        if (
-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
-        ):
+        qwen35 = is_qwen35_hybrid(self.vllm_config)
+        supported = config.hf_config.model_type in ("qwen3", "qwen3_moe") or qwen35
+        if not supported or config.quantization is not None:
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 currently supports unquantized Qwen3 Dense, MoE and Qwen3.5 text"
             )
+        if qwen35:
+            soc = torch.npu.get_soc_version()
+            if not supports_qwen35_dense(soc):
+                raise NotImplementedError(f"Qwen3.5 Beam does not support SoC {soc}")
+            validate_state_dtypes(self.vllm_config)
+            require_operator_bindings()
+        elif getattr(config.hf_config, "head_dim", None) == GQA_HEAD_DIM:
+            raise NotImplementedError("256-wide Ascend attention requires Qwen3.5 text")
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
+        return qwen35
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm.config import CompilationMode
@@ -103,8 +116,9 @@ class AscendModelRunner:
         from .ops import register_model_ops
         from .platform import AscendPlatform
 
+        self.drain_failed_profile()
         self._weights_valid = False
-        self._validate_model()
+        qwen35 = self._validate_model()
 
         load_config = self.vllm_config.load_config
         if load_dummy_weights:
@@ -137,9 +151,20 @@ class AscendModelRunner:
                         from .compilation import jit_model_construction
 
                         construction.enter_context(jit_model_construction(compilation))
-                    model = loader.create_model(
-                        vllm_config=self.vllm_config, model_config=model_config
-                    )
+                    if qwen35:
+                        from vllm.model_executor.model_loader.utils import (
+                            initialize_model,
+                        )
+
+                        from .qwen35.model import AscendQwen35ForCausalLM
+
+                        model = initialize_model(
+                            self.vllm_config, model_class=AscendQwen35ForCausalLM
+                        )
+                    else:
+                        model = loader.create_model(
+                            vllm_config=self.vllm_config, model_config=model_config
+                        )
                 loader.load_weights(model, model_config)
                 gc.collect()
                 torch.npu.empty_cache()
@@ -240,7 +265,8 @@ class AscendModelRunner:
         """Allocate one admitted-capacity scratch before native memory profiling."""
         if self.device.type != "npu" or gr.beam_max_width is None:
             return
-        from .admission import candidate_capacity
+        from vllm_gr.v1.beam.admission import candidate_capacity
+
         from .ops.beam_kernel import BeamAdvanceWorkspace
         from .ops.candidate_topk import CandidateWorkspace
 
@@ -395,12 +421,24 @@ class AscendModelRunner:
     def gr_graph_status(self):
         status = self.graph_status()
         shapes = status.get("decode_shapes", [])
+        # Read cumulative layer counters only on the worker stats RPC. Profiling
+        # also executes Prefill, so callers compare snapshots across requests.
+        if self.graph_manager is None and is_qwen35_hybrid(self.vllm_config):
+            layers = getattr(self.model, "gdn_layers", ())
+            status["eager_gdn_stats"] = {
+                "gdn_layers": len(layers),
+                "native_conv_calls": sum(getattr(m, "native_conv_calls", 0) for m in layers),
+                "delta_calls": sum(getattr(m, "delta_calls", 0) for m in layers),
+            }
         return {
             "full_dispatches": 0,
             "fallbacks": 0,
             **status,
             "captured": shapes,
             "captured_shapes": shapes,
+            "any_graph_captured": bool(
+                shapes or status.get("prefill_shapes") or status.get("piecewise_decode_shape")
+            ),
             "fallback": {},
         }
 
@@ -428,6 +466,14 @@ class AscendModelRunner:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
         extra_blocks = self.graph_manager.extra_blocks if self.graph_manager is not None else 0
+        if is_qwen35_hybrid(self.vllm_config):
+            from vllm_gr.v1.beam.admission import beam_limits, verify_hybrid_beam_limits
+            from vllm_gr.v1.beam.kv_cache_mapping import get_beam_kv_cache_mapping
+
+            spec = verify_hybrid_beam_limits(self.vllm_config)
+            self._gr_beam_kv_cache_mapping = get_beam_kv_cache_mapping(
+                spec, config, gdn_state_owner=beam_limits(self.vllm_config).gdn_state_owner
+            )
         cache = PagedKVCache(config, self.device, extra_blocks=extra_blocks)
         bind_kv_cache_to_layers(
             cache.caches, self.vllm_config.compilation_config.static_forward_context
@@ -662,14 +708,27 @@ class AscendModelRunner:
         for size in sizes:
             if type(size) is not int or not 1 <= size <= total:
                 raise ValueError(f"Unsupported Ascend compile size: {size}")
-        self._profile_tokens(total)
-        for size in sorted(set(sizes)):
-            if size != total:
-                self._profile_tokens(size)
-        if self.beam_execution is not None:
-            from .ops.warmup import warmup_beam_ops
+        qwen35 = is_qwen35_hybrid(config)
+        try:
+            self._profile_tokens(total)
+            for size in sorted(set(sizes)):
+                if size != total:
+                    self._profile_tokens(size)
+            if self.beam_execution is not None:
+                from .ops.warmup import warmup_beam_ops
 
-            warmup_beam_ops(self)
+                # Profile candidate selection with the prompt's GDN state still live.
+                warmup_beam_ops(self)
+        except BaseException:
+            if qwen35:
+                # A partial forward or a failed fence can leave live GDN tensors.
+                # Keep their owner until teardown or a complete model load.
+                self._failed_gdn_profile = True
+                self._weights_valid = False
+                self._gr_ready = False
+            raise
+        if qwen35:
+            self.get_model().clear_gdn_state()
 
     def _profile_tokens(self, total: int) -> None:
         from .attention import AscendMetadataBuilder
@@ -689,7 +748,13 @@ class AscendModelRunner:
         self._forward(
             (0,) * starts[-1], tuple(positions), tuple(end - 1 for end in starts[1:]), metadata
         )
-        torch.npu.synchronize(self.device)
+        self.synchronize()
+
+    def drain_failed_profile(self) -> None:
+        if self._failed_gdn_profile:
+            self.synchronize()
+            self.get_model().clear_gdn_state()
+            self._failed_gdn_profile = False
 
     def _release_layer_registrations(self) -> None:
         if not self._registered_layers:
@@ -701,6 +766,7 @@ class AscendModelRunner:
         self._registered_layers.clear()
 
     def shutdown(self) -> None:
+        self.drain_failed_profile()
         self._weights_valid = False
         self._gr_ready = False
         with ExitStack() as cleanup:

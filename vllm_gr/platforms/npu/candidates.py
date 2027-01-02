@@ -32,7 +32,11 @@ from vllm_gr.constraints.backend import (
 )
 from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
-from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+from vllm_gr.constraints.table import (
+    CONSTRAINT_TABLE_TENSOR_NAMES,
+    ConstraintTable,
+    token_id_window,
+)
 
 if TYPE_CHECKING:
     from .ops.candidate_topk import CandidateWorkspace
@@ -381,6 +385,9 @@ class AscendConstraintBackend:
         if not 1 <= max_top_k <= MAX_CONSTRAINED_TOP_K or max_rows < 1:
             raise ValueError("unsupported Ascend constraint capacity")
         vocab = table.metadata.vocab_size
+        self.token_window = token_id_window(
+            table.first_token_ids, table.prefix1_values, table.prefix2_values
+        )
         for root in range(table.metadata.trie_count):
             last = (root + 1) * vocab - 1
             if table.prefix1_offsets[last] != table.prefix1_offsets[last + 1]:

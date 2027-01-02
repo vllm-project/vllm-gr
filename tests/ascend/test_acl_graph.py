@@ -692,6 +692,11 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     for miss in (changed, boot(free=750)):
         assert miss.determine_available_memory() == 510
         miss.model_runner.graph_reserved_bytes.assert_called_once()
+    # The FP32 projection needs a fresh budget even when vLLM narrowed head_dtype.
+    monkeypatch.setattr(worker, "use_fp32_head", lambda _: True)
+    fp32 = boot()
+    assert fp32.determine_available_memory() == 510
+    fp32.model_runner.graph_reserved_bytes.assert_called_once()
 
 
 def test_failed_startup_resets_complete_and_partial_graphs(

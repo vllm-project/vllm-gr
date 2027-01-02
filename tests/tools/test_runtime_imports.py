@@ -59,8 +59,12 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
     for kernel in (
         "ops/cuda/op.py",
         "platforms/npu/ops/beam_kernel.py",
+        "platforms/npu/qwen35/conv_pack.py",
         "platforms/npu/ops/candidate_topk.py",
+        "platforms/npu/ops/gdn_kernel.py",
         "platforms/npu/ops/qkv_kernel.py",
+        "platforms/npu/ops/gemma_norm.py",
+        "platforms/npu/qwen35/gqa_pack.py",
         "v1/worker/cuda/beam_final_output.py",
     ):
         filename = f"vllm_gr/{kernel}"

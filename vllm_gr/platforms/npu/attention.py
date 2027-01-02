@@ -18,6 +18,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from .qwen35 import attention as qwen35_attention
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -45,6 +47,8 @@ class BeamDecodeMetadata(AttentionMetadata):
     slot_mapping: None = None
     step_tensor: torch.Tensor | None = None
     beam_slots: torch.Tensor | None = None
+    # Single-prompt FIA consumes a host length to slice the paged KV prefix.
+    fixed_prefix: int | None = None
 
 
 def create_causal_mask(device: torch.device) -> torch.Tensor:
@@ -96,6 +100,9 @@ class AscendMetadataBuilder(AttentionMetadataBuilder[AscendAttentionMetadata]):
 
 @register_backend("ASCEND_EAGER")
 class AscendAttentionBackend(AttentionBackend):
+    # A new head size must explicitly select a supported Decode implementation.
+    decode_modes = {128: "xllm", qwen35_attention.GQA_HEAD_DIM: qwen35_attention.DECODE_MODE}
+
     @staticmethod
     def get_name() -> str:
         return "ASCEND_EAGER"
@@ -110,7 +117,7 @@ class AscendAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [128]
+        return list(cls.decode_modes)
 
     @classmethod
     def get_supported_kernel_block_sizes(
@@ -124,8 +131,6 @@ class AscendAttentionBackend(AttentionBackend):
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
-    decode_mode = "xllm"
-
     def __init__(
         self,
         num_heads: int,
@@ -150,7 +155,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             raise NotImplementedError("Ascend V2 supports unquantized full decoder attention only")
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads or num_heads
+        if head_size not in AscendAttentionBackend.decode_modes:
+            raise ValueError(f"Unsupported Ascend Beam head size: {head_size}")
         self.head_size = head_size
+        self.decode_mode = AscendAttentionBackend.decode_modes[head_size]
         self.scale = scale
 
     def forward(
@@ -167,6 +175,12 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
+        if self.decode_mode == qwen35_attention.DECODE_MODE:
+            result = qwen35_attention.full_attention(
+                layer, query, key, value, kv_cache, attn_metadata, self.scale
+            )
+            output.copy_(result)
+            return output
         if isinstance(attn_metadata, BeamDecodeMetadata):
             from .ops import xattention
 

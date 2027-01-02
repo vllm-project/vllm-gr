@@ -567,6 +567,53 @@ def test_worker_memory_cleanup_and_device_sync(native: SimpleNamespace) -> None:
         worker.shutdown()
 
 
+@pytest.mark.parametrize("failure", [None, "forward", "fence"])  # type: ignore[misc]
+def test_qwen35_profile_fences_before_releasing_state(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    worker = make_worker(native)
+    worker.init_device()
+    worker.load_model()
+    runner = worker.model_runner
+    worker.cache_config.kv_cache_memory_bytes = 128
+    native.config.model_config.max_model_len = 32
+    native.config.scheduler_config.max_num_batched_tokens = 32
+    native.config.scheduler_config.max_num_seqs = 1
+    module = sys.modules[type(runner).__module__]
+    monkeypatch.setattr(module, "is_qwen35_hybrid", lambda _: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_gr.platforms.npu.attention",
+        SimpleNamespace(AscendMetadataBuilder=Mock()),
+    )
+    runner._mask = Mock()
+    runner._forward = Mock()
+    fence = native.npu.synchronize
+    clear = native.model.clear_gdn_state
+    if failure is None:
+        assert worker.determine_available_memory() == 128
+        fence.assert_called_once_with(worker.device)
+        clear.assert_called_once_with()
+    else:
+        target = runner._forward if failure == "forward" else fence
+        target.side_effect = RuntimeError(failure)
+        with pytest.raises(RuntimeError, match=failure):
+            worker.determine_available_memory()
+        assert worker._kv_budget is None and not runner._weights_valid
+        clear.assert_not_called()
+        fence.side_effect = RuntimeError("still busy")
+        with pytest.raises(RuntimeError, match="still busy"):
+            worker.shutdown()
+        assert worker.model_runner is runner and runner.model is native.model
+        assert native.state.workspace and native.state.distributed
+        clear.assert_not_called()
+        fence.side_effect = None
+    worker.shutdown()
+    worker.shutdown()
+    clear.assert_called_once_with()
+    assert worker.model_runner is None and not native.state.workspace
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     "step", ["distributed", "model_parallel", "workspace", "runner", "load_model"]
 )
@@ -661,7 +708,7 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     with pytest.raises(ValueError, match="rank 0"):
         make_worker(native, rank=1).init_device()
     native.npu.get_soc_version.return_value = 250
-    with pytest.raises(RuntimeError, match="requires A2"):
+    with pytest.raises(RuntimeError, match="does not support SoC 250"):
         make_worker(native).init_device()
     native.distributed.init_distributed_environment.assert_not_called()
 
