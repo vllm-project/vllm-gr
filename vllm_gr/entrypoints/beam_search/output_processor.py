@@ -158,7 +158,8 @@ class _V1BeamTailMaterializer:
             text = self._prompt_text + decode(list(suffix), skip_special_tokens=False)
         else:
             text = fast_decode(self._tokenizer, full)
-        # Promote before writing so the lazy setters cannot re-enter this call.
+        # Decode and promote before publishing fields: a failed attempt keeps
+        # the pending lazy tuple intact, and promotion prevents re-entry.
         beam.__class__ = BeamSearchSequence
         beam.tokens = full
         beam.text = text

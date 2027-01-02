@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, SupportsIndex
 
 from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
 
+_MATERIALIZING = object()
+
 
 class _LazyBeamField:
     """Materialize on first public read or write, then use the upstream slot."""
@@ -25,9 +27,17 @@ class _LazyBeamField:
             pending = BeamSearchSequence.text.__get__(obj)
         except AttributeError:
             return
+        if pending is _MATERIALIZING:
+            raise RuntimeError("recursive Beam output materialization")
         if isinstance(pending, tuple):
             materialize, suffix = pending
-            materialize(obj, suffix)
+            # Keep the accepted tail and callback until materialization succeeds.
+            BeamSearchSequence.text.__set__(obj, _MATERIALIZING)
+            try:
+                materialize(obj, suffix)
+            except BaseException:
+                BeamSearchSequence.text.__set__(obj, pending)
+                raise
 
     def __get__(self, obj: Any, objtype: type | None = None) -> Any:
         if obj is None:
