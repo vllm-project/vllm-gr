@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from vllm.utils.math_utils import cdiv, round_down
 
@@ -72,6 +72,19 @@ class UserKVSelection(NamedTuple):
     checkpoint_tokens: int
 
 
+class CheckpointPlan(NamedTuple):
+    """Committed Prefill action. All GDN groups export at the same token boundary.
+
+    Destinations are (group ID, block ID) pairs, independent of the live pins.
+    Dense histories only stage attention pages.
+    """
+
+    action: Literal["export", "retain", "reuse", "pages"]
+    request_id: str
+    offset: int
+    destinations: tuple[tuple[int, int], ...] = ()
+
+
 @dataclass(slots=True)
 class UserKVSessionState:
     ref: UserKVRef
@@ -80,17 +93,12 @@ class UserKVSessionState:
     epoch: int | None = None
     computed_tokens: int = 0
     source: _History | None = None
+    checkpoint_plan: CheckpointPlan | None = None
     pending: _History | None = None
     checkpoints: tuple[KVCacheBlock, ...] = ()
     retry_cold_prefill: bool = False
     # Session-owned pin on a published snapshot until the Worker retires.
     retained: _History | None = None
-
-    def commit_prefill(self, selection: UserKVSelection) -> None:
-        """Record the prefix actually adopted by native allocation."""
-        self.epoch = selection.epoch
-        self.source = selection.source
-        self.computed_tokens = selection.computed_tokens
 
 
 class UserKVCache:
@@ -185,20 +193,40 @@ class UserKVCache:
             and (selection.source is None or self._entries.get(state.key) is selection.source)
         )
 
-    def retain_if_covered(self, state: UserKVSessionState, selection: UserKVSelection) -> bool:
-        """Pin the history that publish() would keep after normal allocation."""
-        assert state.ref.operation == "populate"
-        assert state.retained is None and state.source is None and not state.checkpoints
-        history = self._entries.get(state.key)
-        if (
-            selection.epoch != self.epoch
-            or history is None
-            or not history.covers(state.ref, state.saved_tokens)
-        ):
-            return False
-        self.manager.block_pool.touch(history.blocks)
-        state.retained = history
-        return True
+    def commit_prefill(
+        self,
+        state: UserKVSessionState,
+        selection: UserKVSelection,
+        request_id: str,
+        checkpoint_groups: tuple[int, ...],
+    ) -> None:
+        """Choose the action once, after native allocation and its last eviction."""
+        assert state.checkpoint_plan is None
+        offset = selection.checkpoint_tokens
+        if state.ref.operation == "reuse":
+            plan = CheckpointPlan("reuse", request_id, 0)
+        elif not checkpoint_groups:
+            plan = CheckpointPlan("pages", request_id, offset)
+        else:
+            history = self._entries.get(state.key)
+            if history is not None and history.covers(state.ref, offset):
+                self.manager.block_pool.touch(history.blocks)
+                state.retained = history
+                plan = CheckpointPlan("retain", request_id, offset)
+            else:
+                blocks = native_kv_adapter.reserve_checkpoints(
+                    self.manager, request_id, checkpoint_groups, offset
+                )
+                state.checkpoints = blocks
+                targets = tuple(
+                    (group, block.block_id)
+                    for group, block in zip(checkpoint_groups, blocks, strict=True)
+                )
+                plan = CheckpointPlan("export", request_id, offset, targets)
+        state.epoch = selection.epoch
+        state.source = selection.source
+        state.computed_tokens = selection.computed_tokens
+        state.checkpoint_plan = plan
 
     def record_hit(self, state: UserKVSessionState) -> None:
         if state.source is not None:
@@ -207,15 +235,22 @@ class UserKVCache:
     def stage(
         self, state: UserKVSessionState, request_id: str, dispatched_ids: tuple[int, ...]
     ) -> None:
-        if state.retained is not None:
+        plan = state.checkpoint_plan
+        if plan is None or request_id != plan.request_id:
+            raise ValueError("user_kv Prefill receipt does not match the committed request")
+        if plan.action in ("retain", "reuse"):
             return
-        pages = cdiv(state.saved_tokens, self.block_size)
+        pages = cdiv(plan.offset, self.block_size)
         groups = self.manager.get_blocks(request_id).blocks
         blocks = tuple(groups[self.layout.attention_group_id][:pages])
         states = state.checkpoints
         if (
             state.epoch != self.epoch
-            or len(states) != len(self.layout.state_group_ids)
+            or len(states) != len(plan.destinations)
+            or any(
+                block.block_id != destination
+                for block, (_, destination) in zip(states, plan.destinations, strict=True)
+            )
             or len(blocks) != pages
             or any(block.is_null or block.ref_cnt < 1 for block in blocks + states)
             or tuple(block.block_id for block in blocks) != dispatched_ids[:pages]
@@ -224,7 +259,7 @@ class UserKVCache:
         self.manager.block_pool.touch(blocks)
         # The pending history takes over the reference to its state checkpoints.
         state.checkpoints = ()
-        state.pending = _History(state.ref, blocks, states, state.saved_tokens)
+        state.pending = _History(state.ref, blocks, states, plan.offset)
 
     @staticmethod
     def _idle(history: _History) -> bool:
@@ -258,11 +293,12 @@ class UserKVCache:
         return True
 
     def publish(self, state: UserKVSessionState) -> bool:
-        if state.epoch != self.epoch:
+        plan = state.checkpoint_plan
+        if state.epoch != self.epoch or plan is None:
             return False
         previous = self._entries.get(state.key)
-        if state.retained is not None:
-            if previous is not state.retained:
+        if plan.action == "retain":
+            if previous is None or previous is not state.retained:
                 return False
             self._entries.move_to_end(state.key)
             return True
@@ -312,6 +348,7 @@ class UserKVCache:
             self.manager.block_pool.free_blocks(state.checkpoints)
             state.checkpoints = ()
         state.source = None
+        state.checkpoint_plan = None
 
     def reset(self, reset_native: Callable[[], bool]) -> bool:
         """Release directory pins for an idle native reset and commit on success."""

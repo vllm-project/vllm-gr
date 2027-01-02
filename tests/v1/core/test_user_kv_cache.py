@@ -57,7 +57,9 @@ def _stage_history(
     manager.live_blocks = KVCacheBlocks((blocks,))
     state = cache.admit(request, ref.to_wire())
     assert request.prompt_token_ids is not None
-    state.commit_prefill(cache.plan_prefill(state, len(request.prompt_token_ids)))
+    selection = cache.plan_prefill(state, len(request.prompt_token_ids))
+    cache.commit_prefill(state, selection, request.request_id, ())
+    assert state.checkpoint_plan is not None and state.checkpoint_plan.action == "pages"
     cache.stage(state, request.request_id, tuple(block.block_id for block in blocks))
     return state
 
@@ -78,6 +80,8 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     state = _stage_history(cache, manager, request, populate, [history, tail])
     cache.release(state)
     assert state.pending is None
+    with pytest.raises(ValueError, match="committed request"):
+        cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     assert (history.ref_cnt, tail.ref_cnt) == (1, 1)
     reuse = UserKVRef("a", "v1", 3, digest, "reuse")
     query = cache.admit(request, reuse.to_wire())
@@ -85,7 +89,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     assert selection.source is None and selection.computed_tokens == 0
     assert cache.computed_blocks(selection) == ()
 
-    cache.stage(state, request.request_id, (history.block_id, tail.block_id))
+    state = _stage_history(cache, manager, request, populate, [history, tail])
     pool.free_blocks((history, tail))
     assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
     assert cache.publish(state)

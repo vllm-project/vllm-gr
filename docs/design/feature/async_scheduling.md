@@ -160,9 +160,13 @@ equal or longer checkpoint. If so, publication would discard the new export.
 The adapter skips that export and pins the existing history through Worker
 retirement. Success refreshes its LRU position without staging a replacement.
 
-Before dispatch, the adapter checks every group, request ID, token offset and
-destination block against the reservation. Both `reuse` and a `populate`
-that keeps the saved snapshot expect no exports.
+After successful allocation, the session records one immutable checkpoint plan.
+It either exports new GDN states, retains a covering snapshot, or performs
+`reuse` without writing history. Dense `populate` stages attention pages only.
+The export plan fixes the request ID, aligned token offset and destination
+block ID for each GDN group. Dispatch checks the native writes against that
+plan. Staging uses the same plan even as the pins move to the pending history.
+Both `reuse` and a `populate` that keeps the saved snapshot expect no exports.
 On a mismatch, the Scheduler removes all checkpoint writes from this
 single-request step and fails the session with `user_kv_checkpoint`. The
 already scheduled Prefill runs without exports so native token accounting

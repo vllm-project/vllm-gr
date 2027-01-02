@@ -94,7 +94,11 @@ from vllm_gr.v1.core.sched.gr_scheduler import (
     _finalize_ready_gr_session,
     _sync_gr_sessions_after_native_finish,
 )
-from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVSessionState
+from vllm_gr.v1.core.user_kv_cache import (
+    CheckpointPlan,
+    UserKVCache,
+    UserKVSessionState,
+)
 from vllm_gr.v1.engine.beam_session_client import (
     SyncGRSessionHandle,
     _terminal_result,
@@ -493,6 +497,13 @@ def test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages(
     session, native, computed = _allocate_hybrid_prefill(scheduler, "populate", prompt, history)
     assert computed == 0
     checkpoints, retained = manager.take_mamba_prefill_checkpoints()
+    plan = session.user_kv.checkpoint_plan
+    assert plan == CheckpointPlan(
+        "export",
+        native.request_id,
+        24,
+        tuple((group, checkpoints[group][native.request_id][1]) for group in state_groups),
+    )
     # The last multiple of 8 inside 30 history tokens, halfway into the second page.
     assert {i: group[native.request_id][0] for i, group in checkpoints.items()} == dict.fromkeys(
         state_groups, 24
@@ -500,6 +511,7 @@ def test_hybrid_user_kv_saves_and_resumes_states_with_attention_pages(
     pool.free_blocks(retained)
     attention = manager.get_blocks(native.request_id).blocks[full_attention_group_id]
     cache.stage(session.user_kv, native.request_id, tuple(b.block_id for b in attention))
+    assert session.user_kv.checkpoint_plan is plan and not session.user_kv.checkpoints
     assert cache.publish(session.user_kv)
     saved = {*(b.block_id for b in attention[:2]), *(b.block_id for b in retained)}
     _finish_hybrid_request(scheduler, session, native)
@@ -622,12 +634,73 @@ def _save_hybrid_history(scheduler, prompt, history, **options):
 def test_hybrid_user_kv_rejects_inconsistent_checkpoint_dispatch(exports: Any) -> None:
     ref = UserKVRef("a", "v1", 30, history_token_digest(range(30)), "populate")
     blocks = (KVCacheBlock(5, ref_cnt=1), KVCacheBlock(6, ref_cnt=1))
-    state = UserKVSessionState(ref, ("test", None, "a"), saved_tokens=24, checkpoints=blocks)
+    plan = CheckpointPlan("export", "r", 24, ((0, 5), (2, 6)))
+    state = UserKVSessionState(
+        ref, ("test", None, "a"), saved_tokens=24, checkpoint_plan=plan, checkpoints=blocks
+    )
     output = SchedulerOutput.make_empty()
     output.mamba_prefill_checkpoints = exports
-    assert guard_checkpoint_dispatch(output, "r", (0, 2), state) is not None
+    assert guard_checkpoint_dispatch(output, "r", state) is not None
     assert output.mamba_prefill_checkpoints is None
     assert state.checkpoints == blocks and all(block.ref_cnt == 1 for block in blocks)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "operation, cached", [("populate", True), ("reuse", True), ("reuse", False)]
+)
+def test_zero_export_action_rejects_writes(operation: str, cached: bool) -> None:
+    scheduler, cache = _hybrid_user_kv(24)
+    manager = scheduler.kv_cache_manager
+    history = list(range(24))
+    prompt = [*history, 1, 2]
+    if cached:
+        assert _save_hybrid_history(scheduler, prompt, history) == 2
+    session, native, computed = _allocate_hybrid_prefill(scheduler, operation, prompt, history)
+    state = session.user_kv
+    if operation == "populate":
+        assert state.checkpoint_plan == CheckpointPlan("retain", native.request_id, 24)
+        assert computed == 0
+    else:
+        assert state.checkpoint_plan == CheckpointPlan("reuse", native.request_id, 0)
+        assert computed == (24 if cached else 0)
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
+    output = SchedulerOutput.make_empty()
+    assert guard_checkpoint_dispatch(output, native.request_id, state) is None
+    output.mamba_prefill_checkpoints = {0: {native.request_id: (24, 5)}}
+    assert guard_checkpoint_dispatch(output, native.request_id, state) is not None
+    assert output.mamba_prefill_checkpoints is None
+    manager.block_pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    _finish_hybrid_request(scheduler, session, native)
+    assert state.checkpoint_plan is None
+    assert cache.reset(manager.reset_prefix_cache)
+    assert manager.block_pool.get_num_free_blocks() == 23
+
+
+@pytest.mark.l1
+def test_checkpoint_plan_binds_dispatch_and_staging_to_allocated_request() -> None:
+    scheduler, cache = _hybrid_user_kv(20)
+    manager = scheduler.kv_cache_manager
+    history = list(range(24))
+    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", [*history, 1], history)
+    state = session.user_kv
+    exports, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
+    output = SchedulerOutput.make_empty()
+    output.mamba_prefill_checkpoints = {
+        group: {"other": targets[native.request_id]} for group, targets in exports.items()
+    }
+    assert guard_checkpoint_dispatch(output, "other", state) is not None
+    assert output.mamba_prefill_checkpoints is None
+    pages = tuple(manager.get_block_ids(native.request_id)[1])
+    with pytest.raises(ValueError, match="committed request"):
+        cache.stage(state, "other", pages)
+    state.checkpoints = state.checkpoints[::-1]
+    with pytest.raises(ValueError, match="live history pages"):
+        cache.stage(state, native.request_id, pages)
+    assert state.pending is None
+    _finish_hybrid_request(scheduler, session, native)
+    assert manager.block_pool.get_num_free_blocks() == 19
 
 
 @pytest.mark.l1
@@ -813,6 +886,7 @@ def test_repeated_populate_waits_for_busy_history() -> None:
     pool.touch(saved.blocks)
     with gr_admission(scheduler):
         assert scheduler.max_num_scheduled_tokens == 0
+    assert session.user_kv.checkpoint_plan is None
     assert session.user_kv.retained is None and not session.user_kv.checkpoints
     assert not session.terminal_result_pending
     pool.free_blocks(busy)
@@ -820,6 +894,7 @@ def test_repeated_populate_waits_for_busy_history() -> None:
     assert _allocate_submitted_prefill(scheduler, session, native) == 0
     assert all(b.ref_cnt == 2 for b in saved.blocks)
     assert session.user_kv.retained is saved
+    assert session.user_kv.checkpoint_plan == CheckpointPlan("retain", native.request_id, 64)
     assert pool.get_num_free_blocks() == 2
     assert manager.take_mamba_prefill_checkpoints() == ({}, [])
     _finish_hybrid_request(scheduler, session, native)
@@ -2433,7 +2508,7 @@ def test_user_kv_native_prefill_admission_restores_methods_on_failure() -> None:
         add_gr_session(scheduler, batch)
     scheduler._gr_user_kv_cache = cache
     state = cache.admit(request, populate.to_wire())
-    state.commit_prefill(cache.plan_prefill(state, 3))
+    cache.commit_prefill(state, cache.plan_prefill(state, 3), request.request_id, ())
     cache.stage(state, request.request_id, (history.block_id, tail.block_id))
     pool.free_blocks((history, tail))
     assert cache.publish(state)
@@ -2589,7 +2664,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     digest = history_token_digest([1, 2, 3, 4])
     populate = UserKVRef("a", "v1", 4, digest, "populate")
     published = cache.admit(request, populate.to_wire())
-    published.commit_prefill(cache.plan_prefill(published, 4))
+    cache.commit_prefill(published, cache.plan_prefill(published, 4), request.request_id, ())
     cache.stage(published, request.request_id, tuple(block.block_id for block in history))
     pool.free_blocks(tables.pop(request.request_id))
     assert cache.publish(published)
@@ -2753,7 +2828,8 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
 
 
 @pytest.mark.l1
-def test_user_kv_decode_rejection_releases_staged_history() -> None:
+@pytest.mark.parametrize("unexpected_export", [False, True], ids=["decode", "prefill-export"])
+def test_dense_user_kv_rejection_preserves_previous_history(unexpected_export: bool) -> None:
     pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2)
     previous, staged, tail = pool.get_new_blocks(3)
     empty = KVCacheBlocks(([],))
@@ -2777,7 +2853,7 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     digest = history_token_digest([1, 2])
     old_ref = UserKVRef("a", "v1", 2, digest, "populate")
     old = cache.admit(request, old_ref.to_wire())
-    old.commit_prefill(cache.plan_prefill(old, 3))
+    cache.commit_prefill(old, cache.plan_prefill(old, 3), request.request_id, ())
     cache.stage(old, request.request_id, (previous.block_id,))
     pool.free_blocks((previous,))
     assert cache.publish(old)
@@ -2796,8 +2872,11 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     assert state is not None
     native = scheduler.requests[session.session_id]
 
-    def dispatch(tokens: int):
+    def dispatch(tokens: int, *, inject_export: bool = False):
         scheduled = SimpleNamespace(num_scheduled_tokens={session.session_id: tokens})
+        if inject_export:
+            # A dense Prefill must never export GDN state into the previous history.
+            scheduled.mamba_prefill_checkpoints = {0: {native.request_id: (2, previous.block_id)}}
         metadata = attach_gr_stage_metadata(scheduler, scheduled, session)
         assert metadata is not None
         setattr(scheduled, GR_STAGE_OUTPUT_ATTR, {session.session_id: metadata})
@@ -2805,7 +2884,11 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
 
     with gr_admission(scheduler):
         assert manager.allocate_slots(native, 3) is empty
-        prefill, sent_prefill = dispatch(3)
+        assert state.checkpoint_plan == CheckpointPlan("pages", native.request_id, 2)
+        prefill, sent_prefill = dispatch(3, inject_export=unexpected_export)
+    if unexpected_export:
+        assert prefill.mamba_prefill_checkpoints is None
+        assert not can_issue_gr_stage(scheduler, session)
     receipt = GRWorkerResult(
         session_id=session.session_id,
         dispatch_id=sent_prefill.dispatch_id,
@@ -2821,36 +2904,41 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
         prefill,
         SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: receipt}}),
     )
-    assert state.pending is not None and state.pending.blocks == (staged,)
-    assert (previous.ref_cnt, staged.ref_cnt, tail.ref_cnt) == (1, 2, 1)
+    if unexpected_export:
+        assert state.pending is None
+    else:
+        assert state.pending is not None and state.pending.blocks == (staged,)
+        assert (previous.ref_cnt, staged.ref_cnt, tail.ref_cnt) == (1, 2, 1)
 
-    native.num_computed_tokens += 1
-    decode, sent_decode = dispatch(1)
-    terminal = BeamBatchResult(
-        BEAM_BATCH_PROTOCOL_VERSION,
-        session.session_id,
-        output=None,
-        failure=BeamBatchFailure("user_kv_replay_rejected", "live Decode graph unavailable", None),
-    )
-    rejected = GRWorkerResult(
-        session_id=session.session_id,
-        dispatch_id=sent_decode.dispatch_id,
-        stage_index=sent_decode.stage_index,
-        produced_token_count=0,
-        device_state=None,
-        finished=True,
-        terminal_result=terminal,
-        owner_generation=session.owner_generation,
-    )
-    update_gr_from_output(
-        scheduler,
-        session,
-        decode,
-        SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: rejected}}),
-    )
+        native.num_computed_tokens += 1
+        decode, sent_decode = dispatch(1)
+        terminal = BeamBatchResult(
+            BEAM_BATCH_PROTOCOL_VERSION,
+            session.session_id,
+            output=None,
+            failure=BeamBatchFailure(
+                "user_kv_replay_rejected", "live Decode graph unavailable", None
+            ),
+        )
+        rejected = GRWorkerResult(
+            session_id=session.session_id,
+            dispatch_id=sent_decode.dispatch_id,
+            stage_index=sent_decode.stage_index,
+            produced_token_count=0,
+            device_state=None,
+            finished=True,
+            terminal_result=terminal,
+            owner_generation=session.owner_generation,
+        )
+        update_gr_from_output(
+            scheduler,
+            session,
+            decode,
+            SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {session.session_id: rejected}}),
+        )
+        assert state.pending is not None and staged.ref_cnt == 2
     assert not session._in_flight_dispatches
     assert not _gr_session_ready_to_finalize(session)
-    assert state.pending is not None and staged.ref_cnt == 2
     _acknowledge_retirement(scheduler, session)
     assert _gr_session_ready_to_finalize(session)
 
@@ -2863,7 +2951,13 @@ def test_user_kv_decode_rejection_releases_staged_history() -> None:
     scheduler.finish_requests = finish_requests
     result: dict[int, Any] = {}
     _finalize_ready_gr_session(scheduler, result, session)
-    assert result[0].outputs[0].kv_transfer_params["gr_batch_result"] == terminal
+    output = result[0].outputs[0]
+    assert output.finish_reason is FinishReason.ERROR
+    batch_result = output.kv_transfer_params["gr_batch_result"]
+    if unexpected_export:
+        assert batch_result.failure.code == "user_kv_checkpoint"
+    else:
+        assert batch_result == terminal
     assert state.pending is None
     assert (previous.ref_cnt, staged.ref_cnt, tail.ref_cnt) == (1, 0, 0)
     for version, expected in (("v1", ((previous,),)), ("v2", ())):

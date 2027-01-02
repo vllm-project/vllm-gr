@@ -814,10 +814,7 @@ def attach_gr_stage_metadata(
             raise RuntimeError("native Scheduler changed the user_kv Prefill token count")
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
-        if cache.layout.state_group_ids:
-            checkpoint_error = guard_checkpoint_dispatch(
-                scheduler_output, request_ids[0], cache.layout.state_group_ids, user_kv
-            )
+        checkpoint_error = guard_checkpoint_dispatch(scheduler_output, request_ids[0], user_kv)
         if checkpoint_error is None:
             cache.record_hit(user_kv)
     output_state = GRDeviceStateRef(session.session_id, stage_index)
@@ -1031,7 +1028,6 @@ def update_gr_from_output(
     user_kv = session.user_kv
     if (
         user_kv is not None
-        and user_kv.ref.operation == "populate"
         and metadata.kind is GRStageKind.PREFILL
         and produced == 1
         and (terminal_result is None or terminal_result.failure is None)
@@ -1141,7 +1137,9 @@ def publish_user_kv_history(
 ) -> BeamBatchResult:
     """Publish staged history after a successful session has drained."""
     user_kv = session.user_kv
-    if user_kv is None or user_kv.ref.operation != "populate" or result.failure is not None:
+    if user_kv is None or result.failure is not None:
+        return result
+    if user_kv.checkpoint_plan is not None and user_kv.checkpoint_plan.action == "reuse":
         return result
     cache = get_user_kv_cache(scheduler)
     assert cache is not None

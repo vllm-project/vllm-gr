@@ -136,24 +136,28 @@ def reserve_checkpoints(
 def _checkpoint_dispatch_error(
     exports: object,
     request_id: str,
-    state_group_ids: tuple[int, ...],
     state: UserKVSessionState,
 ) -> str | None:
     # A managed Prefill owns the whole step. Even an extra export could
     # overwrite a block that belongs to another history.
-    if state.ref.operation == "reuse" or state.retained is not None:
+    plan = state.checkpoint_plan
+    if plan is None or plan.request_id != request_id:
+        return "Missing or mismatched user_kv checkpoint plan"
+    if plan.action != "export":
         if exports is None or (isinstance(exports, dict) and not exports):
             return None
-        return f"Unexpected GDN checkpoint export on user_kv {state.ref.operation}"
-    if len(state.checkpoints) != len(state_group_ids):
+        return f"Unexpected GDN checkpoint export on user_kv {plan.action}"
+    if not plan.destinations or len(state.checkpoints) != len(plan.destinations):
         return "Missing GDN checkpoint reservations"
     if (
         not isinstance(exports, dict)
-        or exports.keys() != set(state_group_ids)
+        or len(exports) != len(plan.destinations)
         or any(type(group_id) is not int for group_id in exports)
     ):
         return "GDN checkpoint groups do not match the history layout"
-    for group_id, block in zip(state_group_ids, state.checkpoints, strict=True):
+    for (group_id, block_id), block in zip(plan.destinations, state.checkpoints, strict=True):
+        if group_id not in exports:
+            return "GDN checkpoint groups do not match the history layout"
         group = exports[group_id]
         if not isinstance(group, dict) or len(group) != 1 or request_id not in group:
             return f"GDN checkpoint request mismatch in group {group_id}"
@@ -166,9 +170,9 @@ def _checkpoint_dispatch_error(
         ):
             return f"Malformed GDN checkpoint target in group {group_id}"
         offset, destination = target
-        if offset != state.saved_tokens:
+        if offset != plan.offset:
             return f"GDN checkpoint offset mismatch in group {group_id}"
-        if destination != block.block_id:
+        if destination != block_id or block.block_id != block_id:
             return f"GDN checkpoint destination mismatch in group {group_id}"
     return None
 
@@ -176,12 +180,11 @@ def _checkpoint_dispatch_error(
 def guard_checkpoint_dispatch(
     output: SchedulerOutput,
     request_id: str,
-    state_group_ids: tuple[int, ...],
     state: UserKVSessionState,
 ) -> str | None:
     """Suppress mismatched checkpoint writes without changing block ownership."""
     error = _checkpoint_dispatch_error(
-        getattr(output, "mamba_prefill_checkpoints", None), request_id, state_group_ids, state
+        getattr(output, "mamba_prefill_checkpoints", None), request_id, state
     )
     if error is not None:
         output.mamba_prefill_checkpoints = None
@@ -346,6 +349,8 @@ class NativeKVAdapter:
         if managed or self.hybrid_caching:
             # Do not publish APC entries before successful sampling.
             kwargs["delay_cache_blocks"] = True
+        # Admission and every allocation retry can evict the covering snapshot.
+        # Keep the full export budget until allocation succeeds.
         if plan is not None and plan.checkpoint_groups:
             kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + len(
                 plan.checkpoint_groups
@@ -377,15 +382,5 @@ class NativeKVAdapter:
                 self.failed_prefill = True
                 return None
             assert user_kv is not None and selection is not None
-            if plan.checkpoint_groups:
-                # Keep the export budget through admission and every allocation retry.
-                # Either can evict the history that would make this export redundant.
-                if not cache.retain_if_covered(user_kv, selection):
-                    user_kv.checkpoints = reserve_checkpoints(
-                        self.manager,
-                        request.request_id,
-                        plan.checkpoint_groups,
-                        selection.checkpoint_tokens,
-                    )
-            user_kv.commit_prefill(selection)
+            cache.commit_prefill(user_kv, selection, plan.request_id, plan.checkpoint_groups)
         return result
