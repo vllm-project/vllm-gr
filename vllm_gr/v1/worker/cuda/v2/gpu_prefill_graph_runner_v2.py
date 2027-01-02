@@ -13,6 +13,7 @@ from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import gc
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -20,6 +21,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
+    CudaGraphManager,
     ModelCudaGraphManager,
 )
 
@@ -35,7 +37,10 @@ from vllm_gr.v1.worker.prefill_graph_common import (
 )
 
 if TYPE_CHECKING:
-    from vllm_gr.v1.worker.cuda.v2.gdn_prefill import GDNCaptureState
+    from vllm_gr.v1.worker.cuda.v2.gdn_prefill import (
+        GDNBackendCapabilities,
+        GDNCaptureState,
+    )
 
 logger = init_logger(__name__)
 
@@ -175,7 +180,23 @@ class PrefillCapturePlan:
         return result
 
 
-class GRPrefillCudaGraphManager(ModelCudaGraphManager):
+class _SharedCaptureStream(CudaGraphManager):
+    """Share one CUDA stream across per-descriptor captures so graph pool blocks reuse."""
+
+    _shared_capture_stream: torch.cuda.Stream | None = None
+
+    def capture(
+        self,
+        create_forward_fn: Any,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if stream is None and self._shared_capture_stream is not None:
+            stream = self._shared_capture_stream
+        super().capture(create_forward_fn, progress_bar_desc, stream=stream)
+
+
+class GRPrefillCudaGraphManager(ModelCudaGraphManager, _SharedCaptureStream):
     """Instance-local plan/dispatch adapter; capture mechanics remain native."""
 
     def __init__(self, runner: Any, plan: PrefillCapturePlan) -> None:
@@ -184,6 +205,7 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         self.plan = plan
         self.runner = runner
         self._has_gdn = getattr(runner, "_gr_beam_kv_cache_mapping", None) is not None
+        self._gdn_capabilities: GDNBackendCapabilities | None = None
         self._gdn_state: GDNCaptureState | None = None
         self._allow_full_padding = True
         self._require_fresh = (
@@ -214,16 +236,22 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         if self._has_gdn:
             from vllm_gr.v1.worker.cuda.v2.gdn_prefill import (
                 filter_captures,
-                supports_full_padding,
+                resolve_backend_capabilities,
             )
 
             # Native PW divides a dummy batch over max_num_reqs. Use the
             # admitted Beam limit so GDN never borrows a state row for each
             # scheduler slot. The PW graph key still contains only tokens.
-            self._allow_full_padding = supports_full_padding()
+            self._gdn_capabilities = resolve_backend_capabilities(self.runner)
+            self._allow_full_padding = self._gdn_capabilities.allow_full_padding
             self.max_num_reqs = self.plan.max_batch_size
             if self.max_num_reqs:
-                filter_captures(self.runner, self._capture_descs, self.use_breakable_cg)
+                filter_captures(
+                    self.runner,
+                    self._capture_descs,
+                    self.use_breakable_cg,
+                    self._gdn_capabilities,
+                )
             else:
                 self._capture_descs.clear()
 
@@ -244,6 +272,8 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         self._capture_finished = False
         self._graphs_captured = False
         self._prefill_scope = None
+        self._shared_capture_stream = None
+        self.capture_stream = None
         self.graphs.clear()
         self._gdn_state = None
         self.hidden_states = None
@@ -257,6 +287,22 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
         for mode in self.dispatch_counts:
             self.dispatch_counts[mode] = 0
 
+    def prepare_replay_inputs(
+        self,
+        batch_desc: BatchExecutionDescriptor,
+        input_batch: Any,
+    ) -> None:
+        """Stage backend-specific inputs for the selected graph execution mode."""
+        if (
+            batch_desc.cg_mode != CUDAGraphMode.FULL
+            or self._prefill_scope is None
+            or batch_desc not in self.graphs
+        ):
+            return
+        state = self._gdn_state
+        if state is not None:
+            state.prepare_full_replay_inputs(batch_desc, input_batch)
+
     @contextmanager
     def prefill_scope(self, scheduler_output: Any) -> Iterator[None]:
         previous = self._prefill_scope
@@ -268,6 +314,16 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             if groups is not None:
                 self.runner.attn_groups = groups
             self._prefill_scope = previous
+
+    def _new_capture_stream(self, avoid_raw: set[int]) -> torch.cuda.Stream | None:
+        if self.device.type != "cuda":
+            return None
+        for _ in range(64):
+            stream = torch.cuda.Stream(device=self.device)
+            raw = getattr(stream, "cuda_stream", None)
+            if raw is None or raw not in avoid_raw:
+                return stream
+        raise RuntimeError("Could not allocate a distinct CUDA stream for Prefill graph capture")
 
     def capture(self, *args: Any, **kwargs: Any) -> None:
         if self._capture_finished:
@@ -284,61 +340,108 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
             else:
                 kwargs["model_state"] = self._gdn_state
         plan = self._capture_descs
+        pw_stream: torch.cuda.Stream | None = None
+        avoid_raw: set[int] = set()
         try:
+            # Capture PIECEWISE on its own stream so a recoverable FULL capture
+            # failure (whose destroyed CUDAGraph clears PyTorch's cuBLAS workspace
+            # map for its capture stream) can never invalidate PIECEWISE graphs.
             # The largest PW warmup (or FULL if PW is disabled) allocates
             # hidden_states for the union of both modes before any binding.
             piecewise = plan.get(CUDAGraphMode.PIECEWISE, [])
             if piecewise:
+                pw_stream = self._new_capture_stream(avoid_raw)
+                pw_raw = getattr(pw_stream, "cuda_stream", None)
+                if pw_raw is not None:
+                    avoid_raw.add(pw_raw)
+                self._shared_capture_stream = pw_stream
                 self._capture_descs = {CUDAGraphMode.PIECEWISE: piecewise}
                 with fresh_prefill_capture():
                     super().capture(*args, **kwargs)
                 self._successful.update(piecewise)
+            had_hidden_states = self.hidden_states is not None
+            had_aux_hidden_states = bool(self.aux_hidden_states)
+            had_intermediate_tensors = self.intermediate_tensors is not None
             full = plan.get(CUDAGraphMode.FULL, [])
             if self._max_full_descs_to_capture is not None:
                 # The native profiler limits the whole plan, not each of our
                 # single-descriptor calls. Keep the full plan for extrapolation.
                 full = full[: self._max_full_descs_to_capture]
-            for desc in full:
-                self._capture_descs = {CUDAGraphMode.FULL: [desc]}
-                logger.info(
-                    "Capturing GR Prefill FULL graph: %d tokens, %d requests",
-                    desc.num_tokens,
-                    desc.num_reqs,
-                )
-                try:
-                    # Dense attention and GDN FULL captures both require
-                    # fresh prompts at replay.
-                    with fresh_prefill_capture():
-                        super().capture(*args, **kwargs)
-                except RuntimeError as error:
-                    if not is_recoverable_capture_error(error):
-                        raise
-                    # CUDA capture must have unwound cleanly. A failed health
-                    # check propagates instead of serving with a broken device.
-                    if torch.cuda.is_current_stream_capturing():
-                        raise
-                    torch.accelerator.synchronize(self.device)
-                    self.full_capture_failures[desc] = str(error)
-                    logger.warning(
-                        "GR Prefill FULL capture unsupported for %d tokens, %d requests; "
-                        "using captured PIECEWISE or NONE: %s",
+            remaining = list(full)
+            while remaining:
+                full_stream = self._new_capture_stream(avoid_raw)
+                self._shared_capture_stream = full_stream
+                failed_desc: BatchExecutionDescriptor | None = None
+                for desc in remaining:
+                    self._capture_descs = {CUDAGraphMode.FULL: [desc]}
+                    logger.info(
+                        "Capturing GR Prefill FULL graph: %d tokens, %d requests",
                         desc.num_tokens,
                         desc.num_reqs,
-                        str(error),
                     )
-                else:
-                    # Surface an asynchronous device fault at the graph that
-                    # caused it. Otherwise it is reported by the next graph's
-                    # capture_begin synchronize (or much later), which names an
-                    # unrelated shape and hides the failing capture.
+                    try:
+                        # Dense attention and GDN FULL captures both require
+                        # fresh prompts at replay.
+                        with fresh_prefill_capture():
+                            super().capture(*args, **kwargs)
+                    except RuntimeError as error:
+                        if not is_recoverable_capture_error(error):
+                            raise
+                        # CUDA capture must have unwound cleanly. A failed health
+                        # check propagates instead of serving with a broken device.
+                        if torch.cuda.is_current_stream_capturing():
+                            raise
+                        torch.accelerator.synchronize(self.device)
+                        self.full_capture_failures[desc] = str(error)
+                        logger.warning(
+                            "GR Prefill FULL capture unsupported for %d tokens, %d requests; "
+                            "using captured PIECEWISE or NONE: %s",
+                            desc.num_tokens,
+                            desc.num_reqs,
+                            str(error),
+                        )
+                        failed_desc = desc
+                        break
+                    else:
+                        # Surface an asynchronous device fault at the graph that
+                        # caused it. Otherwise it is reported by the next graph's
+                        # capture_begin synchronize (or much later), which names an
+                        # unrelated shape and hides the failing capture.
+                        torch.accelerator.synchronize(self.device)
+                        self._successful.add(desc)
+                if failed_desc is None:
+                    break
+                # Outside the except block, the exception traceback no longer retains
+                # the failed CUDAGraph. Destroying it clears PyTorch's cuBLAS workspace
+                # map for full_stream, invalidating earlier FULL graphs on that stream.
+                # Discard them, collect so resets finish on the retired stream, and
+                # recapture the remaining descriptors on a fresh stream.
+                self.graphs.clear()
+                self._successful.difference_update(full)
+                if not had_hidden_states:
+                    self.hidden_states = None
+                if not had_aux_hidden_states:
+                    self.aux_hidden_states.clear()
+                if not had_intermediate_tensors:
+                    self.intermediate_tensors = None
+                for desc in full:
+                    self.intermediate_tensor_rows.pop(desc, None)
+                if self._capture_mem_samples is not None:
+                    self._capture_mem_samples.clear()
+                self._shared_capture_stream = None
+                self.capture_stream = pw_stream
+                full_stream = None
+                gc.collect()
+                if self.device.type == "cuda":
                     torch.accelerator.synchronize(self.device)
-                    self._successful.add(desc)
+                remaining = [d for d in remaining if d != failed_desc]
             self._capture_finished = True
         finally:
+            self._shared_capture_stream = None
             self._capture_descs = plan
             # Native capture sets this after each sub-plan. Publish readiness
             # only when the entire adapter plan has completed successfully.
-            self._graphs_captured = self._capture_finished
+            self._graphs_captured = self._capture_finished and bool(self._successful)
 
     def dispatch(
         self,

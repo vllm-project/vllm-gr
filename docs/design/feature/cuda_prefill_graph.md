@@ -68,13 +68,26 @@ decoding, KV transfer and multi-rank DP or PP keep the native builder list.
 Convolution and recurrent
 state land in the request's own slots for [OneLA Decode](async_scheduling.md#hybrid-beam-prefill-and-decode).
 
-FULL requires fused GDN convolution and FlashInfer on every GDN layer.
-Shapes that could use FlashInfer context parallelism skip FULL. On SM90,
-FULL also requires an exact token count because the FlashInfer K/V tail
-loads can read padding left unwritten by the convolution. The token grid
-stays intact. A miss tries Breakable PIECEWISE at the same
-bucket, where GDN uses the current batch metadata, then falls back to
-the unpadded native forward.
+FULL requires fused GDN convolution with either FlashInfer or Triton/FLA on
+every GDN layer (mixed GDN prefill backends are rejected). For Triton/FLA,
+capture binds fixed-address chunk index and offset buffers sized to the
+maximum chunk count for each `(B, T)` bucket; `B=1` replays (exact and padded)
+copy a precomputed read-only template without per-step allocations, while `B>1`
+pads unused chunk slots with out-of-range sentinel chunk indices whose masked
+stores and bounded chunk offsets cannot affect live outputs or recurrent state.
+Live Prefill updates those buffers only when FULL replay is selected. PIECEWISE
+and FULL capture run on separate CUDA streams so a recoverable FULL capture
+failure discards only the tainted FULL stream's graphs and recaptures the
+remaining FULL shapes on a fresh stream without invalidating PIECEWISE cuBLAS
+workspaces. In combined `FULL_AND_PIECEWISE` mode with Breakable PIECEWISE
+available, Triton/FLA caps FULL capture at 2,048 tokens and routes larger
+compute-bound buckets to Breakable PIECEWISE to reduce capture time and graph
+memory; `FULL`-only mode retains larger buckets.
+FlashInfer skips shapes that could use FlashInfer context parallelism, and on
+SM90 requires an exact token count because its K/V tail loads can read padding
+left unwritten by the convolution. The token grid stays intact. A miss tries
+Breakable PIECEWISE at the same bucket, where GDN uses the current batch
+metadata, then falls back to the unpadded native forward.
 
 During startup, GDN needs a distinct writable slot for each synthetic
 request and cache group. The slot fills the request's whole row in

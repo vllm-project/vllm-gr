@@ -629,8 +629,8 @@ def test_gdn_prefill_uses_the_shared_grid(
     )
     runner.compilation_config = SimpleNamespace(
         static_forward_context={
-            "0": SimpleNamespace(num_v_heads=32, tp_size=1),
-            "2": SimpleNamespace(num_v_heads=16, tp_size=1),
+            "0": SimpleNamespace(num_v_heads=32, tp_size=1, gdn_prefill_backend="flashinfer"),
+            "2": SimpleNamespace(num_v_heads=16, tp_size=1, gdn_prefill_backend="flashinfer"),
         }
     )
     plan = pg2.PrefillCapturePlan((1, threshold - 1, threshold), True, True, (1, 2))
@@ -774,6 +774,474 @@ def test_gdn_capture_slots_fill_every_block_column() -> None:
     assert result[0].tolist() == [[1] * 4, [3] * 4, [0] * 4]
     assert result[2].tolist() == [[2] * 4, [4] * 4, [0] * 4]
     assert not result[1].any()
+
+
+class _DummyModelState:
+    """Weak-referenceable dummy model state for GDN capture lifecycle tests."""
+
+
+class _DummyTritonGroup:
+    def build_metadata(self, common: Any, ubatch_idx: int = 0) -> Any:
+        return SimpleNamespace(
+            num_prefills=common.num_reqs,
+            checkpoint=None,
+            has_initial_state=torch.ones(common.num_reqs, dtype=torch.bool),
+            prefill_has_initial_state=torch.ones(common.num_reqs, dtype=torch.bool),
+            chunk_indices=torch.zeros((1, 2), dtype=torch.int32),
+            chunk_offsets=torch.zeros((common.num_reqs + 1,), dtype=torch.int64),
+        )
+
+
+@pytest.fixture  # type: ignore[misc]
+def triton_gdn_runner(runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    from vllm_gr.v1.worker.cuda.v2 import gdn_prefill as gdn
+
+    fake_capture(monkeypatch)
+    monkeypatch.setattr(native, "is_breakable_cudagraph_enabled", lambda _: True)
+    monkeypatch.setattr(native.current_platform, "num_compute_units", lambda _: 108)
+    # Even on SM90, Triton/FLA keeps FULL padding enabled.
+    monkeypatch.setattr(
+        native.current_platform, "is_device_capability", lambda capability: capability == 90
+    )
+    monkeypatch.setattr(
+        gdn, "_supports_full", lambda layer: getattr(layer, "gdn_prefill_backend", None) == "triton"
+    )
+    runner.device = torch.device("cpu")
+    runner.max_num_reqs = 4
+    runner.model_state = _DummyModelState()
+    runner.attn_groups = [[_DummyTritonGroup()] for _ in range(3)]
+    runner.extensible_kv_cache = None
+    runner.kv_cache_config = SimpleNamespace(num_blocks=9)
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"r0": 0, "r1": 1},
+        num_computed_tokens_np=[0, 0],
+        prompt_len=SimpleNamespace(np=[1024, 1024]),
+    )
+    runner._gr_beam_kv_cache_mapping = SimpleNamespace(
+        groups=runner.attn_groups,
+        full_attention_group_id=1,
+        layers=[SimpleNamespace(kv_cache_group_id=i, layer_name=str(i)) for i in range(3)],
+    )
+    runner.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "0": SimpleNamespace(num_v_heads=16, tp_size=1, gdn_prefill_backend="triton"),
+            "2": SimpleNamespace(num_v_heads=16, tp_size=1, gdn_prefill_backend="triton"),
+        }
+    )
+    return runner
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_max_chunk_count_bound() -> None:
+    """Verify _max_chunk_count matches the exact DP upper bound up to B=8."""
+    from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+
+    from vllm_gr.v1.worker.cuda.v2 import gdn_prefill as gdn
+
+    assert gdn._max_chunk_count(0, 128, FLA_CHUNK_SIZE) == 0
+    assert gdn._max_chunk_count(1, 0, FLA_CHUNK_SIZE) == 0
+
+    max_b = 8
+    max_t = 512
+    # dp[b][t] = max sum_{i=1..b} ceil(L_i / C) over L_i >= 1 with sum(L_i) == t.
+    dp = [[-1] * (max_t + 1) for _ in range(max_b + 1)]
+    dp[0][0] = 0
+    for b in range(1, max_b + 1):
+        for t in range(b, max_t + 1):
+            dp[b][t] = max(
+                dp[b - 1][t - length] + (length + FLA_CHUNK_SIZE - 1) // FLA_CHUNK_SIZE
+                for length in range(1, t - b + 2)
+            )
+    for b in (1, 2, 4, 8):
+        for total in (b, 64, 65, 128, 192, 256, 320, 512):
+            if total < b:
+                continue
+            worst = max(dp[b][t] for t in range(b, total + 1))
+            assert gdn._max_chunk_count(b, total, FLA_CHUNK_SIZE) == worst
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_backend_capability_resolution_and_filtering(
+    triton_gdn_runner: SimpleNamespace,
+) -> None:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _FI_GDN_PREFILL_CP_MIN_TOKENS as threshold,
+    )
+
+    from vllm_gr.v1.worker.cuda.v2 import gdn_prefill as gdn
+
+    max_triton_full = gdn._TRITON_GDN_PREFILL_FULL_MAX_TOKENS
+    plan = pg2.PrefillCapturePlan((1, 128, max_triton_full, threshold), True, True, (1, 2))
+    manager = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+    assert manager._gdn_capabilities is not None
+    assert manager._gdn_capabilities.backend == "triton"
+    assert manager._gdn_capabilities.uses_triton_chunks is True
+    assert manager._allow_full_padding is True
+    manager.prepare_capture(profile_only=False)
+    state = manager._gdn_state
+    assert state is not None
+    assert state.chunk_indices is not None and state.chunk_indices.dtype == torch.int32
+    assert state.chunk_offsets is not None and state.chunk_offsets.dtype == torch.int64
+    manager.capture()
+    # Combined mode caps Triton FULL at max_triton_full and routes larger buckets to PIECEWISE.
+    assert native.BatchExecutionDescriptor(Mode.FULL, 128, 2) in manager.graphs
+    assert native.BatchExecutionDescriptor(Mode.FULL, max_triton_full, 1) in manager.graphs
+    assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 1) not in manager.graphs
+
+    # In FULL-only mode (no PIECEWISE fallback), Triton retains large buckets without CP filtering.
+    full_only_plan = pg2.PrefillCapturePlan((128, threshold), True, False, (1, 2))
+    full_only_manager = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, full_only_plan)
+    full_only_manager.prepare_capture(profile_only=False)
+    full_only_manager.capture()
+    assert native.BatchExecutionDescriptor(Mode.FULL, threshold, 1) in full_only_manager.graphs
+
+    # Mixed backends across GDN layers are rejected explicitly.
+    triton_gdn_runner.compilation_config.static_forward_context[
+        "0"
+    ].gdn_prefill_backend = "flashinfer"
+    with pytest.raises(ValueError, match="Mixed GDN prefill backends"):
+        pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+
+    # Unsupported backend drops FULL captures while preserving PIECEWISE without chunk buffers.
+    for layer in triton_gdn_runner.compilation_config.static_forward_context.values():
+        layer.gdn_prefill_backend = "cutedsl"
+    unsupported = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+    assert list(unsupported._capture_descs) == [Mode.PIECEWISE]
+    unsupported.prepare_capture(profile_only=False)
+    assert unsupported._gdn_state is not None and unsupported._gdn_state.chunk_indices is None
+
+    # Missing backend attributes are handled uniformly as unsupported for FULL capture.
+    triton_gdn_runner.compilation_config.static_forward_context = {
+        "0": SimpleNamespace(num_v_heads=16, tp_size=1),
+        "2": SimpleNamespace(num_v_heads=16, tp_size=1),
+    }
+    missing = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+    assert list(missing._capture_descs) == [Mode.PIECEWISE]
+    missing.prepare_capture(profile_only=False)
+    assert missing._gdn_state is not None and missing._gdn_state.chunk_indices is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_triton_replay_input_staging_and_fallback(
+    triton_gdn_runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+
+    plan = pg2.PrefillCapturePlan((1, 128), True, True, (1, 2))
+    manager = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+    manager.prepare_capture(profile_only=False)
+    manager.capture()
+    state = manager._gdn_state
+    assert state is not None
+    assert state.chunk_indices is not None and state.chunk_offsets is not None
+
+    # Capture-time metadata binds fixed-address chunk buffers padded to nt_cap=3 for (B=2, T=128).
+    prefill_group = state.full_groups[0][0]
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=128,
+        query_start_loc_cpu=torch.tensor([0, 64, 128], dtype=torch.int32),
+    )
+    captured_meta = prefill_group.build_metadata_for_cudagraph_capture(common)
+    assert captured_meta.chunk_indices.data_ptr() == state.chunk_indices.data_ptr()
+    assert captured_meta.chunk_offsets.data_ptr() == state.chunk_offsets.data_ptr()
+    assert captured_meta.chunk_indices.tolist() == [[0, 0], [1, 0], [0, 2]]
+    assert captured_meta.chunk_offsets.tolist() == [0, 1, 2]
+
+    scope_b2 = SimpleNamespace(num_scheduled_tokens={"r0": 64, "r1": 64})
+    scope_b1 = SimpleNamespace(num_scheduled_tokens={"r0": 128})
+    # B=1 fast path: both exact (2 live chunks) and heavily padded (1 live + 1
+    # trailing chunk) reuse the read-only B=1 template; trailing slots satisfy
+    # local_chunk * FLA_CHUNK_SIZE >= length so token masking excludes them.
+    from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+
+    with manager.prefill_scope(scope_b1):
+        desc_b1 = manager.dispatch(1, 128, None)
+        assert desc_b1 == native.BatchExecutionDescriptor(Mode.FULL, 128, 1)
+        for length, exp_off in ((128, [0, 2]), (65, [0, 2]), (64, [0, 1]), (3, [0, 1])):
+            batch = SimpleNamespace(
+                has_prefill=True,
+                num_reqs=1,
+                num_reqs_after_padding=1,
+                num_tokens_after_padding=128,
+                query_start_loc_np=np.array([0, length], dtype=np.int32),
+            )
+            manager.prepare_replay_inputs(desc_b1, batch)
+            staged_idx = state.chunk_indices[:2].tolist()
+            staged_off = state.chunk_offsets[:2].tolist()
+            assert staged_idx == [[0, 0], [0, 1]]
+            assert staged_off == exp_off
+            nt_live = staged_off[1]
+            for seq_id, local_chunk in staged_idx[nt_live:]:
+                assert seq_id == 0
+                assert local_chunk * FLA_CHUNK_SIZE >= length
+
+    # B=2 live replay updates the exact same fixed addresses across variable splits.
+    with manager.prefill_scope(scope_b2):
+        desc_b2 = manager.dispatch(2, 128, None)
+        assert desc_b2 == native.BatchExecutionDescriptor(Mode.FULL, 128, 2)
+        for cu, exp_idx, exp_off in (
+            ([0, 63, 127], [[0, 0], [1, 0], [0, 2]], [0, 1, 2]),
+            ([0, 127, 128], [[0, 0], [0, 1], [1, 0]], [0, 2, 3]),
+            ([0, 1, 127], [[0, 0], [1, 0], [1, 1]], [0, 1, 3]),
+            ([0, 2, 3], [[0, 0], [1, 0], [0, 2]], [0, 1, 2]),
+        ):
+            batch = SimpleNamespace(
+                has_prefill=True,
+                num_reqs=2,
+                num_reqs_after_padding=2,
+                num_tokens_after_padding=128,
+                query_start_loc_np=np.array(cu, dtype=np.int32),
+            )
+            manager.prepare_replay_inputs(desc_b2, batch)
+            assert captured_meta.chunk_indices.tolist() == exp_idx
+            assert captured_meta.chunk_offsets.tolist() == exp_off
+
+        # Same-shape fallback: prior history forces PIECEWISE even though (2, 128)
+        # has a captured FULL graph. Both chunk buffers must remain untouched.
+        snapshot_idx = state.chunk_indices.clone()
+        snapshot_off = state.chunk_offsets.clone()
+        triton_gdn_runner.req_states.num_computed_tokens_np = [32, 0]
+        fallback_desc = manager.dispatch(2, 128, None)
+        assert fallback_desc == native.BatchExecutionDescriptor(Mode.PIECEWISE, 128, None)
+        same_shape_batch = SimpleNamespace(
+            has_prefill=True,
+            num_reqs=2,
+            num_reqs_after_padding=2,
+            num_tokens_after_padding=128,
+            query_start_loc_np=np.array([0, 127, 128], dtype=np.int32),
+        )
+        manager.prepare_replay_inputs(fallback_desc, same_shape_batch)
+        assert torch.equal(state.chunk_indices, snapshot_idx)
+        assert torch.equal(state.chunk_offsets, snapshot_off)
+
+        # Eager (NONE) fallback, request-padded batches, and non-prefill batches also leave
+        # both buffers unchanged.
+        none_desc = native.BatchExecutionDescriptor(Mode.NONE, 128, 2)
+        for skipped_desc, skipped_batch in (
+            (none_desc, same_shape_batch),
+            (
+                desc_b2,
+                SimpleNamespace(
+                    has_prefill=True,
+                    num_reqs=1,
+                    num_reqs_after_padding=2,
+                    num_tokens_after_padding=128,
+                    query_start_loc_np=np.array([0, 128, 128], dtype=np.int32),
+                ),
+            ),
+            (
+                desc_b2,
+                SimpleNamespace(
+                    has_prefill=False,
+                    num_reqs=2,
+                    num_reqs_after_padding=2,
+                    num_tokens_after_padding=128,
+                    query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+                ),
+            ),
+        ):
+            manager.prepare_replay_inputs(skipped_desc, skipped_batch)
+            assert torch.equal(state.chunk_indices, snapshot_idx)
+            assert torch.equal(state.chunk_offsets, snapshot_off)
+
+        # CudaGRModelRunnerV2.prepare_inputs delegates directly via the typed manager hook.
+        fake_runner = object.__new__(CudaGRModelRunnerV2)
+        fake_runner.cudagraph_manager = manager
+        forwarded = SimpleNamespace(
+            has_prefill=True,
+            num_reqs=2,
+            num_reqs_after_padding=2,
+            num_tokens_after_padding=128,
+            query_start_loc_np=np.array([0, 127, 128], dtype=np.int32),
+        )
+        monkeypatch.setattr(GPUModelRunner, "prepare_inputs", lambda self, *a, **kw: forwarded)
+        assert fake_runner.prepare_inputs(scope_b2, None, desc_b2, 0) is forwarded
+        assert captured_meta.chunk_indices.tolist() == [[0, 0], [0, 1], [1, 0]]
+        assert captured_meta.chunk_offsets.tolist() == [0, 2, 3]
+
+    # Overflow guard rejects live chunks beyond the captured capacity.
+    with pytest.raises(ValueError, match="exceeds captured capacity"):
+        state.stage_chunk_metadata(np.array([0, 65, 130], dtype=np.int32), 2, 66)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gdn_triton_capture_state_collectible_under_frozen_gc(
+    triton_gdn_runner: SimpleNamespace,
+) -> None:
+    """Teardown must release GDNCaptureState and model_state without cycle GC."""
+    import gc
+    import weakref
+
+    plan = pg2.PrefillCapturePlan((1, 128), True, True, (1, 2))
+    manager = pg2.GRPrefillCudaGraphManager(triton_gdn_runner, plan)
+    manager.prepare_capture(profile_only=False)
+    manager.capture()
+    assert manager._gdn_state is not None
+    manager._gdn_state.full_groups[0][0].build_metadata_for_cudagraph_capture(
+        SimpleNamespace(
+            num_reqs=2,
+            num_actual_tokens=128,
+            query_start_loc_cpu=torch.tensor([0, 64, 128], dtype=torch.int32),
+        )
+    )
+    state_ref = weakref.ref(manager._gdn_state)
+    model_ref = weakref.ref(triton_gdn_runner.model_state)
+
+    gc.collect()
+    gc.freeze()
+    try:
+        triton_gdn_runner.model_state = None
+        manager.clear()
+        gc.collect()
+        assert manager._gdn_state is None
+        assert state_ref() is None
+        assert model_ref() is None
+    finally:
+        gc.unfreeze()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_prefill_capture_reuses_one_cuda_stream_per_mode(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PIECEWISE uses one stream and per-descriptor FULL captures share a separate stream."""
+    created: list[tuple[torch.device, object]] = []
+    seen_streams: list[tuple[Mode, object]] = []
+
+    def fake_stream(*, device: torch.device) -> object:
+        token = object()
+        created.append((device, token))
+        return token
+
+    def fake_model_capture(self: Any, *args: Any, **kwargs: Any) -> None:
+        super(native.ModelCudaGraphManager, self).capture(lambda desc: None, "test")
+
+    def fake_base_capture(
+        self: Any,
+        create_forward_fn: Any,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: Any = None,
+    ) -> None:
+        mode = next(iter(self._capture_descs))
+        seen_streams.append((mode, stream))
+        self.capture_stream = stream
+        for descs in self._capture_descs.values():
+            for desc in descs:
+                if desc.cg_mode == Mode.FULL:
+                    self.graphs[desc] = object()
+        self._graphs_captured = True
+
+    monkeypatch.setattr(torch.cuda, "Stream", fake_stream)
+    monkeypatch.setattr(native.ModelCudaGraphManager, "capture", fake_model_capture)
+    monkeypatch.setattr(native.CudaGraphManager, "capture", fake_base_capture)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
+
+    manager = pg2.GRPrefillCudaGraphManager(
+        runner, pg2.PrefillCapturePlan((128, 256), True, True, (1, 2))
+    )
+    manager.device = torch.device("cuda", 0)
+    manager.capture()
+
+    assert len(created) == 2
+    pw_stream, full_stream = created[0][1], created[1][1]
+    assert pw_stream is not full_stream
+    assert seen_streams == [
+        (Mode.PIECEWISE, pw_stream),
+        (Mode.FULL, full_stream),
+        (Mode.FULL, full_stream),
+        (Mode.FULL, full_stream),
+        (Mode.FULL, full_stream),
+    ]
+    assert manager.capture_stream is full_stream
+    assert manager._shared_capture_stream is None
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_recoverable_full_failure_discards_tainted_stream_and_recaptures(
+    runner: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recoverable FULL failure must discard earlier graphs on that stream and recapture."""
+    created: list[object] = []
+    calls: list[tuple[Mode, list[native.BatchExecutionDescriptor], object]] = []
+    failed_target = native.BatchExecutionDescriptor(Mode.FULL, 128, 2)
+
+    def fake_stream(*, device: torch.device) -> object:
+        token = object()
+        created.append(token)
+        return token
+
+    def fake_model_capture(self: Any, *args: Any, **kwargs: Any) -> None:
+        super(native.ModelCudaGraphManager, self).capture(lambda desc: None, "test")
+
+    def fake_base_capture(
+        self: Any,
+        create_forward_fn: Any,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: Any = None,
+    ) -> None:
+        mode, descs = next(iter(self._capture_descs.items()))
+        calls.append((mode, list(descs), stream))
+        self.capture_stream = stream
+        for desc in descs:
+            if desc == failed_target:
+                raise RuntimeError("operation not supported when stream is capturing")
+            if desc.cg_mode == Mode.FULL:
+                # Tag each captured graph with the stream that recorded it.
+                self.graphs[desc] = (desc, stream)
+        self._graphs_captured = True
+
+    monkeypatch.setattr(torch.cuda, "Stream", fake_stream)
+    monkeypatch.setattr(native.ModelCudaGraphManager, "capture", fake_model_capture)
+    monkeypatch.setattr(native.CudaGraphManager, "capture", fake_base_capture)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
+
+    manager = pg2.GRPrefillCudaGraphManager(
+        runner, pg2.PrefillCapturePlan((128, 256), True, True, (1, 2))
+    )
+    manager.device = torch.device("cuda", 0)
+    manager.capture()
+
+    # 3 streams: pw_stream, tainted full_stream_1, clean full_stream_2.
+    assert len(created) == 3
+    pw_stream, tainted_stream, clean_stream = created
+    assert len({pw_stream, tainted_stream, clean_stream}) == 3
+    # PIECEWISE ran once on pw_stream and was never recaptured.
+    pw_calls = [c for c in calls if c[0] == Mode.PIECEWISE]
+    assert len(pw_calls) == 1 and pw_calls[0][2] is pw_stream
+    # Every published FULL graph must come from clean_stream, never tainted_stream.
+    assert manager._graphs_captured is True
+    assert set(manager.full_capture_failures) == {failed_target}
+    expected_full = {
+        native.BatchExecutionDescriptor(Mode.FULL, 256, 1),
+        native.BatchExecutionDescriptor(Mode.FULL, 256, 2),
+        native.BatchExecutionDescriptor(Mode.FULL, 128, 1),
+    }
+    assert set(manager.graphs) == expected_full
+    assert all(graph_stream is clean_stream for _, graph_stream in manager.graphs.values())
+    assert failed_target not in manager._successful
+    assert expected_full <= manager._successful
+    assert manager.capture_stream is clean_stream
+    assert manager._shared_capture_stream is None
+
+    # If all FULL descriptors fail, PIECEWISE stays valid and capture_stream reverts to pw_stream.
+    created.clear()
+    calls.clear()
+    failed_target = native.BatchExecutionDescriptor(Mode.FULL, 128, 1)
+    single_fail = pg2.GRPrefillCudaGraphManager(
+        runner, pg2.PrefillCapturePlan((128,), True, True, (1,))
+    )
+    single_fail.device = torch.device("cuda", 0)
+    single_fail.capture()
+    assert single_fail._graphs_captured is True
+    assert not single_fail.graphs
+    assert single_fail._successful == {native.BatchExecutionDescriptor(Mode.PIECEWISE, 128, None)}
+    assert single_fail.capture_stream is created[0]
 
 
 pytestmark = pytest.mark.cpu_test

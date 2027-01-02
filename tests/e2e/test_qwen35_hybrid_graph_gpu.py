@@ -29,6 +29,7 @@ def _graph_engine(
     mode: str = "NONE",
     *,
     decode_graph_widths: list[int] | None = None,
+    gdn_prefill_backend: str | None = None,
 ) -> Any:
     from vllm_gr.entrypoints.gr import GRLLM
 
@@ -38,6 +39,11 @@ def _graph_engine(
         compilation_config={"mode": 0, "cudagraph_mode": mode},
         max_num_seqs=max(sizes),
     )
+    if gdn_prefill_backend is not None:
+        args["additional_config"] = {
+            **args.get("additional_config", {}),
+            "gdn_prefill_backend": gdn_prefill_backend,
+        }
     if mode != "NONE":
         # Bucket 256 fits two prompts but exceeds a single request's context.
         # This exercises same-bucket PIECEWISE fallback without hiding a graph.
@@ -201,7 +207,13 @@ def _check_replay(
             compare(2, 1, (16,), (16,))
 
 
-def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
+def _check_prefill_replay(
+    model_env: str,
+    mode: str,
+    *,
+    steps: int = 3,
+    gdn_prefill_backend: str | None = None,
+) -> None:
     """Vary boundaries on the same graph, with an equally padded eager control."""
     import torch
     from vllm import envs
@@ -216,7 +228,9 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
     width = 4
     with (
         record_decode_graphs() as decode,
-        _graph_engine(model_env, width, [1, 2], steps, mode) as llm,
+        _graph_engine(
+            model_env, width, [1, 2], steps, mode, gdn_prefill_backend=gdn_prefill_backend
+        ) as llm,
     ):
         worker = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker
         runner = worker.model_runner
@@ -226,15 +240,29 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
         # The test checkpoints have four-tap BF16 convolution and 128-dim
         # heads. Check the native backend independently of GR admission.
         gdn = [e for e in mapping.layers if e.kv_cache_group_id != mapping.full_attention_group_id]
+        backends = {layers[e.layer_name].gdn_prefill_backend for e in gdn}
+        if gdn_prefill_backend is not None:
+            assert backends == {gdn_prefill_backend}
         full = (
             mode in ("FULL", "FULL_AND_PIECEWISE")
             and not envs.VLLM_BATCH_INVARIANT
             and hasattr(torch.ops._C, "gdn_prefill_conv")
-            and all(layers[e.layer_name].gdn_prefill_backend == "flashinfer" for e in gdn)
+            and bool(backends)
+            and backends <= {"flashinfer", "triton"}
         )
+        allow_full_padding = backends == {"triton"} or not current_platform.is_device_capability(90)
         assert not manager.full_capture_failures
         full_shapes = {(1, 1), (1, 2), (2, 2), (1, 128), (2, 128), (2, 256)} if full else set()
         assert set(manager.graphs) == {Desc(Mode.FULL, c, b) for b, c in full_shapes}
+        if full and "triton" in backends:
+            assert manager._gdn_state is not None
+            assert manager._gdn_state.chunk_indices is not None
+            assert manager._gdn_state.chunk_offsets is not None
+        else:
+            assert manager._gdn_state is None or (
+                manager._gdn_state.chunk_indices is None
+                and manager._gdn_state.chunk_offsets is None
+            )
         assert set(decode) == ({(1, width, 0), (2, width, 0)} if steps > 1 else set())
         wrapper = manager.breakable_cg_runner
         entries = wrapper.entries if wrapper is not None else {}
@@ -304,19 +332,24 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
             descriptors.append(desc)
             return desc
 
-        # Keep controls out of the replay sequence. In combined mode the
-        # final three batches switch FULL -> PIECEWISE -> FULL at bucket 256.
+        # Keep controls out of the replay sequence. Exercise heavily padded
+        # replays immediately after full buckets (127, 1) -> (2, 1), (128,) -> (3,)
+        # and (128, 128) -> (128, 1). In combined mode the final batches switch
+        # FULL -> PIECEWISE -> FULL at bucket 256.
         observed_batches = []
         for lengths, budget, bucket in (
             ((1,), 1, 1),
             ((1, 1), steps, 2),
             ((127, 1), steps, 128),
+            ((2, 1), steps, 128),
             ((63, 64), 1, 128),
             ((1, 126), steps, 128),
             ((128,), steps, 128),
+            ((3,), steps, 128),
             ((128, 129), 1, None),
             ((1, 127), steps, 128),
             ((128, 128), steps, 256),
+            ((128, 1), steps, 256),
             ((129,), steps, 256),
             ((127, 129), steps, 256),
         ):
@@ -324,9 +357,7 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
             expected = Desc(Mode.NONE, tokens, batch)
             graphs = []
             if bucket is not None:
-                if (batch, bucket) in full_shapes and (
-                    tokens == bucket or not current_platform.is_device_capability(90)
-                ):
+                if (batch, bucket) in full_shapes and (tokens == bucket or allow_full_padding):
                     expected = Desc(Mode.FULL, bucket, batch)
                     graphs = [manager.graphs[expected]]
                 elif bucket in captures:
@@ -358,6 +389,7 @@ def _check_prefill_replay(model_env: str, mode: str, *, steps: int = 3) -> None:
         ("VLLM_GR_QWEN35_MODEL", "dynamic"),
         ("VLLM_GR_QWEN35_MODEL", "dynamic_fallback"),
         ("VLLM_GR_QWEN35_MODEL", "FULL_AND_PIECEWISE"),
+        ("VLLM_GR_QWEN35_MODEL", "FULL_AND_PIECEWISE_TRITON"),
         ("VLLM_GR_QWEN35_MODEL", "FULL"),
         ("VLLM_GR_QWEN35_MODEL", "PIECEWISE"),
         ("VLLM_GR_QWEN35_MODEL", "prefill_only"),
@@ -386,10 +418,18 @@ def test_qwen35_hybrid_graph(model_env: str, scenario: str) -> None:
 if __name__ == "__main__":
     if sys.argv[2] == "replay":
         _check_replay(sys.argv[1])
-    elif sys.argv[2] in ("FULL_AND_PIECEWISE", "FULL", "PIECEWISE", "prefill_only"):
+    elif sys.argv[2] in (
+        "FULL_AND_PIECEWISE",
+        "FULL_AND_PIECEWISE_TRITON",
+        "FULL",
+        "PIECEWISE",
+        "prefill_only",
+    ):
         os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
         if sys.argv[2] == "prefill_only":
             _check_prefill_replay(sys.argv[1], "FULL_AND_PIECEWISE", steps=1)
+        elif sys.argv[2] == "FULL_AND_PIECEWISE_TRITON":
+            _check_prefill_replay(sys.argv[1], "FULL_AND_PIECEWISE", gdn_prefill_backend="triton")
         else:
             _check_prefill_replay(sys.argv[1], sys.argv[2])
     elif sys.argv[2] in ("dynamic", "dynamic_fallback"):

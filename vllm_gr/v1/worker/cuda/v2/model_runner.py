@@ -55,6 +55,19 @@ class CudaGRModelRunnerV2(GPUModelRunner):
 
     _gr_sizing = False
 
+    def prepare_inputs(self, scheduler_output, batch_req_state, batch_desc, num_active_loras):
+        input_batch = super().prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
+        )
+        from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
+            GRPrefillCudaGraphManager,
+        )
+
+        manager = getattr(self, "cudagraph_manager", None)
+        if isinstance(manager, GRPrefillCudaGraphManager):
+            manager.prepare_replay_inputs(batch_desc, input_batch)
+        return input_batch
+
     def prepare_attn(self, input_batch):
         tables, mappings = super().prepare_attn(input_batch)
         if self._gr_sizing and self.block_tables.redirect_writes_to_null_block:

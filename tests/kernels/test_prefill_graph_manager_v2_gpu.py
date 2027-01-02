@@ -358,3 +358,210 @@ def test_real_cuda_invalidation_is_fatal_in_isolated_process() -> None:
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
+def test_recoverable_full_failure_preserves_cublas_workspace_on_published_graphs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inject a recoverable error inside FULL capture and verify published workspaces stay live."""
+    gc.collect()
+    config = VllmConfig(
+        compilation_config=CompilationConfig(cudagraph_mode=Mode.FULL_AND_PIECEWISE)
+    )
+    monkeypatch.setattr(
+        config,
+        "model_config",
+        SimpleNamespace(
+            max_model_len=1024,
+            enforce_eager=False,
+            supports_multimodal_inputs=False,
+            enable_prompt_embeds=False,
+            sleep_mode_offload_cudagraph=False,
+        ),
+    )
+    config.scheduler_config.max_num_seqs = 1
+    config.scheduler_config.max_num_batched_tokens = 256
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [16, 128, 256]
+    GRConfig(deployment=DeploymentOptions(prefill_token_buckets=None)).write_to_vllm_config(config)
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(
+        native, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    )
+    monkeypatch.setattr(native, "is_global_first_rank", lambda: False)
+
+    seen_streams: list[tuple[Mode, torch.cuda.Stream]] = []
+
+    @contextmanager
+    def graph_capture(
+        cap_device: torch.device, stream: torch.cuda.Stream | None = None
+    ) -> Iterator[SimpleNamespace]:
+        stream = stream or torch.cuda.Stream(device=cap_device)
+        current = torch.cuda.current_stream(cap_device)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            yield SimpleNamespace(stream=stream)
+        current.wait_stream(stream)
+
+    orig_base_capture = native.CudaGraphManager.capture
+
+    def record_streams(
+        self: Any,
+        create_forward_fn: Any,
+        progress_bar_desc: str = "Capturing CUDA graphs",
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if stream is not None and self._capture_descs:
+            seen_streams.append((next(iter(self._capture_descs)), stream))
+        orig_base_capture(self, create_forward_fn, progress_bar_desc, stream=stream)
+
+    monkeypatch.setattr(native, "graph_capture", graph_capture)
+    monkeypatch.setattr(native.CudaGraphManager, "capture", record_streams)
+    monkeypatch.setattr(native, "prepare_inputs_to_capture", lambda *args, **kwargs: ({}, {}))
+    monkeypatch.setattr(native, "has_compiled_submodule", lambda model: True)
+
+    original = native.ModelCudaGraphManager(config, device, Mode.FULL_AND_PIECEWISE, {1: 1})
+    runner = SimpleNamespace(
+        cudagraph_manager=original,
+        vllm_config=config,
+        scheduler_config=config.scheduler_config,
+        model_config=config.model_config,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            use_ubatching=False,
+        ),
+        lora_config=None,
+        speculator=None,
+        use_aux_hidden_state_outputs=False,
+        supports_mm_inputs=False,
+        req_states=SimpleNamespace(
+            req_id_to_index={"r": 0},
+            num_computed_tokens_np=[0],
+            prompt_len=SimpleNamespace(np=[1024]),
+        ),
+    )
+    install_prefill_graph_manager_v2(runner)
+    manager = runner.cudagraph_manager
+    ids = torch.ones((256, 256), device=device, dtype=torch.bfloat16)
+    inputs = SimpleNamespace(
+        input_ids=ids,
+        positions=torch.zeros(256, device=device, dtype=torch.int64),
+        is_padding=torch.zeros(256, device=device, dtype=torch.bool),
+    )
+
+    class GemmModel(torch.nn.Module):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.full((256, 256), 0.25, device=device, dtype=torch.bfloat16)
+            )
+            self.partition = CUDAGraphWrapper(self.compute, config, Mode.PIECEWISE)
+
+        def compute(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.mm(x, self.weight)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            intermediate_tensors: Any = None,
+            inputs_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            out = cast(torch.Tensor, self.partition(input_ids))
+            if (
+                input_ids.size(0) == 16
+                and get_forward_context().cudagraph_runtime_mode == Mode.FULL
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                # Inject a recoverable failure inside the last FULL capture after
+                # earlier FULL graphs (256, 128) were recorded on the shared stream.
+                raise RuntimeError("operation not supported when stream is capturing")
+            return out
+
+    def active_allocs(stream: torch.cuda.Stream) -> dict[int, int]:
+        torch.accelerator.synchronize(device)
+        return {
+            block["address"]: block["requested_size"]
+            for seg in torch.cuda.memory_snapshot()
+            if seg["stream"] == stream.cuda_stream
+            for block in seg["blocks"]
+            if block["state"] == "active_allocated"
+        }
+
+    model = GemmModel()
+    state = SimpleNamespace(prepare_dummy_inputs=lambda *args: {})
+    with torch.inference_mode():
+        manager.capture(model, state, inputs, None, None, [], None, pp_handler=None)
+        gc.collect()
+        assert manager._graphs_captured is True
+        assert set(manager.full_capture_failures) == {
+            native.BatchExecutionDescriptor(Mode.FULL, 16, 1)
+        }
+        assert set(manager.graphs) == {
+            native.BatchExecutionDescriptor(Mode.FULL, 256, 1),
+            native.BatchExecutionDescriptor(Mode.FULL, 128, 1),
+        }
+        pw_streams = [s for m, s in seen_streams if m == Mode.PIECEWISE]
+        full_streams = [s for m, s in seen_streams if m == Mode.FULL]
+        assert len(pw_streams) == 1
+        pw_stream = pw_streams[0]
+        clean_full_stream = manager.capture_stream
+        assert clean_full_stream is not None
+        assert clean_full_stream is not pw_stream
+        # First FULL stream was tainted and retired; clean_full_stream is distinct.
+        tainted_stream = full_streams[0]
+        assert tainted_stream is not clean_full_stream
+        assert (
+            len({pw_stream.cuda_stream, tainted_stream.cuda_stream, clean_full_stream.cuda_stream})
+            == 3
+        )
+        assert full_streams[-2:] == [clean_full_stream, clean_full_stream]
+
+        # Neither published stream may have lost its cuBLAS workspace. Re-querying
+        # current_blas_handle() must not trigger a fresh workspace allocation.
+        for published_stream in (pw_stream, clean_full_stream):
+            before = active_allocs(published_stream)
+            assert before, "Expected active workspace allocation on published stream"
+            with torch.cuda.stream(published_stream):
+                torch.cuda.current_blas_handle()
+            after = active_allocs(published_stream)
+            new_allocs = [size for addr, size in after.items() if addr not in before]
+            assert not new_allocs, f"Workspace re-allocated on published stream: {new_allocs}"
+
+        # Positive control: destroying the failed CUDAGraph really cleared the
+        # retired stream's cuBLAS workspace, so re-querying it re-allocates.
+        tainted_before = active_allocs(tainted_stream)
+        with torch.cuda.stream(tainted_stream):
+            torch.cuda.current_blas_handle()
+        tainted_after = active_allocs(tainted_stream)
+        tainted_reallocs = [
+            size for addr, size in tainted_after.items() if addr not in tainted_before
+        ]
+        assert tainted_reallocs, "Expected retired stream to require a fresh cuBLAS workspace"
+
+        # Replaying the recaptured FULL graphs and PIECEWISE fallback matches eager GEMM.
+        with manager.prefill_scope(SimpleNamespace(num_scheduled_tokens={"r": 128})):
+            for tokens, value in ((256, 2.0), (128, 3.0), (16, 4.0)):
+                desc = manager.dispatch(1, tokens, None)
+                ids.fill_(value)
+                expected = torch.full(
+                    (tokens, 256), value * 256 * 0.25, device=device, dtype=torch.bfloat16
+                )
+                if tokens == 16:
+                    assert desc.cg_mode == Mode.PIECEWISE
+                    with set_forward_context(
+                        {},
+                        config,
+                        num_tokens=tokens,
+                        cudagraph_runtime_mode=desc.cg_mode,
+                        batch_descriptor=BatchDescriptor(num_tokens=tokens),
+                        slot_mapping={},
+                    ):
+                        result = model(ids[:tokens], inputs.positions[:tokens])
+                else:
+                    assert desc.cg_mode == Mode.FULL
+                    result = manager.run_fullgraph(desc)
+                torch.testing.assert_close(result, expected)
