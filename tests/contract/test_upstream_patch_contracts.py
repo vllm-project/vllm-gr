@@ -352,4 +352,94 @@ def test_gpu_model_runner_private_method_contracts() -> None:
     ]
 
 
+@pytest.mark.l1
+def test_hstu_warmup_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu import warmup
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_gr.models.model.hstu import HSTUForCausalLM, HSTURankingModelState
+
+    names = (
+        "_warmup_kernels",
+        "run_mixed_prefill_decode_warmup",
+        "run_context_prefill_warmup",
+    )
+    for name in names:
+        assert callable(getattr(warmup, name))
+        monkeypatch.setattr(warmup, name, lambda execute_model: execute_model())
+    monkeypatch.setattr(DefaultModelState, "__init__", lambda self: None)
+    monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda self, batch, states: {})
+    state = HSTURankingModelState()
+    helpers = [getattr(warmup, name) for name in names]
+    HSTURankingModelState()
+    assert helpers == [getattr(warmup, name) for name in names]
+
+    batch = SimpleNamespace(req_ids=["_warmup_0_"])
+    states = SimpleNamespace(req_id_to_index={"_warmup_0_": 0})
+    model = Mock()
+
+    def execute_model() -> object:
+        inputs = state.prepare_inputs(batch, states)
+        return HSTUForCausalLM.forward(model, None, None, ranking_batch=None, **inputs)
+
+    def assert_real_request_rejected() -> None:
+        with pytest.raises(ValueError, match="requires ranking_batch"):
+            execute_model()
+        model._profile_ranking_forward.assert_not_called()
+
+    assert_real_request_rejected()
+    for helper in helpers:
+        assert helper(execute_model) is model._profile_ranking_forward.return_value
+        model._profile_ranking_forward.assert_called_once()
+        model.reset_mock()
+        assert_real_request_rejected()
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            helper(Mock(side_effect=RuntimeError("warmup failed")))
+        assert_real_request_rejected()
+
+
+@pytest.mark.l1
+def test_hstu_warmup_sampler_registration() -> None:
+    from unittest.mock import Mock
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_gr.models.model.hstu import HSTURankingModelState, _wrap_warmup
+
+    state = object.__new__(HSTURankingModelState)
+    state.mm_prefix_ranges = state.rope_state = state.prompt_embeds_state = None
+
+    def register(params: SamplingParams) -> SamplingParams:
+        # Exercise V2's registration order without allocating CUDA buffers.
+        runner = Mock(model_state=state, is_last_pp_rank=True, pooling_runner=None)
+        runner.req_states.req_id_to_index = {"_warmup_0_": 0}
+        request = Mock(req_id="_warmup_0_", sampling_params=params)
+        GPUModelRunner.add_requests(runner, Mock(scheduled_new_reqs=[request]))
+        runner.sampler.add_request.assert_called_once_with(0, request.sampling_params)
+        runner.prompt_logprobs_worker.add_request.assert_called_once_with(
+            request.req_id, 0, request.sampling_params
+        )
+        return request.sampling_params
+
+    warmup_register = _wrap_warmup(register)
+    jit = SamplingParams.for_sampler_warmup()
+    sizing = SamplingParams(temperature=0.0, max_tokens=2, prompt_logprobs=20)
+    for params in (jit, sizing):
+        greedy = warmup_register(params)
+        assert greedy is not params
+        assert greedy.max_tokens == params.max_tokens
+        assert greedy.temperature == 0 and greedy.top_k <= 0 and greedy.top_p == 1
+        assert greedy.min_p == 0 and greedy.min_tokens == 0
+        assert greedy.logprobs is None and greedy.prompt_logprobs is None
+        assert greedy.logit_bias is None and not greedy.bad_words_token_ids
+        assert greedy.frequency_penalty == greedy.presence_penalty == 0
+        assert greedy.repetition_penalty == 1 and greedy.watermarking is False
+        assert register(params) is params  # Same ID outside the helper.
+    assert jit.top_k == 50 and jit.logprobs == 5 and sizing.prompt_logprobs == 20
+
+
 pytestmark = pytest.mark.cpu_test
