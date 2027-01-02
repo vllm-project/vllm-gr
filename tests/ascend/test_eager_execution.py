@@ -528,6 +528,7 @@ def test_reload_checks_eager_decode_before_publishing(
     from contextlib import nullcontext
     from unittest.mock import Mock
 
+    from vllm_gr.config import GRConfig
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
     from vllm_gr.platforms.npu.gr.beam import warmup
 
@@ -556,7 +557,11 @@ def test_reload_checks_eager_decode_before_publishing(
         (2, 1): (SimpleNamespace(width=127, selection=(262144, 8, 262144)),),
     }
     budget = SimpleNamespace(scratch=live, shapes=shapes, history=2)
-    runner.beam_execution = SimpleNamespace(session=object(), suffix_memory_budget=lambda: budget)
+    runner.beam_execution = SimpleNamespace(
+        session=object(),
+        gr_config=GRConfig(beam_max_width=128),
+        suffix_memory_budget=lambda: budget,
+    )
     allocations: list[Any] = []
     empty = torch.empty
 

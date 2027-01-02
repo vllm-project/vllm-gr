@@ -95,6 +95,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
+        # A memory probe shares one private cache across layers. Never scatter
+        # synthetic tokens into pages owned by requests or captured graphs.
+        if attn_metadata is not None and attn_metadata.profile_kv is not None:
+            kv_cache = attn_metadata.profile_kv
         if isinstance(attn_metadata, BeamDecodeMetadata):
             from ..ops.xllm import xattention
 

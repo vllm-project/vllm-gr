@@ -14,11 +14,15 @@ from numpy.typing import NDArray
 
 from vllm_gr.config.models import (
     MAX_CONSTRAINT_CANDIDATE_WIDTH,
+    TRIE_TABLE_FORMAT,
     ConstraintBackendKind,
     ConstraintTableSpec,
 )
 from vllm_gr.constraints import readiness as constraint_readiness
-from vllm_gr.constraints.artifact import load_constraint_table_artifact
+from vllm_gr.constraints.artifact import (
+    load_constraint_table_artifact,
+    load_trie_artifact,
+)
 from vllm_gr.constraints.backend import (
     BackendState,
     Capabilities,
@@ -26,6 +30,7 @@ from vllm_gr.constraints.backend import (
     ConstraintBackendInfo,
 )
 from vllm_gr.constraints.cpu_backend import CPUConstraintBackend
+from vllm_gr.constraints.layout.trie import TrieLayout
 from vllm_gr.constraints.readiness import ReadinessCase, readiness_cases
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
@@ -259,17 +264,26 @@ def _load_platform_backend(
     platform.validate_constraint_backend(
         device=device, dtype=dtype, max_rows=max_rows, max_top_k=max_top_k
     )
-    table = _load_table(config, vocab_size=vocab_size)
+    table: ConstraintTable | TrieLayout
+    if config.format == TRIE_TABLE_FORMAT:
+        if platform.backend_id != "ascend":
+            raise ValueError("Trie layout requires native Ascend")
+        table = load_trie_artifact(config, vocab_size)
+    else:
+        table = _load_table(config, vocab_size=vocab_size)
     platform_backend = platform.create_constraint_backend(
         table, device=device, dtype=dtype, max_rows=max_rows, max_top_k=max_top_k
     )
-    # A ready backend owns its tables until close(). Check metadata before
-    # publishing it to the runner or replacing the active version on reload.
+    metadata = table.metadata
+    del table
+    # Only native Tries use staged upload. Other platform factories return READY.
     try:
+        if config.format == TRIE_TABLE_FORMAT:
+            platform_backend.verify()
         info = platform_backend.info
         if (
             info.backend is not ConstraintBackendKind.PLATFORM
-            or info.table_metadata != table.metadata
+            or info.table_metadata != metadata
             or info.max_rows < max_rows
             or info.max_top_k < max_top_k
             or platform_backend.state is not BackendState.READY
@@ -317,6 +331,8 @@ def load_constraint_backend(
     )
     if config.path is None or config.artifact_digest is None or config.tokenizer_digest is None:
         raise ValueError("enabled constraint table configuration is incomplete")
+    if config.format == TRIE_TABLE_FORMAT and backend_kind is not ConstraintBackendKind.PLATFORM:
+        raise ValueError("Trie layout requires native Ascend")
     factory = _FACTORIES.get(backend_kind)
     if factory is None:
         raise RuntimeError(f"unsupported constraint table backend {backend_kind!r}")

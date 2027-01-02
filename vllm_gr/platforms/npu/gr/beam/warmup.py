@@ -11,11 +11,17 @@ from vllm_ascend_native.beam.state import BeamState, advance_beams
 from vllm_ascend_native.ops.xllm.beam import select_xllm_beams, supports_xllm_beam
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
-from vllm_gr.config.models import CONSTRAINT_TABLE_MAX_DECODE_STEPS
+from vllm_gr.config.models import (
+    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
+    runtime_constraint_table,
+)
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
 from vllm_gr.constraints.versioned_table import current_backend
-from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
-from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.platforms.npu.gr.options import (
+    beam_capacity,
+    candidate_capacity,
+    use_xllm_decision,
+)
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 
@@ -23,17 +29,17 @@ from .candidates import select_sid_stage_candidates, select_unconstrained_candid
 def _warmup_shapes(gr, scheduler, workspace):
     deployment = gr.deployment
     budget = scheduler.max_num_batched_tokens
+    max_batch, _ = beam_capacity(gr, scheduler)
     batches = tuple(
-        b
-        for b in deployment.beam_batch_sizes
-        if b <= min(workspace.max_batch_size, beam_execution_batch_limit(scheduler), budget)
+        b for b in deployment.beam_batch_sizes if b <= min(workspace.max_batch_size, max_batch)
     )
     if not batches:
         return
     schedules = set()
     widths = deployment.beam_width
     dynamic, per_parent = request_width_schedules(widths, deployment.candidate_width)
-    steps = gr.beam_max_decode_steps
+    table = runtime_constraint_table(gr)
+    steps = gr.constraint_depth if table is not None and table.enabled else gr.beam_max_decode_steps
     if widths is None:
         width = min(gr.beam_max_width, resolve_candidate_width(gr))
         widths = candidates = (width,) * steps
@@ -88,7 +94,7 @@ def validate_constraint_activation(runner, backends) -> None:
     budget = runner.beam_execution.suffix_memory_budget()
     try:
         for backend in backends:
-            runner.profile_constraint_prefill(backend)
+            runner.profile_constraint_prefill(backend, budget)
             _profile_constraint_selection(runner, backend, include_full_head=False, budget=budget)
         # All versions share the decoder. Check its transient allocations
         # separately from head projection, sorting and suffix reorder.
@@ -156,7 +162,9 @@ def _stage_routes(shapes, roots, *, compact):
     return routes
 
 
-def _profile_beam_advance(runner, batch, step, selected):
+def _profile_beam_advance(
+    runner, batch, step, selected, *, depth=CONSTRAINT_TABLE_MAX_DECODE_STEPS
+):
     """Exercise both decisions without overwriting an in-flight batch's state."""
     rows, k = selected.logprobs.shape
     _, scores, indices = runner.beam_workspace.scores_view(batch, rows // batch, k)
@@ -169,7 +177,7 @@ def _profile_beam_advance(runner, batch, step, selected):
         stable=True,
         out=(scores, indices),
     )
-    if step != CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1:
+    if step != depth - 1:
         return
 
     # The final output need not fit the next Decode's row budget. Read the
@@ -189,7 +197,7 @@ def _profile_beam_advance(runner, batch, step, selected):
     # admitted W=K=R even when the row budget clips W to an unaligned size.
     for width in range(min(rows // batch, k), 0, -1):
         if supports_xllm_beam(
-            gr.npu_xllm_beam_decision,
+            use_xllm_decision(gr),
             batch,
             width,
             width,
@@ -236,6 +244,17 @@ def _profile_constraint_selection(
     gr = runner.beam_execution.gr_config
     k = min(candidate_capacity(gr), backend.info.max_top_k)
     workspace = getattr(runner, "beam_workspace", None)
+    roots_by_step = backend.profile_roots
+    depth = len(roots_by_step) or CONSTRAINT_TABLE_MAX_DECODE_STEPS
+    stages = [_stage_shapes(gr, scheduler, backend, step, k) for step in range(depth)]
+    inputs = {}
+    if roots_by_step:
+        # All Decode positions share the temperature upload, even at Prefill.
+        positions: dict[int, int] = {}
+        for stage in stages[1:]:
+            for rows, batch in stage:
+                positions[batch] = positions.get(batch, 0) + rows
+        inputs = runner.beam_execution.selection_inputs(positions, temperatures.nbytes, budget)
 
     def reserve(blocks):
         return [torch.empty(size, dtype=torch.uint8, device=runner.device) for size in blocks]
@@ -244,14 +263,25 @@ def _profile_constraint_selection(
         routes = _stage_routes(
             shapes, backend.info.table_metadata.trie_count, compact=weight is not None
         )
+        if roots_by_step:
+            # Replace the default single-root run, keeping the mixed routes.
+            # Fewer rows can still keep more outputs live before a full chunk
+            # when the request width changes across batches.
+            routes[max(routes)].pop(0)
+            for count in dict.fromkeys(rows for rows, _ in shapes):
+                batches = tuple(batch for rows, batch in shapes if rows == count)
+                routes.setdefault(count, []).extend(
+                    backend.trie_profile_routes(step, count, batches)
+                )
         if workspace is not None:
             # Sort workspace depends on both B and W*K, not just the total rows.
             for count, _ in shapes:
                 if count not in routes:
                     routes[count] = [(0,) * count]
         for rows, groups in routes.items():
+            packed = reserve(max((inputs.get(b, ()) for n, b in shapes if n == rows), key=sum))
             reservation = reserve(selection)
-            prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=runner.device)
+            prefixes = torch.zeros((rows, depth), dtype=torch.int32, device=runner.device)
             metadata = ConstraintMetadata(prefixes, temperatures, step, k)
             if weight is None:
                 logits = runner.profile_full_logits(rows)
@@ -274,12 +304,12 @@ def _profile_constraint_selection(
             if workspace is not None:
                 for count, batch in shapes:
                     if count == rows:
-                        _profile_beam_advance(runner, batch, step, selected)
+                        _profile_beam_advance(runner, batch, step, selected, depth=depth)
             if resize:
                 # The destination overlaps logits and candidates after sorting.
                 del reservation
                 reservation = reserve(resize)
-            if budget is not None and step == 1:
+            if budget is not None and 0 < step < depth - 1:
                 for count, batch in shapes:
                     if count == rows:
                         width = min(
@@ -288,21 +318,23 @@ def _profile_constraint_selection(
                             min(scheduler.max_num_batched_tokens, backend.info.max_rows) // batch,
                         )
                         _profile_reorder_indices(runner.device, batch, rows // batch, width)
-            del selected, logits, metadata, prefixes, reservation
+            del selected, logits, metadata, prefixes, reservation, packed
 
     def profile(step, weight=None):
-        shapes = _stage_shapes(gr, scheduler, backend, step, k)
-        for (selection, resize), group in _stage_profiles(shapes, budget, step).items():
+        for (selection, resize), group in _stage_profiles(stages[step], budget, step).items():
             profile_group(step, weight, group, selection, resize)
 
     # Startup covers a future return to the full head. During activation a
     # resize can require more suffix storage before the final projection.
     projection = backend.stage_projection
-    if projection is None or include_full_head:
-        last = CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1
+    if roots_by_step:
+        for step in range(depth):
+            profile(step)
+    elif projection is None or include_full_head:
+        last = depth - 1
         if budget is not None and any(
             budget.stage_shapes(1, batch) != budget.stage_shapes(last, batch)
-            for _, batch in _stage_shapes(gr, scheduler, backend, 1, k)
+            for _, batch in stages[1]
         ):
             profile(1)
         profile(last)
@@ -369,7 +401,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
             state is not None
             and device.type == "npu"
             and supports_xllm_beam(
-                execution.gr_config.npu_xllm_beam_decision,
+                use_xllm_decision(execution.gr_config),
                 batch,
                 input_width,
                 candidates,

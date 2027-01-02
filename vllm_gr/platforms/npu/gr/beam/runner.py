@@ -23,12 +23,14 @@ from vllm_ascend_native.worker.async_output import (
     AscendAsyncBeamOutput,
     BeamOutputHandler,
 )
-from vllm_gr.config.models import (
-    CONSTRAINT_TABLE_MAX_DECODE_STEPS,
-    runtime_constraint_table,
+from vllm_ascend_native.worker.input_batch import prefill_input_words
+from vllm_gr.config.models import runtime_constraint_table
+from vllm_gr.constraints.backend import HostRoots, SelectionRequest, result_from_output
+from vllm_gr.platforms.npu.gr.options import (
+    beam_capacity,
+    candidate_capacity,
+    use_xllm_decision,
 )
-from vllm_gr.constraints.backend import ConstraintMetadata
-from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
@@ -63,6 +65,11 @@ class _SuffixProfile(NamedTuple):
 _SuffixShapes = tuple[_SuffixProfile, ...]
 
 
+def _session_input_words(positions: int, batch: int) -> int:
+    """Int64 Decode positions and a word-aligned float32 temperature and int32 lengths."""
+    return positions + (1 + batch + 1) // 2
+
+
 class SuffixMemoryBudget(NamedTuple):
     """Keep the exact allocations credited against a reload's suffix requirement."""
 
@@ -70,6 +77,11 @@ class SuffixMemoryBudget(NamedTuple):
     scratch: torch.Tensor | None
     shapes: dict[tuple[int, int], _SuffixShapes]
     history: int
+    inputs: tuple[torch.Tensor, ...] = ()
+
+    @property
+    def input_credit(self) -> int:
+        return sum(view.untyped_storage().nbytes() for view in self.inputs)
 
     @property
     def missing_bytes(self) -> int:
@@ -83,6 +95,16 @@ class SuffixMemoryBudget(NamedTuple):
         return max((p.peak for p in self.stage_shapes(step, batch)), default=0)
 
 
+def _shortfall(blocks: tuple[int, ...], credit: int) -> tuple[int, ...]:
+    # Keep separate allocations for allocator rounding.
+    missing = []
+    for size in blocks:
+        if size > credit:
+            missing.append(size - credit)
+        credit = max(0, credit - size)
+    return tuple(missing)
+
+
 def _suffix_shapes(
     required: list[tuple[int, ...]],
     live: int,
@@ -91,21 +113,11 @@ def _suffix_shapes(
 ) -> _SuffixShapes:
     """Keep narrower projections only when a phase needs more suffix storage."""
 
-    def shortfall(blocks: tuple[int, ...]) -> tuple[int, ...]:
-        # Separate blocks keep allocator rounding for KV, offsets and scratch.
-        credit = live
-        missing = []
-        for size in blocks:
-            if size > credit:
-                missing.append(size - credit)
-            credit = max(0, credit - size)
-        return tuple(missing)
-
     profiles = []
     selection_peak = resize_peak = eager_peak = -1
     for width in range(len(required) - 1, 0, -1):
-        selection = shortfall(required[width])
-        target = shortfall(resize[width]) if resize else ()
+        selection = _shortfall(required[width], live)
+        target = _shortfall(resize[width], live) if resize else ()
         before, after = sum(selection), sum(target)
         # A captured width cannot cover an eager forward. Even if live
         # buffers cover both reservations, retain the eager fallback.
@@ -121,8 +133,15 @@ def _suffix_shapes(
     return tuple(profiles)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
-    """Prepare compact data and projection only for the selected plan."""
+def prepare_constraint_backend(
+    runner, backend, *, stage_lm_head: bool, expected_depth: int | None = None
+) -> None:
+    """Check the selected plan before publishing an initial or replacement table."""
+    if not backend.info.capabilities.host_routing:
+        raise ValueError("Native Ascend constraints require host routing")
+    metadata = backend.info.table_metadata
+    if expected_depth is not None and metadata.depth != expected_depth:
+        raise ValueError("Trie depth must match the configured Beam schedule")
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -260,9 +279,7 @@ class AscendBeamExecution:
         """History slots used by Decode for every reachable session."""
         constrained, _ = self._suffix_constraint()
         max_tokens = (
-            CONSTRAINT_TABLE_MAX_DECODE_STEPS
-            if constrained
-            else self.gr_config.beam_max_decode_steps
+            self.gr_config.constraint_depth if constrained else self.gr_config.beam_max_decode_steps
         )
         steps = max(0, max_tokens - 1)
         graph = getattr(self.runner, "graph_manager", None)
@@ -300,7 +317,7 @@ class AscendBeamExecution:
         if constrained:
             if top_k is not None:
                 k = min(k, top_k)
-            max_tokens = CONSTRAINT_TABLE_MAX_DECODE_STEPS
+            max_tokens = self.gr_config.constraint_depth
         else:
             max_tokens = gr.beam_max_decode_steps
         if max_tokens < 2:
@@ -315,8 +332,7 @@ class AscendBeamExecution:
             max_width = min(width_limit, budget // batch)
             if max_width <= 0:
                 continue
-            source_limit = min(max_width, k)
-            target_limit = min(max_width, source_limit * k)
+            target_limit = min(max_width, k ** (max_tokens - 1))
             # Each uncaptured bank owns one int64 offset per request.
             # Same-width scratch only duplicates the KV storage.
             banks: list[tuple[int, ...]] = [()] * (target_limit + 1)
@@ -326,24 +342,65 @@ class AscendBeamExecution:
                     banks[width] = (batch * width * row_bytes, batch * 8)
                 largest[width] = banks[width] or largest[width - 1]
             requirements[0, batch] = (_SuffixProfile(1, ()),)
-            if max_tokens == 2:
-                requirements[1, batch] = _suffix_shapes(banks[: source_limit + 1], live, banks)
-                continue
-            # A resize keeps both banks during reorder, then drops the source.
-            # An equal-width reorder retains its scratch through the last step.
-            reorder: list[tuple[int, ...]] = [()] * (source_limit + 1)
-            terminal = banks.copy()
-            for w0 in range(1, source_limit + 1):
-                resized = largest[min(target_limit, w0 * k)]
-                if resized == banks[w0]:
-                    resized = largest[w0 - 1]
-                terminal[w0] += (batch * w0 * row_bytes,)
-                reorder[w0] = banks[w0] + resized
-            requirements[1, batch] = _suffix_shapes(
-                terminal[: source_limit + 1], live, banks, reorder
-            )
-            requirements[2, batch] = _suffix_shapes(terminal, live, banks)
+            # A nonterminal step can keep same-width scratch or overlap a resize.
+            # Each subsequent projection consumes the preceding winners.
+            previous_limit = 0
+            limit = min(max_width, k)
+            for step in range(1, max_tokens):
+                terminal = step == max_tokens - 1
+                selection = banks[: limit + 1]
+                reorder: list[tuple[int, ...]] = [()] * (limit + 1)
+                for width in range(1, limit + 1):
+                    if not terminal or width <= previous_limit:
+                        selection[width] += (batch * width * row_bytes,)
+                    if not terminal:
+                        resized = largest[min(target_limit, width * k)]
+                        if resized == banks[width]:
+                            resized = largest[width - 1]
+                        reorder[width] = banks[width] + resized
+                requirements[step, batch] = _suffix_shapes(
+                    selection, live, banks, None if terminal else reorder
+                )
+                previous_limit, limit = limit, min(target_limit, limit * k)
         return requirements
+
+    def _packed_sizes(self, positions_by_batch):
+        """Backing bytes for the prompt table and all Decode positions."""
+        from ..options import prefill_token_budget
+
+        config = self.runner.vllm_config
+        limit = config.model_config.max_model_len - self.gr_config.constraint_depth
+        if limit < 1:
+            return {}
+        tokens = prefill_token_budget(config.scheduler_config)
+        # The initial memory profile runs before the KV cache is allocated.
+        cache = self.runner.kv_cache
+        block = cache.block_size if cache is not None else config.cache_config.block_size
+        pages = (limit + block - 1) // block
+        word = np.dtype(np.int64).itemsize
+        blocks = {}
+        for batch, positions in positions_by_batch.items():
+            total = min(tokens, batch * limit)
+            prefill = prefill_input_words(total, batch, pages) * word
+            session = _session_input_words(positions, batch) * word
+            blocks[batch] = prefill, session, batch * pages * np.dtype(np.int32).itemsize
+        return blocks
+
+    def selection_inputs(self, positions_by_batch, temperature_bytes, budget=None):
+        """The selection probe already owns its temperature."""
+        credit = budget.input_credit if budget is not None else 0
+        return {
+            batch: _shortfall((prefill, session - temperature_bytes), credit)
+            for batch, (prefill, session, _) in self._packed_sizes(positions_by_batch).items()
+        }
+
+    def forward_inputs(self, budget):
+        """Include the widest reachable input of each stage, before live credits."""
+        positions: dict[int, int] = {}
+        for (step, batch), profiles in budget.shapes.items():
+            if step:
+                positions[batch] = positions.get(batch, 0) + batch * profiles[0].width
+        return self._packed_sizes(positions)
 
     def suffix_memory_bytes(self):
         """Budget the reachable simultaneous suffix buffers."""
@@ -377,7 +434,9 @@ class AscendBeamExecution:
 
         history = self._suffix_history_steps()
         requirements = self._suffix_requirements(history, captured, live)
-        return SuffixMemoryBudget(bank, scratch, requirements, history)
+        # Pin both backing stores through synchronization even if the session retires.
+        inputs = tuple(t for t in (self._decode_block_table, self._temperatures) if t is not None)
+        return SuffixMemoryBudget(bank, scratch, requirements, history, inputs)
 
     def execute(self, frame):
         if self._failed:
@@ -454,8 +513,7 @@ class AscendBeamExecution:
 
         # One upload: int64 positions, then a float32 temperature and int32 lengths.
         # Round the tail up to a whole int64 and leave any padding zeroed.
-        tail_words = (1 + batch + 1) // 2
-        host = np.zeros(num_positions + tail_words, dtype=np.int64)
+        host = np.zeros(_session_input_words(num_positions, batch), dtype=np.int64)
         tail = host[num_positions:].view(np.int32)
         tail.view(np.float32)[0] = params.temperature
         prefix_lens = tail[1 : 1 + batch]
@@ -547,7 +605,7 @@ class AscendBeamExecution:
             self.suffix.reset()
         params = metadata.beam_params
         use_xllm = runner.device.type == "npu" and supports_xllm_beam(
-            self.gr_config.npu_xllm_beam_decision,
+            use_xllm_decision(self.gr_config),
             batch,
             width,
             view.candidate_top_k,
@@ -614,35 +672,45 @@ class AscendBeamExecution:
         assert logits is not None and temperatures is not None
         if self._active_backend is not None:
             prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
+                # Admission has already matched this budget to the loaded layout.
+                (view.num_execution_rows, metadata.beam_params.max_tokens),
+                dtype=torch.int32,
+                device=logits.device,
             )
             if self.beams is not None:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
+            candidates = self._active_backend.select_request(
                 logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
+                SelectionRequest(
+                    prefixes,
+                    temperatures,
+                    metadata.stage_index,
+                    view.candidate_top_k,
+                    HostRoots(view.expand_per_request(self.trie_ids)),
                 ),
-                view.expand_per_request(self.trie_ids),
             )
         elif self.sid_vocab is not None:
-            candidates = select_sid_stage_candidates(
-                logits,
-                temperatures,
-                view.candidate_top_k,
-                metadata.stage_index,
-                self.sid_vocab,
-                compact_logits=self.projection is not None,
-                workspace=self.runner.candidate_workspace,
+            candidates = result_from_output(
+                select_sid_stage_candidates(
+                    logits,
+                    temperatures,
+                    view.candidate_top_k,
+                    metadata.stage_index,
+                    self.sid_vocab,
+                    compact_logits=self.projection is not None,
+                    workspace=self.runner.candidate_workspace,
+                )
             )
         else:
-            candidates = select_unconstrained_candidates(
-                logits,
-                temperatures,
-                view.candidate_top_k,
-                workspace=self.runner.candidate_workspace,
+            candidates = result_from_output(
+                select_unconstrained_candidates(
+                    logits,
+                    temperatures,
+                    view.candidate_top_k,
+                    workspace=self.runner.candidate_workspace,
+                )
             )
 
         if use_xllm:

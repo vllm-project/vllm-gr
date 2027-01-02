@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from vllm_ascend_native.platform import WORKER_CLS, AscendPlatform
 from vllm_ascend_native.runtime.runtime import prepare_runtime
+from vllm_gr.config.models import TRIE_TABLE_FORMAT
 from vllm_gr.platforms.interface import GRPlatform
 
 from .. import require_v2_model_runner
@@ -113,6 +114,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             dtype=dtype,
             max_rows=max_rows,
             max_top_k=max_top_k,
+            # The loader releases the host Trie before running readiness.
+            defer_readiness=table.metadata.format == TRIE_TABLE_FORMAT,
         )
 
     def release_accelerator_memory(self):

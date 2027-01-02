@@ -37,6 +37,11 @@ The suffix budget includes per-request offsets and planned FULL Decode
 history before the first capture and covers eager fallback widths. Older
 constrained plans are remeasured. Unconstrained plans omit the scorer policy.
 
+Trie startup plans also identify the packed-input profiling policy. A
+policy change invalidates old Trie budgets even if the table shape matches.
+Startup profiles an admitted Prefill and the widest reachable Decode per
+batch. Explicit compiler sizes are warmed independently.
+
 The graph plan includes FULL and PIECEWISE Decode shapes, BSND shapes,
 TND buckets, batch and KV limits, step capacity, table dimensions, private
 page count and resolved options. TND capture starts with the largest bucket

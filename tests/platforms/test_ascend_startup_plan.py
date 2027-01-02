@@ -21,7 +21,13 @@ from vllm.v1.worker import startup_plan
 from vllm_ascend_native.worker import worker
 from vllm_ascend_native.worker.model_runner import AscendModelRunner
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.config.models import (
+    TRIE_TABLE_FORMAT,
+    ConstraintConfig,
+    ConstraintMode,
+    ConstraintTableSpec,
+    DeploymentOptions,
+)
 from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
 from vllm_gr.platforms.npu.gr.graph import build_graph_manager
 from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
@@ -67,6 +73,7 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         prefill: bool = True,
         block_size: int = 128,
         constrained: bool = False,
+        trie: bool = False,
     ) -> Any:
         config = VllmConfig(
             device_config=DeviceConfig(device="cpu"),
@@ -81,12 +88,25 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         config.model_config.max_model_len = max_length
         config.cache_config = CacheConfig(block_size=128, kv_cache_memory_bytes=explicit)
         config.cache_config.kv_cache_layout = "LBNHC"
+        constraint = ConstraintConfig()
+        if trie:
+            table = ConstraintTableSpec(
+                path=str(tmp_path / "catalog.safetensors"),
+                format=TRIE_TABLE_FORMAT,
+                max_top_k=8,
+                artifact_digest="sha256:" + "a" * 64,
+                tokenizer_digest="sha256:" + "b" * 64,
+            )
+            constraint = ConstraintConfig(ConstraintMode.TABLE, table)
         gr = GRConfig(
+            constraint=constraint,
             beam_max_width=8,
             beam_max_decode_steps=3,
             beam_graph_enabled=False,
             deployment=DeploymentOptions(
                 beam_batch_sizes=(1, 2),
+                beam_width=(8,) * 3 if trie else None,
+                candidate_width=(8,) * 3 if trie else None,
                 prefill_graph_enabled=prefill,
                 prefill_token_buckets=(128, 256, 512),
                 npu_bsnd_capture_specs="128,1" if prefill else "",
@@ -173,6 +193,7 @@ def test_completed_plan_reuses_final_budget(boot: Any, tmp_path: Path) -> None:
         (True, "shared_window_routing_v10"),
         (True, "shared_window_routing_v11"),
         (True, "shared_window_terminal_v12"),
+        (True, "shared_window_packing_v13"),
     ],
     ids=[
         "unconstrained",
@@ -189,6 +210,7 @@ def test_completed_plan_reuses_final_budget(boot: Any, tmp_path: Path) -> None:
         "selection-without-sort",
         "sort-without-terminal-selection",
         "terminal-without-packing",
+        "trie-without-forward-inputs",
     ],
 )
 def test_shared_window_scorer_only_invalidates_constrained_plans(
@@ -198,7 +220,8 @@ def test_shared_window_scorer_only_invalidates_constrained_plans(
     constrained: bool,
     legacy_policy: str | None,
 ) -> None:
-    legacy = boot(constrained=constrained)
+    trie = legacy_policy == "shared_window_packing_v13"
+    legacy = boot(constrained=constrained, trie=trie)
     old_budget = legacy.determine_available_memory()
     # Persist a budget from an earlier scoring or profiling policy.
     factors = legacy.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]
@@ -212,7 +235,7 @@ def test_shared_window_scorer_only_invalidates_constrained_plans(
 
     profile = Mock(return_value=164 * MIB)
     monkeypatch.setattr(worker, "profile_non_kv_memory", profile)
-    current = boot(constrained=constrained)
+    current = boot(constrained=constrained, trie=trie)
     budget = current.determine_available_memory()
     current_factors = current.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]
     if not constrained:
@@ -221,14 +244,16 @@ def test_shared_window_scorer_only_invalidates_constrained_plans(
         profile.assert_not_called()
         return
 
-    assert current_factors["constraint_scorer_memory_policy"] == "shared_window_packing_v13"
+    assert current_factors["constraint_scorer_memory_policy"] == (
+        "trie_forward_inputs_v14" if trie else "shared_window_packing_v13"
+    )
     assert budget == old_budget - 64 * MIB
     profile.assert_called_once()
     current.compile_or_warm_up_model()
     assert len(list(tmp_path.glob("startup_plan/*.json"))) == 2
 
     profile.reset_mock()
-    warm = boot(constrained=True)
+    warm = boot(constrained=True, trie=trie)
     assert warm.determine_available_memory() == budget
     warm.model_runner.profile_run.assert_called_once()
     profile.assert_not_called()
