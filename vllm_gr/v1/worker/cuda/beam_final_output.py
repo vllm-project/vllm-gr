@@ -304,8 +304,9 @@ class GPUBeamFinalOutput:
         if control is not None:
             self.device[:_CONTROL_WORDS].copy_(control)
             self._control_embedded = True
-        if getattr(owner, "dynamic", None) is not None:
-            owner.dynamic.pack_final(self)
+        dynamic = getattr(owner, "dynamic", None)
+        if dynamic is not None:
+            dynamic.pack_final(self)
         else:
             for request_index, binding in enumerate(self.bindings):
                 row = binding.state_row

@@ -41,6 +41,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamOutputOptions,
     to_int64_tokens,
 )
+from vllm_gr.v1.beam.iid_options import IID_EXTRA_ARG
 
 
 def _generate_request_id(external_request_id: str | None = None) -> str:
@@ -344,6 +345,11 @@ class BeamSearchInputProcessor:
         sampling_params, begin_token_id, end_token_id = _create_request_params(
             params, tokenizer, vllm_config=self.engine.vllm_config
         )
+        if call.iid_sampling is not None:
+            sampling_params.extra_args = {
+                **(sampling_params.extra_args or {}),
+                IID_EXTRA_ARG: call.iid_sampling.to_wire(),
+            }
         extra_args = sampling_params.extra_args
         if (
             refs is not None

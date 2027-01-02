@@ -23,6 +23,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.readiness import ReadinessCase, run_device_readiness
+from vllm_gr.constraints.validity import constraint_prefix_ranges
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
@@ -147,6 +148,65 @@ class CUDAConstraintBackend:
         if self._state is _BackendState.CLOSED or any(table is None for table in tables):
             raise RuntimeError("CUDA constraint backend is closed")
         return cast(_ConstraintTables, tables)
+
+    def iid_candidates(
+        self,
+        logits: torch.Tensor,
+        prefixes: torch.Tensor,
+        step: int,
+        trie_ids: torch.Tensor,
+        *,
+        live_rows: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather all legal child logits for the distinct live prefixes of each request."""
+        if not self.is_ready:
+            raise RuntimeError("CUDA constraint backend is not ready")
+        if step not in (0, 1, 2):
+            raise ValueError("IID sampling requires SID step 0, 1 or 2")
+        root, offsets, second, pairs, ends, third = self.tables()
+        meta = self.info.table_metadata
+        rows = prefixes.shape[0]
+        if live_rows.shape != (rows,) or trie_ids.shape != (rows,):
+            raise ValueError("IID sampling requires one logit row and trie ID per prefix")
+        offset = 0
+        if logits.shape[1] != meta.vocab_size:
+            offset, width = self.projected_vocab_window
+            if logits.shape[1] != width or offset < 0 or offset + width > meta.vocab_size:
+                raise ValueError("IID logits width differs from the catalog vocabulary window")
+
+        if step == 0 and self._first_token_offsets is None:
+            ids = root.long().expand(rows, -1)
+            valid = trie_ids[:, None] == 0
+        else:
+            if step == 0:
+                values, bounds = root, self._first_token_offsets
+                assert bounds is not None
+                roots = trie_ids.clamp(0, meta.trie_count - 1)
+                starts = bounds[roots]
+                counts = (bounds[roots + 1] - starts).masked_fill(roots != trie_ids, 0)
+                degree = self._max_first_degree
+            else:
+                starts, counts = constraint_prefix_ranges(
+                    prefixes,
+                    offsets,
+                    pairs,
+                    ends,
+                    current_step=step,
+                    vocab_size=meta.vocab_size,
+                    trie_ids=trie_ids,
+                )
+                if step == 1:
+                    values, degree = second, meta.max_prefix1_degree
+                else:
+                    values, degree = third, meta.max_prefix2_degree
+            slots = torch.arange(degree, device=logits.device)
+            valid = slots < counts[:, None]
+            indices = (starts[:, None] + slots).clamp_max_(values.numel() - 1)
+            ids = values[indices].long()
+        # Index both axes together so padding removal never copies whole vocabulary rows.
+        scores = logits[live_rows[:, None], ids - offset].float()
+        scores.masked_fill_(~valid, -torch.inf)
+        return ids, scores
 
     def _invoke(
         self,

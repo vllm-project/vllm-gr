@@ -11,6 +11,7 @@ from typing import Any, Literal, Protocol
 
 from vllm_gr.user_kv import UserKVRef
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, BeamBatchResult
+from vllm_gr.v1.beam.iid_options import IIDSamplingOptions
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class OfflineBeamSearchRequest:
     output_mode: Literal["full", "compact"] = "compact"
     trie_ids: list[int] | tuple[int, ...] | None = None
     user_kv_refs: Sequence[UserKVRef | None] | None = None
+    iid_sampling: IIDSamplingOptions | None = None
 
     def __post_init__(self) -> None:
         if self.output_mode not in ("full", "compact"):

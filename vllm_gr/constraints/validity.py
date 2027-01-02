@@ -52,12 +52,19 @@ def constraint_prefix_ranges(
     *,
     current_step: int,
     vocab_size: int,
+    trie_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return CSR starts and lengths for flattened prefixes, with zero length for invalid rows."""
     first = rows[:, 0].to(torch.int64)
     first_valid = (first >= 0) & (first < vocab_size)
+    row_count = vocab_size
+    if trie_ids is not None:
+        row_count = prefix1_offsets.numel() - 1
+        trie_count = row_count // vocab_size
+        first_valid &= (trie_ids >= 0) & (trie_ids < trie_count)
+        first = first + trie_ids.to(torch.int64) * vocab_size
     if current_step == 1:
-        positions = first.clamp(0, max(vocab_size - 1, 0))
+        positions = first.clamp(0, max(row_count - 1, 0))
         offsets = prefix1_offsets
         valid = first_valid
     else:

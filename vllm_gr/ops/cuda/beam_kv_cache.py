@@ -262,13 +262,13 @@ def cache_unshared_kv_kernel(
     tl.store(pool_ptr + dst_off, src)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["W"])
 def _cache_unshared_kv_pair_kernel(
     pool_k_ptr,
     pool_v_ptr,
     curr_k_ptr,
     curr_v_ptr,
-    W: tl.constexpr,
+    W,
     H: tl.constexpr,
     D: tl.constexpr,
     max_steps: tl.constexpr,

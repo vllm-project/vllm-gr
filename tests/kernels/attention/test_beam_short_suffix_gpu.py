@@ -5,8 +5,8 @@
 # mypy: disallow-untyped-decorators=False
 """Dense references and exact FA2 comparisons for short-suffix attention."""
 
-from collections.abc import Generator
-from types import SimpleNamespace
+from collections.abc import Generator, Sized
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -833,6 +833,21 @@ def test_fa2_graph_replay_reads_step_mask_and_pool(slot: int, masked: bool) -> N
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
+def _fresh_kernel_cache(monkeypatch: pytest.MonkeyPatch, module: ModuleType, name: str) -> Sized:
+    """Isolate this test's specializations while retaining the production JIT policy."""
+    production_kernel = getattr(module, name)
+    fresh_kernel = type(production_kernel)(
+        production_kernel.fn,
+        do_not_specialize=[
+            parameter.name for parameter in production_kernel.params if parameter.do_not_specialize
+        ],
+    )
+    monkeypatch.setattr(module, name, fresh_kernel)
+    cache: Sized = fresh_kernel.device_caches[torch.accelerator.current_device_index()][0]
+    assert not cache
+    return cache
+
+
 @torch.inference_mode()
 def test_fa2_runtime_slot_reuses_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.v1.attention.backends import beam_short_suffix_fa2 as short
@@ -840,29 +855,53 @@ def test_fa2_runtime_slot_reuses_compilation(monkeypatch: pytest.MonkeyPatch) ->
         merge_short_suffix_attention,
     )
 
-    production_kernel = short._short_suffix_fa2_merge_kernel
-    fresh_kernel = type(production_kernel)(
-        production_kernel.fn,
-        do_not_specialize=[
-            parameter.name for parameter in production_kernel.params if parameter.do_not_specialize
-        ],
-    )
-    monkeypatch.setattr(short, "_short_suffix_fa2_merge_kernel", fresh_kernel)
-    cache = fresh_kernel.device_caches[torch.accelerator.current_device_index()][0]
-    assert not cache
-
+    cache = _fresh_kernel_cache(monkeypatch, short, "_short_suffix_fa2_merge_kernel")
     torch.manual_seed(7821)
-    query = torch.randn((7, 8, 128), dtype=torch.bfloat16, device="cuda")
-    key = torch.randn((4, 10, 4, 3, 128), dtype=query.dtype, device="cuda")
-    value = torch.randn_like(key)
-    prefix = torch.randn_like(query)
-    lse = torch.randn((8, 7), device="cuda")
     step = torch.ones(1, dtype=torch.int32, device="cuda")
-    output = torch.empty_like(query)
+    # Changing the live width also changes both the KV slot and LSE head strides.
+    for width in (7, 16, 17):
+        query = torch.randn((width, 8, 128), dtype=torch.bfloat16, device="cuda")
+        key = torch.randn((4, width + 3, 4, 3, 128), dtype=query.dtype, device="cuda")
+        value = torch.randn_like(key)
+        prefix = torch.randn_like(query)
+        lse = torch.randn((8, width), device="cuda")
+        output = torch.empty_like(query)
 
-    for slot in range(4):
-        expected = packed_fa2_reference(query, prefix, lse, key, value, slot, step, None)
-        merge_short_suffix_attention(output, query, prefix, lse, key, value, slot, step, 128**-0.5)
+        for slot in range(4):
+            expected = packed_fa2_reference(query, prefix, lse, key, value, slot, step, None)
+            merge_short_suffix_attention(
+                output, query, prefix, lse, key, value, slot, step, 128**-0.5
+            )
 
-        torch.testing.assert_close(output, expected, rtol=0, atol=0)
-        assert len(cache) == 1, f"slot={slot} created another compiled specialization"
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+            assert len(cache) == 1, (width, slot)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@torch.inference_mode()
+def test_decode_width_reuses_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.ops.cuda import beam_kv_cache as kv
+    from vllm_gr.v1.attention.backends import beam_prefix_kernels as prefix
+
+    writes = _fresh_kernel_cache(monkeypatch, kv, "_cache_unshared_kv_pair_kernel")
+    clears = _fresh_kernel_cache(monkeypatch, prefix, "_clear_empty_prefix")
+    step = torch.ones(1, dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([0, 10], dtype=torch.int32, device="cuda")
+    # Cross the 16-element alignment boundary for both width and padded LSE pitch.
+    for width in (15, 16, 17):
+        key = torch.zeros((2, width, 4, 3, 128), dtype=torch.bfloat16, device="cuda")
+        value = torch.zeros_like(key)
+        current = torch.randn((width, 4, 128), dtype=key.dtype, device="cuda")
+        kv.cache_unshared_kv_graph(key, value, current, -current, 1, step)
+        assert torch.equal(key[1, :, :, 1], current)
+        assert torch.equal(value[1, :, :, 1], -current)
+        assert len(writes) == 1, width
+
+        out = torch.ones((width, 8, 128), dtype=key.dtype, device="cuda")
+        lse = torch.ones((8, width + 1), device="cuda")
+        cu_q = torch.tensor([0, 3, width], dtype=torch.int32, device="cuda")
+        prefix.clear_empty_prefix(out, lse[:, :width], cu_q, lengths)
+        assert torch.all(out[:3] == 0) and torch.all(out[3:] == 1)
+        assert torch.isneginf(lse[:, :3]).all() and torch.all(lse[:, 3:] == 1)
+        assert len(clears) == 1, width

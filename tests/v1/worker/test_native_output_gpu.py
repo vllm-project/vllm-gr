@@ -54,6 +54,7 @@ def sample_owner(monkeypatch: pytest.MonkeyPatch) -> Any:
         execution_error=None,
         pending=(execution, 0),
         cancelled=True,
+        iid=None,
         hidden=None,
         logits=None,
         bindings=(object(),),

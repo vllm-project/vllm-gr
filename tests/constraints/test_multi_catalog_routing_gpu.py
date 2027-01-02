@@ -22,7 +22,8 @@ from tests.kernels.beam_stage_test_utils import (
 from vllm_gr.config import GRConfig
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GR_WORKER_RESULT_ATTR
+from vllm_gr.v1.beam.iid_options import IID_EXTRA_ARG
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
@@ -148,6 +149,26 @@ def test_unknown_root_is_rejected_before_registry_allocation():
     worker = admission_worker(max_rows=8)
     with pytest.raises(ValueError, match="trie_id"):
         get_stage_runner(worker, root_dispatch(0, (0, 1)), hooks_type=CudaStageHooksV2)
+    assert not getattr(worker, "_beam_sessions", {})
+    assert getattr(worker, "_beam_context", None) is None
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("case", ["graph", "unsupported_hooks", "mixed", "wrong_count"])
+def test_invalid_iid_batch_is_rejected_before_registry_allocation(case, monkeypatch):
+    worker = admission_worker(max_rows=8)
+    worker.model_config.enforce_eager = case != "graph"
+    if case == "unsupported_hooks":
+        monkeypatch.setattr(CudaStageHooksV2, "supports_eager_iid", False)
+    scheduled = root_dispatch(0, (0, 0))
+    metadata = getattr(scheduled, GR_STAGE_OUTPUT_ATTR)["session-0"]
+    for index, item in enumerate(metadata.session_init.items):
+        if case == "mixed" and index == 0:
+            continue
+        count = 3 if case == "wrong_count" else 2
+        item.request.sampling_params.extra_args = {IID_EXTRA_ARG: (count, 0.6, 0, 1.0, 7)}
+    with pytest.raises(ValueError, match="identical" if case == "mixed" else "eager CUDA V2"):
+        get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
     assert not getattr(worker, "_beam_sessions", {})
     assert getattr(worker, "_beam_context", None) is None
 

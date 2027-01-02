@@ -18,6 +18,7 @@ from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.serial_utils import MsgpackEncoder
 
 from tests.helpers.gr_config import publish_test_limits
 from vllm_gr.entrypoints.beam_search import input_processor as input_module
@@ -41,6 +42,8 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamRequestOutput,
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+from vllm_gr.v1.beam.iid_options import batch_iid_options
+from vllm_gr.v1.engine.codec import build_engine_core_decoders
 
 
 def _canonical_gr_config(
@@ -209,6 +212,106 @@ def test_beam_metadata_uses_native_normalized_temperature(temperature: float) ->
     assert request.beam_params.temperature == native_params.temperature
     assert native_params.temperature == (0.01 if 0 < temperature < 0.01 else temperature)
     assert params.temperature == temperature
+
+
+def _make_iid_llm(*, draws: int = 2, expanding: bool = False) -> Any:
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    config = _canonical_gr_config()
+    config["gr"]["beam_graph_enabled"] = False
+    if expanding:
+        config["gr"]["beam_width"] = [1, 2, 2]
+        config["gr"]["candidate_width"] = [1, 2, 2]
+    config["gr"]["constraint_table"]["format"] = "constraint_table_v2"
+    engine = _make_engine(additional_config={"vllm_gr": config})
+    engine.vllm_config.device_config = SimpleNamespace(device_type="cuda")
+    engine.vllm_config.model_config.enforce_eager = True
+    engine.vllm_config.use_v2_model_runner = True
+    engine.get_supported_tasks = lambda: ("generate",)
+
+    def finish(batch_id: str, request: BeamBatchRequest) -> BeamBatchResult:
+        outputs = []
+        for item in request.items:
+            sid = (10 + item.item_index, 20, 30)
+            sequence = BeamOutputSequence(sid, -1.25, (), "length", None)
+            outputs.append(
+                BeamRequestOutput(item.item_index, item.request.request_id, (sequence,) * draws)
+            )
+        return BeamBatchResult(
+            request.protocol_version, batch_id, BeamBatchOutput(tuple(outputs)), None
+        )
+
+    # Keep the real input processor, session adapter and compact output conversion.
+    engine.submit_gr_session = Mock(side_effect=lambda request: request)
+    engine.wait_gr_session = finish
+    engine.abort_gr_session = Mock()
+    engine.release_gr_session = Mock()
+    tokenizer = SimpleNamespace(
+        eos_token_id=2,
+        convert_tokens_to_ids=lambda token: {"<begin>": 7, "<|sid_begin|>": 8}[token],
+    )
+    llm: Any = object.__new__(GRLLM)
+    llm.llm_engine = engine
+    llm.get_tokenizer = lambda: tokenizer
+    llm._preprocess_cmpl = lambda prompts: prompts
+    llm._lora_request_to_seq = lambda lora, size: [lora] * size
+    return llm
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("batched", [False, True])  # type: ignore[misc]
+def test_public_iid_options_survive_native_processing_and_session_codec(batched: bool) -> None:
+    llm = _make_iid_llm(expanding=batched)
+    prompts = [[1, 2], [3, 4]] if batched else [[1, 2]]
+    options = {"temperature": 0.001, "top_k": 1, "top_p": 0.7, "seed": 11}
+    if batched:
+        results = llm.sample_sids_batch(prompts, 2, trie_ids=[1, 0], **options)
+    else:
+        results = [llm.sample_sids(prompts[0], 2, trie_id=1, begin_token="<begin>", **options)]
+
+    engine = llm.llm_engine
+    engine.submit_gr_session.assert_called_once()
+    request = engine.submit_gr_session.call_args.args[0]
+    engine.release_gr_session.assert_called_once_with(request.batch_id)
+    frames = MsgpackEncoder().encode(request)
+    decoded = build_engine_core_decoders(None).submit_gr_session.decode(frames)
+    # Native Beam normalizes tiny temperatures. The worker must see the exact IID policy.
+    for batch in (request, decoded):
+        parsed = batch_iid_options(batch, 2)
+        assert parsed is not None
+        assert parsed.to_wire() == (2, 0.001, 1, 0.7, 11)
+        if batched:
+            assert batch.beam_params.dynamic_beam_widths == (1, 2, 2)
+        assert [item.trie_id for item in batch.items] == ([1, 0] if batched else [1])
+        for item, prompt in zip(batch.items, prompts, strict=True):
+            assert list(item.request.prompt_token_ids) == prompt + [8 if batched else 7]
+            policy = item.request.sampling_params.extra_args["gr_iid_sampling"]
+            assert tuple(policy) == (2, 0.001, 1, 0.7, 11)
+    assert [result.counts for result in results] == [
+        {(10 + index, 20, 30): 2} for index in range(len(prompts))
+    ]
+    assert all(result.rows_per_stage == (1, 1, 1) for result in results)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_public_iid_rejects_invalid_input_and_incomplete_draws() -> None:
+    llm = _make_iid_llm(draws=1)
+    with pytest.raises(ValueError, match="begin_token"):
+        llm.sample_sids([1, 2], 2, begin_token="")
+    with pytest.raises(ValueError, match="num_samples"):
+        llm.sample_sids_batch([[1, 2]], 3)
+    with pytest.raises(ValueError, match="temperature"):
+        llm.sample_sids([1, 2], 2, temperature=True)
+    with pytest.raises(ValueError, match="top_p"):
+        llm.sample_sids([1, 2], 2, top_p=True)
+    llm.llm_engine.vllm_config.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="enforce_eager"):
+        llm.sample_sids([1, 2], 2)
+    llm.llm_engine.vllm_config.model_config.enforce_eager = True
+    llm.llm_engine.submit_gr_session.assert_not_called()
+    with pytest.raises(RuntimeError, match="incomplete IID sampling result"):
+        llm.sample_sids([1, 2], 2)
+    llm.llm_engine.release_gr_session.assert_called_once()
 
 
 def _prepare_request(

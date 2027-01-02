@@ -63,6 +63,7 @@ class CudaStageHooksV2(CudaStageHooks):
     # Both runners allocate and use the transposed head only when slicing is requested.
     supports_transposed_head: ClassVar[bool] = True
     specialize_constraint_steps: ClassVar[bool] = True
+    supports_eager_iid: ClassVar[bool] = True
 
     def _ensure_shared_inputs(
         self, owner: GPUBeamStageRunner, *, block_size: int | None = None

@@ -193,14 +193,15 @@ def segmented_prefix(
     return AttentionState(result, result_lse)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["lse_head_stride"])
 def _clear_empty_prefix(
     Out,
     LSE,
     CuQ,
     Lengths,
     out_strides: tl.constexpr,
-    lse_strides: tl.constexpr,
+    lse_head_stride,
+    lse_token_stride: tl.constexpr,
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -220,7 +221,7 @@ def _clear_empty_prefix(
                 valid,
             )
             tl.store(
-                LSE + head * lse_strides[0] + token * lse_strides[1],
+                LSE + head * lse_head_stride + token * lse_token_stride,
                 -float("inf"),
                 valid & (d == 0),
             )
@@ -241,7 +242,8 @@ def clear_empty_prefix(
         cu_query_lens,
         kv_lens,
         out.stride(),
-        lse.stride(),
+        lse.stride(0),
+        lse.stride(1),
         dim,
         256,
     )

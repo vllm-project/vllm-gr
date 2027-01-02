@@ -23,7 +23,8 @@ from triton.experimental.gluon.language.extra import libdevice
 from triton.experimental.gluon.language.nvidia.ampere import mma_v2
 
 
-@gluon.jit(do_not_specialize=["SLOT"])
+# The KV slot pitch and head-major LSE pitch also depend on the live row count.
+@gluon.jit(do_not_specialize=["SLOT", "WIDTH", "pool_slot_stride", "lse_head_stride"])
 def _short_suffix_fa2_merge_kernel(
     Q,
     K,
@@ -34,11 +35,13 @@ def _short_suffix_fa2_merge_kernel(
     Step,
     Active,
     q_strides: gl.constexpr,
+    pool_slot_stride,
     pool_strides: gl.constexpr,
     prefix_strides: gl.constexpr,
-    lse_strides: gl.constexpr,
+    lse_head_stride,
+    lse_beam_stride: gl.constexpr,
     out_strides: gl.constexpr,
-    WIDTH: gl.constexpr,
+    WIDTH,
     HEADS: gl.constexpr,
     KV_HEADS: gl.constexpr,
     DIM: gl.constexpr,
@@ -92,12 +95,12 @@ def _short_suffix_fa2_merge_kernel(
         live = live & gl.load(Active + k_beam, valid_k, other=False)
 
     base = (
-        SLOT.to(gl.int64) * pool_strides[0]
-        + k_beam * pool_strides[1]
-        + kv_head * pool_strides[2]
-        + k_step * pool_strides[3]
+        SLOT.to(gl.int64) * pool_slot_stride
+        + k_beam * pool_strides[0]
+        + kv_head * pool_strides[1]
+        + k_step * pool_strides[2]
     )
-    key = gl.load(K + base[None, :] + kd[:, None] * pool_strides[4], live[None, :], other=0)
+    key = gl.load(K + base[None, :] + kd[:, None] * pool_strides[3], live[None, :], other=0)
 
     # FA2 uses kWidth=2 MMA operands. A different operand layout changes the
     # FP32 addition order even though the BF16/FP16 dot operands are identical.
@@ -136,12 +139,12 @@ def _short_suffix_fa2_merge_kernel(
         v_live = v_live & gl.load(Active + v_beam, valid_v, other=False)
 
     v_base = (
-        SLOT.to(gl.int64) * pool_strides[0]
-        + v_beam * pool_strides[1]
-        + kv_head * pool_strides[2]
-        + v_step * pool_strides[3]
+        SLOT.to(gl.int64) * pool_slot_stride
+        + v_beam * pool_strides[0]
+        + kv_head * pool_strides[1]
+        + v_step * pool_strides[2]
     )
-    value = gl.load(V + v_base[:, None] + d[None, :] * pool_strides[4], v_live[:, None], other=0)
+    value = gl.load(V + v_base[:, None] + d[None, :] * pool_strides[3], v_live[:, None], other=0)
 
     probability_mma = gl.convert_layout(rounded_probabilities, DotOperandLayout(0, mma_layout, 2))
     value_mma = gl.convert_layout(value, DotOperandLayout(1, mma_layout, 2))
@@ -161,7 +164,7 @@ def _short_suffix_fa2_merge_kernel(
         other=0,
     ).to(gl.float32)
     prefix_lse = gl.load(
-        LSE + head * lse_strides[0] + beam * lse_strides[1], valid, other=-float("inf")
+        LSE + head * lse_head_stride + beam * lse_beam_stride, valid, other=-float("inf")
     )
 
     # An absent FA2 prefix uses +inf LSE and must not read stale output data.
@@ -218,9 +221,11 @@ def merge_short_suffix_fa2(
         decode_step,
         active_mask,
         query.stride(),
-        pool_key.stride(),
+        pool_key.stride(0),
+        pool_key.stride()[1:],
         prefix_output.stride(),
-        prefix_lse.stride(),
+        prefix_lse.stride(0),
+        prefix_lse.stride(1),
         output.stride(),
         width,
         heads,
