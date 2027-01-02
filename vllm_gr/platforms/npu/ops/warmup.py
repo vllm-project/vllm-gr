@@ -102,6 +102,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
     deployment = execution.gr_config.deployment
 
     model = runner.vllm_config.model_config
+    hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
     device = runner.device
     dtype = getattr(model, "head_dtype", None) or model.dtype
     sid_vocab = execution.sid_vocab
@@ -146,6 +147,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
         if (
             state is not None
             and device.type == "npu"
+            and hf is not None
             and supports_xllm_beam(
                 execution.gr_config,
                 batch,
@@ -156,9 +158,9 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
                 min(deployment.result_width or widths[-1], widths[-1]),
                 is_last=is_last,
                 suffix_shape=(
-                    model.hf_config.num_key_value_heads,
+                    hf.num_key_value_heads,
                     len(widths) - 1,
-                    model.hf_config.head_dim,
+                    hf.head_dim,
                 ),
             )
         ):

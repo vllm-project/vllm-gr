@@ -17,6 +17,8 @@ def _validate_group_layout(config: KVCacheConfig) -> AttentionSpec:
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
+    from .attention import AscendAttentionBackend
+
     if len(config.kv_cache_groups) != 1:
         raise NotImplementedError("Ascend V2 requires one homogeneous KV cache group")
     group = config.kv_cache_groups[0]
@@ -39,11 +41,13 @@ def _validate_group_layout(config: KVCacheConfig) -> AttentionSpec:
         or group.block_size != 128
         or spec.block_size != 128
         or spec.num_kv_heads <= 0
-        or spec.head_size != 128
+        or spec.head_size not in AscendAttentionBackend.get_supported_head_sizes()
         or spec.head_size_v != spec.head_size
         or spec.dtype not in (torch.float16, torch.bfloat16)
     ):
-        raise NotImplementedError("Ascend V2 requires LBNHC, 128-wide heads and 128-token pages")
+        raise NotImplementedError(
+            "Ascend V2 requires LBNHC, 128/256-wide heads and 128-token pages"
+        )
     page_bytes = 2 * spec.block_size * spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
     if spec.page_size_bytes != page_bytes:
         raise NotImplementedError("Ascend V2 requires unpadded KV pages")

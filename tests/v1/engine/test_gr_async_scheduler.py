@@ -31,7 +31,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request
 
 from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
@@ -39,6 +39,7 @@ from tests.helpers.gr_config import publish_test_limits, test_platform, worker_c
 from tests.helpers.qwen35_kv import (
     checkpointed_groups,
     qwen35_groups,
+    qwen35_layer_configs,
     qwen35_model_config,
 )
 from vllm_gr.config import GRConfig
@@ -172,6 +173,7 @@ def _acknowledge_retirement(scheduler, session):
 def _hybrid_scheduler(
     *,
     moe: bool,
+    device: str = "cuda",
     full_attention_group_id: int = 1,
     max_steps: int = 1,
     num_blocks: int = 4,
@@ -205,39 +207,56 @@ def _hybrid_scheduler(
         },
     )
     native = _scheduler()
-    native.scheduler_config.disable_hybrid_kv_cache_manager = False
+    native.scheduler_config.disable_hybrid_kv_cache_manager = device == "npu"
     native.cache_config.enable_prefix_caching = user_kv
     native.cache_config.mamba_ssm_cache_dtype = "float32"
     config = worker_config(
         gr,
         SimpleNamespace(
             model_config=qwen35_model_config(moe=moe),
-            device_config=SimpleNamespace(device_type="cuda"),
+            device_config=SimpleNamespace(device_type=device),
             scheduler_config=native.scheduler_config,
             cache_config=native.cache_config,
             use_v2_model_runner=True,
         ),
     )
-    config.additional_config["vllm_gr_limits"] = asdict(
-        get_local_beam_limits(config, test_platform("cuda"))
-    )
-    groups = qwen35_groups(config.model_config)
-    if user_kv:
-        groups = checkpointed_groups(groups, checkpoint_alignment)
-    groups.insert(full_attention_group_id, groups.pop(1))
+    platform = test_platform(device)
+    if device == "npu":
+        model = config.model_config
+        model.hf_config = SimpleNamespace(model_type="qwen3_5", text_config=model.hf_text_config)
+        config.parallel_config = SimpleNamespace(worker_cls=platform.get_gr_worker_cls())
+        config.scheduler_config.max_num_seqs = 1
+        config.cache_config.mamba_cache_dtype = "auto"
+        config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+        native.block_size = config.cache_config.block_size = 128
+        # Ascend owns GDN state in the session. Only GQA enters the native pool.
+        layers = {
+            name: replace(layer, spec=replace(layer.spec, block_size=native.block_size))
+            for name, layer in qwen35_layer_configs(model).items()
+            if isinstance(layer.spec, AttentionSpec)
+        }
+        groups = [KVCacheGroup.from_layers(layers)]
+    else:
+        groups = qwen35_groups(config.model_config)
+        if user_kv:
+            groups = checkpointed_groups(groups, checkpoint_alignment)
+        groups.insert(full_attention_group_id, groups.pop(1))
+    config.additional_config["vllm_gr_limits"] = asdict(get_local_beam_limits(config, platform))
 
     class NativeScheduler(SimpleNamespace):
         def __init__(self, vllm_config):
             super().__init__(**vars(native))
             self.vllm_config = vllm_config
-            self.max_num_active_reqs = 2
+            self.max_num_active_reqs = getattr(self.scheduler_config, "max_num_seqs", 2)
             self.kv_cache_manager = KVCacheManager(
                 kv_cache_config=KVCacheConfig(
                     num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
                 ),
                 max_model_len=256,
-                scheduler_block_size=16 if user_kv else 256,
-                hash_block_size=16,
+                scheduler_block_size=(
+                    native.block_size if user_kv else max(group.block_size for group in groups)
+                ),
+                hash_block_size=native.block_size,
                 enable_caching=user_kv,
             )
 
@@ -250,7 +269,114 @@ def _hybrid_scheduler(
     class HybridScheduler(GRSchedulerMixin, NativeScheduler):
         pass
 
-    return HybridScheduler(config)
+    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=platform):
+        return HybridScheduler(config)
+
+
+@pytest.mark.l1
+def test_session_gdn_scheduler_matches_worker_with_reordered_layers():
+    import torch
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    scheduler = _hybrid_scheduler(moe=False, device="npu")
+    config = scheduler.vllm_config
+    limits = config.additional_config["vllm_gr_limits"]
+    assert (limits["device_type"], limits["execution_mode"]) == ("npu", "prefill_only")
+    assert limits["gdn_state_owner"] == "session" and limits["requires_fixed_prefill_widths"]
+    mapping = scheduler.beam_kv_cache_mapping
+    assert mapping.full_attention_group_id == 0 and mapping.full_attention_block_size == 128
+    assert tuple(layer.layer_idx for layer in mapping.layers) == (3, 7, 11, 15, 19, 23)
+
+    plan = scheduler.kv_cache_manager.kv_cache_config
+    (group,) = plan.kv_cache_groups
+    worker_group = replace(group, kv_cache_specs=dict(reversed(group.kv_cache_specs.items())))
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    config.cache_config.prefix_cache_retention_interval = None
+    worker_plan = get_kv_cache_config_from_groups(config, [worker_group], plan.num_blocks)
+    context = {name: Mock() for name in worker_group.layer_names}
+    config.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner = AscendModelRunner(config, torch.device("cpu"))
+    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=test_platform("npu")):
+        runner.initialize_kv_cache(worker_plan)
+    assert runner._gr_beam_kv_cache_mapping == mapping
+    for name, layer in context.items():
+        layer.bind_kv_cache.assert_called_once_with(runner.kv_cache.caches[name])
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("beam_max_decode_steps", 2, "differs from the published limits"),
+        ("beam_worker_decision", False, "worker_decision=True"),
+        ("beam_candidate_width", 2, "beam_candidate_width"),
+        ("enforce_eager", False, "enforce_eager=True"),
+    ],
+)
+def test_session_gdn_rechecks_deployment_before_scheduler_registration(field, value, message):
+    from vllm_gr.v1.beam.admission import verify_hybrid_beam_limits
+
+    scheduler = _hybrid_scheduler(moe=False, device="npu")
+    config = scheduler.vllm_config
+    if field == "enforce_eager":
+        config.model_config.enforce_eager = value
+    else:
+        gr = GRConfig.from_vllm_config(config)
+        if field == "beam_candidate_width":
+            gr = replace(
+                gr, deployment=replace(gr.deployment, beam_width=None, candidate_width=None)
+            )
+        replace(gr, **{field: value}).write_to_vllm_config(config)
+    with patch("vllm_gr.platforms.get_current_gr_platform", return_value=test_platform("npu")):
+        with pytest.raises(ValueError, match=message):
+            verify_hybrid_beam_limits(config)
+        with patch(f"{__name__}.KVCacheManager") as manager:
+            with pytest.raises(ValueError, match=message):
+                type(scheduler)(config)
+            manager.assert_not_called()
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(("invalid", "valid"), [(1e-50, 0.0), (1e40, 1.0)])
+def test_session_gdn_checks_temperature_before_registration(invalid: float, valid: float):
+    scheduler = _hybrid_scheduler(moe=False, device="npu")
+    request = make_batch_request(1)
+    replace = msgspec.structs.replace
+    rejected = replace(request, beam_params=replace(request.beam_params, temperature=invalid))
+    with pytest.raises(GRAdmissionError, match="temperature.*float32"):
+        add_gr_session(scheduler, rejected)
+    assert not getattr(scheduler, "_gr_v1_sessions", {})
+    assert not getattr(scheduler, "_gr_v1_request_sessions", {})
+
+    accepted = replace(request, beam_params=replace(request.beam_params, temperature=valid))
+    assert add_gr_session(scheduler, accepted).request is accepted
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("steps,widths", [(1, (2,)), (3, (4, 2, 4))])
+def test_session_gdn_checks_published_widths_before_registration(steps, widths):
+    scheduler = _hybrid_scheduler(moe=False, device="npu", max_steps=steps)
+    request = make_batch_request(steps)
+    replace = msgspec.structs.replace
+    for params, returns in (
+        (replace(request.beam_params, dynamic_beam_widths=widths), widths[-1]),
+        (replace(request.beam_params, candidate_width=2), 4),
+    ):
+        invalid = replace(
+            request,
+            beam_params=params,
+            output_options=replace(request.output_options, num_return_sequences=returns),
+        )
+        with pytest.raises(GRAdmissionError, match="fixed Beam"):
+            add_gr_session(scheduler, invalid)
+        assert not getattr(scheduler, "_gr_v1_sessions", {})
+        assert not getattr(scheduler, "_gr_v1_request_sessions", {})
+
+    assert add_gr_session(scheduler, request).request is request
 
 
 @pytest.mark.l1

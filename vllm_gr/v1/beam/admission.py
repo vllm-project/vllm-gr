@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
+from ctypes import c_float
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
-from vllm_gr.config import GRConfig
+from vllm_gr.config import GRConfig, resolve_candidate_width
+from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import (
     CONSTRAINT_TABLE_MAX_DECODE_STEPS,
     SUPPORTED_BEAM_BATCH_SIZES,
@@ -25,6 +28,7 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 
 BeamExecutionMode = Literal["default", "prefill_only", "hybrid_decode"]
+GDNStateOwner = Literal["native", "session"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +47,9 @@ class BeamLimits:
     supports_dynamic_width: bool = False
     supports_sid_stage_vocab: bool = False
     execution_mode: BeamExecutionMode = "default"
+    gdn_state_owner: GDNStateOwner = "native"
+    requires_fixed_prefill_widths: bool = False
+    requires_fp32_temperature: bool = False
 
     def uses_retained_widths(self, config: Any) -> bool:
         options = config.deployment
@@ -63,10 +70,14 @@ class BeamLimits:
             type(self.supports_unconstrained) is not bool
             or type(self.supports_dynamic_width) is not bool
             or type(self.supports_sid_stage_vocab) is not bool
+            or type(self.requires_fixed_prefill_widths) is not bool
+            or type(self.requires_fp32_temperature) is not bool
         ):
             raise ValueError("Invalid Beam admission capabilities")
         if self.execution_mode not in ("default", "prefill_only", "hybrid_decode"):
             raise ValueError("Invalid Beam admission execution_mode")
+        if self.gdn_state_owner not in ("native", "session"):
+            raise ValueError("Invalid Beam admission gdn_state_owner")
         if self.runner_generation not in ("v1", "v2"):
             raise ValueError("Invalid Beam admission runner_generation")
         budget = self.max_decode_rows
@@ -114,19 +125,20 @@ def _get_hybrid_beam_limits(config: Any, platform: GRPlatform) -> tuple[BeamLimi
 
 
 def verify_hybrid_beam_limits(config: Any) -> BeamModelSpec:
-    """Recheck local support in EngineCore and the Worker before binding caches."""
+    """Recheck local support in EngineCore, the Scheduler and the Worker before binding caches."""
     from vllm_gr.platforms import get_current_gr_platform
 
     local, model_spec = _get_hybrid_beam_limits(config, get_current_gr_platform())
     if (getattr(config, "additional_config", None) or {}).get("vllm_gr_limits") is not None:
         published = beam_limits(config)
-        if (published.platform_class, published.execution_mode) != (
-            local.platform_class,
-            local.execution_mode,
+        if (
+            published.platform_class != local.platform_class
+            or published.execution_mode != local.execution_mode
+            or published.gdn_state_owner != local.gdn_state_owner
+            or published.requires_fixed_prefill_widths != local.requires_fixed_prefill_widths
+            or published.requires_fp32_temperature != local.requires_fp32_temperature
         ):
-            raise ValueError(
-                "Hybrid Beam platform or execution mode differs from the published limits"
-            )
+            raise ValueError("Hybrid Beam admission policy differs from the published limits")
     return model_spec
 
 
@@ -181,6 +193,34 @@ def decode_budget_error(
     return None
 
 
+def validate_session_gdn_request(config: Any, gr: GRConfig, request: BeamBatchRequest) -> None:
+    """Apply the session-owned Beam plan even without a local platform plugin."""
+    if len(request.items) != 1:
+        raise GRDeviceRequestError("Session GDN supports one prompt per request")
+    params = request.beam_params
+    widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
+    expected_k = resolve_candidate_width(gr)
+    if params.beam_width != gr.beam_max_width or any(
+        w != gr.beam_max_width
+        or stage_candidate_width(w, params.candidate_width, params.per_parent_beam_widths, i)
+        != expected_k
+        for i, w in enumerate(widths)
+    ):
+        raise GRDeviceRequestError("Session GDN requires fixed Beam and candidate widths")
+
+
+def validate_fp32_temperature(temperature: float, device_type: str | None) -> None:
+    """Keep a positive temperature distinct from the worker's zero sentinel."""
+    if temperature > 0:
+        value = c_float(temperature).value
+        if not math.isfinite(value) or value == 0:
+            device = device_type.upper() if device_type else "Native"
+            raise GRDeviceRequestError(
+                f"{device} beam_search requires positive temperature "
+                "to be representable as a finite nonzero float32 value"
+            )
+
+
 def validate_beam_batch(request: BeamBatchRequest, limits: BeamLimits) -> None:
     params = request.beam_params
     error = decode_budget_error(
@@ -226,6 +266,9 @@ def validate_gr_device_config(
         )
         if same_platform and platform is not None:
             platform.validate_gr_request(config, request)
+    elif limits.requires_fp32_temperature and request is not None:
+        # Direct Scheduler submissions can have only the published limits.
+        validate_fp32_temperature(request.beam_params.temperature, limits.device_type)
     if configured_constraint_mode(gr) is ConstraintMode.NONE and not limits.supports_unconstrained:
         raise ValueError("The admitted GR platform does not support unconstrained beam_search")
     if (

@@ -281,6 +281,10 @@ class AscendWorker(WorkerBase):
         return self._require_runner().gr_graph_status()
 
     def shutdown(self) -> None:
+        # Fence before ExitStack detaches the runner and tears down the workspace.
+        # A failed fence leaves the entire stack available for a shutdown retry.
+        if self.model_runner is not None:
+            self.model_runner.drain_failed_profile()
         try:
             self._resources.close()
         finally:
