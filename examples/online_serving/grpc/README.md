@@ -73,6 +73,17 @@ python -c 'import grpc; grpc.channel_ready_future(grpc.insecure_channel("127.0.0
 
 If the check times out, inspect the server terminal for startup errors.
 
+### Request binary results
+
+Add `--binary-beam-output` to the client command below to request packed
+`GenerateBatch` results. The client unpacks little-endian token IDs and scores
+into the same JSON fields as the default format. Complete binary results must
+match `--max-new-tokens`. A short catalog can still return fewer candidates
+than `--width`.
+
+The server can return [offset-based fallback items](../../../docs/serving/grpc.md#binary-beam-results)
+in the same batch. Count actual `binary_beams` items when measuring this option.
+
 ### Send one request and verify the result
 
 ```bash
