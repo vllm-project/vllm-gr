@@ -9,7 +9,22 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.helpers.npu import require_npu
+from tests.helpers.npu import force_in_process_engine, require_npu
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_offline_prefill_restores_lazy_multiprocessing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm import envs
+
+    key = "VLLM_ENABLE_V1_MULTIPROCESSING"
+    monkeypatch.delitem(vars(envs), key, raising=False)
+    with monkeypatch.context() as patch:
+        force_in_process_engine(patch)
+        assert envs.VLLM_ENABLE_V1_MULTIPROCESSING is False
+
+    # Later OneRec tests must be able to select the engine via the environment.
+    assert key not in vars(envs)
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -53,7 +68,7 @@ def test_offline_prefill_admission(monkeypatch: pytest.MonkeyPatch) -> None:
         deployment=SimpleNamespace(prefill_graph_enabled=True),
     )
     monkeypatch.setattr(GRConfig, "from_vllm_config", lambda c: gr)
-    monkeypatch.setattr(envs, "VLLM_ENABLE_V1_MULTIPROCESSING", False)
+    force_in_process_engine(monkeypatch)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(get_soc_version=lambda: 220), raising=False)
     extension = SimpleNamespace(npu_grouped_matmul=lambda: None)
     monkeypatch.setitem(sys.modules, "torch_npu", extension)

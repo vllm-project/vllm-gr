@@ -14,6 +14,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.helpers.npu import force_in_process_engine
+
 
 def _manager(m: Any, device: torch.device, blocks: int, protected: bool) -> Any:
     manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
@@ -61,9 +63,12 @@ def test_zero_page_registration(
     from vllm_gr.engine.startup import offline_llm_construction
     from vllm_gr.platforms.npu.gr.graph import build_graph_manager
 
-    monkeypatch.setattr(envs, "VLLM_ENABLE_V1_MULTIPROCESSING", False)
+    force_in_process_engine(monkeypatch)
     soc = Mock(return_value=220)
-    monkeypatch.setattr(torch, "npu", NS(get_soc_version=soc), raising=False)
+    # Lazy torch_npu imports still need the real stream APIs on Ascend.
+    if not hasattr(torch, "npu"):
+        monkeypatch.setattr(torch, "npu", NS(), raising=False)
+    monkeypatch.setattr(torch.npu, "get_soc_version", soc, raising=False)
     hf = NS(
         model_type="qwen3",
         hidden_size=2048,

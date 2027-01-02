@@ -32,8 +32,8 @@ MIB = 1 << 20
 
 @pytest.fixture  # type: ignore[misc]
 def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
-    monkeypatch.setattr(startup_plan.envs, "VLLM_ENABLE_STARTUP_PLAN", True)
-    monkeypatch.setattr(startup_plan.envs, "VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setitem(vars(startup_plan.envs), "VLLM_ENABLE_STARTUP_PLAN", True)
+    monkeypatch.setitem(vars(startup_plan.envs), "VLLM_CACHE_ROOT", str(tmp_path))
     monkeypatch.setattr(
         startup_plan,
         "current_platform",

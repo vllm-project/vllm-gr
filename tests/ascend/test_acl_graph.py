@@ -1265,8 +1265,8 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     from vllm_ascend_native.worker import worker
     from vllm_gr.platforms.npu.gr.worker import AscendGRWorker
 
-    monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", True)
-    monkeypatch.setattr(envs, "VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", True)
+    monkeypatch.setitem(vars(envs), "VLLM_CACHE_ROOT", str(tmp_path))
     monkeypatch.setattr(
         startup_plan,
         "current_platform",

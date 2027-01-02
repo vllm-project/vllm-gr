@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Ascend device availability checks shared by host and device test modules."""
+"""Ascend test helpers shared by host and device test modules."""
 
 import pytest
 import torch
+
+
+def force_in_process_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm import envs
+
+    # setattr would read the lazy default via envs.__getattr__ and restore it
+    # as a module attribute, masking later changes to the environment.
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", False)
 
 
 def require_npu(*, allow_module_level: bool = False) -> None:
