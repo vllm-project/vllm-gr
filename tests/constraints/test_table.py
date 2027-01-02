@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import vllm_gr.constraints.table as table_module
 from vllm_gr.config import CONSTRAINT_TABLE_FORMAT
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
@@ -120,17 +121,29 @@ def test_rejects_metadata_mismatch() -> None:
         validate_constraint_table(make_table(metadata=replace(table.metadata, total_bytes=1)))
 
 
-def test_validation_does_not_use_full_array_diff_repeat_or_unique(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("chunk_size", [1, 2])  # type: ignore[misc]
+def test_validation_uses_bounded_pair_key_chunks(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
 ) -> None:
+    repeat = np.repeat
+
+    def bounded_repeat(values: NDArray[np.int64], counts: NDArray[np.int32]) -> NDArray[np.int64]:
+        assert values.size <= chunk_size
+        assert int(counts.sum()) <= chunk_size
+        return repeat(values, counts)
+
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("full-array temporary helper was used")
 
+    monkeypatch.setattr(table_module, "_PAIR_KEY_CHUNK_SIZE", chunk_size)
     monkeypatch.setattr(np, "diff", forbidden)
-    monkeypatch.setattr(np, "repeat", forbidden)
+    monkeypatch.setattr(np, "repeat", bounded_repeat)
     monkeypatch.setattr(np, "unique", forbidden)
-
     validate_constraint_table(make_table())
+
+    for keys in ([8, 11, 23], [8, 10, 24]):
+        with pytest.raises(ValueError, match="prefix1_pair_keys must equal"):
+            validate_constraint_table(make_table(prefix1_pair_keys=np.array(keys, dtype=np.int64)))
 
 
 pytestmark = pytest.mark.cpu_test
