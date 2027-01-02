@@ -22,9 +22,13 @@ from tests.helpers.beam_requests import make_batch_request
 from tests.helpers.paths import REPO_ROOT
 from tests.kernels.beam_stage_test_utils import (
     admission_worker,
+    catalog_worker,
     dispatch,
+    expected_beams,
     metadata,
+    prefill_with,
     prepare_binding,
+    root_dispatch,
     runtime,
 )
 from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
@@ -1325,3 +1329,328 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     hp.close_head_slice_workspace(runner)
     restored = SliceOrderCache(head._gr_slice_cache.directory)
     assert restored.lookup((0, 1, 1, 32768, 16384)) == 1
+
+
+# excluded_sids at SID step 2 in table mode. Every parent sees this logits row;
+# no two SIDs or stage prefixes of the two catalogs tie in FP16.
+_EXCLUSION_BASE = torch.tensor((0.15, 0.7, -0.3, 0.2, 0.5, -0.8), dtype=torch.float16)
+# Catalog 0: (1, 2, 0) keeps a banned sibling, (1, 4) loses its only child.
+_FIRST = [(1, 2, 1), (1, 4, 3)]
+# Catalog 1: a SID with a kept sibling, and one in no catalog but inside every window.
+_SECOND = [(4, 0, 3), (4, 4, 4)]
+
+
+def _session(worker, base, roots, excludes, widths=None, factors=None, **options):
+    """Run one session to its terminal result; release drops the session's lists."""
+    for stage in range(3):
+        scheduled = root_dispatch(stage, roots, widths, factors, excludes=excludes, **options)
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+        owner.execute(scheduled, prefill_with(base.to("cuda")))
+        result = getattr(owner.sample().get_output(), GR_WORKER_RESULT_ATTR)["session-0"]
+    assert result.resources_released and owner.closed and owner.exclusions is None
+    return result.terminal_result
+
+
+def _beams(terminal):
+    """Each prompt's ``(tokens, cumulative logprob)`` beams, in either output layout."""
+    from vllm_gr.v1.beam.batch_contracts import BeamSequenceColumns
+
+    assert terminal.failure is None
+    beams = []
+    for item in terminal.output.items:
+        found = item.sequences
+        if isinstance(found, BeamSequenceColumns):
+            tokens = np.frombuffer(found.token_ids, "<i4").reshape(found.count, found.steps)
+            scores = np.frombuffer(found.cumulative_logprobs, "<f4").tolist()
+            beams.append(list(zip(map(tuple, tokens.tolist()), scores)))
+        else:
+            beams.append([(tuple(s.token_ids), s.cumulative_logprob) for s in found])
+    return beams
+
+
+def _record_exclusions(monkeypatch):
+    """Name each ``Step2Exclusions`` entry point a session calls, in order."""
+    from vllm_gr.v1.worker.cuda.sid_exclusions import Step2Exclusions
+
+    calls: list[str] = []
+    for name in ("__init__", "mask_", "rescore_"):
+
+        def record(*args, _name=name, _original=getattr(Step2Exclusions, name), **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(Step2Exclusions, name, record)
+    return calls
+
+
+def _assert_expected(got, want, excludes):
+    for beams, wanted, banned in zip(got, want, excludes):
+        tokens = [sequence for sequence, _ in beams]
+        # Exact token lists: no banned SID, and a short result is never padded.
+        assert tokens == [sequence for sequence, _ in wanted]
+        assert not set(tokens) & set(banned or ())
+        # Kept SIDs score the unmasked log-probabilities, not a renormalized row.
+        assert [lp for _, lp in beams] == pytest.approx([lp for _, lp in wanted], abs=1e-5)
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize(
+    ("graph", "widths", "factors"),
+    [
+        (False, None, None),
+        (True, None, None),
+        (False, (2, 3, 4), None),
+        (False, None, (4, 2, 1)),
+        (False, (2, 3, 4), (2, 2, 2)),
+    ],
+    ids=["eager", "graph", "dynamic", "per_parent_k", "dynamic_per_parent_k"],
+)
+@torch.inference_mode()
+def test_runner_excludes_sids_at_step_two(monkeypatch, graph, widths, factors):
+    from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
+
+    worker = catalog_worker(_EXCLUSION_BASE, graph=graph, capture=graph)
+    calls = _record_exclusions(monkeypatch)
+    replays: list[int] = []
+    # Only replays of these sessions count, not the startup capture above.
+    replay = BeamDecodeGraph.replay
+
+    def counted_replay(self):
+        replays.append(1)
+        return replay(self)
+
+    monkeypatch.setattr(BeamDecodeGraph, "replay", counted_replay)
+    masked, unmasked = ["__init__", "mask_", "rescore_"], list[str]()
+    sessions = (
+        ((0, 0), (None, None), unmasked),
+        # Prompt 1 shares prompt 0's catalog and prefixes but sends no list.
+        ((0, 0), (_FIRST, None), masked),
+        ((1, 0), (_SECOND, _FIRST), masked),
+        # A reused adapter keeps nothing from the excluding sessions.
+        ((0, 0), (None, None), unmasked),
+    )
+    results = []
+    for roots, excludes, expected_calls in sessions:
+        calls.clear()
+        got = _beams(_session(worker, _EXCLUSION_BASE, roots, excludes, widths, factors, returns=4))
+        assert calls == expected_calls
+        want = expected_beams(roots, _EXCLUSION_BASE, widths, factors, excludes=excludes)
+        # (1, 2, 0) would gain 0.33 if its row were renormalized without (1, 2, 1).
+        _assert_expected(got, want, excludes)
+        results.append(got)
+    plain, mixed, _, after = results
+    assert set(_FIRST) <= {sequence for sequence, _ in plain[0]}
+    assert len(mixed[0]) < len(plain[0])
+    # Bitwise: a prompt without a list, and a later session without lists, run as if alone.
+    assert mixed[1] == plain[1] and after == plain
+    # Step-2 masking runs eagerly after each replay; a silent eager fallback replays nothing.
+    assert len(replays) == (2 * len(sessions) if graph else 0)
+
+
+# Tokens at a window offset, so the runner reads sliced logits. Mixed-radix logits (roots
+# integers, branches j/16, leaves k/256) are exact in FP16, so no two SIDs tie; every root
+# and branch survives steps 0 and 1, and each row's Top-K covers all of its children.
+_OFFSET, _ROOTS, _BRANCHES, _LEAVES = 1000, 4, 4, 16
+_WIDE_LOGITS = torch.tensor(
+    [*range(_ROOTS), *(j / 16 for j in range(_BRANCHES)), *(k / 256 for k in range(_LEAVES))],
+    dtype=torch.float16,
+)
+_A, _B, _C = (
+    [_OFFSET + start + i for i in range(count)]
+    for start, count in ((0, _ROOTS), (_ROOTS, _BRANCHES), (_ROOTS + _BRANCHES, _LEAVES))
+)
+_WIDE_SIDS = [(a, b, c) for a in _A for b in _B for c in _C]
+# The best prefix loses every child; three more SIDs sit across the ranking.
+_WIDE_BANS = sorted(
+    {(_A[3], _B[3], c) for c in _C}
+    | {(_A[3], _B[2], _C[-1]), (_A[2], _B[1], _C[7]), (_A[0], _B[0], _C[0])}
+)
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("width", [128, 256])
+@torch.inference_mode()
+def test_runner_excludes_sids_in_a_sliced_window_at_wide_beams(width):
+    from tests.constraints.test_multi_catalog import DIGEST, ToyTokenizer
+    from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
+    from vllm_gr.constraints.json_compiler import compile_relations_json
+
+    compiler = ConstraintTableArtifactCompiler(
+        ToyTokenizer(), _OFFSET + 32, tokenizer_digest=DIGEST
+    )
+    table = compiler.compile_tries(
+        [compile_relations_json([[str(token) for token in sid] for sid in _WIDE_SIDS])]
+    )
+    worker = catalog_worker(_WIDE_LOGITS, table=table, beam_width=width, top_k=_LEAVES)
+    assert current_backend(worker.constraint_backend).vocab_slice == (_OFFSET, 24)
+    options = {"returns": width, "beam_width": width, "candidate_width": _LEAVES}
+    plain, mixed = (
+        _beams(_session(worker, _WIDE_LOGITS, (0, 0), excludes, **options))
+        for excludes in ((None, None), (_WIDE_BANS, None))
+    )
+    for got, excludes in ((plain, (None, None)), (mixed, (_WIDE_BANS, None))):
+        want = expected_beams(
+            (0, 0),
+            _WIDE_LOGITS,
+            excludes=excludes,
+            catalogs=(_WIDE_SIDS,),
+            width=width,
+            offset=_OFFSET,
+        )
+        _assert_expected(got, want, excludes)
+    assert len(mixed[0]) == min(width, len(_WIDE_SIDS) - len(_WIDE_BANS))
+    # Bitwise: the prompt without a list runs as it does in a session without lists.
+    assert mixed[1] == plain[1]
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("widths", [None, (2, 3, 4)], ids=["fixed", "dynamic"])
+@torch.inference_mode()
+def test_an_emptied_prompt_fails_its_request_as_a_client_error(widths):
+    from tests.constraints.test_multi_catalog import SIDS
+
+    worker = catalog_worker(_EXCLUSION_BASE)
+    # Prompt 1 bans its whole catalog; prompt 0, batched with it, sends no list.
+    # The message and the 400 mapping are pinned on CPU (tests/v1/worker/test_step2_exclusions.py).
+    failure = _session(worker, _EXCLUSION_BASE, (0, 0), (None, SIDS[0]), widths, returns=4).failure
+    assert (failure.code, failure.item_index) == ("excluded_sids_emptied_prompt", 1)
+    # The Worker keeps serving.
+    got = _beams(_session(worker, _EXCLUSION_BASE, (0, 0), (None, None), widths, returns=4))
+    _assert_expected(got, expected_beams((0, 0), _EXCLUSION_BASE, widths), (None, None))
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("unconstrained", [False, True], ids=["table", "unconstrained"])
+@torch.inference_mode()
+def test_startup_prewarm_leaves_excluding_sessions_nothing_to_compile(monkeypatch, unconstrained):
+    from triton.runtime import JITFunction
+
+    from vllm_gr.ops.cuda import sid_exclusions as ops
+    from vllm_gr.v1.worker.cuda.sid_exclusions import prewarm_step2_exclusions
+
+    kernels = []
+    for name in ("_mask_sid_exclusions_kernel", "_rescore_sid_exclusions_kernel"):
+        production = getattr(ops, name)
+        # A cold copy with the production policy, so a warm process cache cannot hide a compile.
+        kernel = JITFunction(
+            production.fn,
+            do_not_specialize=[p.name for p in production.params if p.do_not_specialize],
+        )
+        monkeypatch.setattr(ops, name, kernel)
+        kernels.append(kernel)
+    excludes: tuple[list[tuple[int, int, int]] | None, ...]
+    if unconstrained:
+        worker, base = _free_worker(_free_logits())
+        roots, excludes = (0, 0), ([(1, 2, 3)], None)
+    else:
+        worker, base = catalog_worker(_EXCLUSION_BASE), _EXCLUSION_BASE
+        roots, excludes = (1, 0), (_SECOND, _FIRST)
+    # What workspace setup runs where admission takes lists in this mode.
+    prewarm_step2_exclusions(worker.device, worker.model_config, unconstrained=unconstrained)
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("a step-2 exclusion kernel compiled after startup")
+
+    for kernel in kernels:
+        monkeypatch.setattr(kernel, "_do_compile", unexpected_compile)
+    # Step-2 rows 8, 6 and 4: the fixed width and two dynamic schedules.
+    for widths in (None, (2, 3, 4), (1, 2, 4)):
+        _session(worker, base, roots, excludes, widths, returns=4)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("reuse", [False, True])
+@torch.inference_mode()
+def test_runner_builds_lists_before_shared_state_changes(reuse):
+    worker = catalog_worker(_EXCLUSION_BASE)
+    run = (_EXCLUSION_BASE, (0, 0), (None, None))
+    first = _beams(_session(worker, *run, returns=4)) if reuse else None
+    owner = getattr(worker, "_gr_gpu_stage_runner", None)
+    assert (owner is not None) == reuse
+    # CUDA admission refuses a token past the model vocabulary; the build refuses it too.
+    bad = root_dispatch(0, (0, 0), excludes=([(1, 4, 2**21)], None), returns=4)
+    with pytest.raises(ValueError, match="must be canonical rows"):
+        get_stage_runner(worker, bad, hooks_type=CudaStageHooksV2)
+    assert getattr(worker, "_gr_gpu_stage_runner", None) is owner
+    assert not getattr(worker, "_beam_sessions", {})
+    context = getattr(worker, "_beam_context", None)
+    assert (context is not None) == reuse
+    if owner is not None:
+        assert context is not None and context.registry.num_active_sessions == 0
+        assert getattr(context, "_gr_execution_owner", None) is None
+        assert owner.closed and owner.exclusions is None
+        assert owner.beam.workspace.execution_owner is None
+    after = _beams(_session(worker, *run, returns=4))
+    if owner is not None:
+        assert worker._gr_gpu_stage_runner is owner and after == first
+
+
+# excluded_sids in unconstrained mode: Top-K over the whole vocabulary. Each decode row belongs
+# to its parent's last token; one row shared by every parent would tie reordered triples. With
+# seed 5, every Top-K and Beam cutoff of the runs below is at least 0.019 wide.
+_FREE_VOCAB, _FREE_SEED = 32, 5
+
+
+def _free_logits():
+    """FP16 ``[V + 1, V]``: row ``t`` follows token ``t``; the last row is the Prefill's."""
+    generator = torch.Generator().manual_seed(_FREE_SEED)
+    return (torch.randn((_FREE_VOCAB + 1, _FREE_VOCAB), generator=generator) * 2).half()
+
+
+def _free_worker(logits):
+    """A two-prompt unconstrained worker over ``logits``; also its Prefill row, on the device."""
+    from tests.helpers.gr_config import update_worker_config
+    from tests.kernels.beam_stage_test_utils import install_decode_model
+    from vllm_gr.config import ConstraintConfig, ConstraintMode
+
+    worker = catalog_worker(logits[-1])
+    worker.constraint_backend = None
+    worker.model_config.get_vocab_size = lambda: _FREE_VOCAB
+    update_worker_config(worker, constraint=ConstraintConfig(ConstraintMode.NONE))
+    rows = logits.to(worker.device)
+    install_decode_model(
+        worker, lambda ids, positions: rows.index_select(0, ids.reshape(-1).long())
+    )
+    return worker, rows[-1]
+
+
+@pytest.mark.l3
+@pytest.mark.parametrize("widths", [None, (2, 3, 4)], ids=["fixed", "dynamic"])
+@torch.inference_mode()
+def test_unconstrained_runner_excludes_sids_at_step_two(monkeypatch, widths):
+    logits = _free_logits()
+    plain_want = expected_beams((0, 0), logits, catalogs=None)
+    # Prompt 0 bans its best and third SIDs, siblings under one step-2 parent.
+    best, third = plain_want[0][0][0], plain_want[0][2][0]
+    banned = sorted([best, third])  # the wire takes canonical, ascending rows
+    worker, prefill = _free_worker(logits)
+    calls = _record_exclusions(monkeypatch)
+    results = []
+    for excludes, expected_calls in (
+        ((None, None), []),
+        ((banned, None), ["__init__", "mask_", "rescore_"]),
+        # A reused adapter keeps nothing from the excluding session.
+        ((None, None), []),
+    ):
+        calls.clear()
+        got = _beams(_session(worker, prefill, (0, 0), excludes, widths, returns=4))
+        assert calls == expected_calls
+        gaps: list[float] = []
+        want = expected_beams((0, 0), logits, widths, excludes=excludes, catalogs=None, gaps=gaps)
+        assert min(gaps) > 1e-2
+        _assert_expected(got, want, excludes)
+        results.append(got)
+    plain, mixed, after = results
+    assert mixed[0] != plain[0]
+    # Bitwise: the prompt without a list, and a later session without lists, run as if alone.
+    assert mixed[1] == plain[1] and after == plain
+
+
+@pytest.mark.l3
+@torch.inference_mode()
+def test_unconstrained_exclusions_refuse_a_narrower_logits_window():
+    worker, prefill = _free_worker(_free_logits())
+    # Offset 0 holds only for logits over the whole vocabulary; a window would shift the mask.
+    worker.model_config.get_vocab_size = lambda: _FREE_VOCAB + 1
+    with pytest.raises(RuntimeError, match=r"whole vocabulary \(33 columns\), got 32$"):
+        _session(worker, prefill, (0, 0), ([(1, 2, 3)], None), returns=4)
