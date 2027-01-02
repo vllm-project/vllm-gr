@@ -320,6 +320,7 @@ def _bound_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -
         workspace.selected_scores,
         workspace.selected_flat_indices,
         workspace.next_sequence,
+        *((workspace.topk_next_states,) if workspace.topk_next_states is not None else ()),
     )
 
 
@@ -724,6 +725,18 @@ class BeamSearchRunner:
             or workspace.max_decode_steps < context.decision.sequence.shape[2]
         ):
             raise ValueError("workspace geometry/device does not match Beam state")
+        edges = workspace.topk_next_states
+        if edges is not None and (
+            edges.shape != (workspace.max_batch, width, workspace.key.top_k)
+            or edges.dtype != torch.int32
+            or edges.device != device
+            or not edges.is_contiguous()
+            or workspace.selected_flat_indices.shape != (workspace.max_batch, width)
+            or workspace.selected_flat_indices.dtype != torch.int32
+            or workspace.selected_flat_indices.device != device
+            or not workspace.selected_flat_indices.is_contiguous()
+        ):
+            raise ValueError("invalid CSR next-state workspace")
         if not context.pools:
             raise ValueError("session must provide at least one KV layer")
         first = context.pools[0].unshared_key

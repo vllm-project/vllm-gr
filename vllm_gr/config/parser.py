@@ -154,7 +154,8 @@ def _input_path(value: str, base_dir: str | Path | None) -> str:
 
 def _table(value: object) -> ConstraintTableSpec:
     raw = _mapping(value, "gr.constraint_table")
-    _unknown_keys(raw, {"path", "backend", "format", "max_top_k", "digests"}, "gr.constraint_table")
+    keys = ("backend", "format", "max_top_k", "allow_unstable_topk")
+    _unknown_keys(raw, {"path", "digests", *keys}, "gr.constraint_table")
     digests = _mapping(raw.get("digests", {}), "gr.constraint_table.digests")
     _unknown_keys(digests, {"artifact", "tokenizer"}, "gr.constraint_table.digests")
     if type(raw.get("max_top_k")) is not int or raw["max_top_k"] < 1:
@@ -162,7 +163,7 @@ def _table(value: object) -> ConstraintTableSpec:
     missing = [key for key in ("artifact", "tokenizer") if digests.get(key) is None]
     if missing:
         raise ValueError(f"gr.constraint_table.digests requires {missing}")
-    kwargs = {k: raw[k] for k in ("backend", "format", "max_top_k") if k in raw}
+    kwargs = {k: raw[k] for k in keys if k in raw}
     return ConstraintTableSpec(
         path=raw.get("path"),
         artifact_digest=digests.get("artifact"),
@@ -261,6 +262,8 @@ def gr_config_to_mapping(config: GRConfig) -> dict[str, object]:
                 "backend": table.backend.value,
                 "format": table.format,
                 "max_top_k": table.max_top_k,
+                # Preserve the existing worker snapshot and compile hash by default.
+                **({"allow_unstable_topk": True} if table.allow_unstable_topk else {}),
                 "digests": {"artifact": table.artifact_digest, "tokenizer": table.tokenizer_digest},
             }
         )

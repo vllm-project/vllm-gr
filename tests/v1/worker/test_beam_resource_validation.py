@@ -37,6 +37,7 @@ def _resources() -> Any:
         max_batch=1,
         max_decode_steps=4,
         topk_token_ids=torch.zeros(1, 4, 4, dtype=torch.int32),
+        topk_next_states=torch.empty(1, 4, 4, dtype=torch.int32),
         selected_token_ids=torch.zeros(1, 4, dtype=torch.int32),
         selected_parent_ids=torch.zeros(1, 4, dtype=torch.int32),
         selected_scores=fp(1, 4),
@@ -72,6 +73,7 @@ PATHS = [
     "workspace.selected_parent_ids",
     "workspace.selected_scores",
     "workspace.selected_flat_indices",
+    "workspace.topk_next_states",
     "workspace.next_sequence",
 ]
 
@@ -161,6 +163,38 @@ def test_invalid_live_changes_match_full_validator(case: str) -> None:
     with pytest.raises(ValueError) as actual:
         _validate(context, workspace)
     assert str(actual.value) == str(expected.value)
+
+
+@pytest.mark.l1
+def test_optional_csr_buffer_changes_binding() -> None:
+    context, workspace = _resources()
+    edges = workspace.topk_next_states
+    key = _validate(context, workspace)
+    workspace.topk_next_states = None
+    assert _validate(context, workspace) == _full(context, workspace) != key
+    workspace.topk_next_states = edges
+    assert _validate(context, workspace) == key
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("name", ["topk_next_states", "selected_flat_indices"])
+@pytest.mark.parametrize("mutation", ["dtype", "shape", "stride", "device"])
+def test_invalid_csr_storage_after_validation(name: str, mutation: str) -> None:
+    context, workspace = _resources()
+    _validate(context, workspace)
+    tensor = getattr(workspace, name)
+    if mutation == "dtype":
+        changed = tensor.long()
+    elif mutation == "shape":
+        changed = tensor[..., :1]
+    elif mutation == "stride":
+        changed = tensor.new_empty((*tensor.shape, 2))[..., 0]
+    else:
+        changed = tensor.to("meta")
+    setattr(workspace, name, changed)
+    for validate in (_full, _validate):
+        with pytest.raises(ValueError, match="invalid CSR next-state workspace"):
+            validate(context, workspace)
 
 
 @pytest.mark.parametrize("kwargs", [{"beam_width": 5}, {"kv_slot": 2}, {"max_new_tokens": 8}])

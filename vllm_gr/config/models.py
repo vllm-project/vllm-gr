@@ -360,6 +360,17 @@ class ConstraintTableSpec:
     )
     """Enable constraint-table filtering for generation."""
 
+    allow_unstable_topk: bool = field(
+        default=False,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_allow_unstable_topk",
+                canonical_path=("allow_unstable_topk",),
+            )
+        },
+    )
+    """Let CUDA V2 full-window Decode skip per-parent sorting before Beam ranking."""
+
     def __post_init__(self) -> None:
         from vllm_gr.config.validation import validate_config_fields
 

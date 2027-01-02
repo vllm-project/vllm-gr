@@ -57,6 +57,38 @@ this is documented intent rather than a tested invariant. The
 [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) implements
 selection.
 
+For fixed-width, three-token Decode, the V2 selector can reuse the CSR edge
+chosen for the second token. Each candidate's absolute index in
+`prefix1_values` addresses a row in `prefix2_value_offsets`. The third step
+uses the grouped Beam indices to read the winning edges, including multiple
+children from the same parent. The optional workspace uses four bytes per
+candidate across the configured batch capacity. Dynamic widths, streamed
+selection and a table change during a request fall back to token prefixes.
+
+The full-window selector normally loads adjacent 2048-column tiles as separate rows
+and masks the tail. It reduces both rows together, then combines the FP32
+sums in the original order. When the root capacity is exactly 2048, all
+three stages keep the one-dimensional scan. In that case Triton can share
+the root ID load's vector layout with the scan, and pairing the tiles
+would change FP32 rounding. For a root capacity of 4096, the selector
+prefetches two tile pairs before ranking candidates. Wide tables prewarm both
+register limits when the configured capacity spans small and large launches.
+At a sort capacity of 4096 or more, K values from 2 through 32 share one
+compiled output capacity. K=1 keeps a separate reduction. The requested
+K still controls the cutoff, row stride and output size.
+
+For wide FP32 rows the selector refines a radix cutoff only when the valid
+candidates exceed K. When a boundary bin needs one more winner, a single
+reduction can resolve up to 16 remaining score bits and the CSR offset.
+For short rows the ordered path can rank just eight lanes.
+
+With `gr.constraint_table.allow_unstable_topk`, the worker can pass the
+compacted IDs, scores and matching CSR edges directly to request-level
+Beam ranking. A row that fits entirely in the window and in K can also
+pass through in CSR order. Only specialized Decode uses this shortcut.
+Prefill must supply ranked slots because dynamic Beam initialization can
+take a prefix of that row. See [tie handling](../../configuration/constraint_tables.md#tie-handling).
+
 Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
 via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and
 `gr.head_slice_max_mb` settings. `0` disables tiling without disabling the

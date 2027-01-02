@@ -110,6 +110,8 @@ def runtime(
     candidate_width=None,
     *,
     unconstrained=False,
+    allow_unstable_topk=False,
+    enable_radix_topk=False,
     gr_options=None,
     hooks_cls=CudaStageHooksV2,
 ):
@@ -134,6 +136,8 @@ def runtime(
         max_decode_steps=5,
         device="cuda",
         logits_dtype=dtype,
+        enable_next_states=not unconstrained and n == 3,
+        enable_radix_topk=enable_radix_topk,
     )
     runner = BeamSearchRunner(session, state, workspace)
     beam = BeamBatchSearchRunner(
@@ -141,7 +145,11 @@ def runtime(
         BeamBatchExecutionView.from_stage_metadata(metadata(n, candidate_width=candidate_width)),
     )
     backend, _ = _upload_cuda_backend(
-        make_table(), device=torch.device("cuda"), max_top_k=max(4, top_k), max_rows=4
+        make_table(),
+        device=torch.device("cuda"),
+        max_top_k=max(4, top_k),
+        max_rows=4,
+        allow_unstable_topk=allow_unstable_topk,
     )
     backend.mark_ready()
     worker = SimpleNamespace(
@@ -192,6 +200,7 @@ def admission_worker(
     dtype: torch.dtype = torch.float16,
     *,
     max_rows: int = 4,
+    enable_next_states: bool = False,
 ) -> SimpleNamespace:
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=max_rows)
@@ -203,6 +212,7 @@ def admission_worker(
         max_decode_steps=3,
         device=device,
         logits_dtype=dtype,
+        enable_next_states=enable_next_states,
     )
     layers = {
         f"layer.{i}": SimpleNamespace(

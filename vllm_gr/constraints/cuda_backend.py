@@ -28,6 +28,7 @@ from vllm_gr.ops.cuda.rec_constrained_topk import (
     rec_constrained_topk_cuda,
     rec_constrained_topk_cuda_out,
     select_constrained_slices_cuda_out,
+    stage_topk_warmup_rows,
     validate_cuda_sort_capacity,
 )
 
@@ -49,6 +50,7 @@ class CUDAConstraintBackend:
     """Dispatch full-window normalized Top-K over GPU-resident canonical tables."""
 
     __slots__ = (
+        "_allow_unstable_topk",
         "_first_token_ids",
         "_first_token_offsets",
         "_max_first_degree",
@@ -75,6 +77,7 @@ class CUDAConstraintBackend:
         vocab_slice: tuple[int, int] | None = None,
         first_token_offsets: torch.Tensor | None = None,
         max_first_degree: int = 0,
+        allow_unstable_topk: bool = False,
     ) -> None:
         validate_cuda_sort_capacity(
             max_first_degree
@@ -86,6 +89,7 @@ class CUDAConstraintBackend:
         self._first_token_ids: torch.Tensor | None = first_token_ids
         self._first_token_offsets = first_token_offsets
         self._max_first_degree = max_first_degree
+        self._allow_unstable_topk = allow_unstable_topk
         if info.table_metadata.trie_count > 1 and first_token_offsets is None:
             raise ValueError("multi-trie CUDA tables require first_token_offsets")
         self._prefix1_offsets: torch.Tensor | None = prefix1_offsets
@@ -159,6 +163,7 @@ class CUDAConstraintBackend:
         out_prefill_payload: torch.Tensor | None = None,
         device_step: torch.Tensor | None = None,
         specialize_steps: bool = False,
+        state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
         validate: bool = True,
         build_output: bool = True,
     ) -> ConstraintOutput | None:
@@ -241,6 +246,9 @@ class CUDAConstraintBackend:
             if not validate:
                 launch_kwargs["device_step"] = device_step
                 launch_kwargs["specialize_steps"] = specialize_steps
+                if self._allow_unstable_topk and specialize_steps:
+                    launch_kwargs["defer_decode_sort"] = True
+                launch_kwargs["state_buffers"] = state_buffers
                 launch_kwargs["out_prefill_status"] = out_prefill_status
                 launch_kwargs["out_prefill_payload"] = out_prefill_payload
             launch_out(
@@ -304,23 +312,30 @@ class CUDAConstraintBackend:
 
     def warmup_stage_topk(self, dtype: torch.dtype) -> None:
         """Warm V2's device-step kernel for every supported candidate-capacity bucket."""
+        block = self.candidate_capacity(self.info.max_top_k)
+        for rows in stage_topk_warmup_rows(self.info.max_rows, block):
+            self._warmup_stage_topk_rows(dtype, rows)
+        torch.accelerator.synchronize(self.tables()[0].device)
+
+    def _warmup_stage_topk_rows(self, dtype: torch.dtype, rows: int) -> None:
         device = self.tables()[0].device
         vocab_size = (
             self.vocab_slice[1]
             if self.vocab_slice is not None
             else self.info.table_metadata.vocab_size
         )
-        logits = torch.zeros((1, vocab_size), dtype=dtype, device=device)
-        prefixes = torch.zeros((1, 3), dtype=torch.int32, device=device)
+        # The kernel only reads logits and does not specialize on row stride.
+        logits = torch.zeros((1, vocab_size), dtype=dtype, device=device).expand(rows, -1)
+        prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=device)
         temperatures = torch.ones(1, dtype=torch.float32, device=device)
         step = torch.zeros(1, dtype=torch.int32, device=device)
-        trie_ids = torch.zeros(1, dtype=torch.int32, device=device)
+        trie_ids = torch.zeros(rows, dtype=torch.int32, device=device)
         max_top_k = self.info.max_top_k
-        token_ids = torch.empty((1, max_top_k), dtype=torch.int32, device=device)
-        logprobs = torch.empty((1, max_top_k), dtype=torch.float32, device=device)
-        valid_mask = torch.empty((1, max_top_k), dtype=torch.bool, device=device)
-        valid_counts = torch.empty(1, dtype=torch.int32, device=device)
-        # K itself, row counts and strides do not specialize the kernel. One K
+        token_ids = torch.empty((rows, max_top_k), dtype=torch.int32, device=device)
+        logprobs = torch.empty((rows, max_top_k), dtype=torch.float32, device=device)
+        valid_mask = torch.empty((rows, max_top_k), dtype=torch.bool, device=device)
+        valid_counts = torch.empty(rows, dtype=torch.int32, device=device)
+        # K itself and strides do not specialize the kernel. One K
         # per power-of-two output capacity covers all admitted request widths;
         # each launch compiles all three device-selected SID branches together.
         for power in range((max_top_k - 1).bit_length() + 1):
@@ -335,7 +350,6 @@ class CUDAConstraintBackend:
                 device_step=step,
                 specialize_steps=True,
             )
-        torch.accelerator.synchronize(device)
 
     def select(self, logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
         if self._state is not _BackendState.READY:
@@ -387,6 +401,7 @@ class CUDAConstraintBackend:
         out_prefill_payload: torch.Tensor | None = None,
         device_step: torch.Tensor | None = None,
         specialize_steps: bool = False,
+        state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Write to a prevalidated persistent Worker workspace.
 
@@ -394,6 +409,10 @@ class CUDAConstraintBackend:
         device, dtype, table, shape, and capacity invariants.  Keeping only the
         backend state check here avoids repeating the complete public input
         validation between LM-Head and the CUDA TopK launch.
+
+        With allow_unstable_topk, specialized Decode rows can be unordered.
+        The Beam worker ranks all valid candidates by cumulative score.
+        Prefill and checked calls always produce score-ordered candidates.
         """
 
         if self._state is not _BackendState.READY:
@@ -412,6 +431,7 @@ class CUDAConstraintBackend:
             out_prefill_payload=out_prefill_payload,
             device_step=device_step,
             specialize_steps=specialize_steps,
+            state_buffers=state_buffers,
             validate=False,
             build_output=False,
         )

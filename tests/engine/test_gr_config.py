@@ -625,6 +625,8 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
 
     table = fixed_beam_mapping(str(tmp_path / "table.safetensors"))["gr"]["constraint_table"]
     table["backend"] = "platform" if device == "npu" else device
+    if device == "cuda":
+        table["allow_unstable_topk"] = True
     overrides = {
         "constraint_table": table,
         "beam_width": [128] * 3,
@@ -682,10 +684,9 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
     # Suffix fusion must leave hardware-dependent prefix selection automatic.
     assert result.attention_config.flash_attn_version is None
     assert result.additional_config[GR_CONFIG_KEY].get("attention_backend") is None
-    assert (
-        result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]["backend"]
-        == table["backend"]
-    )
+    snapshot = result.additional_config[GR_CONFIG_KEY]["gr"]["constraint_table"]
+    assert snapshot["backend"] == table["backend"]
+    assert snapshot.get("allow_unstable_topk", False) is (device == "cuda")
 
 
 def test_engine_creation_serializes_cuda_decision_defaults(tmp_path: Path) -> None:

@@ -147,6 +147,7 @@ graph capture work even if many requests use narrower widths.
 | `gr.constraint_table.backend` | `auto` resolves the production backend for the target device. CUDA uses the CUDA backend. CPU is a reference backend. Measure the actual accelerator implementation. |
 | `gr.constraint_table.format` | `constraint_table_v1` stores one Trie; `constraint_table_v2` supports multiple Tries. Select the format and number of Tries needed by request routing. Measure table size and the shared token window. |
 | `gr.constraint_table.max_top_k` | Per-parent candidate capacity; must cover all admitted K. Current CUDA table operators cap it at 256. Size from the required workload, since table selection and scratch depend on this capacity. |
+| `gr.constraint_table.allow_unstable_topk` | Defaults to `false`. CUDA V2 full-window Decode can skip per-parent sorting without extra workspace. Benchmark both values on the same inputs and check Recall. [Ties at the Beam cutoff](constraint_tables.md#tie-handling) can change which beams survive. |
 | `gr.constraint_table.digests.artifact`, `gr.constraint_table.digests.tokenizer` | Bind the table to its contents and tokenizer. Generate them with the builder so the serving workload and its candidate identity are reproducible. |
 
 CUDA table mode derives a contiguous LM head vocabulary window from the loaded
