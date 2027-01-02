@@ -29,6 +29,7 @@ def _prepare(
     TABLE_STRIDE: tl.constexpr,
     CHUNK: tl.constexpr,
     BLOCK: tl.constexpr,
+    MIN_LEN: tl.constexpr,
 ):
     split, request = tl.program_id(0), tl.program_id(1)
     virtual = split * B + request
@@ -38,7 +39,12 @@ def _prepare(
         tl.store(SplitCuQ + virtual + 1, (split + 1) * T)
     length = tl.load(Lengths + request)
     length = tl.minimum(tl.maximum(length - split * CHUNK * PAGE, 0), CHUNK * PAGE)
-    tl.store(SplitLengths + virtual, length)
+    # FA2 varlen paged KV writes +inf to softmax_lse using batch-major indexing
+    # when seqused_k == 0, racing with and clobbering unrelated non-empty
+    # requests' head-major LSE entries.  Clamping empty virtual segments to 1
+    # (backed by page 0 via other=0 below) keeps FA2 on the head-major path;
+    # _merge masks them out using the true Lengths before reading Partial/LSE.
+    tl.store(SplitLengths + virtual, tl.maximum(length, MIN_LEN))
     col = tl.arange(0, BLOCK)
     source = split * CHUNK + col
     block = tl.load(
@@ -138,6 +144,11 @@ def segmented_prefix(
             f"segment layout needs {chunk * segments} pages but the block table "
             f"only holds {columns}"
         )
+    if key.shape[0] == 0:
+        return AttentionState(
+            torch.zeros_like(query, memory_format=torch.contiguous_format),
+            torch.full((heads, tokens), -float("inf"), dtype=torch.float32, device=query.device),
+        )
     split_query = query.repeat(segments, 1, 1)
     split_cu = torch.empty(segments * batch + 1, dtype=torch.int32, device=query.device)
     split_lengths = torch.empty(segments * batch, dtype=torch.int32, device=query.device)
@@ -156,6 +167,7 @@ def segmented_prefix(
         block_table.stride(0),
         chunk,
         triton.next_power_of_2(chunk),
+        1 if fa_version == 2 else 0,
     )
     out, lse = flash(
         q=split_query,
