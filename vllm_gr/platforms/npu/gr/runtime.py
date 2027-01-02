@@ -55,12 +55,14 @@ def use_offline_beam_kernels(config) -> bool:
         or getattr(config, "speculative_config", None) is not None
     ):
         return False
+    from .options import use_xllm_decision
+
     gr = GRConfig.from_vllm_config(config)
     table = runtime_constraint_table(gr)
     plan = gr.deployment
     return (
         gr.beam_graph_active
-        and gr.npu_xllm_beam_decision
+        and use_xllm_decision(gr)
         and gr.beam_max_decode_steps == 3
         and plan.beam_width == plan.candidate_width == (128, 128, 128)
         and plan.result_width in (None, 128)

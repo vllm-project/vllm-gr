@@ -2,7 +2,7 @@
 
 The [configuration guide](../../configuration/constraint_tables.md) covers
 building an artifact and choosing a Trie per prompt. The compiler, artifact
-loader and device backends share a three-stage table representation. Each stage
+loader and device backends share a three-stage representation for v1 and v2. Each stage
 restricts the next SID token to legal continuations of the prefix.
 
 ## Artifact layout
@@ -30,6 +30,51 @@ different catalogs. For a single-Trie file, the loader derives the root interval
 device operators reject `max_top_k > 256`. See the
 [table validation](../../../vllm_gr/constraints/table.py) and
 [safetensors reader and writer](../../../vllm_gr/constraints/artifact.py).
+
+## Fixed-depth Ascend Tries
+
+`constraint_trie_v1` stores a single lexicographically sorted, unique
+int32 `paths[N, D + 1]` tensor in safetensors. Each row contains a zero-based
+root ID and D vocabulary IDs. The string metadata fields are `format`, `depth`,
+`tokenizer_digest` and `vocab_size`. The loader checks the file digest,
+metadata, size, shape, ID ranges, root continuity and path ordering before
+constructing device tensors. Building the same paths in a different order
+or with duplicates produces identical bytes. A table change uses the normal
+version lease.
+
+The device-neutral `TrieLayout` builds D CSR levels. At each level a row represents a distinct
+`(root, prefix)`. Its children are sorted by token ID. An edge's ordinal
+in the level is its child's row index at the next level. This avoids packing
+the entire prefix and root into one integer. The Ascend backend rebases the
+levels per root and reuses host routing, startup probes and version leases.
+For the Trie path the loader releases the host layout after upload and before
+the readiness probe. Each Decode step walks the prefix again with one row
+per input beam. At that step's largest admitted row count, profiling covers
+the widest root of every level visited so far, including the first level.
+The activation check runs for every new
+version, including replacements with unchanged maximum degrees. The new
+table can be larger even if its widest row has not changed. If the check
+fails, the published version remains active.
+The worker checks one real path per root at every depth using the same
+readiness checks as the three-token backend.
+
+Each selection starts from the request's root and walks the surviving Beam
+history on device. When a parent is duplicated or reordered, its sequence
+already follows the same gather as the Beam scores and suffix KV. There is
+no additional mutable node cache to reorder. A dead prefix remains masked
+even when a valid child has ID zero.
+
+For the fourth selection after `[1, 3, 4]`, only children of that prefix
+can enter Top-K. A stable descending sort keeps token-ID order for ties.
+The scorer uses the same full logit window for all parents. Illegal tokens
+cannot enter Top-K, but their logits still contribute to the denominator.
+Consequently, a single legal child need not have probability one.
+The [host reference](../../../tests/ascend/sid_reference.py) uses explicit
+prefix tuples to check the CSR implementation independently.
+
+The native Ascend graph captures the model forward. The selector follows
+the current root and Beam history outside capture. A D-token catalog binds
+a suffix bank with D-1 steps, even if the runtime capacity is larger.
 
 ## Request routing
 
@@ -187,9 +232,11 @@ history and masks while the projection and selected candidates are live.
 Startup includes the history slots of planned FULL Decode graphs before
 capture. Widths that fall back to eager execution share that history.
 It reserves the peak simultaneous source, target or same-width scratch bank
-over reachable batch, width and reorder transitions. A captured bank stays
-allocated and reduces the budget only for its exact batch, width and
-history capacity when ready. During reload, each stage and input width is
+over reachable batch, width and reorder transitions. Fixed-width Tries
+reuse the exact batch, width and history bank charged to FULL capture.
+Capture fails if that bank is unavailable. Reorder scratch, uncaptured
+shapes and dynamic SID3 fallbacks retain their own reservations. Reload
+credits only ready banks. Each stage and input width is
 paired with its own suffix allocations, including separate bank offsets.
 A resize allocates its target after selection and releases the source before
 terminal scoring. A same-width reorder keeps its scratch. Live eager suffix
@@ -197,6 +244,13 @@ buffers are credited against each requirement. The runner holds the exact
 bank and reorder scratch
 counted in that calculation through device synchronization, even if async
 output retires the batch during validation.
+
+Trie forward probes account for packed prompt uploads, reordered page
+tables and Decode positions. Reload credits only storage pinned through
+synchronization. Prefill fills the longest permitted prompts first to
+exercise per-request attention temporaries. It writes to one private KV
+layer reused across layers. Before KV initialization, Decode also uses a
+private prefix page.
 
 The runner also executes each retained eager Decode shape with its bank
 and any same-width scratch reserved. The attention and feed-forward layers

@@ -991,6 +991,58 @@ def test_reload_keeps_startup_anchor_when_shorter_shape_qualifies(
     manager.close()
 
 
+@pytest.mark.parametrize("depth", [3, 4, 5, 6])  # type: ignore[misc]
+def test_trie_graph_shapes_use_catalog_depth(graph_module: Any, depth: int, tmp_path: Path) -> None:
+    settings: dict[str, Any] = dict(
+        beam_width=[4] * depth,
+        candidate_width=[4] * depth,
+        max_decode_steps=6,
+        constraint_mode="table",
+        constraint_table={
+            "path": str(tmp_path / "catalog.safetensors"),
+            "format": "constraint_trie_v1",
+            "max_top_k": 4,
+            "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
+        },
+    )
+    # At B=4 only the narrower three-step schedule can fit 12 Decode rows.
+    limited = _multi_batch_graph_manager(
+        graph_module,
+        max_context=8,
+        max_rows=12,
+        prefill=True,
+        beam_batch_sizes=[1, 4],
+        prefill_token_buckets=[12],
+        npu_bsnd_capture_specs="12,1;12,4",
+        **settings,
+    )
+    assert limited.batch_sizes == ((1, 4) if depth == 3 else (1,))
+    assert limited.bsnd_specs == (((12, 4),) if depth == 3 else ())
+    assert limited.decode_shapes == (((4, 2), (1, 4), (1, 2)) if depth == 3 else ((1, 4),))
+
+    # With 384 cached tokens, reserve exactly D more positions for generation.
+    query = 512 - 384 - depth
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        max_context=512,
+        max_rows=256,
+        prefill=True,
+        prefill_token_buckets=[256],
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=[f"1x384+{query}", f"1x384+{query + 1}"],
+        **settings,
+    )
+    assert manager.steps == depth - 1
+    assert manager.cached_specs == (((0, query), (512 - depth,)),)
+
+    # Resident user KV follows the same limit, even with extra Decode capacity.
+    for remaining in (depth - 1, depth):
+        repeat = _repeat_boundary_manager(
+            graph_module, max_context=1152 + remaining, max_blocks=8, **settings
+        )
+        assert ((1152, 128) in repeat.repeat_shapes) == (remaining == depth)
+
+
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
     manager = _multi_batch_graph_manager(graph_module, max_active=3, prefill=True)
     assert manager.bsnd_specs == ((8, 2),)
@@ -1320,6 +1372,17 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     grouped.model_runner.graph_manager.runner.offline_gmm = True
     assert grouped.determine_available_memory() == 510
     grouped.model_runner.graph_reserved_bytes.assert_called_once()
+
+
+def test_capture_rejects_missing_decode_output(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _multi_batch_graph_manager(graph_module)
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    manager._capture = lambda entry, metadata: setattr(entry, "graph", Mock())
+    with pytest.raises(RuntimeError, match="Missing FULL Decode bank"):
+        manager.capture_startup()
+    assert not manager.captured and not manager.decode
 
 
 def test_failed_startup_resets_complete_and_partial_graphs(

@@ -20,6 +20,11 @@ BULK_UPLOAD_MIN_ELEMENTS = 8192
 HostVector: TypeAlias = tuple[int, ...] | NDArray[np.int64] | NDArray[np.int32]
 
 
+def prefill_input_words(tokens: int, batch: int, pages: int) -> int:
+    """Int64 IDs, positions and logits indices, followed by int32 slots and pages."""
+    return 2 * tokens + batch + (tokens + batch * pages + 1) // 2
+
+
 @dataclass(frozen=True)
 class RequestState:
     prompt_len: int

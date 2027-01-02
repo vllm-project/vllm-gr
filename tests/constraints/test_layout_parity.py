@@ -278,3 +278,43 @@ def test_csr3_table_set_rebases_one_root() -> None:
         begin, end = table.root_offsets[root], table.root_offsets[root + 1]
         assert np.array_equal(tables["first_token_ids"], table.first_token_ids[begin:end])
     assert table.metadata.format == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT
+
+
+@pytest.mark.parametrize("catalog_count", [1, 2])  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_fixed_depth_layout_matches_csr3(catalog_count: int) -> None:
+    from vllm_gr.constraints.layout import TrieLayout
+
+    table = _table(catalog_count)
+    csr = Csr3Layout.from_table(table)
+    paths = np.asarray(
+        sorted((i, *p) for i, catalog in enumerate(CATALOGS[:catalog_count]) for p in catalog),
+        dtype=np.int32,
+    )
+    trie = TrieLayout.from_paths(
+        paths, vocab_size=VOCAB, tokenizer_digest=DIGEST, artifact_digest=DIGEST
+    )
+    assert isinstance(trie, ConstraintLayout)
+    assert trie.meta.depth == csr.meta.depth
+    for root in range(catalog_count):
+        levels = trie.table_set(root)
+        for step, prefixes in enumerate(([(0, 0, 0)], *_reachable_prefixes(table, root))):
+            rows = np.asarray(prefixes, dtype=np.int32)
+            roots = np.full(len(rows), root, dtype=np.int32)
+            np.testing.assert_array_equal(
+                trie.candidate_counts(rows, step, roots), csr.candidate_counts(rows, step, roots)
+            )
+            for prefix in prefixes:
+                expected = {sid[step] for sid in CATALOGS[root] if sid[:step] == prefix[:step]}
+                node = 0
+                for j in range(step + 1):
+                    offsets, tokens = levels[j]
+                    begin, end = offsets[node : node + 2]
+                    children = tokens[begin:end].tolist()
+                    if j == step:
+                        assert set(children) == expected
+                    elif prefix[j] in children:
+                        node = int(begin) + children.index(prefix[j])
+                    else:
+                        assert not expected
+                        break

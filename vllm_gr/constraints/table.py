@@ -67,6 +67,8 @@ class ConstraintTableMetadata:
     max_prefix2_degree: int
     total_bytes: int
     trie_count: int = 1
+    depth: int = 3
+    max_degrees: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,8 @@ def validate_constraint_table_metadata(
         raise ValueError(
             f"constraint table format must be {CONSTRAINT_TABLE_FORMAT!r}, got {metadata.format!r}"
         )
+    if metadata.depth != 3:
+        raise ValueError("CSR3 tables require exactly three levels")
     _validate_int(metadata.vocab_size, "vocab_size", minimum=1)
     _validate_int(metadata.trie_count, "trie_count", minimum=1)
     if metadata.format == CONSTRAINT_TABLE_FORMAT and metadata.trie_count != 1:
