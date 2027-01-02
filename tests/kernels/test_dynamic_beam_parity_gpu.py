@@ -15,6 +15,8 @@ import os
 import pytest
 import torch
 
+from tests.helpers.tiny_beam import assert_request_released
+
 pytestmark = pytest.mark.skipif(
     os.getenv("VLLM_GR_RUN_MODEL_SMOKE") != "1" or not torch.cuda.is_available(),
     reason="opt-in CUDA model smoke",
@@ -91,6 +93,7 @@ def test_dynamic_matches_cpu_oracle(tiny_beam_engine):
             outputs = llm.beam_search(
                 [tokens_input(p) for p in prompts[:batch]], params, output_mode="full"
             )
+            assert_request_released(llm)
             assert len(outputs) == batch
             for prompt, output in zip(prompts[:batch], outputs):
                 expected = oracle(model, prompt, schedule, result_width)

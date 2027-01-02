@@ -8,21 +8,12 @@ import os
 import pytest
 import torch
 
+from tests.helpers.tiny_beam import assert_request_released, model_runner
+
 pytestmark = pytest.mark.skipif(
     os.getenv("VLLM_GR_RUN_MODEL_SMOKE") != "1" or not torch.cuda.is_available(),
     reason="opt-in CUDA model smoke",
 )
-
-
-@pytest.fixture(scope="session")
-def dense_beam_engine(tmp_path_factory):
-    from tests.kernels.test_dynamic_beam_model_gpu import build_tiny_engine
-
-    llm, _ = build_tiny_engine(
-        tmp_path_factory.mktemp("dense_beam"), capacity=16, dense_catalog=True
-    )
-    with llm:
-        yield llm
 
 
 def test_irregular_graph_parity(dense_beam_engine, monkeypatch):
@@ -31,7 +22,7 @@ def test_irregular_graph_parity(dense_beam_engine, monkeypatch):
     from vllm_gr.sampling_params import BeamSearchParams
 
     llm = dense_beam_engine
-    worker = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+    worker = model_runner(llm)
     # Equal row counts with different (B,W), singleton output, irregular
     # widening/narrowing, then fixed -> dynamic -> fixed buffer ownership.
     cases = [
@@ -58,6 +49,7 @@ def test_irregular_graph_parity(dense_beam_engine, monkeypatch):
         for eager in (True, False, False):
             monkeypatch.setattr(worker.model_config, "enforce_eager", eager)
             outputs = llm.beam_search(prompts, params, output_mode="full")
+            assert_request_released(llm)
             results.append(
                 [[(tuple(s.tokens), s.cum_logprob) for s in out.sequences] for out in outputs]
             )
@@ -100,7 +92,7 @@ def test_uniform_result_limit_keeps_fixed_adapter(
     from vllm_gr.sampling_params import BeamSearchParams
 
     llm = dense_beam_engine
-    worker = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+    worker = model_runner(llm)
     prompts = [tokens_input([1, 4, 3] + [5] * i) for i in range(2)]
     eager_reference = None
     for eager in (True, False):
@@ -121,6 +113,7 @@ def test_uniform_result_limit_keeps_fixed_adapter(
                 ),
                 output_mode="full",
             )
+            assert_request_released(llm)
             owner = worker._gr_gpu_stage_runner
             assert owner.dynamic is None
             if first_owner is None:
