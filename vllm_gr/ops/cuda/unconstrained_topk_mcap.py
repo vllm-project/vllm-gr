@@ -411,12 +411,25 @@ def _finalize_kernel(
 
 
 @triton.jit
+def _merge_pending_keys(running, pending, count, K: tl.constexpr):
+    # Cooperating warps must finish their stores before the shared row is read.
+    tl.debug_barrier()
+    lanes = tl.arange(0, K)
+    extra = tl.load(pending + lanes, mask=lanes < count, other=_MAX_I64)
+    both = tl.cat(running, extra, can_reorder=True)
+    return ~tl.topk(~both, K)
+
+
+@triton.jit
 def _repair_row_kernel(
     logits,
     temperatures,
     repair_flag,
     final_keys,
     tile_flag,
+    local_marginal,
+    pending,
+    pending_stride,
     partial_max,
     partial_sum,
     output_ids,
@@ -436,9 +449,10 @@ def _repair_row_kernel(
     TOPK_BLOCK: tl.constexpr,
     SCAN_BLOCK: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
+    COMPACT: tl.constexpr,
     INTERLEAVE_SEG: tl.constexpr = 0,
 ):
-    """Recompute the exact Top-K for flagged rows, folding tile by tile."""
+    """Repair flagged rows by merging missed keys or folding full tiles."""
 
     row = tl.program_id(0)
     if tl.load(repair_flag + row) != 0:
@@ -450,26 +464,32 @@ def _repair_row_kernel(
             mask=lanes < top_k,
             other=_MAX_I64,
         )
-        # Retained entries that belong to a flagged tile are superseded by that
-        # tile's full Top-K below; dropping them first keeps the union disjoint
-        # (packed keys are unique, so duplicates would steal output slots).
-        running_tokens = (running & 0x00000000FFFFFFFF).to(tl.int32)
-        if INTERLEAVE_SEG > 0:
-            key_tile = (running_tokens // INTERLEAVE_SEG) % tile_count
+        if COMPACT:
+            tl.static_assert(TOPK_BLOCK == BLOCK)
+            theta = tl.load(final_keys + row * key_stride + TOPK_BLOCK - 1)
+            buf = pending + row * pending_stride
+            count = tl.full((), 0, tl.int32)
         else:
-            key_tile = running_tokens // BLOCK
-        key_tile = tl.where(
-            (running_tokens >= 0) & (key_tile >= 0) & (key_tile < tile_count), key_tile, 0
-        )
-        superseded = (
-            tl.load(
-                tile_flag + row * tile_flag_stride + key_tile,
-                mask=(lanes < top_k) & (running_tokens >= 0),
-                other=0,
+            # Retained entries that belong to a flagged tile are superseded by that
+            # tile's full Top-K below; dropping them first keeps the union disjoint
+            # (packed keys are unique, so duplicates would steal output slots).
+            running_tokens = (running & 0x00000000FFFFFFFF).to(tl.int32)
+            if INTERLEAVE_SEG > 0:
+                key_tile = (running_tokens // INTERLEAVE_SEG) % tile_count
+            else:
+                key_tile = running_tokens // BLOCK
+            key_tile = tl.where(
+                (running_tokens >= 0) & (key_tile >= 0) & (key_tile < tile_count), key_tile, 0
             )
-            != 0
-        )
-        running = tl.where(superseded, _MAX_I64, running)
+            superseded = (
+                tl.load(
+                    tile_flag + row * tile_flag_stride + key_tile,
+                    mask=(lanes < top_k) & (running_tokens >= 0),
+                    other=0,
+                )
+                != 0
+            )
+            running = tl.where(superseded, _MAX_I64, running)
         temperature_index = tl.where(temperature_count == 1, 0, row)
         temperature = tl.load(temperatures + temperature_index)
         temperature = tl.where(temperature == 0.0, 1.0, temperature)
@@ -491,7 +511,23 @@ def _repair_row_kernel(
                     (values > -float("inf")) & (values < float("inf")), values, -float("inf")
                 )
                 packed = pack_score_index(values, flat, valid)
-                if TOPK_BLOCK == 1:
+                if COMPACT:
+                    # The exact marginal is the first omitted key. Earlier keys
+                    # already participated in selection, and the initial cutoff
+                    # can only improve as we add candidates.
+                    marginal = tl.load(local_marginal + row * partial_stride + tile)
+                    missing = valid & (packed >= marginal) & (packed < theta)
+                    inc = missing.to(tl.int32)
+                    size = tl.sum(inc, axis=0)
+                    index = tl.cumsum(inc, axis=0) - 1
+                    # A whole tile fits after flushing. Never truncate a hot tile.
+                    if count + size > TOPK_BLOCK:
+                        running = _merge_pending_keys(running, buf, count, TOPK_BLOCK)
+                        tl.debug_barrier()  # Finish reading before reusing the buffer.
+                        count = tl.full((), 0, tl.int32)
+                    tl.store(buf + count + index, packed, mask=missing)
+                    count += size
+                elif TOPK_BLOCK == 1:
                     # The i32 cutoff can require exact repair even for K=1.
                     # Avoid Triton's scalar reshape in tl.topk(..., 1).
                     tile_top = tl.min(packed, axis=0, keep_dims=True)
@@ -502,6 +538,8 @@ def _repair_row_kernel(
                     tile_top = packed if TOPK_BLOCK == BLOCK else ~tl.topk(~packed, TOPK_BLOCK)
                     both = tl.cat(running, tile_top, can_reorder=True)
                     running = ~tl.topk(~both, TOPK_BLOCK)
+        if COMPACT:
+            running = _merge_pending_keys(running, buf, count, TOPK_BLOCK)
         key = running
 
         tile_offsets = tl.arange(0, SCAN_BLOCK)
@@ -1526,8 +1564,14 @@ def finish(
     if verify and repair_logits is not None:
         if temperatures is None:
             raise ValueError("temperatures are required when repair is enabled")
-        # Rare path: rows whose retained set missed global winners (or whose i32
-        # cutoff collided) are rebuilt by folding the row tile by tile.
+        # Only the monolithic interleaved i64 scan has the exact marginals
+        # and idle repair_running storage used here. Check the actual K, not
+        # its rounded block size: a partial output has no Kth key at BLOCK-1.
+        compact = (
+            top_k == LOCAL_TILE_SIZE
+            and scratch.select == "i64"
+            and scratch.keep == _interleave_seg == _INTERLEAVE_SEG
+        )
         topk_block = triton.next_power_of_2(top_k)
         _repair_row_kernel[(rows,)](
             repair_logits,
@@ -1535,6 +1579,9 @@ def finish(
             scratch.repair_flag,
             scratch.final_keys,
             scratch.tile_flag,
+            scratch.local_marginal,
+            scratch.repair_running,
+            scratch.repair_running.stride(0),
             scratch.partial_max,
             scratch.partial_sum,
             out_token_ids,
@@ -1554,6 +1601,7 @@ def finish(
             TOPK_BLOCK=topk_block,
             SCAN_BLOCK=triton.next_power_of_2(tiles),
             OUTPUT_BLOCK=topk_block,
+            COMPACT=compact,
             INTERLEAVE_SEG=_interleave_seg,
             num_warps=4,
         )

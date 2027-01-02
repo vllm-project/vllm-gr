@@ -257,6 +257,82 @@ def test_mcap_wide_repair_keeps_exact_order(top_k: int) -> None:
         assert not valid[row, length:].any().item()
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.gpu_test  # type: ignore[misc]
+def test_mcap_compact_repair_replay_and_overflow() -> None:
+    """Flush exact misses without dropping late winners or reusing stale keys."""
+    tiles, top_k = 129, LOCAL_TILE_SIZE
+    vocab_size = tiles * LOCAL_TILE_SIZE - 7
+    logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16, device="cuda")
+    temperatures = torch.tensor([1.0, 0.0, 0.5, 1.0], device="cuda")
+    scratch = allocate_mcap_topk_scratch(
+        4, vocab_size, top_k, logits.device, keep_limit=8, select="i64"
+    )
+    ids = torch.empty((4, top_k), device="cuda", dtype=torch.int32)
+    scores = torch.empty_like(ids, dtype=torch.float32)
+    valid = torch.empty_like(ids, dtype=torch.bool)
+    counts = torch.empty(4, device="cuda", dtype=torch.int32)
+    args = (logits, temperatures, top_k, scratch, ids, scores, valid, counts)
+    unconstrained_topk_mcap_out(*args)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unconstrained_topk_mcap_out(*args)
+
+    token = torch.arange(vocab_size, device="cuda")
+    tile = (token // 8) % tiles
+    local = (token // (8 * tiles)) * 8 + token % 8
+    for hot in (True, False, True):
+        logits.zero_()
+        scratch.repair_running.fill_(0)
+        if hot:
+            # One missing key, exactly 1024 misses, then 1025. The last row
+            # forces repeated flushes and has its best scores in a partial tile.
+            logits[0, (tile == 0) & (local < 9)] = 5
+            logits[1:3, (tile < 2) & (local < 520)] = 5
+            logits[2, (tile == 1) & (local == 520)] = 7
+            logits[3, tile < 3] = 5
+            logits[3, tile == tiles - 1] = 9
+        graph.replay()
+        assert scratch.repair_flag.tolist() == [int(hot)] * 4
+        assert bool(scratch.repair_running.any().item()) == hot
+        expected_ids, expected_scores, lengths = _oracle(logits.cpu(), temperatures.cpu(), top_k)
+        assert counts.tolist() == lengths
+        assert valid.all().item()
+        torch.testing.assert_close(ids.cpu(), torch.stack(expected_ids), rtol=0, atol=0)
+        torch.testing.assert_close(scores.cpu(), torch.stack(expected_scores), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.gpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "top_k,select,keep", [(769, "i64", 8), (1024, "i32", 8), (1024, "i64", 12)]
+)
+def test_mcap_compact_repair_fallback(top_k: int, select: str, keep: int) -> None:
+    """Rounded widths, surrogate keys and wider retention still fold full tiles."""
+    tiles = 129
+    vocab_size = tiles * LOCAL_TILE_SIZE
+    logits = torch.zeros((1, vocab_size), device="cuda")
+    logits[0, (torch.arange(vocab_size, device="cuda") // 8) % tiles == 0] = 5
+    temperatures = torch.ones(1, device="cuda")
+    scratch = allocate_mcap_topk_scratch(
+        1, vocab_size, top_k, logits.device, keep_limit=keep, select=select
+    )
+    scratch.repair_running.zero_()
+    ids = torch.empty((1, top_k), device="cuda", dtype=torch.int32)
+    scores = torch.empty_like(ids, dtype=torch.float32)
+    valid = torch.empty_like(ids, dtype=torch.bool)
+    counts = torch.empty(1, device="cuda", dtype=torch.int32)
+    unconstrained_topk_mcap_out(logits, temperatures, top_k, scratch, ids, scores, valid, counts)
+    assert scratch.repair_flag.item() == 1
+    assert not scratch.repair_running.any().item()
+    expected_ids, expected_scores, lengths = _oracle(logits.cpu(), temperatures.cpu(), top_k)
+    assert counts.tolist() == lengths
+    assert valid.all().item()
+    torch.testing.assert_close(ids[0].cpu(), expected_ids[0], rtol=0, atol=0)
+    torch.testing.assert_close(scores[0].cpu(), expected_scores[0], rtol=1e-5, atol=1e-5)
+
+
 def test_mcap_accepts_padded_rows_empty_tiles_and_nan() -> None:
     storage = torch.empty((2, 2112), dtype=torch.float32, device="cuda")
     logits = storage[:, :2048]
