@@ -104,9 +104,15 @@ Risk: `high`; process roles: `api_server`
 
 The serving frontend adapts native OpenAI-compatible Beam requests to
 grouped sessions. The startup verifier checks the Beam dispatch, Chat and
-Completion sampling bindings and the Completion `vllm_xargs` schema for
-integer lists. It also checks the preflight and both render wrappers used to
-count prompt rows before admission. An incomplete binding or mismatched schema triggers repair.
+Completion sampling bindings and the Completion `vllm_xargs` schema. That
+schema keeps every key to scalars or integer lists, except `excluded_sids`,
+which nests one list per prompt and may be `null` (read as absent). The code
+reading `excluded_sids` checks its elements. Chat's patched
+`to_beam_search_params` and wrapped `to_sampling_params` refuse `excluded_sids`,
+nested or top level, and the misplaced keys that Beam completions refuse, with
+or without Beam. The verifier also
+checks the preflight and both render wrappers used to count prompt rows before
+admission. An incomplete binding or mismatched schema triggers repair.
 See the [HTTP Beam contract](../serving/completions.md).
 
 ### GR-PATCH-005 — EngineArgs Configuration Override

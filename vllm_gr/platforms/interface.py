@@ -59,6 +59,7 @@ class GRPlatform(Platform):
     supports_sid_stage_vocab = False
     supports_unconstrained = False
     supports_dynamic_width = False
+    supports_sid_exclusions = False
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
@@ -114,6 +115,7 @@ class GRPlatform(Platform):
         """Validate platform-specific settings after native configuration."""
 
     def get_beam_limits(self, config: VllmConfig) -> BeamLimits:
+        from vllm_gr.config.parser import parse_gr_config
         from vllm_gr.v1.beam.admission import BeamLimits
 
         cls = type(self)
@@ -133,6 +135,10 @@ class GRPlatform(Platform):
             head_size=None,
             supports_unconstrained=self.supports_unconstrained,
             supports_dynamic_width=self.supports_dynamic_width,
+            # A platform that can enforce lists offers them once the operator opts in. Read
+            # uncached, so limits read before the GR snapshot is written pin nothing.
+            supports_sid_exclusions=self.supports_sid_exclusions
+            and parse_gr_config(config).enable_sid_exclusions,
             supports_sid_stage_vocab=self.supports_sid_stage_vocab,
         )
 

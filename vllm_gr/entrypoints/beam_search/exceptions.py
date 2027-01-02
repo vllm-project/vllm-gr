@@ -7,6 +7,7 @@ from vllm.exceptions import RetryableRequestError, VLLMValidationError
 
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
+    EMPTIED_PROMPT_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
     BeamBatchFailure,
 )
@@ -18,6 +19,10 @@ class BeamSearchRequestError(ValueError):
 
 class BeamSearchPrefillBudgetError(VLLMValidationError):
     """A batch rejected for its Prefill budget before any Worker dispatch."""
+
+
+class BeamSearchEmptiedPromptError(VLLMValidationError):
+    """A prompt whose own ``excluded_sids`` removed every candidate at SID step 2."""
 
 
 class BeamSearchEngineError(RuntimeError):
@@ -34,11 +39,14 @@ def failure_exception(failure: BeamBatchFailure) -> Exception:
     Most codes mean the EngineCore or its Worker broke, which is a server
     fault. An admission rejection is the engine answering the request: the
     session never started, the message names what the caller has to change,
-    and resending the same request fails the same way. Reporting it as an
+    and resending the same request fails the same way. So is a prompt whose
+    own ``excluded_sids`` removed every candidate. Reporting either as an
     engine error would file a client mistake under server faults.
     """
     if failure.code == ADMISSION_REJECTED_CODE:
         return VLLMValidationError(failure.message)
+    if failure.code == EMPTIED_PROMPT_CODE:
+        return BeamSearchEmptiedPromptError(failure.message)
     if failure.code == PREFILL_BUDGET_EXCEEDED_CODE:
         return BeamSearchPrefillBudgetError(failure.message)
     if failure.code == "engine_paused":
