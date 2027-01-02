@@ -96,6 +96,53 @@ def test_v2_input_prefill_hit_and_decode_ids() -> None:
     assert states == {"hit": RequestState(257, 258, (3, 1, 5, 6))}
 
 
+@pytest.mark.parametrize("total", [127, 128, 129, 255, 256, 257, 1024, 8191, 8192, 8193])  # type: ignore[misc]
+@pytest.mark.parametrize("native_buffer", [False, True])  # type: ignore[misc]
+def test_single_cold_prefill_vectors(total: int, native_buffer: bool) -> None:
+    # Page zero is legal. The last reserved page is for lookahead only.
+    num_pages = (total + 127) // 128
+    pages = ([4, 0, 2] + list(range(131, 5, -2)))[: num_pages + 1]
+    prompt = list(range(70001, total + 70001))
+    request = new_request("fresh", prompt.copy(), 0, pages)
+    if native_buffer:
+        request.prefill_token_ids = array("i", prompt)
+    output = frame(new=[request], counts={"fresh": total})
+    states, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=132)
+    request.prefill_token_ids[0] = -1
+    assert states == {"fresh": RequestState(total, total, tuple(pages))}
+    assert batch.block_tables == (tuple(pages[:-1]),)
+    assert batch.query_start_loc == (0, total)
+    assert batch.seq_lens == (total,)
+    assert batch.logits_indices == (total - 1,)
+    slots = [pages[pos // 128] * 128 + pos % 128 for pos in range(total)]
+    for actual, expected, dtype in (
+        (batch.token_ids, prompt, np.int64),
+        (batch.positions, list(range(total)), np.int64),
+        (batch.slot_mapping, slots, np.int32),
+    ):
+        if total < 128:
+            assert isinstance(actual, tuple)
+        else:
+            assert isinstance(actual, np.ndarray)
+            assert actual.dtype == dtype and actual.flags.c_contiguous
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("overflow", [False, True])  # type: ignore[misc]
+def test_single_cold_prefill_int32_slot_boundary(overflow: bool) -> None:
+    blocks = (1 << 31) // 128 + int(overflow)
+    pages = list(range(blocks - 8, blocks))
+    request = new_request("fresh", list(range(1024)), 0, pages)
+    output = frame(new=[request], counts={"fresh": 1024})
+    _, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=blocks)
+    if overflow:
+        assert isinstance(batch.slot_mapping, tuple)
+    else:
+        assert isinstance(batch.slot_mapping, np.ndarray)
+        assert batch.slot_mapping.dtype == np.int32
+    np.testing.assert_array_equal(batch.slot_mapping, range(pages[0] * 128, blocks * 128))
+
+
 @pytest.mark.parametrize("total", [8191, 8192, 8193])  # type: ignore[misc]
 def test_long_prefill_vectors_match_logical_tokens_and_physical_slots(total: int) -> None:
     # The native TokenBuffer exposes an int32 buffer. Exercise plain lists too.
@@ -764,6 +811,28 @@ def test_bulk_prefill_upload_reuses_host_arrays(native_attention: SimpleNamespac
         actual = runner._upload_ints(values, expected.dtype)
         assert actual.data_ptr() == expected.data_ptr()
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("total", [127, 128, 129, 257])  # type: ignore[misc]
+def test_single_cold_prefill_packed_upload(total: int, native_attention: SimpleNamespace) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    prompt = list(range(70001, 70001 + total))
+    pages = [4, 0, 2, 5]
+    request = new_request("fresh", prompt, 0, pages)
+    request.prefill_token_ids = array("i", prompt)
+    _, batch = prepare_input_batch(
+        {}, frame(new=[request], counts={"fresh": total}), {}, block_size=128, num_blocks=6
+    )
+    actual = runner._upload_batch(batch, batch.logits_indices)
+    expected = (
+        torch.tensor(prompt),
+        torch.arange(total),
+        torch.tensor([total - 1]),
+        torch.tensor([pages[p // 128] * 128 + p % 128 for p in range(total)], dtype=torch.int32),
+        torch.tensor([pages[: (total + 127) // 128]], dtype=torch.int32),
+    )
+    torch.testing.assert_close(actual, expected)
+    assert len({t.untyped_storage().data_ptr() for t in actual}) == 1
 
 
 def test_packed_prefill_preserves_native_pages_and_logical_indices(

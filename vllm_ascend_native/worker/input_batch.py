@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 BULK_UPLOAD_MIN_ELEMENTS = 8192
+SINGLE_PREFILL_MIN_ELEMENTS = 128
 HostVector: TypeAlias = tuple[int, ...] | NDArray[np.int64] | NDArray[np.int32]
 
 
@@ -64,16 +65,23 @@ def prepare_input_batch(
         states.pop(req_id, None)
 
     scheduled = output.num_scheduled_tokens
-    # Only bulk Prefill needs contiguous upload buffers. Keep small frames and
-    # Decode on the tuple path, including its int32 overflow checks at upload.
+    # A single cold Prefill pays the vector setup cost only once. Even for
+    # shorter prompts the packed upload can then copy three contiguous arrays.
     total = output.total_num_scheduled_tokens
+    new_reqs = output.scheduled_new_reqs
+    single_prefill = (
+        total >= SINGLE_PREFILL_MIN_ELEMENTS
+        and len(new_reqs) == 1
+        and new_reqs[0].num_computed_tokens == 0
+    )
     bulk = (
-        total >= BULK_UPLOAD_MIN_ELEMENTS
+        (total >= BULK_UPLOAD_MIN_ELEMENTS or single_prefill)
         and not output.scheduled_cached_reqs.req_ids
+        # Preserve the tuple path's overflow checks at upload.
         and num_blocks * block_size <= 1 << 31
     )
     step_tokens: dict[str, Sequence[int]] = {}
-    for request in output.scheduled_new_reqs:
+    for request in new_reqs:
         req_id = request.req_id
         if req_id in states:
             raise ValueError(f"Duplicate request {req_id}")
@@ -120,7 +128,9 @@ def prepare_input_batch(
         if sum(scheduled.values()) != total:
             raise ValueError("Native scheduled token count disagrees with the input batch")
         ids_buffer = np.empty(total, dtype=np.int64)
-        pos_buffer = np.empty(total, dtype=np.int64)
+        pos_buffer = (
+            np.arange(total, dtype=np.int64) if single_prefill else np.empty(total, dtype=np.int64)
+        )
         slot_buffer = np.empty(total, dtype=np.int32)
         page_offsets = np.arange(block_size, dtype=np.int32)
 
@@ -144,7 +154,8 @@ def prepare_input_batch(
         if bulk:
             dest = slice(query_starts[-1], query_starts[-1] + len(tokens))
             ids_buffer[dest] = tokens
-            pos_buffer[dest] = np.arange(start, end, dtype=np.int64)
+            if not single_prefill:
+                pos_buffer[dest] = np.arange(start, end, dtype=np.int64)
             # Expand physical pages in logical order, trimming both partial pages.
             page, offset = divmod(start, block_size)
             bases = np.asarray(table[page:], dtype=np.int32) * block_size
