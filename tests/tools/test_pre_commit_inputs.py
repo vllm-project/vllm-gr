@@ -38,6 +38,35 @@ def test_cuda_stateless_call_bounds(tmp_path: Path) -> None:
         assert result.returncode == status, expr
 
 
+def test_boolean_context_manager_hook_uses_supplied_paths(tmp_path: Path) -> None:
+    hook = [sys.executable, HOOKS / "check_boolean_context_manager.py"]
+    good = tmp_path / "good.py"
+    good.write_text("with first(), second():\n    pass\n")
+    bad = tmp_path / "bad.py"
+    bad.write_text("with first() and second():\n    pass\n")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}  # Hook prints a Unicode marker.
+    assert subprocess.run([*hook, good.name], cwd=tmp_path, env=env).returncode == 0
+    result = subprocess.run(
+        [*hook, bad.name], cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8"
+    )
+    assert result.returncode == 1
+    assert "bad.py:1" in result.stdout
+    assert "boolean `and`" in result.stdout
+
+
+def test_pickle_import_hook_rejects_direct_and_from_imports(tmp_path: Path) -> None:
+    hook = [sys.executable, HOOKS / "check_pickle_imports.py"]
+    good = tmp_path / "good.py"
+    good.write_text("import json\n")
+    bad = tmp_path / "bad.py"
+    bad.write_text("import pickle\nfrom cloudpickle import dumps\n")
+    assert subprocess.run([*hook, good.name], cwd=tmp_path).returncode == 0
+    result = subprocess.run([*hook, bad.name], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "Line 1: import pickle" in result.stderr
+    assert "Line 2: from cloudpickle import dumps" in result.stderr
+
+
 def test_png_hook_uses_selected_excalidraw_exports(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "draft.excalidraw.png").write_bytes(b"missing scene")
