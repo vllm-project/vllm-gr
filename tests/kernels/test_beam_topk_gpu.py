@@ -272,6 +272,75 @@ def test_mcap_wide_repair_keeps_exact_order(top_k: int, streamed: bool) -> None:
         assert not valid[row, length:].any().item()
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("top_k", [128, 256, 769, 1024])  # type: ignore[misc]
+@pytest.mark.parametrize("streamed", [False, True])  # type: ignore[misc]
+def test_mcap_staged_repair_flushes_and_handles_dense_ties(top_k: int, streamed: bool) -> None:
+    """Exercise multi-flush staged repair, cnt > TOPK_BLOCK fallback, and short rows."""
+    torch.manual_seed(20261229)
+    vocab_size = 24 * LOCAL_TILE_SIZE + 333
+    logits = torch.randn((4, vocab_size), device="cuda", dtype=torch.bfloat16) * 0.25
+    # Row 0: many tiles with >keep survivors to force repeated staging flushes.
+    for tile in range(20):
+        base = tile * LOCAL_TILE_SIZE
+        logits[0, base : base + 40] = 3.0 + 0.05 * tile
+    # Row 1: put 1024 tied winners in tile 0 (in the active tiling layout) so
+    # repair_flag[1] == 1 and cnt == 1024 > TOPK_BLOCK for K < 1024.
+    logits[1].zero_()
+    if streamed:
+        logits[1, : 2 * LOCAL_TILE_SIZE] = 5.0
+    else:
+        tile_count = (vocab_size + LOCAL_TILE_SIZE - 1) // LOCAL_TILE_SIZE
+        offsets = torch.arange(LOCAL_TILE_SIZE, device="cuda")
+        tile0_interleaved = ((offsets // 8) * tile_count) * 8 + (offsets % 8)
+        tile0_interleaved = tile0_interleaved[tile0_interleaved < vocab_size]
+        logits[1, tile0_interleaved] = 5.0
+    # Row 2: fewer than top_k finite entries plus NaN/+inf so initial theta is _MAX_I64.
+    logits[2].fill_(-float("inf"))
+    logits[2, :30] = torch.linspace(-1.0, 1.0, 30, device="cuda", dtype=torch.bfloat16)
+    logits[2, 30] = float("nan")
+    logits[2, 31] = float("inf")
+    # Row 3: high-scoring tail cluster across a partial last tile.
+    logits[3, -333:] = 4.5
+    temperatures = torch.tensor([1.0, 0.7, 1.0, 1.5], device="cuda", dtype=torch.float32)
+
+    scratch = allocate_mcap_topk_scratch(4, vocab_size, top_k, logits.device, select="i64")
+    token_ids = torch.empty((4, top_k), dtype=torch.int32, device=logits.device)
+    logprobs = torch.empty((4, top_k), dtype=torch.float32, device=logits.device)
+    valid = torch.empty((4, top_k), dtype=torch.bool, device=logits.device)
+    counts = torch.empty(4, dtype=torch.int32, device=logits.device)
+
+    if streamed:
+        slice_cols = 8 * LOCAL_TILE_SIZE
+        for i, start in enumerate(range(0, vocab_size, slice_cols)):
+            stream_slice(
+                logits[:, start : start + slice_cols],
+                temperatures,
+                top_k,
+                scratch,
+                logits.shape[0],
+                tile_offset=start // LOCAL_TILE_SIZE,
+                first=i == 0,
+            )
+        repair_emit(logits.shape[0], top_k, scratch, token_ids, logprobs, valid, counts)
+    else:
+        unconstrained_topk_mcap_out(
+            logits, temperatures, top_k, scratch, token_ids, logprobs, valid, counts
+        )
+
+    assert scratch.repair_flag[0].item() == 1
+    assert scratch.repair_flag[1].item() == 1
+
+    finite = torch.where(torch.isfinite(logits), logits.float(), -float("inf"))
+    ids, scores, lengths = _oracle(finite.cpu(), temperatures.cpu(), top_k)
+    assert counts.tolist() == lengths
+    for row, length in enumerate(lengths):
+        torch.testing.assert_close(token_ids[row, :length].cpu(), ids[row], rtol=0, atol=0)
+        torch.testing.assert_close(logprobs[row, :length].cpu(), scores[row], rtol=1e-5, atol=1e-5)
+        assert valid[row, :length].all().item()
+        assert not valid[row, length:].any().item()
+
+
 def test_mcap_accepts_padded_rows_empty_tiles_and_nan() -> None:
     storage = torch.empty((2, 2112), dtype=torch.float32, device="cuda")
     logits = storage[:, :2048]

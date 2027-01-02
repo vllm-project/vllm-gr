@@ -41,6 +41,7 @@ LOCAL_KEEP_MAX = DEFAULT_DEPLOYMENT.topk_keep
 MERGE_CHUNK = 1024
 
 _MAX_I64 = tl.constexpr(0x7FFFFFFFFFFFFFFF)
+_MIN_I64 = tl.constexpr(-9223372036854775808)
 # Sentinel emitted by pack_score_index(..., valid=False): sort_key(-inf)=0x7F800000
 # in the high 32 bits and 0xFFFFFFFF in the low 32 bits. Every valid lane has a
 # strictly smaller packed key (finite or -inf with flat < 2**31 < 0xFFFFFFFF).
@@ -411,11 +412,32 @@ def _finalize_kernel(
 
 
 @triton.jit
+def _flush_staged_keys(
+    running,
+    theta,
+    staging_base,
+    lanes,
+    buf_len,
+    top_k,
+    TOPK_BLOCK: tl.constexpr,
+):
+    """Merge staged repair survivors into ``running`` and tighten ``theta``."""
+    tl.debug_barrier()
+    buf = tl.load(staging_base + lanes, mask=lanes < buf_len, other=_MAX_I64)
+    tl.debug_barrier()
+    both = tl.cat(running, buf, can_reorder=True)
+    running = ~tl.topk(~both, TOPK_BLOCK)
+    new_theta = tl.max(tl.where(lanes < top_k, running, _MIN_I64), axis=0)
+    return running, tl.minimum(theta, new_theta)
+
+
+@triton.jit
 def _repair_row_kernel(
     logits,
     temperatures,
     repair_flag,
     final_keys,
+    staging,
     tile_flag,
     partial_max,
     partial_sum,
@@ -427,6 +449,7 @@ def _repair_row_kernel(
     logits_stride,
     temperature_count,
     key_stride,
+    staging_stride,
     tile_flag_stride,
     tile_count,
     partial_stride,
@@ -450,6 +473,10 @@ def _repair_row_kernel(
             mask=lanes < top_k,
             other=_MAX_I64,
         )
+        # Every retained entry corresponds to a distinct token, so their worst
+        # key is an exact upper bound on the global K-th key. Keys strictly
+        # worse than ``theta`` cannot enter the final Top-K.
+        theta = tl.max(tl.where(lanes < top_k, running, _MIN_I64), axis=0)
         # Retained entries that belong to a flagged tile are superseded by that
         # tile's full Top-K below; dropping them first keeps the union disjoint
         # (packed keys are unique, so duplicates would steal output slots).
@@ -473,6 +500,8 @@ def _repair_row_kernel(
         temperature_index = tl.where(temperature_count == 1, 0, row)
         temperature = tl.load(temperatures + temperature_index)
         temperature = tl.where(temperature == 0.0, 1.0, temperature)
+        buf_len = tl.full((), 0, tl.int32)
+        staging_base = staging + row.to(tl.int64) * staging_stride + TOPK_BLOCK
         for tile in range(0, tile_count):
             if tl.load(tile_flag + row * tile_flag_stride + tile) != 0:
                 offsets = tl.arange(0, BLOCK)
@@ -497,11 +526,71 @@ def _repair_row_kernel(
                     tile_top = tl.min(packed, axis=0, keep_dims=True)
                     running = tl.minimum(running, tile_top)
                 else:
-                    # The final Top-K accepts unordered keys. When every key
-                    # in this tile survives local selection, merge them as-is.
-                    tile_top = packed if TOPK_BLOCK == BLOCK else ~tl.topk(~packed, TOPK_BLOCK)
-                    both = tl.cat(running, tile_top, can_reorder=True)
-                    running = ~tl.topk(~both, TOPK_BLOCK)
+                    surv = valid & (packed <= theta)
+                    surv_i32 = surv.to(tl.int32)
+                    cnt = tl.sum(surv_i32, axis=0)
+                    if cnt > 0:
+                        if TOPK_BLOCK < BLOCK:
+                            if cnt > TOPK_BLOCK:
+                                if buf_len > 0:
+                                    running, theta = _flush_staged_keys(
+                                        running,
+                                        theta,
+                                        staging_base,
+                                        lanes,
+                                        buf_len,
+                                        top_k,
+                                        TOPK_BLOCK=TOPK_BLOCK,
+                                    )
+                                    buf_len = tl.full((), 0, tl.int32)
+                                tile_top = ~tl.topk(~packed, TOPK_BLOCK)
+                                both = tl.cat(running, tile_top, can_reorder=True)
+                                running = ~tl.topk(~both, TOPK_BLOCK)
+                                new_theta = tl.max(
+                                    tl.where(lanes < top_k, running, _MIN_I64), axis=0
+                                )
+                                theta = tl.minimum(theta, new_theta)
+                            else:
+                                if buf_len + cnt > TOPK_BLOCK:
+                                    running, theta = _flush_staged_keys(
+                                        running,
+                                        theta,
+                                        staging_base,
+                                        lanes,
+                                        buf_len,
+                                        top_k,
+                                        TOPK_BLOCK=TOPK_BLOCK,
+                                    )
+                                    buf_len = tl.full((), 0, tl.int32)
+                                pos = tl.cumsum(surv_i32, axis=0) - 1
+                                tl.store(staging_base + buf_len + pos, packed, mask=surv)
+                                buf_len = buf_len + cnt
+                        else:
+                            if buf_len + cnt > TOPK_BLOCK:
+                                running, theta = _flush_staged_keys(
+                                    running,
+                                    theta,
+                                    staging_base,
+                                    lanes,
+                                    buf_len,
+                                    top_k,
+                                    TOPK_BLOCK=TOPK_BLOCK,
+                                )
+                                buf_len = tl.full((), 0, tl.int32)
+                            pos = tl.cumsum(surv_i32, axis=0) - 1
+                            tl.store(staging_base + buf_len + pos, packed, mask=surv)
+                            buf_len = buf_len + cnt
+        if TOPK_BLOCK > 1:  # noqa: SIM102
+            if buf_len > 0:
+                running, theta = _flush_staged_keys(
+                    running,
+                    theta,
+                    staging_base,
+                    lanes,
+                    buf_len,
+                    top_k,
+                    TOPK_BLOCK=TOPK_BLOCK,
+                )
         key = running
 
         tile_offsets = tl.arange(0, SCAN_BLOCK)
@@ -704,6 +793,8 @@ def _stream_slice_kernel(
     # Only this row's flagged tiles are read again, while this slice's GEMM
     # result is still available. No host decision or projection rerun is needed.
     tl.debug_barrier()
+    buf_len = tl.full((), 0, tl.int32)
+    staging_base = running + row.to(tl.int64) * running_stride + TOPK_BLOCK
     for step in range(0, SLICE_TILES):
         tile = tile_offset + step
         if tl.load(tile_flag + row * tile_stride + tile) != 0:
@@ -723,16 +814,72 @@ def _stream_slice_kernel(
             packed = pack_score_index(values, flat, valid)
             if TOPK_BLOCK == 1:
                 tile_top = tl.min(packed, axis=0, keep_dims=True)
-            elif TOPK_BLOCK == BLOCK:
-                # All tile keys enter the merge, which accepts unordered inputs.
-                tile_top = packed
-            else:
-                tile_top = ~tl.topk(~packed, TOPK_BLOCK)
-            repaired = tl.cat(current, tile_top, can_reorder=True)
-            if TOPK_BLOCK == 1:
+                repaired = tl.cat(current, tile_top, can_reorder=True)
                 current = tl.min(repaired, axis=0, keep_dims=True)
             else:
-                current = ~tl.topk(~repaired, TOPK_BLOCK)
+                surv = valid & (packed <= cutoff)
+                surv_i32 = surv.to(tl.int32)
+                cnt = tl.sum(surv_i32, axis=0)
+                if cnt > 0:
+                    if TOPK_BLOCK < BLOCK:
+                        if cnt > TOPK_BLOCK:
+                            if buf_len > 0:
+                                current, cutoff = _flush_staged_keys(
+                                    current,
+                                    cutoff,
+                                    staging_base,
+                                    lanes,
+                                    buf_len,
+                                    top_k,
+                                    TOPK_BLOCK=TOPK_BLOCK,
+                                )
+                                buf_len = tl.full((), 0, tl.int32)
+                            tile_top = ~tl.topk(~packed, TOPK_BLOCK)
+                            repaired = tl.cat(current, tile_top, can_reorder=True)
+                            current = ~tl.topk(~repaired, TOPK_BLOCK)
+                            new_cutoff = tl.max(tl.where(lanes < top_k, current, _MIN_I64), axis=0)
+                            cutoff = tl.minimum(cutoff, new_cutoff)
+                        else:
+                            if buf_len + cnt > TOPK_BLOCK:
+                                current, cutoff = _flush_staged_keys(
+                                    current,
+                                    cutoff,
+                                    staging_base,
+                                    lanes,
+                                    buf_len,
+                                    top_k,
+                                    TOPK_BLOCK=TOPK_BLOCK,
+                                )
+                                buf_len = tl.full((), 0, tl.int32)
+                            pos = tl.cumsum(surv_i32, axis=0) - 1
+                            tl.store(staging_base + buf_len + pos, packed, mask=surv)
+                            buf_len = buf_len + cnt
+                    else:
+                        if buf_len + cnt > TOPK_BLOCK:
+                            current, cutoff = _flush_staged_keys(
+                                current,
+                                cutoff,
+                                staging_base,
+                                lanes,
+                                buf_len,
+                                top_k,
+                                TOPK_BLOCK=TOPK_BLOCK,
+                            )
+                            buf_len = tl.full((), 0, tl.int32)
+                        pos = tl.cumsum(surv_i32, axis=0) - 1
+                        tl.store(staging_base + buf_len + pos, packed, mask=surv)
+                        buf_len = buf_len + cnt
+    if TOPK_BLOCK > 1:  # noqa: SIM102
+        if buf_len > 0:
+            current, cutoff = _flush_staged_keys(
+                current,
+                cutoff,
+                staging_base,
+                lanes,
+                buf_len,
+                top_k,
+                TOPK_BLOCK=TOPK_BLOCK,
+            )
     tl.store(running + row * running_stride + lanes, current, mask=lanes < top_k)
     # Every streaming row is complete, even when none of its tiles needed repair.
     tl.store(repair_flag + row, 1)
@@ -1537,6 +1684,7 @@ def finish(
             temperatures,
             scratch.repair_flag,
             scratch.final_keys,
+            scratch.repair_running,
             scratch.tile_flag,
             scratch.partial_max,
             scratch.partial_sum,
@@ -1548,6 +1696,7 @@ def finish(
             repair_logits.stride(0),
             temperatures.numel(),
             top_k,
+            2 * topk_block,
             tiles,
             tiles,
             tiles,
