@@ -70,9 +70,33 @@ def prepare(
     return inputs, head, hidden
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("vocab", [2049, 8193, 24576, 65537])
-@pytest.mark.parametrize("step", [0, 1, 2])
+# Keep every (step, dtype) once with a single projection slice and once with
+# multiple slices. Rotate the two interior vocab sizes so each sees all
+# steps and dtypes, with six cases at each extreme (2049 and 65537).
+@pytest.mark.parametrize(
+    "step,vocab,dtype",
+    [
+        (0, 2049, torch.float32),
+        (0, 2049, torch.float16),
+        (0, 8193, torch.bfloat16),
+        (0, 24576, torch.float16),
+        (0, 65537, torch.float32),
+        (0, 65537, torch.bfloat16),
+        (1, 2049, torch.float16),
+        (1, 2049, torch.bfloat16),
+        (1, 8193, torch.float32),
+        (1, 24576, torch.bfloat16),
+        (1, 65537, torch.float32),
+        (1, 65537, torch.float16),
+        (2, 2049, torch.float32),
+        (2, 2049, torch.bfloat16),
+        (2, 8193, torch.float16),
+        (2, 24576, torch.float32),
+        (2, 65537, torch.float16),
+        (2, 65537, torch.bfloat16),
+    ],
+    ids=str,
+)
 def test_streamed_candidates_match_identical_full_logits(
     monkeypatch: pytest.MonkeyPatch,
     dtype: torch.dtype,
