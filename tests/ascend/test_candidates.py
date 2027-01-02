@@ -2392,6 +2392,46 @@ def test_real_constraint_backend_matches_shared_window_oracle(
         backend.close()
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_real_constraint_backend_unaligned_rows() -> None:
+    require_npu()
+    device = torch.device("npu:0")
+    # Keep all rows in one root so a short row shares a K=20 launch with two full rows.
+    k = 20
+    children = (range(32, 56), range(64, 67), range(96, 120))
+    catalog = [(parent, token, 201) for parent, ids in enumerate(children, 1) for token in ids]
+    prefixes = torch.tensor([[1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=torch.int32)
+    temperatures = torch.tensor([1.0, 0.5, 2.0])
+    row = torch.arange(512, dtype=torch.float32) / 64
+    logits = torch.stack((row, -row, torch.zeros_like(row)))
+    roots = (0, 0, 0)
+    expected = SIDReference([catalog], depth=3, vocab_size=512).select(
+        logits, temperatures, roots, [(1,), (2,), (3,)], k
+    )
+    op = Mock(wraps=constraints._resolve_constraint_op())
+    backend = AscendConstraintBackend(
+        _table([catalog]), device=device, max_top_k=k, max_rows=3, op=op
+    )
+    try:
+        op.reset_mock()  # Exclude readiness probes.
+        metadata = ConstraintMetadata(prefixes.to(device), temperatures.to(device), 1, k)
+        result = backend.select_for_rows(logits.to(device), metadata, roots)
+        assert {call.args[0].shape[0] for call in op.call_args_list} == {3}
+        mask = expected.valid_mask
+        torch.testing.assert_close(result.valid_mask.cpu(), mask)
+        ids = result.token_ids.cpu()
+        torch.testing.assert_close(ids[:2][mask[:2]], expected.token_ids[:2][mask[:2]])
+        # Any K distinct legal children may win the last row's cutoff tie.
+        tied = set(ids[2].tolist())
+        assert len(tied) == k and tied.issubset(children[2])
+        scores = result.logprobs.cpu()
+        torch.testing.assert_close(scores[mask], expected.logprobs[mask], atol=2e-5, rtol=2e-5)
+        assert (scores[~mask] == INVALID_LOGIT).all()
+    finally:
+        backend.close()
+
+
 # ---------------------------------------------------------------------------
 # Input validation contracts for the shared full-vocabulary selector.
 # ---------------------------------------------------------------------------
