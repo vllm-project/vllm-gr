@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_gr.platforms.interface import GRPlatform
-    from vllm_gr.v1.beam.admission import BeamExecutionMode
+    from vllm_gr.v1.beam.admission import BeamLimits
 
 
 def require_beam_config(config: object) -> GRConfig:
@@ -27,12 +27,10 @@ def require_beam_config(config: object) -> GRConfig:
     return gr_config
 
 
-def validate_gr_execution_config(
-    config: Any, *, execution_mode: BeamExecutionMode | None = None
-) -> None:
+def validate_gr_execution_config(config: Any, *, limits: BeamLimits | None = None) -> None:
     """Reject unsupported Asynchronous scheduling runtimes before native/Worker request allocation."""
     require_beam_config(config)
-    validate_gr_execution_runtime(config, execution_mode=execution_mode)
+    validate_gr_execution_runtime(config, limits=limits)
 
 
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
@@ -59,15 +57,18 @@ def validate_gr_core_backend(config: Any) -> None:
         )
 
 
-def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> None:
+def _validate_hybrid_config(config: Any, limits: BeamLimits) -> None:
     """Check the hybrid Beam contract selected by the platform."""
     gr = require_beam_config(config)
-    if config.scheduler_config.disable_hybrid_kv_cache_manager is not False:
-        raise ValueError("Hybrid Beam requires the hybrid KV cache manager")
-    if execution_mode == "prefill_only" and gr.beam_max_decode_steps != 1:
+    if limits.execution_mode == "prefill_only" and gr.beam_max_decode_steps != 1:
         raise ValueError("Prefill-only Beam requires max_decode_steps=1")
-    if execution_mode == "hybrid_decode" and not 2 <= gr.beam_max_decode_steps <= 8:
+    if limits.execution_mode == "hybrid_decode" and not 2 <= gr.beam_max_decode_steps <= 8:
         raise ValueError("Hybrid Beam Decode requires max_decode_steps between 2 and 8")
+    if (
+        limits.gdn_state_owner == "native"
+        and config.scheduler_config.disable_hybrid_kv_cache_manager is not False
+    ):
+        raise ValueError("Hybrid Beam requires the hybrid KV cache manager")
     if gr.beam_sid_stage_vocab:
         raise ValueError("Hybrid Beam does not support sid_stage_vocab")
     deployment = gr.deployment
@@ -75,9 +76,15 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
     if mode is ConstraintMode.TABLE:
         if gr.beam_max_decode_steps != CONSTRAINT_TABLE_MAX_DECODE_STEPS:
             raise ValueError("Hybrid Beam constraint tables require max_decode_steps=3")
+    elif limits.gdn_state_owner == "session" and mode in (None, ConstraintMode.NONE):
+        if limits.requires_fixed_prefill_widths and gr.beam_candidate_width not in (
+            None,
+            gr.beam_max_width,
+        ):
+            raise ValueError("Prefill requires beam_candidate_width to equal beam_max_width")
     elif mode is not ConstraintMode.NONE:
         raise ValueError("Hybrid Beam requires constraint_mode='none' or 'table'")
-    if deployment.beam_width is None:
+    if deployment.beam_width is None and limits.gdn_state_owner == "native":
         raise ValueError("Hybrid Beam requires gr.beam_width and gr.candidate_width")
     if deployment.prefix_policy != "off":
         raise ValueError("Hybrid Beam does not support prefix caching with prefix_policy")
@@ -89,9 +96,7 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
         raise ValueError("Hybrid Beam supports prefix caching only with gr.user_kv.enabled=True")
 
 
-def validate_gr_execution_runtime(
-    config: Any, *, execution_mode: BeamExecutionMode | None = None
-) -> None:
+def validate_gr_execution_runtime(config: Any, *, limits: BeamLimits | None = None) -> None:
     """Validate runtime capabilities after the persistent protocol is admitted."""
     if not config.scheduler_config.async_scheduling:
         raise ValueError("Asynchronous scheduling requires async_scheduling=True")
@@ -117,19 +122,21 @@ def validate_gr_execution_runtime(
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
     is_hybrid = getattr(model, "is_hybrid", False)
-    if is_hybrid and execution_mode is None:
+    if is_hybrid and limits is None:
         from vllm_gr.v1.beam.admission import beam_limits
 
-        execution_mode = beam_limits(config).execution_mode
+        limits = beam_limits(config)
+    hybrid_mode = limits is not None and limits.execution_mode in ("prefill_only", "hybrid_decode")
     if (
         is_hybrid
-        and execution_mode in ("prefill_only", "hybrid_decode")
+        and limits is not None
+        and hybrid_mode
         and not getattr(model, "is_encoder_decoder", False)
     ):
-        _validate_hybrid_config(config, execution_mode)
+        _validate_hybrid_config(config, limits)
     elif (
         is_hybrid
-        or execution_mode in ("prefill_only", "hybrid_decode")
+        or hybrid_mode
         or getattr(model, "is_encoder_decoder", False)
         or getattr(model, "is_multimodal_model", False)
     ):

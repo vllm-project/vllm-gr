@@ -33,6 +33,7 @@ def test_dense_layer_registration() -> None:
 
 def _check_dense_layer_registration() -> None:
     from vllm import ir
+    from vllm.config import CompilationConfig, set_current_vllm_config
     from vllm.model_executor.custom_op import op_registry_oot
 
     from vllm_gr.platforms.npu.ops import register_model_ops
@@ -58,10 +59,38 @@ def _check_dense_layer_registration() -> None:
     assert layers._supports_fused_add_rms_norm(x, x, weight, 1e-6)
     assert not layers._supports_rms_norm(x, weight, 1e-6, variance_size=64)
     assert not layers._supports_rms_norm(x, None, 1e-6)
-    rope = SimpleNamespace(head_size=128, rotary_dim=64)
-    with pytest.raises(NotImplementedError, match="full RoPE"):
-        q = torch.zeros(1, 128)
-        layers.AscendRotaryEmbedding.forward_oot(rope, torch.tensor([0]), q, q)
+    config = SimpleNamespace(compilation_config=CompilationConfig(custom_ops=["none"]))
+    with set_current_vllm_config(config):
+        _check_qwen35_partial_rope()
+
+
+def _check_qwen35_partial_rope() -> None:
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    from vllm_gr.platforms.npu.ops.layers import AscendRotaryEmbedding
+
+    positions = torch.tensor([1, 31, 127])
+    generator = torch.Generator().manual_seed(42)
+    q, k = (torch.randn(3, heads * 256, generator=generator) for heads in (8, 2))
+    for wrapper in (False, True):
+        # The text checkpoint drops M-RoPE fields. The language-only wrapper
+        # keeps them but also uses a single sequence of text positions.
+        params: dict[str, object] = {"partial_rotary_factor": 0.25, "rope_theta": 10_000_000}
+        if wrapper:
+            params.update(mrope_section=[11, 11, 10], mrope_interleaved=True)
+        rope = get_rope(256, 128, rope_parameters=params, dtype=torch.float32)
+        if wrapper:
+            actual = rope.forward_native(positions, q, k)
+        else:
+            actual = AscendRotaryEmbedding.forward_oot(rope, positions, q, k)
+        cos, sin = rope.cos_sin_cache[positions, None].chunk(2, -1)
+        for source, result in zip((q, k), actual, strict=True):
+            assert result is not None
+            source, result = source.view(3, -1, 256), result.view(3, -1, 256)
+            x, y = source[..., :64].chunk(2, -1)
+            rotated = torch.cat((x * cos - y * sin, y * cos + x * sin), dim=-1)
+            torch.testing.assert_close(result[..., :64], rotated)
+            assert torch.equal(result[..., 64:], source[..., 64:])
 
 
 def _rms_reference(x: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

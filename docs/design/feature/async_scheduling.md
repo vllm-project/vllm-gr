@@ -116,6 +116,18 @@ success and releases the owner before admitting the next batch. See
 
 ## Hybrid Beam Prefill and Decode
 
+After shared model validation, the platform declares the supported stages
+and the GDN state owner independently. Ascend runs `prefill_only` with
+`gdn_state_owner="session"` and fixed Prefill widths. Its runner binds one
+group of 128-token full-attention pages and keeps recurrent state in each
+session. Only native-owned GDN state requires the hybrid KV cache manager.
+
+The Scheduler and Worker validate their local groups against the same
+expected decoder IDs. `mapping.layers` is compact, so use
+`mapping.get_layer(decoder_id)` for lookup. Unpaged layers return `None`.
+
+### Native hybrid cache groups
+
 The Scheduler and Worker each build a [BeamKVCacheMapping](../../../vllm_gr/v1/beam/kv_cache_mapping.py)
 from their local vLLM `KVCacheConfig`. The mapping follows decoder indices
 and the actual `AttentionSpec` and `MambaSpec` entries in each group.

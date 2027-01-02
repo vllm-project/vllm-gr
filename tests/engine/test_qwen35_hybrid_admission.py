@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import asdict
+from dataclasses import replace as replace_limits
 from types import SimpleNamespace
 from typing import Any
 
@@ -322,7 +323,7 @@ def test_only_explicit_platform_support_allows_hybrid_beam(
     config.device_config.device_type = "vendor"
     config.model_config.dtype = "torch.float16"
     limits = get_local_beam_limits(config, VendorPlatform())
-    validate_gr_execution_config(config, execution_mode=limits.execution_mode)
+    validate_gr_execution_config(config, limits=limits)
 
 
 @pytest.mark.parametrize("moe", [False, True])  # type: ignore[misc]
@@ -620,7 +621,9 @@ def test_hybrid_decode_request_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="Decode steps"):
         validate_gr_request(make_batch_request(9), config=config)
     with pytest.raises(ValueError, match="max_decode_steps"):
-        validate_gr_execution_config(config, execution_mode="prefill_only")
+        validate_gr_execution_config(
+            config, limits=replace_limits(limits, execution_mode="prefill_only")
+        )
 
 
 def test_only_decode_requires_four_tap_gdn(monkeypatch: pytest.MonkeyPatch) -> None:

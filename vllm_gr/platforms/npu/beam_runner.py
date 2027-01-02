@@ -44,6 +44,8 @@ from .ops.xllm_beam import (
     select_xllm_beams,
     supports_xllm_beam,
 )
+from .qwen35.config import MAX_DELTA_DECODE_STEPS
+from .qwen35.projection import Qwen35WindowProjection, use_fp32_head
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -51,6 +53,10 @@ if TYPE_CHECKING:
 
     from .beam_state import BeamState
     from .candidates import AscendConstraintBackend
+
+
+def _text_config(model_config):
+    return getattr(model_config, "hf_text_config", None) or model_config.hf_config
 
 
 def beam_capacity(gr, scheduler) -> tuple[int, int]:
@@ -66,6 +72,9 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
 
 def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
     """Prepare compact data and projection only for the selected plan."""
+    if use_fp32_head(getattr(runner, "vllm_config", None)):
+        backend.prepare_stage_vocab(True)
+        return
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -101,6 +110,13 @@ class AscendBeamExecution:
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
+        self._fp32_head = use_fp32_head(getattr(runner, "vllm_config", None))
+        self._window: Qwen35WindowProjection | None = None
+        model = getattr(runner, "model", None)
+        self._reorder_gdn = getattr(model, "reorder_gdn_state", None)
+        self._clear_gdn = getattr(model, "clear_gdn_state", None)
+        if (self._reorder_gdn is None) != (self._clear_gdn is None):
+            raise ValueError("GDN state requires both reorder and release hooks")
         self.sid_vocab = None
         # Only SID-only projection is session-independent. Table projections
         # belong to their concrete constraint version.
@@ -109,7 +125,7 @@ class AscendBeamExecution:
             if tokenizer is None:
                 raise ValueError("SID stage vocabulary requires the model tokenizer")
             self.sid_vocab = build_sid_stage_vocab(
-                tokenizer, runner.vllm_config.model_config.hf_config.vocab_size, runner.device
+                tokenizer, _text_config(runner.vllm_config.model_config).vocab_size, runner.device
             )
         if constraint_backend is None and self.stage_lm_head:
             if self.sid_vocab is None:
@@ -164,20 +180,45 @@ class AscendBeamExecution:
             self.projection = projection
 
     def suffix_memory_bytes(self):
-        """Budget the active suffix plus a second bank during parent reorder."""
+        """Reserve the live Beam histories and their parent-gather destinations."""
         model = self.runner.vllm_config.model_config
-        hf = model.hf_config
+        hf = _text_config(model)
         _, rows = beam_capacity(self.gr_config, self.runner.vllm_config.scheduler_config)
         steps = max(0, self.gr_config.beam_max_decode_steps - 1)
-        return (
-            4
-            * hf.num_hidden_layers
-            * rows
-            * hf.num_key_value_heads
-            * steps
-            * hf.head_dim
-            * torch.empty((), dtype=model.dtype).element_size()
-        )
+        layers = getattr(hf, "layer_types", None) or ()
+        linear = layers.count("linear_attention")
+        full = layers.count("full_attention") if linear else hf.num_hidden_layers
+        kv = 2 * full * hf.num_key_value_heads * steps * hf.head_dim
+        if not linear:
+            return 2 * rows * kv * model.dtype.itemsize
+
+        if not steps:
+            # The measured peak includes the prompt state through candidate selection.
+            return 0
+        rows = min(rows, self.gr_config.beam_max_width)
+        graph = getattr(self.runner, "graph_manager", None)
+        if graph is not None and getattr(graph, "owns_gdn_state", False):
+            # Graph allocation already includes live GDN and KV. Only reorder scratch remains.
+            return max(graph.input_widths) * kv * model.dtype.itemsize
+        keys = hf.linear_num_key_heads * hf.linear_key_head_dim
+        values = hf.linear_num_value_heads * hf.linear_value_head_dim
+        conv = (hf.linear_conv_kernel_dim - 1) * (2 * keys + values)
+        recurrent = values * hf.linear_key_head_dim
+        size = model.dtype.itemsize
+        # Budget the longest admitted request, not just the first Decode.
+        decoder = getattr(self.runner, "model", None)
+        if steps > MAX_DELTA_DECODE_STEPS or getattr(decoder, "delta_decode", None) is None:
+            return 2 * rows * (kv + linear * (conv + recurrent)) * size
+
+        # D1 keeps one shared prompt plus K, FP32 update and log decay. D2
+        # reuses that record. A one-row contiguous K can retain the QK storage.
+        key_bytes = max(rows, 2) * keys * size
+        factors = rows * (values + hf.linear_num_value_heads) * torch.float32.itemsize
+        state_bytes = linear * (recurrent * size + key_bytes + factors)
+        # The current layer updates its private gather destination in place.
+        conv_bytes = (linear + 1) * rows * conv * size
+        kv_bytes = (2 if steps > 1 else 1) * rows * kv * size
+        return kv_bytes + conv_bytes + state_bytes
 
     def execute(self, frame):
         if self._failed:
@@ -200,10 +241,18 @@ class AscendBeamExecution:
                 self.pending = metadata, view, None, False
                 return None
             if metadata.kind is GRStageKind.PREFILL:
+                if self._reorder_gdn is not None and view.batch_size != 1:
+                    raise ValueError("Ascend GDN Beam requires a single request")
                 if metadata.session_init is None:
                     raise ValueError("GR Prefill requires session_init")
                 if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
+                if self._fp32_head:
+                    self._window = Qwen35WindowProjection(
+                        self.runner.get_model(),
+                        self.runner.vllm_config.model_config.get_vocab_size(),
+                        self._active_backend,
+                    )
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
@@ -305,6 +354,8 @@ class AscendBeamExecution:
         return self._decode_block_table
 
     def _projection(self, stage_index):
+        if self._window is not None:
+            return self._window.compute_logits
         if not self.stage_lm_head:
             return None
         projection = (
@@ -366,7 +417,7 @@ class AscendBeamExecution:
         if (
             not metadata.is_last_stage
             and view.output_width == width
-            and not use_xllm
+            and (not use_xllm or self._reorder_gdn is not None)
             and self._suffix_scratch is None
         ):
             self._suffix_scratch = self.suffix.new_scratch()
@@ -380,6 +431,7 @@ class AscendBeamExecution:
             self._prefix_lens,
             self.suffix.caches,
             step,
+            fixed_prefix=view.num_prompt_tokens_by_request[0] if batch == 1 else None,
         )
         tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
         positions = self._decode_positions[step]
@@ -427,7 +479,9 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
+            selector: Qwen35WindowProjection | AscendConstraintBackend
+            selector = self._window if self._window is not None else self._active_backend
+            candidates = selector.select_for_rows(
                 logits.contiguous(),
                 ConstraintMetadata(
                     prefixes, temperatures, metadata.stage_index, view.candidate_top_k
@@ -479,6 +533,14 @@ class AscendBeamExecution:
         output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
+        if self._reorder_gdn is not None:
+            # Use the same safe parent rows for GDN and KV, including invalid xLLM slots.
+            parents = decision.parent_indices.masked_fill(~self.beams.valid_mask, 0)
+            self._reorder_gdn(
+                parents, step=metadata.stage_index, decode_steps=metadata.beam_params.max_tokens - 1
+            )
+            # Omit grouped in-place copies for 256-wide KV.
+            decision = BeamDecision(self.beams, parents)
         if metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
@@ -567,6 +629,12 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        if self._clear_gdn is not None:
+            graph = getattr(self.runner, "graph_manager", None)
+            if graph is not None and getattr(graph, "owns_gdn_state", False):
+                graph.reset_session()
+            else:
+                self._clear_gdn()
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -584,6 +652,7 @@ class AscendBeamExecution:
         self._decode_block_table = None
         self.trie_ids = ()
         version, self._active_version = self._active_version, None
+        self._window = None
         self._active_backend = None
         if version is not None:
             assert self.constraint_backend is not None

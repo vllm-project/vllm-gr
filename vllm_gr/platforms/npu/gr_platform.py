@@ -4,22 +4,24 @@
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Mapping
-from ctypes import c_float
 from dataclasses import replace
 
 import torch
 
 from vllm_gr.config import GRConfig, resolve_candidate_width
-from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
-from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
+from vllm_gr.v1.beam.admission import (
+    validate_candidate_capacity,
+    validate_fp32_temperature,
+    validate_session_gdn_request,
+)
 
-from .admission import candidate_capacity, validate_unconstrained_steps
+from .admission import validate_unconstrained_steps
 from .platform import AscendPlatform, require_v2_model_runner
+from .qwen35 import config as qwen35_config
 from .runtime import check_runtime
 
 OPTIONS_KEY = "ascend_gr"
@@ -91,6 +93,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
+        if qwen35_config.is_qwen35_hybrid(config):
+            qwen35_config.validate_deployment(config, GRConfig.from_vllm_config(config))
 
     def validate_user_kv_startup(self, config) -> None:
         from .user_kv import validate_ascend_user_kv_startup
@@ -105,61 +109,39 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def validate_gr_request(self, config, request) -> None:
         if request is None:
             return  # Deployment capacity is validated by resolve_options.
-        params = request.beam_params
-        widths = params.per_parent_beam_widths
-        if (
-            widths is None
-            and params.dynamic_beam_widths is None
-            and params.candidate_width not in (None, params.beam_width)
-        ):
-            raise GRDeviceRequestError(
-                "For fixed-width Prefill, candidate_width must equal beam_width"
-            )
         gr = GRConfig.from_vllm_config(config)
+        if qwen35_config.is_qwen35_hybrid(config):
+            validate_session_gdn_request(config, gr, request)
+        else:
+            validate_candidate_capacity(gr, request.beam_params)
+        params = request.beam_params
         table = runtime_constraint_table(gr)
         constrained = table is not None and table.enabled
         if not constrained:
             validate_unconstrained_steps(gr, params.max_tokens)
-        # The worker stores FP32 temperatures with or without a table.
-        # Underflow would turn a positive value into the zero-temperature sentinel.
-        if params.temperature > 0:
-            temperature = c_float(params.temperature).value
-            if not math.isfinite(temperature) or temperature == 0:
-                raise GRDeviceRequestError(
-                    "NPU beam_search requires positive temperature "
-                    "to be representable as a finite nonzero float32 value"
-                )
-        capacity = candidate_capacity(gr)
-        retained = params.dynamic_beam_widths or (params.beam_width,) * (
-            len(widths) if widths else 1
-        )
-        for stage, width in enumerate(retained):
-            k = stage_candidate_width(width, params.candidate_width, widths, stage)
-            if k > capacity:
-                raise GRDeviceRequestError(
-                    f"Stage {stage} candidate_width={k} exceeds Beam workspace capacity {capacity}"
-                )
-        if not constrained:
-            return
-        assert table is not None
-        if widths is None:
-            widths = (
-                (params.candidate_width,)
-                if params.candidate_width is not None
-                else params.dynamic_beam_widths or (params.beam_width,)
-            )
-        assert table.max_top_k is not None
-        if max(widths) > table.max_top_k:
-            raise GRDeviceRequestError(
-                f"candidate_width={max(widths)} exceeds constraint_table.max_top_k={table.max_top_k}"
-            )
+        validate_fp32_temperature(params.temperature, self.device_type)
+
+    def get_hybrid_beam_execution_mode(self, config, model_spec):
+        if not qwen35_config.is_qwen35_hybrid(config) or not qwen35_config.supports_dense(
+            config.model_config, model_spec
+        ):
+            return None
+        qwen35_config.validate_runtime(config, self.device_type, self.get_gr_worker_cls())
+        self.check_and_update_gr_config(config)
+        gr = GRConfig.from_vllm_config(config)
+        return "prefill_only" if gr.beam_max_decode_steps == 1 else "hybrid_decode"
 
     def get_beam_limits(self, config):
         heads, size = self.beam_kv_geometry(config)
+        hybrid = qwen35_config.is_qwen35_hybrid(config)
         return replace(
             super().get_beam_limits(config),
             runner_generation="v2",
             retain_candidate_widths=True,
+            gdn_state_owner="session" if hybrid else "native",
+            requires_fixed_prefill_widths=hybrid
+            and GRConfig.from_vllm_config(config).beam_max_decode_steps == 1,
+            requires_fp32_temperature=True,
             max_decode_rows=config.scheduler_config.max_num_batched_tokens,
             local_kv_heads=heads,
             head_size=size,
@@ -212,7 +194,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
         return int(apply_npu_spawn_patch()) + int(install_npu_allocator_compat())
 
     def beam_kv_geometry(self, config):
-        hf = config.model_config.hf_config
+        model = config.model_config
+        hf = getattr(model, "hf_text_config", None) or model.hf_config
         return hf.num_key_value_heads, hf.head_dim
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):

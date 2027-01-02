@@ -10,11 +10,13 @@ import torch
 from vllm_gr.config import resolve_candidate_width
 from vllm_gr.config.beam_widths import request_width_schedules, stage_candidate_width
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.scoring import score_selected_tokens
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
 
 from ..beam_state import BeamState, advance_beams
 from ..candidates import select_sid_stage_candidates, select_unconstrained_candidates
+from ..qwen35.projection import Qwen35WindowProjection, center_window, use_fp32_head
 from .xllm_beam import select_xllm_beams, supports_xllm_beam
 
 
@@ -75,6 +77,12 @@ def warmup_beam_ops(runner) -> None:
     runner.synchronize()
 
 
+def _full_fp32_logits(runner, rows: int) -> torch.Tensor:
+    vocab = runner.vllm_config.model_config.get_vocab_size()
+    head = Qwen35WindowProjection(runner.get_model(), vocab, None)
+    return head.compute_logits(head.weight.new_zeros((rows, head.weight.shape[1])))
+
+
 def _profile_constraint_selection(runner, backend) -> None:
     # Readiness only checks a few rows. A single root can hold the entire
     # Decode batch, keeping the BF16 logits and their FP32 copy alive together.
@@ -84,6 +92,18 @@ def _profile_constraint_selection(runner, backend) -> None:
     temperatures = torch.ones(1, dtype=torch.float32, device=runner.device)
     k = resolve_candidate_width(runner.beam_execution.gr_config)
     metadata = ConstraintMetadata(prefixes, temperatures, 0, k)
+    if use_fp32_head(runner.vllm_config):
+        # A replacement table can span the full vocabulary. Keep a separate
+        # ranking buffer live to bound both compact gathering and global padding
+        # without changing the active table or the worker's KV accounting.
+        logits = _full_fp32_logits(runner, rows)
+        ranked = logits.clone()
+        selected = backend.select_for_rows(ranked, metadata, (0,) * rows)
+        del ranked
+        score_selected_tokens(
+            center_window(logits), selected.token_ids, selected.valid_mask, temperatures
+        )
+        return
     # Online Trie replacement can widen the projection or restore the full
     # LM head. Profile that upper bound as well as the active compact path.
     shapes = [(model.get_vocab_size(), model.head_dtype or model.dtype)]
@@ -102,6 +122,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
     deployment = execution.gr_config.deployment
 
     model = runner.vllm_config.model_config
+    hf = getattr(model, "hf_text_config", None) or getattr(model, "hf_config", None)
     device = runner.device
     dtype = getattr(model, "head_dtype", None) or model.dtype
     sid_vocab = execution.sid_vocab
@@ -127,7 +148,11 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
                 vocab_size = (
                     sid_vocab.vocab_size if projection is not None else sid_vocab.full_vocab_size
                 )
-            logits = torch.zeros((rows, vocab_size), dtype=dtype, device=device)
+            logits = (
+                _full_fp32_logits(runner, rows)
+                if use_fp32_head(runner.vllm_config)
+                else torch.zeros((rows, vocab_size), dtype=dtype, device=device)
+            )
             if sid_vocab is None:
                 selected = select_unconstrained_candidates(
                     logits, temperatures, candidates, workspace=runner.candidate_workspace
@@ -146,6 +171,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
         if (
             state is not None
             and device.type == "npu"
+            and hf is not None
             and supports_xllm_beam(
                 execution.gr_config,
                 batch,
@@ -156,9 +182,9 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
                 min(deployment.result_width or widths[-1], widths[-1]),
                 is_last=is_last,
                 suffix_shape=(
-                    model.hf_config.num_key_value_heads,
+                    hf.num_key_value_heads,
                     len(widths) - 1,
-                    model.hf_config.head_dim,
+                    hf.head_dim,
                 ),
             )
         ):
